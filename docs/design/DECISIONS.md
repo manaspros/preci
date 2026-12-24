@@ -1062,11 +1062,12 @@
 - Date: 2026-12-24
 - Problem: preci worked well with Claude Code and Codex. Another agent wasn't recognised, so its own command limit could cut off the checks, and nothing told it to run them before a push.
 - Decision: the git hook is the layer that enforces, for every agent. An agent gets an adapter only when that adds something: `gh pr create`, or a word at the end of a turn.
-- Decision: one table (`preci_core::agent`) says by which variables an agent is known and how long it lets a command run. `AI_AGENT` and `AGENT` stand for agents that preci doesn't know. `AGENT` doesn't count where `CI` is set, because build systems use that name too.
+- Decision: one table (`preci_core::agent`) says by which variables an agent is known and how long it lets a command run. `AI_AGENT` and `AGENT` stand for agents that preci doesn't know. `AGENT` doesn't count for the output and the time limit where `CI` is set, because build systems use that name too. What only a person may do, such as approving, is refused with any of the variables, whatever `CI` says.
 - Decision: a process without a terminal and without such a variable gets no hand-over. It may be a script, and exit code 3 would look like a failure there. `PRECI_AGENT_TIMEOUT` is the way to say it.
 - Decision: the part `skill` writes the text of Claude Code's skill to `~/.agents/skills`, which many agents read. Both files come from one constant. preci never replaces a file there that it didn't write, and it prints a snippet for `AGENTS.md` instead of editing that file.
 - Decision: agents with hooks like Claude Code's are rows of one table (`preci_agents::claude_like`): Grok Build in the terminal, Factory Droid, Devin and Qwen Code. They are beta and never picked by themselves.
-- Decision: some of these agents also load Claude Code's hooks. preci's Claude hook then steps aside, so that nothing is checked twice.
+- Decision: some of these agents also load Claude Code's hooks. preci's Claude hook steps aside only when the agent's own hook for the same event is there and its program exists. In doubt it checks: twice is better than never.
+- Decision: a hook that doesn't say which shell it is (Codex, Copilot CLI and others on Windows) has its command read as PowerShell and as bash. A push in one of the readings is a push.
 - Decision: Kiro is left out. Its hook format is a different one, and its documentation doesn't say how a hook at the end of a turn avoids a loop.
 - Decision: no A2A and no ACP. A2A lets agents give each other tasks, and ACP connects an editor with an agent. In both, preci would have to be an agent or sit between the two, and neither one sees a `git push` that the agent runs in its shell. The command line, the git hook and the MCP server reach the same agents without that.
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.

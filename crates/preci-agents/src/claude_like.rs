@@ -14,7 +14,10 @@
 //!
 //! **Factory Droid**, <https://docs.factory.com/harness/hooks.md>: `~/.factory/hooks.json` has the
 //! events at its top. An event there switches off the same event in `settings.json`, where the
-//! user may have hooks, so preci goes where the event already is. The shell tool is `Execute`.
+//! user may have hooks, so preci goes where the event already is. `hooks/hooks.json` is the old
+//! place, read only while `hooks.json` isn't there. Hooks in `settings.local.json` are added to
+//! those of the other files and replace none, but `hooksDisabled` in any of the files turns off
+//! all, see [`Like::switched_off`]. The shell tool is `Execute`.
 //! Text that a `Stop` hook adds does not reach the model, only the reason of a block does.
 //!
 //! **Devin**, formerly Windsurf, <https://docs.devin.ai/cli/extensibility/hooks/overview>:
@@ -34,9 +37,10 @@
 
 use std::path::{Path, PathBuf};
 
+use preci_core::paths::shown;
 use serde_json::{Value, json};
 
-use crate::claude::hook::HookResponse;
+use crate::claude::hook::{ANY_SHELL, HookResponse};
 use crate::claude::on_path;
 use crate::{Edit, EditKind, Error, InstallCtx, Part, Result, jsonpatch};
 
@@ -78,7 +82,7 @@ pub struct Like {
     file: (&'static str, &'static str),
     matcher: &'static str,
     /// Whether an end-of-turn hook can do something there.
-    stop: bool,
+    pub stop: bool,
     /// Whether the documentation leaves open what ends a chain of blocked stops.
     pub guard_stop: bool,
     /// `args` beside `command`, and the timeout in milliseconds.
@@ -157,6 +161,20 @@ pub fn by_name(name: &str) -> Option<&'static Like> {
     ALL.iter().find(|like| like.name == name)
 }
 
+fn read(file: &Path) -> Option<Value> {
+    jsonpatch::read_value(&std::fs::read(file).ok()?)
+}
+
+/// The file with Droid's hooks alone. Making the new one would switch off what is in the old one.
+fn droid_hooks(dir: &Path) -> PathBuf {
+    let (new, old) = (dir.join("hooks.json"), dir.join("hooks/hooks.json"));
+    if !new.exists() && old.exists() {
+        old
+    } else {
+        new
+    }
+}
+
 fn var(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os(name).filter(|v| !v.is_empty())?;
     Some(dir.into())
@@ -180,27 +198,53 @@ impl Like {
     }
 
     /// The file in `dir` that gets the hook for `event`, and the pointer to the event in it.
-    fn place(&self, dir: &Path, event: &str) -> (PathBuf, String) {
+    fn place(&self, dir: &Path, event: &str) -> Result<(PathBuf, String)> {
         let (file, at) = self.file;
         let own = (dir.join(file), format!("{at}/{event}"));
         if self.name != "droid" {
-            return own;
+            return Ok(own);
         }
+        let own = (droid_hooks(dir), own.1);
         let shared = (dir.join("settings.json"), format!("/hooks/{event}"));
-        let has = |(file, pointer): &(PathBuf, String)| {
-            let bytes = std::fs::read(file).ok();
-            let root = bytes.and_then(|b| jsonpatch::read_value(&b));
-            root.is_some_and(|root| root.pointer(pointer).is_some())
-        };
-        if !has(&own) && has(&shared) {
-            shared
-        } else {
-            own
+        if read(&own.0).is_some_and(|root| root.pointer(&own.1).is_some()) {
+            return Ok(own);
         }
+        let text = std::fs::read(&shared.0).unwrap_or_default();
+        if text.iter().all(u8::is_ascii_whitespace) {
+            return Ok(own);
+        }
+        let Some(root) = jsonpatch::read_value(&text) else {
+            return Err(Error::Other(format!(
+                "preci left Factory Droid as it is, because {} is not valid JSON. Hooks of yours in it could be switched off by preci's. Fix that file, or take the comments out, then run `preci add droid`.",
+                shown(&shared.0)
+            )));
+        };
+        Ok(match root.pointer(&shared.1) {
+            Some(_) => shared,
+            None => own,
+        })
+    }
+
+    /// The file in the config folder `dir` that turns all hooks off, preci's too. Only Droid is
+    /// known to have such a switch beside the hooks. The first file with it decides.
+    pub fn switched_off(&self, dir: &Path) -> Option<PathBuf> {
+        if self.name != "droid" {
+            return None;
+        }
+        let places = [
+            (dir.join("settings.local.json"), "/hooks/hooksDisabled"),
+            (droid_hooks(dir), "/hooksDisabled"),
+            (dir.join("settings.json"), "/hooks/hooksDisabled"),
+        ];
+        let (file, off) = places.into_iter().find_map(|(file, at)| {
+            let off = read(&file)?.pointer(at)?.as_bool()?;
+            Some((file, off))
+        })?;
+        off.then_some(file)
     }
 
     /// The payload as the shared decision code reads it. The matcher has already picked the shell
-    /// tool, so its name does not matter here. Input that preci can't read is passed on as it is
+    /// tool, so its name does not matter here, and none of them says which shell it is. Input that preci can't read is passed on as it is
     /// and matches nothing.
     pub fn claude_payload(&self, stdin: &str, get: &dyn Fn(&str) -> Option<String>) -> String {
         let Ok(v) = serde_json::from_str::<Value>(stdin) else {
@@ -215,7 +259,7 @@ impl Like {
         let cwd = cwd.map(str::to_string);
         let cwd = cwd.or_else(|| get(self.cwd_var?).filter(|c| !c.is_empty()));
         json!({
-            "tool_name": if cfg!(windows) { "PowerShell" } else { "Bash" },
+            "tool_name": ANY_SHELL,
             "tool_input": {"command": input["command"].as_str()},
             "cwd": cwd,
             "tool_use_id": either("tool_use_id", "toolUseId").filter(Value::is_string),
@@ -369,8 +413,8 @@ impl Part for LikePart {
         let dir = self.folder.clone();
         let dir = dir.unwrap_or_else(|| like.folder(&ctx.home));
         let mut edits = Vec::new();
-        let mut add = |event: &str, group: Value| {
-            let (file, pointer) = like.place(&dir, event);
+        let mut add = |event: &str, group: Value| -> Result<()> {
+            let (file, pointer) = like.place(&dir, event)?;
             edits.push(Edit {
                 file,
                 kind: EditKind::JsonInsert {
@@ -379,15 +423,16 @@ impl Part for LikePart {
                 },
                 preci_id: format!("{}.{}", like.name, event.to_lowercase()),
             });
+            Ok(())
         };
         let push = self.handler(&ctx.preci_exe, "pre-tool-use")?;
         add(
             "PreToolUse",
             json!({"matcher": like.matcher, "hooks": [push]}),
-        );
+        )?;
         if like.stop {
             let stop = self.handler(&ctx.preci_exe, "stop")?;
-            add("Stop", json!({"hooks": [stop]}));
+            add("Stop", json!({"hooks": [stop]}))?;
         }
         Ok(edits)
     }

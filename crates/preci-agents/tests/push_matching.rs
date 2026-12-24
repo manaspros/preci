@@ -1,6 +1,6 @@
 //! Pushes in long commands: a missed one goes out unchecked without a word.
 
-use preci_agents::claude::hook::match_pre_tool_use;
+use preci_agents::claude::hook::{EITHER_SHELL, match_pre_tool_use};
 use preci_agents::claude::{Sends, Shell, TriggerMatch, find_trigger};
 
 fn missed(command: &str) -> bool {
@@ -235,4 +235,41 @@ fn the_refs_of_all_pushes_are_known() {
     ] {
         assert_eq!(posix(command).sources, sources, "{command}");
     }
+}
+
+/// In PowerShell a backslash is only a backslash.
+#[test]
+fn a_backslash_hides_no_push_in_powershell() {
+    for (command, dir) in [
+        ("git -C C:\\repo\\ push", Some("C:\\repo\\")),
+        ("git -C \"C:\\my repo\\\" push", Some("C:\\my repo\\")),
+        ("git -C 'C:\\my repo\\' push", Some("C:\\my repo\\")),
+        ("cd C:\\x\\; git push", Some("C:\\x\\")),
+        ("cd C:\\x\\\ngit push", Some("C:\\x\\")),
+        ("cd C:\\x\\\r\ngit push", Some("C:\\x\\")),
+        ("cd \"C:\\x\\\"\ngit push", Some("C:\\x\\")),
+        ("git push origin main\\", None),
+        ("echo C:\\$(git push)", None),
+        ("echo @\"\nC:\\$(git push)\n\"@", None),
+        ("git `\npush", None),
+    ] {
+        let found = find_trigger(command, Shell::PowerShell);
+        let found = found.unwrap_or_else(|| panic!("missed: {command}"));
+        assert_eq!(found.dir.as_deref(), dir, "{command}");
+    }
+}
+
+/// Codex can start bash on Windows, and its hook doesn't say which shell it is.
+#[test]
+fn where_the_shell_is_not_known_one_of_the_readings_is_enough() {
+    let pushes = |command: &str| {
+        let input = serde_json::json!({"tool_name": EITHER_SHELL, "cwd": "/work/app",
+                                       "tool_input": {"command": command}});
+        match_pre_tool_use(&input.to_string()).is_some()
+    };
+    assert!(pushes("git \\\npush"));
+    assert!(pushes("git `\npush"));
+    assert!(pushes("git -C C:\\repo\\ push"));
+    assert!(!pushes("git status"));
+    assert!(!pushes("echo 'git push'"));
 }

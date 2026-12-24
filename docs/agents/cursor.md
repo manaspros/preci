@@ -37,7 +37,7 @@ failing run, and with `mode: async` it is not told the run id. Use `block`, or l
 `preci status` yourself.
 
 The app also loads Claude Code hooks from `~/.claude/settings.json`. preci's hook there notices that
-and leaves the push to the one of `preci add cursor`, so nothing is checked twice.
+and leaves the push to the one of `preci add cursor` if that one works, so nothing is checked twice.
 
 On Windows, `preci add cursor` refuses an install path that would need quoting, such as one with
 spaces.

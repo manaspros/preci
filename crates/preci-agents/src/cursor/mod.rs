@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::claude::hook::HookResponse;
+use crate::claude::hook::{ANY_SHELL, HookResponse};
 use crate::claude::on_path;
 use crate::claude_like::shell_line;
 use crate::{Edit, EditKind, Error, InstallCtx, Part, Result};
@@ -138,8 +138,7 @@ pub fn claude_payload(stdin: &str) -> String {
         return stdin.to_string();
     };
     let cwd = folder(&v);
-    let tool = if cfg!(windows) { "PowerShell" } else { "Bash" };
-    json!({"tool_name": tool, "tool_input": {"command": v["command"]}, "cwd": cwd}).to_string()
+    json!({"tool_name": ANY_SHELL, "tool_input": {"command": v["command"]}, "cwd": cwd}).to_string()
 }
 
 fn folder(v: &Value) -> Option<&str> {

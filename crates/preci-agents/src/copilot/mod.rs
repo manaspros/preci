@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::claude::hook::HookResponse;
+use crate::claude::hook::{ANY_SHELL, HookResponse};
 use crate::claude::on_path;
 use crate::{Edit, EditKind, InstallCtx, Part, Result};
 
@@ -128,7 +128,7 @@ impl Part for CopilotPart {
 }
 
 /// Copilot's stdin as the shared decision code reads it. Copilot calls every shell `Bash`, so on
-/// Windows the command is read as PowerShell, and `tool_input` may arrive as a JSON string.
+/// Windows the command can be PowerShell or bash, and `tool_input` may arrive as a JSON string.
 /// Input preci cannot read is passed on unchanged and matches nothing.
 pub fn claude_payload(stdin: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(stdin) else {
@@ -140,7 +140,7 @@ pub fn claude_payload(stdin: &str) -> String {
         v["tool_input"] = parsed;
     }
     if cfg!(windows) && v.get("tool_name").and_then(Value::as_str) == Some("Bash") {
-        v["tool_name"] = "PowerShell".into();
+        v["tool_name"] = ANY_SHELL.into();
     }
     v.to_string()
 }

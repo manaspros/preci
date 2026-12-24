@@ -435,6 +435,21 @@ fn look_at_part(state: &mut PartState, all: &mut Installed, ctx: &InstallCtx) {
             found.hooks_work()
         };
         report(state, &found, &recorded, project);
+        if let Some(like) = claude_like::by_name(name)
+            && let Some(file) = like.switched_off(&like.folder(&ctx.home))
+        {
+            state.works = false;
+            state.problems.push(Problem {
+                part: name,
+                message: format!(
+                    "{name}: `hooksDisabled` in {} turns off all hooks, so preci's don't run. Take it out if you want them",
+                    shown(&file)
+                ),
+                fix: "preci status".into(),
+                repair: None,
+                direct: true,
+            });
+        }
         if name == "claude" && !recorded.iter().any(|e| is_mcp(e)) {
             look_for_registration(state, all, project, ctx);
         }

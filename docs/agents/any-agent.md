@@ -63,6 +63,17 @@ waits, in the environment of the agent:
 export PRECI_AGENT_TIMEOUT=5m
 ```
 
+## Checks in the background
+
+With `mode: async` in `.preci.yml`, a push goes ahead at once and the checks run in the background.
+Claude Code is woken if they fail. No other agent can be woken. So for these, preci names the run
+and the command that waits for its result, `preci wait <id>`, and says that nobody will tell the
+agent how it ends.
+
+Cursor, Grok Build in the terminal and Devin don't show the agent the text of a hook that lets a
+command through. There the agent doesn't hear about the run at all. Use `mode: block` with these, or
+look with `preci status` yourself.
+
 ## Notes on the beta parts
 
 - **Grok Build in the terminal** gets `~/.grok/hooks/preci.json`, or the same below `$GROK_HOME`. It
@@ -70,6 +81,11 @@ export PRECI_AGENT_TIMEOUT=5m
 - **Factory Droid** gets `~/.factory/hooks.json`. An event in that file switches off the same event
   in Droid's `settings.json`. So if you have hooks for the event in `settings.json`, preci adds its
   hook there. If you later add the event to the other file by hand, move all of them into one file.
+  A `settings.json` that isn't valid JSON is left alone, and preci says so. With `hooksDisabled`
+  in one of these files Droid runs no hooks, and `preci status` tells you.
+- **Hooks of other agents.** The Cursor app, Grok Build in the terminal and Devin also load the
+  hooks of `preci add claude`. Those leave a push to the agent's own part if it is installed and
+  works. If not, they check the push themselves.
 - **Devin** gets `~/.config/devin/config.json`, on Windows `%APPDATA%\devin\config.json`. preci
   speaks up once in each turn. A config file with comments can't be changed by preci: it says so
   and leaves the file alone.

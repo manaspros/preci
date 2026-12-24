@@ -18,8 +18,10 @@
 //!   is one string that Codex starts through a shell. `commandWindows` (TOML:
 //!   `command_windows`) is an optional Windows-only override.
 //! - Tried on Windows with Codex 0.180.0 and a local stand-in for the model (2026-12-24): commands
-//!   run in PowerShell and are still reported as `Bash`, with their backslashes. So on Windows
-//!   preci reads a `Bash` command as PowerShell, see [`claude_payload`].
+//!   run in PowerShell and are still reported as `Bash`, with their backslashes. The model can also
+//!   ask for bash there: `exec_command` has a parameter `shell`, and the hook gets only the command
+//!   (`codex-rs/core/src/tools/handlers/shell_spec.rs` and `unified_exec/exec_command.rs`). So on
+//!   Windows preci reads a command both ways, see [`claude_payload`].
 //! - **Not documented: which shell runs `command`.** So preci does not guess: on Unix `command` is POSIX-quoted (every Unix shell Codex could use reads it the
 //!   same way), and on Windows `commandWindows` is the bare forward-slash absolute path with no
 //!   quotes, which cmd, PowerShell and sh all run unchanged. A preci path with whitespace or a
@@ -72,6 +74,7 @@ use std::path::{Path, PathBuf};
 use ::toml_edit::{Array, Item, Table, value};
 use serde_json::json;
 
+use crate::claude::hook::ANY_SHELL;
 use crate::claude::on_path;
 use crate::claude::registration::absolute;
 use crate::{Edit, EditKind, Error, InstallCtx, Part, Result};
@@ -137,14 +140,14 @@ pub fn command_line(exe: &Path, sub: &str) -> String {
     format!("{quoted} hook codex {sub}")
 }
 
-/// Codex's stdin as the shared decision code reads it: on Windows its `Bash` is PowerShell, where a
-/// backslash is only a backslash.
+/// Codex's stdin as the shared decision code reads it: on Windows its `Bash` can be PowerShell, where
+/// a backslash is only a backslash, or bash.
 pub fn claude_payload(stdin: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<serde_json::Value>(stdin) else {
         return stdin.to_string();
     };
     if cfg!(windows) && v.get("tool_name").and_then(|n| n.as_str()) == Some("Bash") {
-        v["tool_name"] = "PowerShell".into();
+        v["tool_name"] = ANY_SHELL.into();
         return v.to_string();
     }
     stdin.to_string()

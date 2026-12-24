@@ -289,3 +289,48 @@ fn they_are_marked_beta() {
         assert!(part.describe().contains("(beta)"), "{}", like.name);
     }
 }
+
+/// What can't be read may have hooks that a new `hooks.json` would switch off.
+#[test]
+fn droid_settings_that_cannot_be_read_are_not_worked_around() {
+    let w = World::new(EXE);
+    w.write("droid/settings.json", "{ // mine\n}");
+    let said = apply(&[&w.part("droid")], &w.ctx, false).unwrap_err();
+    let said = said.to_string();
+    assert!(said.contains("settings.json"), "{said}");
+    assert!(said.ends_with("then run `preci add droid`."), "{said}");
+    assert!(!w.dir.path().join("droid/hooks.json").exists());
+}
+
+/// Droid reads the old place only while the new file isn't there.
+#[test]
+fn droid_hooks_in_the_old_place_stay_on() {
+    let w = World::new(EXE);
+    let old = "droid/hooks/hooks.json";
+    let mine = json!({"PostToolUse": [{"matcher": "Edit", "hooks": []}]}).to_string();
+    w.write(old, &mine);
+    apply(&[&w.part("droid")], &w.ctx, false).unwrap();
+    assert!(!w.dir.path().join("droid/hooks.json").exists());
+    assert!(w.read(old).contains("hook droid pre-tool-use"));
+    remove("droid", &w.ctx).unwrap();
+    assert_eq!(w.read(old), mine);
+}
+
+#[test]
+fn droid_can_have_all_hooks_turned_off() {
+    let w = World::new(EXE);
+    let folder = w.dir.path().join("droid");
+    let off = || like("droid").switched_off(&folder);
+    assert_eq!(off(), None);
+    let switch = |on: bool| json!({"hooks": {"hooksDisabled": on}}).to_string();
+    w.write("droid/settings.json", &switch(true));
+    assert_eq!(off(), Some(folder.join("settings.json")));
+    w.write(
+        "droid/hooks.json",
+        &json!({"hooksDisabled": false}).to_string(),
+    );
+    assert_eq!(off(), None, "the higher file decides");
+    w.write("droid/settings.local.json", &switch(true));
+    assert_eq!(off(), Some(folder.join("settings.local.json")));
+    assert_eq!(like("qwen").switched_off(&folder), None);
+}

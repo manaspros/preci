@@ -682,10 +682,10 @@ impl<'a> Reader<'a> {
                     self.at += 1;
                     self.here_document();
                 }
-                // A backslash escapes in POSIX shells; on Windows paths it is a separator, so keep
-                // it unless it escapes a quote, a space or the end of the line.
+                // A backslash escapes in POSIX shells, never in PowerShell. Windows paths have it as
+                // a separator, so keep it unless it escapes a quote, a space or the end of the line.
                 '\\' if self.posix() && self.skip_line_end() => {}
-                '\\' => {
+                '\\' if self.posix() => {
                     let escaped = self.peek().filter(|c| matches!(c, '"' | '\'' | ' '));
                     self.at += usize::from(escaped.is_some());
                     self.add(escaped.unwrap_or('\\'));
@@ -927,12 +927,13 @@ impl<'a> Reader<'a> {
     fn text_with_substitutions(&mut self) {
         while let Some(c) = self.next() {
             match c {
-                '\\' => self.at += 1,
+                '\\' if self.posix() => self.at += 1,
                 '$' if self.peek() == Some('(') => {
                     self.at += 1;
                     self.substitution();
                 }
                 '`' if self.posix() => self.backticks(),
+                '`' => self.at += 1,
                 _ => {}
             }
         }

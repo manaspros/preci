@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::{Args, Subcommand, ValueEnum};
 use preci_agents::claude::hook::{
     BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, LeftOut, Matched, RUN_TIMEOUT,
-    RunSummary, Sends, StopStatus, guarded, holds_push, match_pre_tool_use, pre_tool_use, stop,
+    RunSummary, Sends, StopStatus, guarded, holds_push, match_pre_tool_use, pre_tool_use,
+    pre_tool_use_in_claude, stop,
 };
 use preci_core::config::{Config, ConfigError, Mode, Trigger, parse_config};
 use preci_core::git::{GitError, Repo};
@@ -85,8 +86,17 @@ pub fn hook(args: HookArgs) -> i32 {
 
 fn claude_hook(claude: ClaudeHookArgs) -> i32 {
     let stdin = read_stdin();
-    if agents::has_its_own_hook(&stdin) {
-        return 0;
+    let shared = match claude.event {
+        ClaudeEvent::Stop => agents::CodexEvent::Stop,
+        ClaudeEvent::PreToolUse | ClaudeEvent::Rewake => agents::CodexEvent::PreToolUse,
+    };
+    let guest = agents::Guest::of(&stdin);
+    match guest {
+        // Only Claude Code waits for this one.
+        Some(_) if claude.event == ClaudeEvent::Rewake => return 0,
+        Some(agents::Guest::Like(like)) => return agents::answer_guest(like, stdin, shared),
+        Some(guest) if guest.has_own(shared) => return 0,
+        _ => {}
     }
     let event = format!("{:?}", claude.event);
     let payload_cwd = (claude.event != ClaudeEvent::PreToolUse
@@ -102,7 +112,10 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
             quiet_panics();
             guarded(HOOK_TIMEOUT, move || {
                 force_panic_for_tests();
-                pre_tool_use(&stdin, &CliBackend)
+                match guest {
+                    None => pre_tool_use_in_claude(&stdin, &CliBackend),
+                    Some(_) => pre_tool_use(&stdin, &CliBackend),
+                }
             })
         }
         ClaudeEvent::Stop => {

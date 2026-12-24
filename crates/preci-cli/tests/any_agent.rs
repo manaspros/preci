@@ -165,10 +165,14 @@ fn setup_recommends_the_skill_when_an_agent_reads_it() {
 impl World {
     /// Make the repo one whose only check fails.
     fn failing(self) -> World {
+        self.failing_with("block")
+    }
+
+    fn failing_with(self, mode: &str) -> World {
         let tool = preci_testkit::fake_tool_path();
         let tool = serde_json::to_string(&tool.to_string_lossy().replace('\\', "/")).unwrap();
         let config = format!(
-            "version: 1\nmode: block\nchecks:\n  fake:\n    run: [{tool}, \"--exit\", \"1\"]\n"
+            "version: 1\nmode: {mode}\nchecks:\n  fake:\n    run: [{tool}, \"--exit\", \"1\"]\n"
         );
         self.fx.write(".preci.yml", &config);
         for args in [&["add", "-A"][..], &["commit", "-q", "-m", "checks"]] {
@@ -247,20 +251,55 @@ fn in_cursor_the_claude_hook_leaves_the_push_to_the_one_of_cursor() {
     assert_eq!(w.hook(&claude, &elsewhere).status.code(), Some(2));
 }
 
+/// An entry that does nothing must not keep Claude Code's hook from checking.
+#[test]
+fn a_dead_hook_of_cursor_stops_nobody_else() {
+    let w = World::new().failing();
+    w.fx.write("new.txt", "a change");
+    w.ok(&["add", "cursor"]);
+    let file = w.home(".cursor/hooks.json");
+    let whole: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let stdin = json!({"tool_name": "Bash", "tool_input": {"command": "git push"},
+                       "cwd": w.dir(), "cursor_version": "3.1"});
+    let code = |event: &str| w.hook(&["claude", event], &stdin).status.code();
+    assert_eq!((code("pre-tool-use"), code("stop")), (Some(0), Some(0)));
+
+    let mut only_stop = whole.clone();
+    let hooks = only_stop["hooks"].as_object_mut().unwrap();
+    hooks.remove("beforeShellExecution");
+    fs::write(&file, only_stop.to_string()).unwrap();
+    assert_eq!((code("pre-tool-use"), code("stop")), (Some(2), Some(0)));
+
+    let gone = whole.to_string().replace("preci.exe hook", "gone.exe hook");
+    let gone = gone.replace("preci\\\" hook", "gone\\\" hook");
+    assert_ne!(gone, whole.to_string());
+    fs::write(&file, gone).unwrap();
+    assert_eq!((code("pre-tool-use"), code("stop")), (Some(2), Some(2)));
+}
+
 /// Grok Build in the terminal loads the hooks of the app and of Claude Code.
 #[test]
-fn in_the_terminal_the_hooks_of_others_do_nothing() {
+fn in_the_terminal_the_hooks_of_others_check_only_without_its_own() {
     let w = World::new().failing();
     let push = json!({"hookEventName": "PreToolUse", "toolName": "bash",
-                      "toolInput": {"command": "git push"}, "command": "git push",
-                      "cwd": w.dir()});
-    let cursor = w.hook(&["cursor", "before-shell-execution"], &push);
-    assert_eq!(json_of(&cursor)["permission"], "allow");
-    for event in ["pre-tool-use", "stop"] {
-        let out = w.hook(&["claude", event], &push);
+                      "toolInput": {"command": "git push"}, "cwd": w.dir()});
+    let hooks = [
+        ["claude", "pre-tool-use"],
+        ["cursor", "before-shell-execution"],
+    ];
+    for hook in hooks {
+        let v = json_of(&w.hook(&hook, &push));
+        assert_eq!(v["decision"], "deny", "{hook:?}");
+        assert!(v["reason"].as_str().unwrap().contains("fake"), "{v}");
+    }
+    let runs = w.runs();
+    w.ok(&["add", "grok"]);
+    // What a hook says at the end of a turn is ignored there.
+    for hook in hooks.into_iter().chain([["claude", "stop"]]) {
+        let out = w.hook(&hook, &push);
         assert_eq!((out.status.code(), all(&out)), (Some(0), String::new()));
     }
-    assert_eq!(w.runs(), 0);
+    assert_eq!(w.runs(), runs, "nothing is checked twice");
 }
 
 /// Codex calls PowerShell `Bash`. As a POSIX command this one has an open quote.
@@ -410,9 +449,53 @@ fn in_devin_the_claude_hook_leaves_the_end_of_the_turn_to_the_one_of_devin() {
     let stop = json!({"session_id": "s", "prompt_id": "p", "stop_hook_active": false});
     let claude = ["claude", "stop"];
     assert_eq!(w.hook(&claude, &stop).status.code(), Some(2));
-    w.ok(&["add", "devin"]);
+    // Nothing else ends a chain of blocked stops there.
     assert_eq!(w.hook(&claude, &stop).status.code(), Some(0));
+    w.ok(&["add", "devin"]);
+    let mut next = stop.clone();
+    next["prompt_id"] = "q".into();
+    assert_eq!(w.hook(&claude, &next).status.code(), Some(0));
     let mut own = stop.clone();
     own["cwd"] = w.dir().to_string_lossy().into_owned().into();
     assert_eq!(w.hook(&claude, &own).status.code(), Some(2), "Claude Code");
+}
+
+#[test]
+fn in_devin_the_claude_hook_checks_a_push_when_it_is_the_only_one() {
+    let w = World::new().failing();
+    let dir = w.dir().to_string_lossy().into_owned();
+    let env = [("DEVIN_PROJECT_DIR", dir.as_str())];
+    let push = json!({"session_id": "s", "prompt_id": "p", "tool_name": "exec",
+                      "tool_input": {"command": "git push"}});
+    let claude = ["claude", "pre-tool-use"];
+    let out = w.hook_with(&claude, &push, &env);
+    assert_eq!(out.status.code(), Some(2), "{}", all(&out));
+    w.ok(&["add", "devin"]);
+    let out = w.hook_with(&claude, &push, &env);
+    assert_eq!((out.status.code(), all(&out)), (Some(0), String::new()));
+}
+
+#[test]
+fn status_says_when_droid_runs_no_hooks() {
+    let w = World::new();
+    w.ok(&["add", "droid"]);
+    assert!(!w.ok(&["status"]).contains("problem: droid"));
+    let local = w.home(".factory/settings.local.json");
+    fs::write(&local, r#"{"hooks": {"hooksDisabled": true}}"#).unwrap();
+    let said = w.ok(&["status"]);
+    assert!(said.contains("problem: droid"), "{said}");
+    assert!(said.contains("hooksDisabled"), "{said}");
+}
+
+/// Nobody wakes these agents later, so nobody may promise it.
+#[test]
+fn checks_in_the_background_come_with_the_command_that_waits() {
+    let w = World::new().failing_with("async");
+    let dir = w.dir().to_string_lossy().into_owned();
+    let push = json!({"tool_input": {"command": "git push"}, "tool_name": "Bash", "cwd": dir});
+    for name in ["codex", "grok", "droid", "devin", "qwen"] {
+        let said = all(&w.hook(&[name, "pre-tool-use"], &push));
+        assert!(said.contains("`preci wait r_"), "{name}: {said}");
+        assert!(!said.contains("will be told"), "{name}: {said}");
+    }
 }

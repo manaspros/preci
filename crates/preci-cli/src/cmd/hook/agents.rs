@@ -9,8 +9,10 @@ use preci_agents::claude::hook::{
     BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, config_block_message,
     guarded, match_pre_tool_use, pre_tool_use, stop, unchecked_message,
 };
-use preci_agents::claude_like::{self, Like};
-use preci_agents::{codex, copilot, cursor};
+use preci_agents::claude_like::{self, Like, LikePart};
+use preci_agents::cursor::CursorPart;
+use preci_agents::verify::{EditState, edit_state};
+use preci_agents::{Edit, InstallCtx, Part, codex, copilot, cursor};
 use preci_core::config::{Mode, Trigger};
 
 use super::{CliBackend, OutputMode, emit, force_panic_for_tests, log_error, payload_cwd};
@@ -140,40 +142,76 @@ pub enum CursorEvent {
     Stop,
 }
 
-/// Whether another agent that also loads Claude Code's settings started preci's Claude hook, while
-/// preci has a hook of its own there. Each is told by what only its payload has, and only then a
-/// file is read.
-pub(super) fn has_its_own_hook(stdin: &str) -> bool {
-    let is_there = |file: Option<std::path::PathBuf>, hook: &str| {
-        let text = file.and_then(|f| std::fs::read_to_string(f).ok());
-        text.is_some_and(|t| t.contains(hook))
-    };
-    if from_the_terminal(stdin) {
-        // It can't read the answers of the Claude hook, with or without a hook of its own.
-        return true;
-    }
-    if !stdin.contains("\"cursor_version\"") && !stdin.contains("\"prompt_id\"") {
-        return false;
-    }
-    let v: serde_json::Value = serde_json::from_str(stdin).unwrap_or_default();
-    let home = preci_agents::home_dir();
-    if v.get("cursor_version").is_some() {
-        return is_there(home.map(|h| h.join(".cursor/hooks.json")), " hook cursor ");
-    }
-    // Claude Code always names the folder, Devin never does.
-    let devin = claude_like::by_name("devin").filter(|_| v.get("cwd").is_none());
-    let file = devin
-        .zip(home)
-        .map(|(d, home)| d.folder(&home).join("config.json"));
-    is_there(file, " hook devin ")
+/// Another agent that loads preci's hooks for Claude Code or for Cursor. Each is told by what only
+/// its payload has.
+#[derive(Clone, Copy)]
+pub(super) enum Guest {
+    /// The app speaks to these hooks as Claude Code does.
+    Cursor,
+    /// One with another payload.
+    Like(&'static Like),
 }
 
-/// Whether Grok Build in the terminal sent this. It loads the hooks of Claude Code and of the app,
-/// but no other agent has this key.
-fn from_the_terminal(stdin: &str) -> bool {
-    stdin.contains("\"hookEventName\"")
-        && serde_json::from_str::<serde_json::Value>(stdin)
-            .is_ok_and(|v| v.get("hookEventName").is_some())
+impl Guest {
+    pub(super) fn of(stdin: &str) -> Option<Guest> {
+        let marks = ["hookEventName", "cursor_version", "prompt_id"];
+        if !marks.iter().any(|mark| stdin.contains(mark)) {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+        let has = |key: &str| v.get(key).is_some();
+        if has("hookEventName") {
+            claude_like::by_name("grok").map(Guest::Like)
+        } else if has("cursor_version") {
+            Some(Guest::Cursor)
+        } else if has("prompt_id") && !has("cwd") {
+            // Claude Code always names the folder, Devin never does.
+            claude_like::by_name("devin").map(Guest::Like)
+        } else {
+            None
+        }
+    }
+
+    /// Whether preci has a hook of its own for `event` there, and it can start. In doubt it has
+    /// none: a push that is checked twice is better than one that is not checked.
+    pub(super) fn has_own(self, event: CodexEvent) -> bool {
+        let (Some(home), Ok(preci_exe)) = (preci_agents::home_dir(), std::env::current_exe())
+        else {
+            return false;
+        };
+        let ctx = InstallCtx {
+            home,
+            config_dir: std::path::PathBuf::new(),
+            preci_exe,
+            repo: None,
+        };
+        let (plan, id) = match (self, event) {
+            (Guest::Cursor, CodexEvent::PreToolUse) => {
+                (CursorPart::new().plan(&ctx), "cursor.beforeshell".into())
+            }
+            (Guest::Cursor, CodexEvent::Stop) => {
+                (CursorPart::new().plan(&ctx), "cursor.stop".into())
+            }
+            (Guest::Like(like), event) => {
+                let event = format!("{event:?}").to_lowercase();
+                (
+                    LikePart::new(like).plan(&ctx),
+                    format!("{}.{event}", like.name),
+                )
+            }
+        };
+        let works = |edit: &Edit| edit.preci_id == id && edit_state(edit) == EditState::Present;
+        plan.is_ok_and(|edits| edits.iter().any(works))
+    }
+}
+
+/// `like` started a hook that preci put there for another agent: answer in its own way, unless it
+/// has one of its own.
+pub(super) fn answer_guest(like: &'static Like, raw: String, event: CodexEvent) -> i32 {
+    if (event == CodexEvent::Stop && !like.stop) || Guest::Like(like).has_own(event) {
+        return 0;
+    }
+    answer_like(like, raw, event)
 }
 
 /// Cursor blocks on anything but valid JSON, so every path here prints a permission.
@@ -193,8 +231,9 @@ pub fn cursor_hook(args: CursorHookArgs) -> i32 {
         }
         return emit(&response);
     }
-    if from_the_terminal(&stdin) {
-        return emit(&cursor::finish(HookResponse::pass()));
+    // Grok Build in the terminal.
+    if let Some(Guest::Like(like)) = Guest::of(&stdin) {
+        return answer_guest(like, stdin, CodexEvent::PreToolUse);
     }
     let stdin = cursor::claude_payload(&stdin);
     let Some(m) = match_pre_tool_use(&stdin) else {
@@ -220,10 +259,12 @@ pub struct LikeHookArgs {
 /// The agents of [`claude_like::ALL`].
 pub fn like_hook(name: &str, args: LikeHookArgs) -> i32 {
     let like = claude_like::by_name(name).expect("every one of these commands is in the table");
-    let raw = read_stdin();
+    answer_like(like, read_stdin(), args.event)
+}
+
+fn answer_like(like: &'static Like, raw: String, event: CodexEvent) -> i32 {
     let stdin = like.claude_payload(&raw, &|name| std::env::var(name).ok());
-    let event = format!("{:?}", args.event);
-    let (response, cwd) = match args.event {
+    let (response, cwd) = match event {
         CodexEvent::PreToolUse => {
             let Some(m) = match_pre_tool_use(&stdin) else {
                 return 0;
@@ -252,7 +293,7 @@ pub fn like_hook(name: &str, args: LikeHookArgs) -> i32 {
         }
     };
     if let Some(cause) = &response.cause {
-        log_error(like.name, cwd.as_deref(), &event, cause);
+        log_error(like.name, cwd.as_deref(), &format!("{event:?}"), cause);
     }
     emit(&response)
 }
