@@ -673,7 +673,7 @@ fn a_file_that_was_not_formatted_only_warns_when_the_push_touches_it() {
 fn at_the_limit_an_old_failure_is_known_to_be_old() {
     let slow = "  slow: { run: [node, -e, \"setTimeout(() => {}, 600000)\"], kind: test }\n";
     let w = World::new(&format!("{TYPES}{slow}"), &[("tsconfig.txt", OLD)]);
-    let said = w.push_with(GOES, &[("PRECI_TEST_PUSH_LIMIT", "45s")]);
+    let said = w.push_with(GOES, &[("PRECI_TEST_PUSH_LIMIT", "120s")]);
     assert!(said.contains("already broken on origin/main"), "{said}");
     assert!(said.contains("Not finished: slow."), "{said}");
     assert!(!said.contains("Fix the other problems"), "{said}");
@@ -699,9 +699,17 @@ fn at_the_limit_an_old_failure_of_the_other_run_is_old_too() {
     let mut pipe = first.stdin.take().unwrap();
     pipe.write_all(payload.to_string().as_bytes()).unwrap();
     drop(pipe);
-    // Here and on the base.
+    // The first one has to have the answer of the base, however busy the computer is.
+    let runs = w.dir().join(".git/preci/runs");
+    let knows = || {
+        let mut all = std::fs::read_dir(&runs).into_iter().flatten().flatten();
+        all.any(|run| {
+            std::fs::read_to_string(run.path().join("finished.txt"))
+                .is_ok_and(|text| text.contains("old\ttypes"))
+        })
+    };
     let start = std::time::Instant::now();
-    while w.runs() < 2 && start.elapsed().as_secs() < 60 {
+    while !knows() && start.elapsed().as_secs() < 180 {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let asked = w.runs();

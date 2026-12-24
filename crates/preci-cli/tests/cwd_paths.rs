@@ -1,6 +1,7 @@
 //! Checks with a `cwd`: every reported file is relative to the repo root, while the tool itself
 //! still gets paths relative to the folder it runs in.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -225,7 +226,8 @@ fn files_elsewhere_in_the_repo_and_unknown_files() {
     }
 }
 
-/// A stand-in for vitest on PATH: writes its arguments down, and fails only while `fails` holds.
+/// A stand-in for vitest on PATH: writes its arguments down and its report where `--outputFile`
+/// says, and fails only while `fails` holds.
 fn fake_vitest(env: &Env, file: &str, fails: &str) {
     let tools = env.outside("tools");
     std::fs::create_dir_all(&tools).unwrap();
@@ -233,8 +235,8 @@ fn fake_vitest(env: &Env, file: &str, fails: &str) {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\n{HERE}\necho \"$*\" >> '{}'\nmkdir -p .preci/out\nif {fails}; then\ncat > .preci/out/vitest-junit.xml <<EOF\n{}\nEOF\nexit 1\nfi\n\
-             echo '<testsuites><testsuite name=\"s\" tests=\"1\"><testcase classname=\"\" name=\"adds\"/></testsuite></testsuites>' > .preci/out/vitest-junit.xml\n",
+            "#!/bin/sh\n{HERE}\necho \"$*\" >> '{}'\nfor a; do case \"$a\" in --outputFile=*) out=${{a#*=}} ;; esac; done\nif {fails}; then\ncat > \"$out\" <<EOF\n{}\nEOF\nexit 1\nfi\n\
+             echo '<testsuites><testsuite name=\"s\" tests=\"1\"><testcase classname=\"\" name=\"adds\"/></testsuite></testsuites>' > \"$out\"\n",
             slashed(&env.outside("args")),
             junit(file)
         ),
@@ -282,11 +284,21 @@ fn a_rerun_selects_tests_with_paths_from_the_folder_of_the_check() {
         let out = env.preci(&["run", "--agent"]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let args = std::fs::read_to_string(env.outside("args")).unwrap();
+        // Each run has a report of its own.
+        let reports: HashSet<&str> = args
+            .split_whitespace()
+            .filter(|a| a.starts_with("--outputFile="))
+            .collect();
+        assert_eq!(reports.len(), 3, "{args}");
         let lines: Vec<&str> = args.lines().collect();
         // The failing test by itself, and then everything once more.
         assert_eq!(lines.len(), 3, "{args}");
         assert!(lines[1].contains(selected), "{args}");
-        assert_eq!(lines[2], lines[0]);
+        let but_the_report = |line: &str| -> Vec<String> {
+            let args = line.split(' ').filter(|a| !a.starts_with("--outputFile="));
+            args.map(String::from).collect()
+        };
+        assert_eq!(but_the_report(lines[2]), but_the_report(lines[0]));
     }
 }
 
