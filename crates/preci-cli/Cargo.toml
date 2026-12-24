@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 preci-core.workspace = true
 preci-discover.workspace = true
 preci-runner.workspace = true

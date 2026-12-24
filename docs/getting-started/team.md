@@ -151,6 +151,27 @@ A commit that passed every required check on a laptop can skip its jobs in GitHu
 Someone who does nothing pushes as before. Then only your hosted workflow checks the push. It doesn't know the shared
 checks, so keep the ones that matter in the workflow, too.
 
+## Run the checks only on your computers
+
+`preci hosted` shows the workflows of the repo on GitHub and whether they are on. This turns off the
+ones that only check code:
+
+```sh
+preci hosted off
+```
+
+It lists each workflow with what happens to it, and asks. It applies to everyone who uses the repo,
+and pull requests from forks and from people without preci are then not checked at all. Only a person
+can answer, so a coding agent can't do it.
+
+These stay on, each with the reason: a workflow that releases, deploys, publishes, runs on a
+schedule or for tags, or that has a step preci doesn't understand; one that another workflow waits
+for; and one with a check that the default branch requires, because without it no pull request could
+be merged. preci needs `gh` with write access to the repo, and a git hook that works.
+
+`preci hosted on` turns on again what preci turned off, and nothing else. `preci status` and
+`preci doctor` say so as long as something is off.
+
 ## Next
 
 - [Pay less for hosted CI](../guides/ci-cost.md)

@@ -156,14 +156,33 @@ impl Gh {
     }
 
     fn get_at(&self, path: &str, out: &Path) -> Result<(), GhError> {
+        let mut args = vec!["api"];
+        if self.host != "github.com" {
+            args.extend(["--hostname", &self.host]);
+        }
+        args.push(path);
+        self.run(&args, out)
+    }
+
+    /// Turn a workflow on or off, for everyone who uses the repo.
+    pub fn switch_workflow(&self, id: u64, on: bool) -> Result<(), GhError> {
+        let verb = if on { "enable" } else { "disable" };
+        let repo = match self.host.as_str() {
+            "github.com" => self.slug.clone(),
+            host => format!("{host}/{}", self.slug),
+        };
+        let out = self.scratch_file("out")?;
+        let done = self.run(&["workflow", verb, &id.to_string(), "-R", &repo], &out);
+        let _ = fs::remove_file(&out);
+        done
+    }
+
+    fn run(&self, args: &[&str], out: &Path) -> Result<(), GhError> {
         let failed = |e: std::io::Error| GhError::Other(e.to_string());
         let errors = self.scratch_file("err")?;
         let mut cmd = command(program());
-        cmd.current_dir(&self.root).arg("api");
-        if self.host != "github.com" {
-            cmd.args(["--hostname", &self.host]);
-        }
-        cmd.arg(path)
+        cmd.current_dir(&self.root)
+            .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::null())
             .stdout(File::create(out).map_err(failed)?)

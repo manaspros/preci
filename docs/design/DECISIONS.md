@@ -1056,3 +1056,13 @@
 - Decision: the hook of the agent then leaves the id of its run for git's hook, with the key of the files, the checks and the base. git's hook takes it once, within 10 minutes, and only when the key is the same. This amends "preci does not dedupe in code".
 - Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
 - Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.
+
+## `preci hosted off` turns workflows off on GitHub
+
+- Date: 2026-12-24
+- Decision: a person can have the checks run only on the computers of the team. `preci hosted off` turns the workflows that only check off with `gh workflow disable`, and `preci hosted on` takes back exactly that. An agent can do neither, and no option answers the question.
+- Decision: a workflow only checks when preci understands all of it, in the file here and in the one on the default branch: the events, each step, also those after a failure, and the scripts in `package.json` that they run. To install something is no reason to keep it. Everything else stays on, with the reason.
+- Decision: a workflow whose job is a required check stays on. GitHub's docs say that a required check of a workflow that doesn't run stays pending and blocks the merge. They say it for path filters, not for a workflow that is turned off, but there the check can't be reported either. When GitHub doesn't say what is required, nothing is turned off.
+- Decision: the list of what is off is saved in the state folder of the repo before the first change, and after it only what GitHub shows as off stays in it.
+- Limit: another clone doesn't know what this one turned off. There `preci hosted` shows it as off with the `gh` command that turns it on.
+- Affects: `crates/preci-cli/src/cmd/hosted.rs`, `crates/preci-discover/src/workflows/hosted.rs`.

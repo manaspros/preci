@@ -32,6 +32,8 @@ use crate::{
     package, slugify, verdict,
 };
 
+pub mod hosted;
+
 /// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
 /// Matched case-insensitively against the part of `uses:` before `@`.
 const WRAPPERS: &[(&str, &[&str], CheckKind)] = &[
@@ -136,6 +138,8 @@ struct Job {
     #[serde(default)]
     container: Option<Value>,
     #[serde(default)]
+    strategy: Option<Value>,
+    #[serde(default)]
     needs: Option<Value>,
     #[serde(default, rename = "if")]
     condition: Option<Value>,
@@ -155,7 +159,7 @@ struct Defaults {
     run: Option<RunDefaults>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct RunDefaults {
     #[serde(default)]
     shell: Option<String>,

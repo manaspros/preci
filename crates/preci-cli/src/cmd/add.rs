@@ -198,7 +198,13 @@ pub fn remove_cmd(args: RemoveArgs) -> i32 {
         return super::agent_setup::remove(&args.parts, args.yes);
     };
     match find_part("remove", &name) {
-        Ok(part) => show(&part.remove(args.dry_run)),
+        Ok(part) => {
+            let code = show(&part.remove(args.dry_run));
+            if part.name == "git-hook" && !args.dry_run {
+                super::hosted::warn_without_hook();
+            }
+            code
+        }
         Err(code) => code,
     }
 }

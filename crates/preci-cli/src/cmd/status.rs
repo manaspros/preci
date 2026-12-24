@@ -317,6 +317,7 @@ pub fn status(args: StatusArgs) -> i32 {
             Err(e) => format!("unknown (could not resolve the checks: {e:#}; run `preci doctor`)"),
         };
     }
+    let hosted_off = repo.as_ref().and_then(super::hosted::Off::of);
     let exit_code = meta
         .as_ref()
         .and_then(|m| m.get("exit_code")?.as_i64())
@@ -371,6 +372,7 @@ pub fn status(args: StatusArgs) -> i32 {
             "checks": checks.json(),
             "off": checks.off,
             "shared": checks.shared,
+            "hosted_off": hosted_off.as_ref().map(super::hosted::Off::names).unwrap_or_default(),
             "waiting_for_approval": waiting,
             "last_run": last_json,
             "running_now": here_now()
@@ -414,6 +416,12 @@ pub fn status(args: StatusArgs) -> i32 {
         println!("  problem: {}. Run `{}`.", p.message, p.fix);
     }
     println!("  mode: {mode}");
+    if let Some(off) = &hosted_off {
+        println!(
+            "  off on GitHub: {}. To take that back, run `preci hosted on`.",
+            off.names().join(", ")
+        );
+    }
     for line in here_now().iter().map(line_of_claim) {
         println!("  {line}");
     }

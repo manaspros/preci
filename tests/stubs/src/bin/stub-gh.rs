@@ -14,7 +14,13 @@ const LOGGED_OUT: &str = "You are not logged into any GitHub hosts. To log in, r
 /// `gh api` answered from the files in `STUB_GH_DIR`. The file name is the API path with every
 /// other character as `_`. `<name>.<n>` answers only the n-th call, `<name>.err` is printed as
 /// the error. Calls are listed in `calls.log`, and a file `logged-out` refuses them all.
+///
+/// `gh workflow enable` and `disable` change the state of the workflow in the canned list, unless
+/// there is a file `workflow_<verb>_<id>.err`.
 fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
+    if let ["workflow", verb @ ("enable" | "disable"), id, "-R", repo] = words {
+        return switch(dir, verb, id, repo);
+    }
     let path = match words {
         ["api", "--hostname", _, path] | ["api", path] => path,
         _ => {
@@ -43,6 +49,35 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
     std::fs::read_to_string(dir.join(format!("{name}.{nth}")))
         .or_else(|_| std::fs::read_to_string(dir.join(&name)))
         .map_err(|_| format!("gh: Not Found (HTTP 404) {path}"))
+}
+
+fn switch(dir: &Path, verb: &str, id: &str, repo: &str) -> Result<String, String> {
+    use std::io::Write;
+    let failed = |e: std::io::Error| e.to_string();
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("calls.log"));
+    writeln!(log.map_err(failed)?, "workflow {verb} {id} -R {repo}").map_err(failed)?;
+    if let Ok(why) = std::fs::read_to_string(dir.join(format!("workflow_{verb}_{id}.err"))) {
+        return Err(why);
+    }
+    let slug = repo.replace('/', "_");
+    let list = dir.join(format!(
+        "repos_{slug}_actions_workflows_per_page_100_page_1"
+    ));
+    let text = std::fs::read(&list).map_err(failed)?;
+    let mut all: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    for one in all["workflows"].as_array_mut().into_iter().flatten() {
+        if one["id"].as_u64() == id.parse().ok() {
+            one["state"] = match verb {
+                "enable" => "active".into(),
+                _ => "disabled_manually".into(),
+            };
+        }
+    }
+    std::fs::write(&list, all.to_string()).map_err(failed)?;
+    Ok(String::new())
 }
 
 fn main() -> ExitCode {

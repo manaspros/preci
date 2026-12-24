@@ -33,8 +33,21 @@ struct Step {
 
 /// `Ok` when the step may run here. `dir` is the folder that it starts in.
 pub(crate) fn judge(text: &str, dir: Option<&str>, job_writes: bool) -> Result<(), NotHere> {
+    judge_but(text, dir, job_writes, &[])
+}
+
+/// [`judge`] for a machine that is thrown away, where the reasons in `fine` are no harm.
+pub(crate) fn judge_but(
+    text: &str,
+    dir: Option<&str>,
+    job_writes: bool,
+    fine: &[Why],
+) -> Result<(), NotHere> {
     let mut worst: Option<NotHere> = None;
     let mut add = |why: Why, line: String| {
+        if fine.contains(&why) {
+            return;
+        }
         if worst.as_ref().is_none_or(|w| rank(why) > rank(w.why)) {
             worst = Some(NotHere {
                 why,
@@ -103,6 +116,11 @@ pub(crate) fn judge(text: &str, dir: Option<&str>, job_writes: bool) -> Result<(
                     line.to_string(),
                 );
             }
+            // Also when each line alone would be fine.
+            add(
+                Why::Unclear,
+                text.trim().lines().next().unwrap_or("").to_string(),
+            );
         }
     }
     worst.map_or(Ok(()), |not_here| Err(NotHere { check, ..not_here }))

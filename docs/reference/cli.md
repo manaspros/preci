@@ -25,6 +25,9 @@ This document contains the help content for the `preci` command-line program.
 * [`preci doctor`↴](#preci-doctor)
 * [`preci add`↴](#preci-add)
 * [`preci remove`↴](#preci-remove)
+* [`preci hosted`↴](#preci-hosted)
+* [`preci hosted off`↴](#preci-hosted-off)
+* [`preci hosted on`↴](#preci-hosted-on)
 * [`preci signoff`↴](#preci-signoff)
 * [`preci login`↴](#preci-login)
 * [`preci logout`↴](#preci-logout)
@@ -70,6 +73,7 @@ Local CI for coding agents: run your checks before you push.
 * `doctor` — Check the install and fix what is wrong
 * `add` — Add a part of preci: a coding agent, a git hook, shared checks and more
 * `remove` — Undo `preci add`
+* `hosted` — Show what GitHub Actions does for this repo, and turn the workflows that only check off or on
 * `signoff` — Print the workflow snippet that skips CI for commits preci verified
 * `login` — Connect this computer to your org's preci server
 * `logout` — Disconnect this computer from your org's preci server
@@ -325,6 +329,29 @@ Undo `preci add`
 * `--agent` — For coding agents: print what is installed as JSON, and never ask
 * `--parts <PARTS>` — With `--agent`: the parts to remove, comma-separated. Without `--yes` nothing changes
 * `--yes` — With `--agent --parts`: remove them
+
+## `preci hosted`
+
+Show what GitHub Actions does for this repo, and turn the workflows that only check off or on
+
+**Usage:** `preci hosted [COMMAND]`
+
+###### **Subcommands:**
+
+* `off` — Turn the workflows that only check off on GitHub, for everyone. Asks first
+* `on` — Turn the workflows on again that preci turned off
+
+## `preci hosted off`
+
+Turn the workflows that only check off on GitHub, for everyone. Asks first
+
+**Usage:** `preci hosted off`
+
+## `preci hosted on`
+
+Turn the workflows on again that preci turned off
+
+**Usage:** `preci hosted on`
 
 ## `preci signoff`
 
