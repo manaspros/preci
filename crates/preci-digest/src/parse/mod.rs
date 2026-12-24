@@ -1,8 +1,9 @@
 //! Parsers that turn a check's report (or, failing that, its log) into [`Failure`]s.
 //!
-//! [`parse`] tries the structured report first, then the check's text parser, and otherwise
-//! reports that nothing could be read (`structured: false`, no failures). Failures come back with
-//! `novelty = Unknown` and an empty fingerprint; the flaky/index layers fill those in.
+//! [`parse`] tries the structured report first, then the check's text parser, then every tool whose
+//! output [`text`] knows by its shape. Otherwise it reports that nothing could be read
+//! (`structured: false`, no failures). Failures come back with `novelty = Unknown` and an empty
+//! fingerprint; the flaky/index layers fill those in.
 //!
 //! # Conventions every parser follows
 //!
@@ -23,20 +24,30 @@ use preci_core::config::{CheckKind, ParserKind, ReportFormat, ReportSpec};
 use preci_core::report::{Failure, Novelty};
 use regex::Regex;
 
+mod biome;
+mod cargo;
 mod eslint;
 mod golangci;
 mod gotest;
 mod jest;
+mod js_tests;
 mod junit;
 mod libtest;
+mod lint_lines;
+mod mocha;
 mod mypy;
+mod node_test;
+mod prettier;
 mod pytest;
 mod ruff;
+mod runners;
 mod sarif;
+mod text;
 mod tsc;
+mod unittest;
 
 /// Longest `detail` kept for one failure, in characters.
-const MAX_DETAIL_CHARS: usize = 4000;
+const MAX_DETAIL_CHARS: usize = 16_000;
 
 pub struct ParseInput<'a> {
     /// Name of the check the output belongs to.
@@ -56,6 +67,9 @@ pub struct Parsed {
     pub tests_run: Option<u32>,
     /// True when the failures came from a structured report rather than scraped text.
     pub structured: bool,
+    /// How many tests the text of the log says ran. Good enough to see that a selection of tests
+    /// matched something, but not to compare two commits: a log can be cut.
+    pub counted: Option<u32>,
 }
 
 impl Parsed {
@@ -64,6 +78,7 @@ impl Parsed {
             failures: Vec::new(),
             tests_run: None,
             structured: false,
+            counted: None,
         }
     }
 }
@@ -97,6 +112,7 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
             failures: r.failures,
             tests_run: r.tests_run,
             structured: true,
+            counted: r.tests_run,
         };
     }
     if let Some(kind) = input.parser
@@ -106,9 +122,25 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
             failures: r.failures,
             tests_run: r.tests_run,
             structured: false,
+            counted: r.tests_run,
+        };
+    }
+    if let Some(r) = log_text(input.log).map(|log| text::parse(&cx, &log)) {
+        return Parsed {
+            failures: r.failures,
+            tests_run: None,
+            structured: false,
+            counted: r.tests_run,
         };
     }
     Parsed::unreadable()
+}
+
+/// The end of a log as the text parsers read it: without colours, and of a line that a progress
+/// bar wrote again and again only the last state. Lines keep their numbers unless the log is cut.
+fn log_text(log: &Path) -> Option<String> {
+    let bytes = read_tail(log, MAX_TEXT_LOG_BYTES).ok()?;
+    Some(crate::output::clean(&bytes))
 }
 
 fn parse_report(cx: &Cx, format: ReportFormat, body: &[u8]) -> Option<Report> {
@@ -188,6 +220,9 @@ impl Cx<'_> {
         log_lines: Option<(u64, u64)>,
     ) -> Failure {
         let (message, rest) = split_message(raw_message);
+        let extra_detail = extra_detail.map(|d| own_paths(d, self.root));
+        let extra_detail = extra_detail.as_deref();
+        let rest = rest.map(|r| own_paths(&r, self.root));
         let detail = match (rest, extra_detail) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
             (Some(a), None) => Some(a),
@@ -238,13 +273,25 @@ fn clean(s: &str) -> String {
         .to_string()
 }
 
+/// Keeps both ends of a long text: the error is at the start, the place in one's own code often at
+/// the end.
 fn cap(s: &str) -> String {
-    if s.chars().count() <= MAX_DETAIL_CHARS {
-        return s.to_string();
+    crate::budget::clip_middle(s, MAX_DETAIL_CHARS)
+}
+
+/// `text` with the paths of the check's own files as seen from its folder.
+fn own_paths(text: &str, root: Option<&Path>) -> String {
+    let Some(root) = root.map(|r| r.to_string_lossy().replace('\\', "/")) else {
+        return text.to_string();
+    };
+    let root = root.trim_end_matches('/');
+    if root.len() < 4 {
+        return text.to_string();
     }
-    let mut out: String = s.chars().take(MAX_DETAIL_CHARS).collect();
-    out.push('…');
-    out
+    let slash = if root.starts_with('/') { "" } else { "/" };
+    text.replace(&format!("file://{slash}{root}/"), "")
+        .replace(&format!("{root}/"), "")
+        .replace(&format!("{}\\", root.replace('/', "\\")), "")
 }
 
 /// First non-empty line, and the remaining text if there is any.

@@ -1,0 +1,404 @@
+//! What an agent gets for a failure of each tool: everything a repair needs, in no more characters
+//! than the tool took to say it. The outputs are real; see `tests/data/README.md`.
+
+use std::path::{Path, PathBuf};
+
+use preci_core::config::{CheckKind, ReportFormat};
+use preci_core::report::{CheckResult, CheckStatus, Novelty, RunId, RunReport};
+use preci_digest::parse::{ParseInput, parse_in};
+use preci_digest::{fallback_failures, output, render_agent, render_agent_with_logs};
+
+fn data(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(rel)
+}
+
+/// Reads `log` as the pipeline does, with the tool's report when it wrote one.
+fn check(
+    kind: CheckKind,
+    log: &Path,
+    report: Option<(ReportFormat, &str)>,
+    root: &str,
+) -> CheckResult {
+    let body = report
+        .as_ref()
+        .map(|(_, rel)| std::fs::read(data(rel)).unwrap());
+    let input = ParseInput {
+        check: "check",
+        kind,
+        report: report
+            .as_ref()
+            .zip(body.as_deref())
+            .map(|((f, _), b)| (f, b)),
+        parser: None,
+        log,
+    };
+    let mut failures = parse_in(&input, Some(Path::new(root))).failures;
+    if failures.is_empty() {
+        failures = fallback_failures("check", kind, log);
+    }
+    for f in &mut failures {
+        f.novelty = Novelty::New;
+    }
+    output::keep(log, &mut failures).unwrap();
+    CheckResult {
+        name: "check".into(),
+        status: CheckStatus::Failed,
+        duration_ms: 1000,
+        exit_code: Some(1),
+        log_path: log.to_path_buf(),
+        failures,
+        tests_run: None,
+        not_started: None,
+        eval: None,
+        quarantined: Vec::new(),
+        quarantine_ends: Default::default(),
+        fixable: false,
+        ran_on: None,
+        resources: None,
+    }
+}
+
+fn run(checks: Vec<CheckResult>) -> RunReport {
+    let json = serde_json::json!({
+        "id": "r_12345678", "commit": "c", "base": null,
+        "started_at": "2026-12-24T10:00:00Z", "duration_ms": 1000,
+        "checks": checks, "guard": [], "compliance": "compliant", "config_hash": "h",
+    });
+    let mut report: RunReport = serde_json::from_value(json).unwrap();
+    report.id = RunId("r_12345678".into());
+    report
+}
+
+/// The answer for one check whose log is a copy of `rel`.
+fn answer(kind: CheckKind, rel: &str, report: Option<(ReportFormat, &str)>, root: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::copy(data(rel), &log).unwrap();
+    render_agent_with_logs(&run(vec![check(kind, &log, report, root)]))
+}
+
+#[track_caller]
+fn says(answer: &str, facts: &[&str]) {
+    let slashed = answer.replace('\\', "/");
+    for fact in facts {
+        assert!(slashed.contains(fact), "no {fact:?} in:\n{answer}");
+    }
+    assert!(answer.chars().count() <= 1600, "too long:\n{answer}");
+}
+
+/// The three planted failures of the shop: a wrong price, a wrong key and a wrong currency.
+const SHOP: [&str; 7] = [
+    "multiplies the price",
+    "253",
+    "750",
+    "reads the user name",
+    "builds the cart",
+    "USD",
+    "EUR",
+];
+
+#[test]
+fn every_test_tool_gives_all_that_a_repair_needs() {
+    for (rel, root) in [
+        ("mocha/mocha.txt", "/work/mocha"),
+        ("node-test/tap.txt", "/work/nodetest"),
+        ("node-test/spec.txt", "/work/nodetest"),
+        ("jest/vitest.txt", "/work/vitest"),
+        ("jest/jest.txt", "/work/jestcjs"),
+    ] {
+        let said = answer(CheckKind::Test, rel, None, root);
+        says(&said, &SHOP);
+        // vitest itself names only the line of the test.
+        let place = match rel {
+            "jest/vitest.txt" => "test/shop.test.js:48",
+            _ => "src/shop.js:2",
+        };
+        says(&said, &[place]);
+        let plain = std::fs::read_to_string(data(rel)).unwrap();
+        assert!(
+            said.chars().count() < plain.chars().count(),
+            "{rel}:\n{said}"
+        );
+    }
+    let said = answer(
+        CheckKind::Test,
+        "unittest/unittest.txt",
+        None,
+        "/work/unittest",
+    );
+    says(
+        &said,
+        &[
+            "test_price",
+            "253 != 750",
+            "test_user",
+            "shop.py:5",
+            "profil",
+            "test_cart",
+            "USD",
+            "EUR",
+        ],
+    );
+    let said = answer(CheckKind::Test, "cargo/cargo.txt", None, "/work/app");
+    says(
+        &said,
+        &[
+            "multiplies",
+            "253",
+            "750",
+            "src/lib.rs:9",
+            "first_of_one",
+            "src/lib.rs:2",
+            "the len is 1",
+        ],
+    );
+}
+
+#[test]
+fn every_linter_and_type_checker_gives_each_finding() {
+    use CheckKind::{Lint, Typecheck};
+    for (kind, rel, facts) in [
+        (
+            Lint,
+            "biome/biome.txt",
+            &[
+                "src/a.js",
+                "noDoubleEquals",
+                "noDebugger",
+                "noDuplicateObjectKeys",
+                "3",
+            ][..],
+        ),
+        (Lint, "prettier/prettier.txt", &["src/a.js", "src/b.js"]),
+        (
+            Lint,
+            "oxlint/oxlint.txt",
+            &["src/a.js:2", "no-debugger", "no-dupe-keys"],
+        ),
+        (
+            Lint,
+            "eslint/stylish.txt",
+            &["src/a.js", "'missing' is not defined", "no-empty"],
+        ),
+        (
+            Lint,
+            "ruff/ruff.txt",
+            &["a.py", "F401", "F821", "Undefined name `y`"],
+        ),
+        (
+            Typecheck,
+            "mypy/two.txt",
+            &["a.py:2", "a.py:4", "arg-type", "return-value"],
+        ),
+    ] {
+        says(&answer(kind, rel, None, "/work/x"), facts);
+    }
+}
+
+#[test]
+fn a_runner_says_which_package() {
+    for name in ["turbo", "nx", "nx-stream", "lerna", "pnpm"] {
+        let rel = format!("runners/{name}.txt");
+        let said = answer(CheckKind::Test, &rel, None, "/work/x");
+        says(
+            &said,
+            &["v is one in api", "i.test.js:3", "expected 42 to be 1"],
+        );
+    }
+}
+
+/// The one line above the tool's own words is all that may be added to them.
+#[test]
+fn a_short_output_is_quoted_and_nothing_is_added_below() {
+    for (kind, rel) in [
+        (CheckKind::Typecheck, "mypy/two.txt"),
+        (CheckKind::Lint, "prettier/prettier.txt"),
+        (CheckKind::Lint, "oxlint/oxlint.txt"),
+    ] {
+        let said = answer(kind, rel, None, "/work/x");
+        let (_, below) = said.split_once('\n').unwrap();
+        let plain = std::fs::read_to_string(data(rel)).unwrap();
+        assert!(
+            below.chars().count() <= plain.trim().chars().count(),
+            "{rel}:\n{said}"
+        );
+    }
+}
+
+/// The reader starts at the root of the repo, the tool in its own folder.
+#[test]
+fn a_quote_names_files_from_the_root_of_the_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let text = "src/b.ts(2,28): error TS2322: wrong type\nsrc\\b.ts(3,1): error TS2322: again\nsrc/bb.tsx is fine\n";
+    std::fs::write(&log, text).unwrap();
+    let mut c = check(CheckKind::Typecheck, &log, None, "/work/x");
+    assert_eq!(c.failures.len(), 2);
+    for f in &mut c.failures {
+        f.file = Some("packages/a/src/b.ts".into());
+    }
+    let said = render_agent_with_logs(&run(vec![c]));
+    says(
+        &said,
+        &[
+            "\npackages/a/src/b.ts(2,28): error",
+            "\npackages/a/src/b.ts(3,1): error",
+            "\nsrc/bb.tsx is fine",
+        ],
+    );
+}
+
+#[test]
+fn an_output_of_one_line_stands_beside_its_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::write(&log, "error: boom\n").unwrap();
+    let said = render_agent_with_logs(&run(vec![check(CheckKind::Other, &log, None, "/work/x")]));
+    let (_, below) = said.split_once('\n').unwrap();
+    assert_eq!(below, "check ✗ NEW  error: boom");
+}
+
+#[test]
+fn an_unknown_tool_is_shown_by_the_end_of_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let mut text = String::new();
+    for i in 0..500 {
+        text.push_str(&format!(
+            "\u{1b}[32mstep {i}\u{1b}[0m\rstep {i} of 500 done\n"
+        ));
+    }
+    text.push_str("\u{1b}[31mBROKEN\u{1b}[0m config/site.yaml line 14: port must be a number, got \"eighty\"\n2 problems\n");
+    std::fs::write(&log, &text).unwrap();
+    let said = render_agent_with_logs(&run(vec![check(CheckKind::Test, &log, None, "/work/x")]));
+    says(
+        &said,
+        &[
+            "BROKEN config/site.yaml line 14: port must be a number, got \"eighty\"",
+            "2 problems",
+            "step 499 of 500 done",
+            "preci log r_12345678 check",
+        ],
+    );
+    assert!(!said.contains('\u{1b}'));
+
+    // All of a short one.
+    std::fs::write(&log, "it broke\nat config/site.yaml line 14\n").unwrap();
+    let said = render_agent_with_logs(&run(vec![check(CheckKind::Test, &log, None, "/work/x")]));
+    let (_, below) = said.split_once('\n').unwrap();
+    assert_eq!(below, "it broke\nat config/site.yaml line 14");
+}
+
+#[test]
+fn failures_that_were_not_read_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let text = std::fs::read_to_string(data("cargo/cargo.txt")).unwrap();
+    let text = text.replace("0 passed; 2 failed", "0 passed; 5 failed");
+    // So long that it isn't quoted.
+    std::fs::write(&log, format!("{}{text}", "building\n".repeat(400))).unwrap();
+    let said = render_agent_with_logs(&run(vec![check(CheckKind::Test, &log, None, "/work/app")]));
+    says(
+        &said,
+        &[
+            "the tool counts 5 failures, preci could read 2",
+            "preci log r_12345678 check",
+        ],
+    );
+}
+
+/// vitest and eslint write to a file with the reporter that preci asks for.
+#[test]
+fn the_log_has_what_the_tool_wrote_to_its_report() {
+    let dir = tempfile::tempdir().unwrap();
+    for (format, rel) in [
+        (ReportFormat::Junit, "junit/vitest.xml"),
+        (ReportFormat::EslintJson, "eslint/eslint.json"),
+    ] {
+        let log = dir.path().join("check.log");
+        for printed in ["", "no end", "> vitest run\n\n"] {
+            std::fs::write(&log, printed).unwrap();
+            let c = check(
+                CheckKind::Test,
+                &log,
+                Some((format, rel)),
+                "/work/node-vitest",
+            );
+            assert!(!c.failures.is_empty());
+            let text = std::fs::read_to_string(&log).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for f in &c.failures {
+                let (from, to) = f.log_lines.unwrap();
+                let block = lines[from as usize - 1..to as usize].join("\n");
+                assert!(block.starts_with('✗'), "{printed:?}: {block}");
+                assert!(block.contains(&f.message), "{block}");
+                assert!(block.contains(f.detail.as_deref().unwrap_or("")), "{block}");
+            }
+            // The answer doesn't take that for the tool's output.
+            let said = render_agent_with_logs(&run(vec![c]));
+            assert!(
+                !said.contains("from the report that the tool wrote"),
+                "{said}"
+            );
+        }
+    }
+}
+
+/// A report from elsewhere names files that this computer must not open.
+#[test]
+fn without_the_logs_nothing_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::copy(data("mypy/two.txt"), &log).unwrap();
+    let report = run(vec![check(CheckKind::Typecheck, &log, None, "/work/x")]);
+    let before = render_agent(&report);
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(render_agent(&report), before);
+    says(&before, &["a.py:2", "a.py:4"]);
+}
+
+/// A copy that leaves this computer has the place of a compiler error, but no line of code.
+#[test]
+fn what_is_sent_has_no_line_of_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let text = "error[E0308]: mismatched types\n --> src/pay.rs:2:5\n  |\n2 |     let card = \"4711\";\n  |     ^^^^\n";
+    std::fs::write(&log, text).unwrap();
+    let report = run(vec![check(CheckKind::Build, &log, None, "/work/x")]);
+    let sent = preci_digest::render_for_sending(&report);
+    says(&sent, &["mismatched types", "src/pay.rs:2"]);
+    assert!(!sent.contains("4711"), "{sent}");
+}
+
+/// `go test -json` writes the result of a test behind its words. By itself Go prints it above.
+#[test]
+fn a_go_log_in_json_is_quoted_as_go_prints_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let mut text = String::new();
+    for (test, said) in [
+        ("TestA", "=== RUN   TestA\\n"),
+        ("TestA", "    a_test.go:7: want 1\\n"),
+        ("TestA", "--- FAIL: TestA (0.00s)\\n"),
+        ("TestB", "    a_test.go:9: want 2\\n"),
+        ("TestB", "--- FAIL: TestB (0.00s)\\n"),
+    ] {
+        text.push_str(&format!(
+            "{{\"Time\":\"2026-12-24T10:00:00Z\",\"Action\":\"output\",\"Package\":\"app\",\"Test\":\"{test}\",\"Output\":\"{said}\"}}\n"
+        ));
+    }
+    std::fs::write(&log, text).unwrap();
+    let printed = output::read(&log).unwrap();
+    let lines: Vec<&str> = printed.lines.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "--- FAIL: TestA (0.00s)",
+            "    a_test.go:7: want 1",
+            "--- FAIL: TestB (0.00s)",
+            "    a_test.go:9: want 2",
+        ]
+    );
+}

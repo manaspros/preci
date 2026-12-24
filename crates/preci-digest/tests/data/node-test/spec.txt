@@ -1,0 +1,123 @@
+▶ shop
+  ✔ adds 0 (1.9032ms)
+  ✔ adds 1 (0.2811ms)
+  ✔ adds 2 (0.2172ms)
+  ✔ adds 3 (0.2168ms)
+  ✔ adds 4 (0.2372ms)
+  ✔ adds 5 (0.2229ms)
+  ✔ adds 6 (0.1932ms)
+  ✔ adds 7 (0.582ms)
+  ✔ adds 8 (0.9272ms)
+  ✔ adds 9 (2.2929ms)
+  ✔ adds 10 (0.267ms)
+  ✔ adds 11 (0.1344ms)
+  ✔ adds 12 (0.1136ms)
+  ✔ adds 13 (0.1242ms)
+  ✔ adds 14 (0.1095ms)
+  ✔ adds 15 (0.0992ms)
+  ✔ adds 16 (0.0979ms)
+  ✔ adds 17 (0.0952ms)
+  ✔ adds 18 (0.0887ms)
+  ✔ adds 19 (0.0915ms)
+  ✔ adds 20 (0.1706ms)
+  ✔ adds 21 (0.2541ms)
+  ✔ adds 22 (0.1252ms)
+  ✔ adds 23 (0.1114ms)
+  ✔ adds 24 (0.1685ms)
+  ✔ adds 25 (0.1033ms)
+  ✔ adds 26 (0.0951ms)
+  ✔ adds 27 (0.1087ms)
+  ✔ adds 28 (0.0997ms)
+  ✔ adds 29 (0.1855ms)
+  ✔ adds 30 (1.9525ms)
+  ✔ adds 31 (0.2773ms)
+  ✔ adds 32 (0.1518ms)
+  ✔ adds 33 (0.1224ms)
+  ✔ adds 34 (0.1231ms)
+  ✔ adds 35 (0.1156ms)
+  ✔ adds 36 (0.1393ms)
+  ✔ adds 37 (0.1183ms)
+  ✔ adds 38 (0.1049ms)
+  ✔ adds 39 (1.4898ms)
+  ✖ multiplies the price (8.3591ms)
+  ✖ reads the user name (0.6244ms)
+  ✖ builds the cart (3.1285ms)
+✖ shop (31.5953ms)
+ℹ tests 43
+ℹ suites 1
+ℹ pass 40
+ℹ fail 3
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 853.4017
+
+✖ failing tests:
+
+test at test\shop.test.js:45:2
+✖ multiplies the price (8.3591ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  253 !== 750
+  
+      at TestContext.<anonymous> (file:///work/nodetest/test/shop.test.js:46:10)
+      at Test.runInAsyncScope (node:async_hooks:211:14)
+      at Test.run (node:internal/test_runner/test:979:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:677:18)
+      at Test.postRun (node:internal/test_runner/test:1090:19)
+      at Test.run (node:internal/test_runner/test:1018:12)
+      at async Suite.processPendingSubtests (node:internal/test_runner/test:677:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 253,
+    expected: 750,
+    operator: 'strictEqual'
+  }
+
+test at test\shop.test.js:48:2
+✖ reads the user name (0.6244ms)
+  TypeError [Error]: Cannot read properties of undefined (reading 'name')
+      at user (file:///work/nodetest/src/shop.js:2:42)
+      at TestContext.<anonymous> (file:///work/nodetest/test/shop.test.js:49:16)
+      at Test.runInAsyncScope (node:async_hooks:211:14)
+      at Test.run (node:internal/test_runner/test:979:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:677:18)
+      at Test.postRun (node:internal/test_runner/test:1090:19)
+      at Test.run (node:internal/test_runner/test:1018:12)
+      at async Suite.processPendingSubtests (node:internal/test_runner/test:677:7)
+
+test at test\shop.test.js:51:2
+✖ builds the cart (3.1285ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+  
+    {
+  +   currency: 'USD',
+  -   currency: 'EUR',
+      items: [
+        {
+          id: 1,
+          qty: 2
+        },
+        {
+          id: 2,
+  +       qty: 9
+  -       qty: 1
+        }
+      ],
+      total: 350
+    }
+  
+      at TestContext.<anonymous> (file:///work/nodetest/test/shop.test.js:52:10)
+      at Test.runInAsyncScope (node:async_hooks:211:14)
+      at Test.run (node:internal/test_runner/test:979:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:677:18)
+      at Test.postRun (node:internal/test_runner/test:1090:19)
+      at Test.run (node:internal/test_runner/test:1018:12)
+      at async Suite.processPendingSubtests (node:internal/test_runner/test:677:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { items: [ [Object], [Object] ], total: 350, currency: 'USD' },
+    expected: { items: [ [Object], [Object] ], total: 350, currency: 'EUR' },
+    operator: 'deepStrictEqual'
+  }

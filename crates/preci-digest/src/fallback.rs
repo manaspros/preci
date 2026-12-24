@@ -58,6 +58,26 @@ struct Hit {
     number: u64,
 }
 
+/// The first line of the detail of a failure from here: preci knows where words of an error are, but
+/// not what failed.
+const UNREAD: &str = "preci can't read this output. The lines around an error:";
+
+/// Whether `f` is only a piece of a log around a word such as `error`.
+pub(crate) fn is_unread(f: &Failure) -> bool {
+    f.detail.as_deref().is_some_and(|d| d.starts_with(UNREAD))
+}
+
+/// The lines of the log that such a failure has, with their numbers.
+pub(crate) fn window_of(f: &Failure) -> impl Iterator<Item = (u64, &str)> {
+    let detail = f.detail.as_deref().unwrap_or("");
+    let lines = detail
+        .strip_prefix(UNREAD)
+        .unwrap_or("")
+        .trim_start_matches('\n');
+    let (from, to) = f.log_lines.unwrap_or((1, 0));
+    (from..=to).zip(lines.split('\n'))
+}
+
 pub fn fallback_failures(check: &str, kind: CheckKind, log: &Path) -> Vec<Failure> {
     extract(check, kind, log).unwrap_or_default()
 }
@@ -178,7 +198,7 @@ fn build(
         line,
         fingerprint: canonical_hash(&(check, &message)),
         message,
-        detail,
+        detail: detail.map(|d| format!("{UNREAD}\n{d}")),
         log_lines,
         novelty: Novelty::Unknown,
     }
@@ -186,7 +206,7 @@ fn build(
 
 /// Number of lines in the file, counted in a streaming pass, and whether the last line lacks a
 /// newline.
-fn count_lines(file: &mut File) -> std::io::Result<(u64, bool)> {
+pub(crate) fn count_lines(file: &mut File) -> std::io::Result<(u64, bool)> {
     file.seek(SeekFrom::Start(0))?;
     let mut buf = vec![0u8; CHUNK as usize];
     let mut newlines = 0u64;
@@ -343,7 +363,7 @@ fn split_lines(buf: &[u8], drop_first: bool, bytes_end_at_line_start: bool) -> V
 
 /// Lossy UTF-8 with colors and terminal control sequences removed, and only the last
 /// `\r`-overwritten segment of a progress line kept.
-fn clean_line(raw: &[u8]) -> String {
+pub(crate) fn clean_line(raw: &[u8]) -> String {
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     let raw = raw.rsplit(|&b| b == b'\r').next().unwrap_or(raw);
     let text = String::from_utf8_lossy(raw);

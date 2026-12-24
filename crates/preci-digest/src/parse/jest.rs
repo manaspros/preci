@@ -96,6 +96,8 @@ fn assertion_failure(cx: &Cx, suite_file: Option<&str>, a: &Value) -> preci_core
         .and_then(Value::as_u64)
         .and_then(to_u32);
 
+    // All of the messages are in the detail, so only the first line is needed here.
+    let message = message.lines().next().unwrap_or("");
     let detail = messages.join("\n\n");
     cx.failure(
         Some(test_id),

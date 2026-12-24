@@ -1,0 +1,377 @@
+//! What a repair needs from a failure beside its first line: the expected and the received value,
+//! the assertion, and the place in one's own code. Read from the text that the parsers keep in
+//! [`Failure::detail`], because every tool writes these a little differently.
+
+use std::sync::LazyLock;
+
+use preci_core::report::Failure;
+use regex::Regex;
+
+/// Most lines of values taken from one failure.
+const MAX_VALUES: usize = 8;
+/// Most lines of a message in no known form.
+const MAX_REST: usize = 4;
+
+fn pattern(p: &str) -> Regex {
+    Regex::new(p).expect("pattern is valid")
+}
+
+/// `at user (file:///C:/a/shop.js:2:42)`, `❯ user src/shop.js:2:38`, `at a.js:4:1`.
+static JS_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"^\s*(?:at |❯ )(?:.*?[\s(])??((?:file:///?)?(?:[A-Za-z]:)?[^\s:()]+\.\w+):(\d+)(?::\d+)?\)?",
+    )
+});
+static PY_FRAME: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^\s*File "([^"<>]+)", line (\d+)"#));
+/// `shop.py:5: KeyError`, under each piece of code in pytest's output.
+static PYTEST_FRAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(\S+\.py):(\d+): ?\w*$"));
+static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"^\s*(?i:(expected|received|actual|got|want|left|right))(?: \w+){0,3}:\s+(\S.*?),?\s*$",
+    )
+});
+static PYTEST_ERROR: LazyLock<Regex> = LazyLock::new(|| pattern(r"^E\s{2,}(\S.*)$"));
+/// The line of code an error is at: `> 45 |   expect(...)`, and Biome's `> 2 │ if`.
+static CODE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*>\s*\d+ [|│]\s?(.*\S)\s*$"));
+/// vitest marks that line only with a `^` under it.
+static NUMBERED: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*\d+\s*[|│](.*)$"));
+static CARET: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*[|│]\s*\^"));
+static PYTEST_CODE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^>\s{2,}(\S.*)$"));
+
+/// Not one's own code: dependencies, the runtime, and code without a file.
+fn is_foreign(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    [
+        "node_modules/",
+        "site-packages/",
+        "dist-packages/",
+        "/rustc/",
+        "/.cargo/registry/",
+    ]
+    .iter()
+    .any(|p| path.contains(p))
+        || path.starts_with("node:")
+        || path.starts_with('<')
+        || path.to_ascii_lowercase().contains("/lib/unittest/")
+        || path.contains("/lib/python")
+}
+
+/// The place in one's own code closest to the error: the first own frame of a JavaScript stack, the
+/// last of a Python one, which is printed the other way round.
+pub(crate) fn own_frame(text: &str) -> Option<(String, u32)> {
+    let find = |re: &Regex, line: &str| {
+        let c = re.captures(line)?;
+        let line = c[2].parse().ok()?;
+        (!is_foreign(&c[1])).then(|| (c[1].to_string(), line))
+    };
+    text.lines()
+        .find_map(|l| find(&JS_FRAME, l))
+        .or_else(|| text.lines().rev().find_map(|l| find(&PY_FRAME, l)))
+        .or_else(|| text.lines().rev().find_map(|l| find(&PYTEST_FRAME, l)))
+}
+
+/// `text` without the long rows of JavaScript frames in dependencies and the runtime. The first of
+/// each row stays: it is what one's own code called.
+pub(crate) fn short_stacks(text: &str) -> String {
+    let foreign = |line: &str| {
+        line.trim_start().starts_with("at ")
+            && JS_FRAME.captures(line).is_none_or(|c| is_foreign(&c[1]))
+            && (line.trim_end().ends_with(')') || line.contains("node:"))
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let row = lines[i..].iter().take_while(|l| foreign(l)).count();
+        if row < 3 {
+            out.extend(lines[i..i + row.max(1)].iter().map(|l| l.to_string()));
+            i += row.max(1);
+            continue;
+        }
+        out.push(lines[i].to_string());
+        out.push(format!("    … {} more frames outside your code", row - 1));
+        i += row;
+    }
+    out.join("\n")
+}
+
+/// What the signs of a diff stand for: (minus, plus).
+fn legend(line: &str) -> Option<(&'static str, &'static str)> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words.as_slice() {
+        ["+", "expected", "-", "actual"] => Some(("received", "expected")),
+        ["+", "actual", "-", "expected"] => Some(("expected", "received")),
+        // jest puts the number of lines behind.
+        ["-", "Expected" | "Snapshot", ..] => Some(("expected", "received")),
+        _ => None,
+    }
+}
+
+fn is_frame(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("at ")
+        || line.starts_with("❯ ")
+        || line.starts_with("File \"")
+        || line.starts_with("Traceback ")
+}
+
+/// The lines worth showing under the first line of `f`'s message, most important first.
+pub(crate) fn facts(f: &Failure) -> Vec<String> {
+    let Some(detail) = f.detail.as_deref() else {
+        return Vec::new();
+    };
+    let message = f.message.as_str();
+    let mut out = values(detail, message).unwrap_or_else(|| rest(detail, message));
+    if let Some((file, line)) = own_frame(detail) {
+        let file = file.replace('\\', "/");
+        let known = f.file.as_deref() == Some(file.as_str()) && f.line == Some(line);
+        if !known && !file.starts_with("file:") {
+            out.push(format!("at {file}:{line}"));
+        }
+    }
+    if let Some(code) = code(detail) {
+        out.push(format!("> {code}"));
+    }
+    out
+}
+
+/// Expected and received values, with a diff cut down to the lines that differ. Without those that
+/// the message has already, and `None` when the tool names no values.
+fn values(detail: &str, message: &str) -> Option<Vec<String>> {
+    let mut found: Vec<(&str, String)> = Vec::new();
+    let mut signs = None;
+    let mut in_diff = false;
+    for line in detail.lines() {
+        if is_frame(line) {
+            if in_diff {
+                break;
+            }
+            continue;
+        }
+        if let Some(new) = legend(line) {
+            // mocha shows the diff of node's assertion and then its own of the same values.
+            if in_diff {
+                break;
+            }
+            signs = Some(new);
+            continue;
+        }
+        let text = line.trim_start();
+        if let Some((minus, plus)) = signs {
+            if matches!(
+                text.split_whitespace().take(2).collect::<Vec<_>>()[..],
+                ["+", "Received"]
+            ) && !in_diff
+            {
+                continue;
+            }
+            let of = |sign: char, label| Some((label, text.strip_prefix(sign)?.trim()));
+            if let Some((label, value)) = of('-', minus).or_else(|| of('+', plus)) {
+                in_diff = true;
+                if !value.is_empty() {
+                    found.push((label, value.trim_end_matches(',').to_string()));
+                }
+                continue;
+            }
+        }
+        if let Some(c) = PYTEST_ERROR.captures(line) {
+            let said = c[1].trim();
+            if said.starts_with("Full diff") {
+                break;
+            }
+            let noise = ["Use -v", "Omitting ", "Skipping "];
+            if !message.contains(said) && !noise.iter().any(|n| said.starts_with(n)) {
+                found.push(("", said.to_string()));
+            }
+        } else if let Some(c) = VALUE.captures(line)
+            && !c[2].contains("[Object]")
+            && !in_diff
+        {
+            let label = match c[1].to_ascii_lowercase().as_str() {
+                "expected" | "want" => "expected",
+                "received" | "actual" | "got" => "received",
+                "left" => "left",
+                _ => "right",
+            };
+            found.push((label, c[2].to_string()));
+        } else if text.contains(" !== ") && !message.contains(text) && !in_diff {
+            found.push(("", text.trim_end().to_string()));
+        }
+    }
+    found.dedup();
+    // `253 !== 750` says it all.
+    if found
+        .iter()
+        .any(|(label, said)| label.is_empty() && said.contains(" !== "))
+    {
+        found.retain(|(label, _)| label.is_empty());
+    }
+    (!found.is_empty()).then(|| pairs(&found, message))
+}
+
+/// Two values that belong together on one line.
+fn pairs(found: &[(&str, String)], message: &str) -> Vec<String> {
+    let in_message = |value: &str| {
+        let bare = |c: char| c.is_alphanumeric() || c == '_';
+        message.match_indices(value).any(|(at, _)| {
+            !message[..at].ends_with(bare) && !message[at + value.len()..].starts_with(bare)
+        })
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < found.len() {
+        let (label, value) = &found[i];
+        let pair = found
+            .get(i + 1)
+            .filter(|(next, _)| next != label && !next.is_empty() && !label.is_empty());
+        i += 1 + usize::from(pair.is_some());
+        let text = match pair {
+            Some((_, other)) if in_message(value) && in_message(other) => continue,
+            Some((next, other)) => {
+                // Always in this order, whatever the tool does.
+                if matches!(*label, "received" | "right") {
+                    format!("{next} {other}, {label} {value}")
+                } else {
+                    format!("{label} {value}, {next} {other}")
+                }
+            }
+            None if label.is_empty() => value.clone(),
+            None => format!("{label} {value}"),
+        };
+        out.push(text);
+    }
+    // Some reports have a message twice.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|line| seen.insert(line.clone()));
+    if out.len() > MAX_VALUES {
+        let more = out.len() - MAX_VALUES;
+        out.truncate(MAX_VALUES);
+        out.push(format!("… {more} more lines that differ"));
+    }
+    out
+}
+
+/// The next lines of a message in no known form: the causes of an error, a list of problems.
+fn rest(detail: &str, message: &str) -> Vec<String> {
+    let lines = detail
+        .lines()
+        .take_while(|l| !is_frame(l))
+        .filter(|l| {
+            let text = l.trim();
+            text.chars().any(char::is_alphanumeric)
+                && !text.contains(message)
+                && !message.contains(text)
+                && !NUMBERED.is_match(l)
+                && !CODE.is_match(l)
+                && !PYTEST_CODE.is_match(l)
+                && !PYTEST_FRAME.is_match(l)
+                && !text.starts_with("note: run with")
+        })
+        .map(|l| l.trim().to_string());
+    lines.take(MAX_REST).collect()
+}
+
+/// The line of code the tool points at.
+fn code(detail: &str) -> Option<String> {
+    let lines: Vec<&str> = detail.lines().collect();
+    lines.iter().enumerate().find_map(|(i, l)| {
+        let marked = CODE.captures(l).or_else(|| PYTEST_CODE.captures(l));
+        let marked = marked.or_else(|| {
+            let under = lines.get(i + 1).is_some_and(|n| CARET.is_match(n));
+            under.then(|| NUMBERED.captures(l)).flatten()
+        });
+        let code = marked?[1].trim().to_string();
+        (!code.is_empty()).then_some(code)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(message: &str, detail: &str) -> Vec<String> {
+        facts(&Failure {
+            check: "t".into(),
+            kind: preci_core::config::CheckKind::Test,
+            test_id: Some("a".into()),
+            file: Some("test/shop.test.js".into()),
+            line: Some(45),
+            message: message.into(),
+            detail: Some(detail.into()),
+            log_lines: None,
+            novelty: preci_core::report::Novelty::New,
+            fingerprint: String::new(),
+        })
+    }
+
+    #[test]
+    fn jest_says_the_values_under_its_message() {
+        let said = of(
+            "expect(received).toBe(expected) // Object.is equality",
+            "Expected: 750\nReceived: 253\n    at Object.<anonymous> (test/shop.test.js:45:24)",
+        );
+        assert_eq!(said, ["expected 750, received 253"]);
+    }
+
+    #[test]
+    fn long_rows_of_foreign_frames_are_counted() {
+        let own = "Error: x\n    at user (src/a.js:2:3)";
+        let far = "    at run (/w/node_modules/jest-circus/build/a.js:1:2)";
+        let text =
+            format!("{own}\n{far}\n    at new Promise (<anonymous>)\n{far}\n{far}\nand the end");
+        assert_eq!(
+            short_stacks(&text),
+            format!("{own}\n{far}\n    … 3 more frames outside your code\nand the end")
+        );
+        let text = format!("{own}\n{far}\n{far}\n    at user (src/b.js:2:3)");
+        assert_eq!(short_stacks(&text), text);
+        // Words of a message, not a stack.
+        let text = "at first\nat second\nat third";
+        assert_eq!(short_stacks(text), text);
+    }
+
+    #[test]
+    fn each_diff_has_its_own_signs_and_is_read_once() {
+        let node = "+ actual - expected\n\n  {\n+   currency: 'USD',\n-   currency: 'EUR',\n    total: 350\n  }\n";
+        let mocha = "      + expected - actual\n\n       {\n      -  \"currency\": \"USD\"\n      +  \"currency\": \"EUR\"\n";
+        let want = ["expected currency: 'EUR', received currency: 'USD'"];
+        assert_eq!(of("not equal:", node), want);
+        assert_eq!(of("not equal:", &format!("{node}\n{mocha}")), want);
+        assert_eq!(
+            of("x", mocha),
+            ["expected \"currency\": \"EUR\", received \"currency\": \"USD\""]
+        );
+    }
+
+    #[test]
+    fn what_the_message_says_is_not_said_again() {
+        let detail =
+            "AssertionError: expected 253 to be 750\n\n- Expected\n+ Received\n\n- 750\n+ 253\n";
+        assert!(of("expected 253 to be 750", detail).is_empty());
+        // 25 is not 253.
+        let detail = "- Expected\n+ Received\n\n- 75\n+ 25\n";
+        assert_eq!(
+            of("expected 253 to be 750", detail),
+            ["expected 75, received 25"]
+        );
+    }
+
+    #[test]
+    fn the_closest_own_line_and_the_code() {
+        let js = "TypeError: x\n    at get (node_modules/a/b.js:1:1)\n    at user (src/shop.js:2:42)\n    at Context.<anonymous> (test/shop.test.js:45:1)";
+        assert_eq!(of("x", js), ["at src/shop.js:2"]);
+        let py = "Traceback (most recent call last):\n  File \"test_shop.py\", line 8, in test_user\n    user()\n  File \"shop.py\", line 5, in user\n    return u['profil']\n";
+        assert_eq!(of("KeyError: 'profil'", py), ["at shop.py:5"]);
+        let jest = "  44 | it()\n> 45 |   expect(1).toBe(2)\n     |   ^\n";
+        assert_eq!(of("x", jest), ["> expect(1).toBe(2)"]);
+    }
+
+    #[test]
+    fn an_error_in_no_known_form_keeps_its_next_lines() {
+        let said = of(
+            "Error: could not start",
+            "Caused by:\n    0: no file\n    1: gone\n",
+        );
+        assert_eq!(said, ["Caused by:", "0: no file", "1: gone"]);
+    }
+}

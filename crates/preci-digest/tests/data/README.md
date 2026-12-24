@@ -39,7 +39,23 @@ project. Commands ran from that directory.
 | `golangci/golangci.txt` | go-mod + `calc/cleanup.go` | `golangci-lint run ./...` (default text output) |
 | `libtest/libtest.json` | rust-cargo | `RUSTC_BOOTSTRAP=1 cargo test -- -Z unstable-options --format json` (stdout) |
 | `libtest/slow.json` | a test of 62 seconds that passes, and one that fails | as above |
+| `mocha/mocha.txt` | shop (see below) | `mocha 'test/*.test.js'` |
+| `node-test/tap.txt`, `node-test/spec.txt` | shop | `node --test --test-reporter=tap`, `node --test --test-reporter=spec` |
+| `node-test/tap-no-match.txt`, `node-test/spec-no-match.txt` | shop | the same with `--test-name-pattern='^nothing here$'` |
+| `jest/jest.txt`, `jest/vitest.txt` | shop | `npm test` with `jest`, `vitest run` (terminal output) |
+| `unittest/unittest.txt` | shop in Python | `python -m unittest` |
+| `cargo/cargo.txt` | a price and an index out of bounds | `cargo test` (terminal output, stdout and then stderr) |
+| `mypy/two.txt` | two type errors | `mypy .` |
+| `biome/biome.txt`, `oxlint/oxlint.txt`, `prettier/prettier.txt`, `eslint/stylish.txt`, `ruff/ruff.txt` | a file or two with findings | `biome lint .`, `oxlint --deny-warnings`, `prettier --check src`, `eslint .`, `ruff check` (terminal output) |
+| `runners/*.txt` | three packages with one vitest test each, of which `@m/api` fails | `turbo run test`, `nx run-many -t test` (also with `--output-style=stream`), `lerna run test`, `pnpm -r test` |
 | `pytest/names.txt` | parametrized names with spaces, and one test name in two files | `python -m pytest -q` (terminal output) |
+
+The terminal outputs from mocha to `runners` are from 2026-12-24. The shop is one suite with 40 tests
+that pass and three that fail: a price of 253 for 750, a wrong key in `src/shop.js:2`, and a cart in
+USD for EUR. All ran with `NO_COLOR=1` and wrote to a file, and `\work\app` stands for the crate's
+folder. Versions: mocha 12.0.3, vitest 5.1.2, jest 30.5.2, node 22.14.0, Python 3.12.9, mypy 2.5.0,
+biome 2.6.12, oxlint 1.99.0, prettier 3.10.3, eslint 10.17.0, ruff 0.17.8, turbo 2.11.17, nx 24.2.1,
+lerna 10.0.1, pnpm 11.19.0.
 
 ### Libtest JSON
 
