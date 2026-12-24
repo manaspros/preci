@@ -2,6 +2,7 @@
 //!
 //! Every other preci crate builds on the names defined here.
 
+pub mod agent;
 pub mod atomic;
 pub mod config;
 pub mod git;

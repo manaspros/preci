@@ -40,6 +40,13 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// The `APPDATA` folder of the user with this home folder. Debug builds with `PRECI_HOME` stay in it.
+pub(crate) fn roaming(home: &std::path::Path) -> PathBuf {
+    let moved = cfg!(debug_assertions) && std::env::var_os("PRECI_HOME").is_some();
+    let named = named("APPDATA").filter(|_| !moved);
+    named.unwrap_or_else(|| home.join("AppData").join("Roaming"))
+}
+
 /// The folder for files that can be made again: `LOCALAPPDATA` on Windows.
 pub fn cache_dir() -> Option<PathBuf> {
     on_windows("LOCALAPPDATA").or_else(dirs::cache_dir)

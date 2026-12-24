@@ -18,7 +18,7 @@ Then install it with `preci add copilot`. Remove it with `preci remove copilot`.
 
 In `~/.copilot`, or `$COPILOT_HOME`:
 
-- A hooks file under `hooks/`: a `PreToolUse` hook and a `Stop` hook.
+- A hooks file under `hooks/`: a `PreToolUse` hook for the shell tool and a `Stop` hook.
 - The [MCP server](../reference/mcp.md) in `mcp-config.json`. If the file already has a server named
   `preci` that runs something else, preci changes nothing and says so.
 
@@ -31,8 +31,7 @@ the command and Copilot gets the digest. When Copilot is about to stop with unch
 Copilot has no way to add a note to a command it allows, so warnings reach only the terminal. preci
 always exits 0 from the hook, because Copilot denies the command on any other exit code.
 
-preci recognises its entries by their exact content. If you edit one, `preci status` says it is
-missing and `preci add copilot` adds a second.
+preci recognises its entries by what they run, so you can change the timeout of one, for example.
 
 ## Next
 

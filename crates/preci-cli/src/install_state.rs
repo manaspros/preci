@@ -7,15 +7,19 @@
 
 use std::path::{Path, PathBuf};
 
-use preci_agents::claude::ClaudePart;
 use preci_agents::claude::registration::config_dir_var;
+use preci_agents::claude::{ClaudePart, SKILL};
+use preci_agents::claude_like::{self, LikePart};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
 use preci_agents::cursor::CursorPart;
 use preci_agents::githook::{GitHookPart, hooks_moved_to};
 use preci_agents::mcp::McpPart;
-use preci_agents::verify::{EditState, look as look_at};
-use preci_agents::{Edit, InstallCtx, Manifest, ManifestEntry, Part, program_exists, settings};
+use preci_agents::skill::SkillPart;
+use preci_agents::verify::{EditState, edit_state, look as look_at};
+use preci_agents::{
+    Edit, EditKind, InstallCtx, Manifest, ManifestEntry, Part, program_exists, settings,
+};
 
 use preci_core::paths::shown;
 
@@ -203,6 +207,10 @@ pub(crate) fn place_of(entry: &ManifestEntry, ctx: &InstallCtx) -> Place {
         (up(levels), CopilotPart::new().copilot_home(ctx))
     } else if id.starts_with("cursor.") {
         (up(1), CursorPart::new().cursor_home(ctx))
+    } else if let Some(like) = id.split('.').next().and_then(claude_like::by_name) {
+        // Only the file of `grok` is one level down.
+        let levels = if like.name == "grok" { 2 } else { 1 };
+        (up(levels), like.folder(&ctx.home))
     } else {
         return Place::User;
     };
@@ -235,9 +243,13 @@ pub(crate) fn planned(name: &str, project: bool, ctx: &InstallCtx) -> Vec<Edit> 
         "codex" => Box::new(CodexPart::new()),
         "copilot" => Box::new(CopilotPart::new()),
         "cursor" => Box::new(CursorPart::new()),
+        "skill" => Box::new(SkillPart),
         "git-hook" => Box::new(GitHookPart::new()),
         "mcp" => Box::new(McpPart::detected().claude_config_dir(config_dir_var())),
-        _ => return vec![],
+        name => match claude_like::by_name(name) {
+            Some(like) => Box::new(LikePart::new(like)),
+            None => return vec![],
+        },
     };
     // A part that cannot be installed here has nothing here.
     part.plan(ctx).unwrap_or_default()
@@ -423,6 +435,21 @@ fn look_at_part(state: &mut PartState, all: &mut Installed, ctx: &InstallCtx) {
             found.hooks_work()
         };
         report(state, &found, &recorded, project);
+        if let Some(like) = claude_like::by_name(name)
+            && let Some(file) = like.switched_off(&like.folder(&ctx.home))
+        {
+            state.works = false;
+            state.problems.push(Problem {
+                part: name,
+                message: format!(
+                    "{name}: `hooksDisabled` in {} turns off all hooks, so preci's don't run. Take it out if you want them",
+                    shown(&file)
+                ),
+                fix: "preci status".into(),
+                repair: None,
+                direct: true,
+            });
+        }
         if name == "claude" && !recorded.iter().any(|e| is_mcp(e)) {
             look_for_registration(state, all, project, ctx);
         }
@@ -479,7 +506,10 @@ fn look_at_part(state: &mut PartState, all: &mut Installed, ctx: &InstallCtx) {
                     "codex" => ("Codex", CodexPart::new().codex_home(ctx)),
                     "copilot" => ("Copilot CLI", CopilotPart::new().copilot_home(ctx)),
                     "cursor" => ("Cursor", CursorPart::new().cursor_home(ctx)),
-                    _ => ("Claude Code", claude_dir(ctx)),
+                    name => match claude_like::by_name(name) {
+                        Some(like) => (like.title, like.folder(&ctx.home)),
+                        None => ("Claude Code", claude_dir(ctx)),
+                    },
                 };
                 let (what, effect) = if name == "mcp" {
                     ("search tools", "it does not see them")
@@ -568,6 +598,23 @@ fn report(state: &mut PartState, found: &Found, recorded: &[&Edit], project: boo
             false,
         );
     }
+    // Agents that read two folders would get two texts.
+    let old_skill = |e: &&Edit| {
+        e.preci_id.ends_with(".skill")
+            && edit_state(e) == EditState::Present
+            && matches!(&e.kind, EditKind::WriteFile { contents } if contents != SKILL)
+    };
+    if let Some(skill) = recorded.iter().find(|e| old_skill(e)) {
+        problem(
+            format!(
+                "{name}: the skill in {} is from another version of preci",
+                shown(&skill.file)
+            ),
+            &fix,
+            Some(&repair),
+            false,
+        );
+    }
     if found.mcp_missing {
         // Without the command the repair would change nothing.
         let cli = ClaudePart::new(false).cli_found();
@@ -630,7 +677,8 @@ fn look_for_unrecorded(
     ctx: &InstallCtx,
 ) {
     let name = state.def.name;
-    if name == "mcp" {
+    // A skill file without a record may be anyone's.
+    if matches!(name, "mcp" | "skill") {
         return;
     }
     let plan = planned(name, project, ctx);
@@ -849,6 +897,7 @@ mod tests {
             before_sha256: None,
             original_bytes_path: None,
             after_sha256: None,
+            made_folders: None,
         });
         m.save(&ctx.config_dir).unwrap();
         assert!(on("claude", &ctx));

@@ -33,27 +33,14 @@ const SPARE: Duration = Duration::from_secs(15);
 /// cuts the command short.
 ///
 /// - `PRECI_AGENT_TIMEOUT`, such as `5m`: for any agent, by the person who knows its limit.
-/// - Claude Code: `BASH_DEFAULT_TIMEOUT_MS`, else 2 minutes.
-/// - Codex: 10 seconds is what a command gets when the model asks for no other limit.
-/// - Others: 2 minutes. Their documentation gives no fixed limit.
+/// - Else the limit of the agent that [`preci_core::agent`] finds.
 pub(crate) fn patience(get: &dyn Fn(&str) -> Option<String>) -> Option<Duration> {
     let set = |name: &str| get(name).filter(|v| !v.is_empty());
     if let Some(limit) = set("PRECI_AGENT_TIMEOUT").and_then(|v| humantime::parse_duration(&v).ok())
     {
         return Some(less_spare(limit));
     }
-    if set("CLAUDECODE").is_some() {
-        let ms = set("BASH_DEFAULT_TIMEOUT_MS").and_then(|v| v.parse().ok());
-        return Some(less_spare(Duration::from_millis(ms.unwrap_or(120_000))));
-    }
-    if set("CODEX_SANDBOX").is_some() {
-        return Some(less_spare(Duration::from_secs(10)));
-    }
-    let other = ["CURSOR_AGENT", "COPILOT_AGENT"];
-    other
-        .iter()
-        .any(|name| set(name).is_some())
-        .then(|| less_spare(Duration::from_secs(120)))
+    preci_core::agent::command_limit(get).map(less_spare)
 }
 
 fn less_spare(limit: Duration) -> Duration {
@@ -207,7 +194,10 @@ mod tests {
             secs(285)
         );
         assert_eq!(of(&[("CODEX_SANDBOX", "seatbelt")]), secs(8));
+        assert_eq!(of(&[("CODEX_THREAD_ID", "t")]), secs(8));
         assert_eq!(of(&[("CURSOR_AGENT", "1")]), secs(105));
+        assert_eq!(of(&[("GEMINI_CLI", "1")]), secs(105));
+        assert_eq!(of(&[("AI_AGENT", "opencode")]), secs(105));
         assert_eq!(of(&[("PRECI_AGENT_TIMEOUT", "10m")]), secs(585));
     }
 }

@@ -92,7 +92,8 @@ the repo gets the shared checks:
 
 Each developer picks what they use: [Claude Code](../agents/claude-code.md),
 [Codex](../agents/codex.md), [Copilot CLI](../agents/copilot.md) or [Cursor](../agents/cursor.md)
-(both beta), and the [git hook](../agents/git-hook.md) for every push.
+(both beta), [another agent](../agents/any-agent.md), and the [git hook](../agents/git-hook.md) for
+every push.
 
 <!-- run contains="the pre-push hook is installed" -->
 ```sh
