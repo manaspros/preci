@@ -45,7 +45,7 @@ impl World {
         );
         fs::write(w.path("gitconfig"), config).unwrap();
         let gh = if cfg!(windows) { "gh.exe" } else { "gh" };
-        fs::copy(gh_path(), w.path("bin").join(gh)).unwrap();
+        preci_testkit::install_program(gh_path(), w.path("bin").join(gh));
         w.git("work", &["init", "-q", "-b", "main"]);
         w.write("README.md", "hello\n");
         for (path, content) in files {

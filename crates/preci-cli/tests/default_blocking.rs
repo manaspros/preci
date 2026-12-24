@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use preci_testkit::{FixtureRepo, fixture};
+use preci_testkit::{FixtureRepo, fixture, write_program};
 use serde_json::{Value, json};
 
 const AGENT_ENV: [&str; 5] = [
@@ -81,17 +81,10 @@ impl Env {
     }
 
     fn write_ci(&self, exit: i32) {
-        self.fx
-            .write("bin/ci", &format!("#!/bin/sh\necho boom\nexit {exit}\n"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                self.dir().join("bin/ci"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
-        }
+        write_program(
+            self.dir().join("bin/ci"),
+            format!("#!/bin/sh\necho boom\nexit {exit}\n"),
+        );
     }
 
     fn commit(&self, message: &str) {
