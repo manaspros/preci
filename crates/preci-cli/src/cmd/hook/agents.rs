@@ -687,7 +687,7 @@ fn check_head(
         Some(Within::Done(summary)) => summary,
         None => backend.run_inner(None, Trigger::Push, OutputMode::Human, remote)?,
     };
-    if summary.exit_code == 0
+    if !summary.holds(mode)
         && let Some(left) = backend.left_out(None, &[])
     {
         summary.leave_out(left);

@@ -119,13 +119,15 @@ impl RunSummary {
         !self.unchecked && holds_push(mode, self.exit_code)
     }
 
-    /// Add to a passing run what it saw and the push doesn't send.
+    /// Add to a run that lets the push go what it saw and the push doesn't send.
     pub fn leave_out(&mut self, left: LeftOut) {
-        if left.holds {
-            self.exit_code = 1;
-        }
-        if !self.warned {
+        // Nobody has to read a digest that only says that all is well.
+        if self.exit_code == 0 && !self.warned {
             self.digest.clear();
+        }
+        if left.holds {
+            self.exit_code = self.exit_code.max(1);
+            self.unchecked = false;
         }
         self.warned = true;
         self.digest.insert_str(0, &left.text);
@@ -463,7 +465,7 @@ fn decide(
     }
     let mut summary = backend.run(cwd, m.trigger)?;
     // A command before the push may still commit it. The git hook sees what really goes out.
-    if summary.exit_code == 0
+    if !summary.holds(mode)
         && m.alone
         && let Some(left) = backend.left_out(cwd, &m.sources)
     {
