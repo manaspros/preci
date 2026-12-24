@@ -1,11 +1,13 @@
 //! The steps of a job as they run here: with the values that the file itself gives, such as those of
-//! the matrix.
+//! the matrix, and with the steps of the repo's own actions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
+use serde::Deserialize;
 use serde_norway::{Mapping, Value};
 
-use super::{Job, Step, stringify_env};
+use super::{Job, Outer, Step, defaults, stringify_env};
 use crate::condition::{Facts, Runs, runs};
 use crate::verdict;
 
@@ -13,6 +15,8 @@ use crate::verdict;
 const MOST_LEGS: usize = 256;
 /// More commands than this from one step are parts of something bigger.
 const MOST_COMMANDS: usize = 8;
+/// How deep actions of the repo can call each other.
+const MOST_ACTIONS: usize = 4;
 
 /// A step that runs here, or may.
 pub(super) struct Planned {
@@ -21,17 +25,11 @@ pub(super) struct Planned {
     pub condition: Option<String>,
 }
 
-/// `inputs`: what the workflow is called with. `env`: the variables around the steps.
-pub(super) fn steps(
-    job: &Job,
-    inputs: Option<&BTreeMap<String, String>>,
-    env: &BTreeMap<String, String>,
-    dir: Option<&String>,
-) -> Vec<Planned> {
+pub(super) fn steps(root: &Path, job: &Job, outer: &Outer) -> Vec<Planned> {
     let (legs, elsewhere) = legs(job.strategy.as_ref().and_then(|s| s.get("matrix")));
     let facts = |leg: Option<BTreeMap<String, String>>| Facts {
         matrix: leg,
-        inputs: inputs.cloned(),
+        inputs: outer.inputs.clone(),
     };
     let known: Vec<Facts> = match legs.is_empty() {
         true => vec![facts(None)],
@@ -39,15 +37,28 @@ pub(super) fn steps(
     };
     let elsewhere: Vec<Facts> = elsewhere.into_iter().map(|l| facts(Some(l))).collect();
 
+    let known = Known {
+        here: known,
+        elsewhere,
+    };
+    planned(root, &job.steps, &known, outer, MOST_ACTIONS)
+}
+
+/// What the steps can know, in each leg of the matrix.
+struct Known {
+    here: Vec<Facts>,
+    /// The legs for another system.
+    elsewhere: Vec<Facts>,
+}
+
+fn planned(root: &Path, steps: &[Step], known: &Known, outer: &Outer, deep: usize) -> Vec<Planned> {
     let mut out = vec![];
-    for step in &job.steps {
+    for step in steps {
         let answer = |facts: &Facts| runs(step.condition.as_ref(), facts);
-        let on: Vec<&Facts> = known.iter().filter(|f| answer(f) == Runs::Yes).collect();
-        let may = known
-            .iter()
-            .chain(&elsewhere)
-            .any(|f| answer(f) != Runs::No);
-        if on.is_empty() && !may {
+        let on = known.here.iter().filter(|f| answer(f) == Runs::Yes);
+        let on: Vec<&Facts> = on.collect();
+        let mut all = known.here.iter().chain(&known.elsewhere);
+        if !all.any(|f| answer(f) != Runs::No) {
             continue;
         }
         let condition = on.is_empty().then(|| {
@@ -55,16 +66,72 @@ pub(super) fn steps(
             text.unwrap_or("if:").to_string()
         });
         // Which leg it would be doesn't matter to a step that doesn't run.
-        let on = if on.is_empty() { vec![&known[0]] } else { on };
+        let on = match on.is_empty() {
+            true => vec![&known.here[0]],
+            false => on,
+        };
         let mut step = step.clone();
-        step.working_directory = step.working_directory.or_else(|| dir.cloned());
-        let steps = filled(&step, &on, env);
-        out.extend(steps.into_iter().map(|step| Planned {
-            step,
-            condition: condition.clone(),
-        }));
+        step.working_directory = step.working_directory.or_else(|| outer.dir.clone());
+        for step in filled(&step, &on, &outer.env) {
+            let Some((steps, inputs)) = action(root, &step).filter(|_| deep > 0) else {
+                out.push(Planned {
+                    step,
+                    condition: condition.clone(),
+                });
+                continue;
+            };
+            let known = Known {
+                here: vec![Facts {
+                    matrix: None,
+                    inputs: Some(inputs),
+                }],
+                elsewhere: vec![],
+            };
+            let mut outer = outer.clone();
+            outer.env.extend(stringify_env(&step.env));
+            // An action starts at the root of the repo.
+            outer.dir = None;
+            let inner = planned(root, &steps, &known, &outer, deep - 1);
+            out.extend(inner.into_iter().map(|p| Planned {
+                condition: condition.clone().or(p.condition),
+                step: Step {
+                    env: step.env.clone().into_iter().chain(p.step.env).collect(),
+                    ..p.step
+                },
+            }));
+        }
     }
     out
+}
+
+/// The steps of an action of this repo (`uses: ./.github/actions/setup`), and what it is called with.
+/// `None` for one that isn't made of steps.
+fn action(root: &Path, step: &Step) -> Option<(Vec<Step>, BTreeMap<String, String>)> {
+    #[derive(Deserialize)]
+    struct Action {
+        #[serde(default)]
+        inputs: Option<Value>,
+        runs: Composite,
+    }
+    #[derive(Deserialize)]
+    struct Composite {
+        #[serde(default)]
+        steps: Option<Vec<Step>>,
+    }
+    let folder = step.uses.as_ref()?.strip_prefix("./")?;
+    let folder = folder.trim_end_matches('/');
+    if folder.split('/').any(|p| p == "..") {
+        return None;
+    }
+    let mut files = ["action.yml", "action.yaml"].into_iter();
+    let text = files.find_map(|f| {
+        let file = format!("{folder}/{f}");
+        crate::read_optional(root, &file).ok().flatten()
+    })?;
+    let action: Action = serde_norway::from_str(&text).ok()?;
+    let mut inputs = defaults(action.inputs.as_ref());
+    inputs.extend(stringify_env(&step.with));
+    Some((action.runs.steps?, inputs))
 }
 
 /// The step with the values of `legs`. Several, when it runs another command in each of them, as
@@ -85,7 +152,10 @@ fn filled(step: &Step, legs: &[&Facts], env: &BTreeMap<String, String>) -> Vec<S
         }
         own
     };
-    let key = |s: &Step| (s.run.clone(), s.working_directory.clone());
+    let key = |s: &Step| {
+        let with = stringify_env(&s.with);
+        (s.run.clone(), s.working_directory.clone(), with)
+    };
     let mut all: Vec<Step> = vec![];
     for step in legs.iter().map(|facts| with(facts)) {
         if !all.iter().any(|s| key(s) == key(&step)) {

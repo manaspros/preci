@@ -29,7 +29,7 @@ use serde_norway::Value;
 use crate::condition::{Facts, Runs, runs};
 use crate::{
     DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
-    package, slugify, values, verdict,
+    package, read_optional, slugify, values, verdict,
 };
 
 mod plan;
@@ -145,6 +145,9 @@ struct Job {
     condition: Option<Value>,
     #[serde(default)]
     uses: Option<String>,
+    /// What `uses` gets.
+    #[serde(default)]
+    with: BTreeMap<String, Value>,
     #[serde(default)]
     env: BTreeMap<String, Value>,
     #[serde(default)]
@@ -188,15 +191,26 @@ struct Step {
 }
 
 /// What the steps of a job get from the workflow around it.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Outer {
     writes: bool,
     env: BTreeMap<String, String>,
     shell: Option<String>,
     dir: Option<String>,
+    /// Why nothing of the job that calls this workflow runs here.
+    held: Option<NotHere>,
+    /// What the workflow is called with. `None` for one that GitHub starts itself.
+    inputs: Option<BTreeMap<String, String>>,
 }
 
 impl Outer {
+    fn facts(&self) -> Facts {
+        Facts {
+            matrix: None,
+            inputs: self.inputs.clone(),
+        }
+    }
+
     fn with(mut self, env: &BTreeMap<String, Value>, defaults: Option<&Defaults>) -> Outer {
         self.env.extend(stringify_env(env));
         if let Some(run) = defaults.and_then(|d| d.run.as_ref()) {
@@ -244,24 +258,114 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
                 .as_ref()
                 .and_then(Value::as_str)
                 .is_some_and(verdict::names_a_release);
-        let mut infos: IndexMap<String, JobInfo> = IndexMap::new();
-        for (job_id, job) in workflow.jobs {
-            let needs = names_in(job.needs.as_ref());
-            let permissions = job.permissions.as_ref().or(workflow.permissions.as_ref());
-            let outer = Outer {
-                writes: releases || may_write(permissions),
-                env: BTreeMap::new(),
-                shell: None,
-                dir: None,
-            }
+        let outer = Outer {
+            writes: releases,
+            ..Outer::default()
+        };
+        let mut calls = vec![rel.clone()];
+        jobs(
+            root, &rel, workflow, "", &outer, &mut calls, &mut used, &mut out,
+        );
+    }
+    Ok(crate::tidy::tidy(out))
+}
+
+/// Adds the checks of all jobs of one file. `outer`: what holds for the whole file. `calls`: the
+/// files that led to it.
+#[allow(clippy::too_many_arguments)]
+fn jobs(
+    root: &Path,
+    rel: &str,
+    workflow: Workflow,
+    prefix: &str,
+    outer: &Outer,
+    calls: &mut Vec<String>,
+    used: &mut HashSet<String>,
+    out: &mut Vec<DiscoveredCheck>,
+) -> IndexMap<String, JobInfo> {
+    let mut infos: IndexMap<String, JobInfo> = IndexMap::new();
+    for (job_id, job) in workflow.jobs {
+        let needs = names_in(job.needs.as_ref());
+        let permissions = job.permissions.as_ref().or(workflow.permissions.as_ref());
+        let mut outer = outer.clone();
+        outer.writes |= may_write(permissions);
+        let outer = outer
             .with(&workflow.env, workflow.defaults.as_ref())
             .with(&job.env, job.defaults.as_ref());
-            let (first, last) = job_checks(root, &rel, &job_id, job, outer, &mut used, &mut out);
-            infos.insert(job_id, JobInfo { needs, first, last });
-        }
-        link_needs(&infos, &mut out);
+        let name = format!("{prefix}{job_id}");
+        let (first, last) = match called(root, &job, calls) {
+            Some((file, called)) => {
+                let start = out.len();
+                let outer = inside(&job_id, &job, &called, outer);
+                calls.push(file.clone());
+                let inner = jobs(
+                    root,
+                    &file,
+                    called,
+                    &format!("{name}-"),
+                    &outer,
+                    calls,
+                    used,
+                    out,
+                );
+                calls.pop();
+                let first = inner.values().filter_map(|i| i.first).min();
+                let last = inner.values().rev().find_map(|i| i.last.clone());
+                (first.filter(|_| out.len() > start), last)
+            }
+            None => job_checks(root, rel, &name, job, outer, used, out),
+        };
+        infos.insert(job_id, JobInfo { needs, first, last });
     }
-    Ok(out)
+    link_needs(&infos, out);
+    infos
+}
+
+/// The workflow of this repo that a job calls: `uses: ./.github/workflows/test.yml`.
+fn called(root: &Path, job: &Job, calls: &[String]) -> Option<(String, Workflow)> {
+    const MOST: usize = 4;
+    let file = job.uses.as_ref()?.strip_prefix("./")?.to_string();
+    if calls.contains(&file) || calls.len() > MOST || file.split('/').any(|p| p == "..") {
+        return None;
+    }
+    let text = read_optional(root, &file).ok()??;
+    Some((file, serde_norway::from_str(&text).ok()?))
+}
+
+/// What holds for the jobs of a workflow that `job` calls.
+fn inside(job_id: &str, job: &Job, called: &Workflow, outer: Outer) -> Outer {
+    let title = job.name.as_ref().and_then(Value::as_str).unwrap_or(job_id);
+    let condition = match runs(job.condition.as_ref(), &outer.facts()) {
+        Runs::Yes => None,
+        _ => {
+            let text = job.condition.as_ref().and_then(Value::as_str);
+            Some(reason(Why::Condition, text.unwrap_or("if:")))
+        }
+    };
+    let own = called.on.as_ref().and_then(|on| on.get("workflow_call"));
+    let mut inputs = defaults(own.and_then(|call| call.get("inputs")));
+    let given = stringify_env(&job.with).into_iter();
+    inputs.extend(given.map(|(name, text)| (name, plan::fill(&text, &outer.facts(), &outer.env))));
+    Outer {
+        writes: outer.writes || verdict::names_a_release(job_id) || verdict::names_a_release(title),
+        held: outer
+            .held
+            .or_else(|| release_job(job_id, title, job.environment.as_ref()))
+            .or(condition),
+        inputs: Some(inputs),
+        // Nothing else reaches it.
+        ..Outer::default()
+    }
+}
+
+/// The values that `inputs:` gives when the caller doesn't.
+fn defaults(inputs: Option<&Value>) -> BTreeMap<String, String> {
+    let inputs = inputs.and_then(Value::as_mapping).into_iter().flatten();
+    let defaults = inputs.filter_map(|(name, input)| {
+        let value = input.get("default").cloned().unwrap_or(Value::Null);
+        Some((name.as_str()?.to_string(), value))
+    });
+    stringify_env(&defaults.collect())
 }
 
 /// Adds the checks of one job. Returns the index of the first one that runs here, or of the first
@@ -275,14 +379,14 @@ fn job_checks(
     used: &mut HashSet<String>,
     out: &mut Vec<DiscoveredCheck>,
 ) -> (Option<usize>, Option<String>) {
-    let job_runs = runs(job.condition.as_ref(), &Facts::default());
+    let job_runs = runs(job.condition.as_ref(), &outer.facts());
     if job_runs == Runs::No {
         return (None, None);
     }
     let origin = format!("{file}#{job_id}");
     let start = out.len();
     let title = job.name.as_ref().and_then(Value::as_str).unwrap_or(job_id);
-    let release = release_job(job_id, title, job.environment.as_ref());
+    let release = release_job(job_id, title, job.environment.as_ref()).or(outer.held.clone());
     let writes =
         outer.writes || verdict::names_a_release(job_id) || verdict::names_a_release(title);
 
@@ -322,7 +426,7 @@ fn job_checks(
         out.push(check);
     };
 
-    // A job that calls a reusable workflow has no steps of its own.
+    // A job that calls a workflow of another repo has no steps of its own.
     if let Some(uses) = &job.uses {
         let (check, reason) = action(uses);
         push(String::new(), check, Some(reason));
@@ -334,10 +438,7 @@ fn job_checks(
         let text = job.condition.as_ref().and_then(Value::as_str);
         text.unwrap_or("if:").to_string()
     });
-    for (index, planned) in plan::steps(&job, None, &outer.env, outer.dir.as_ref())
-        .iter()
-        .enumerate()
-    {
+    for (index, planned) in plan::steps(root, &job, &outer).iter().enumerate() {
         let step = &planned.step;
         // What an earlier step starts is as empty as a database in `services:`.
         let starts = match (&step.run, &step.uses) {

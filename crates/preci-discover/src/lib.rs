@@ -21,6 +21,7 @@ mod needs;
 mod package;
 mod scripts;
 mod shell;
+mod tidy;
 mod values;
 mod verdict;
 mod workflows;

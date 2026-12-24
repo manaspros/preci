@@ -751,6 +751,20 @@ pub(crate) fn surely_no_check(text: &str) -> bool {
     })
 }
 
+/// `echo "all good"`
+pub(crate) fn says_only(text: &str) -> bool {
+    shell::commands(text).is_some_and(|commands| {
+        commands.iter().all(|c| {
+            let words: Vec<&str> = c.words.iter().map(String::as_str).collect();
+            let words = without_keywords(&words);
+            c.writes.is_empty()
+                && words
+                    .first()
+                    .is_none_or(|w| listed("echo printf true : set", w))
+        })
+    })
+}
+
 fn prepares_or_publishes(words: &[&str]) -> bool {
     const KEYWORDS: &str = "if then elif else fi while until do done ! { } time exec sudo doas env";
     // `test`, `[`, `exit`, `false` and `grep` are not here: a step can fail by them.

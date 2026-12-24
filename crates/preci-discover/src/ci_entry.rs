@@ -1,18 +1,89 @@
 //! The repo's own CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci`, `mise run ci`.
 //!
-//! The first one that exists wins and becomes a single check named `ci`.
+//! The first one that exists wins and becomes a single check named `ci`, if all that it runs can run
+//! here. Otherwise it is only offered, and the other places are looked at.
 
 use std::path::Path;
 
-use preci_core::config::CheckKind;
+use preci_core::config::{CheckKind, Where};
 
 use crate::{
-    DiscoverError, DiscoveredCheck, Source, argv, defines_target, is_file, make_def,
-    package_manager, read_optional,
+    DiscoverError, DiscoveredCheck, NotHere, Note, Source, argv, defines_target, infer_kind,
+    is_file, make_def, package, package_manager, read_optional, slugify, verdict,
 };
 
 pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
-    Ok(find(root)?.into_iter().collect())
+    let Some(entry) = find(root)? else {
+        return Ok(vec![]);
+    };
+    let steps = match entry.origin.as_str() {
+        "bin/ci" => rails_steps(root)?,
+        _ => vec![],
+    };
+    if steps.is_empty() {
+        return Ok(vec![judged(root, entry)]);
+    }
+    let steps: Vec<_> = steps.into_iter().map(|s| judged(root, s)).collect();
+    match steps.iter().all(|s| s.def.r#where == Where::Local) {
+        true => Ok(vec![entry]),
+        false => Ok(steps),
+    }
+}
+
+/// The check as it is, or only offered when something in it can't run here.
+fn judged(root: &Path, mut check: DiscoveredCheck) -> DiscoveredCheck {
+    let command = check.def.run.join(" ");
+    let held = package::held_back(root, None, &command).or_else(|| {
+        // The name of the entry point says enough. A step has to be known.
+        let known = check.name == "ci" || verdict::judge(&command, None, false).is_ok();
+        (!known).then(|| {
+            let judged = verdict::judge(&command, None, false);
+            judged.expect_err("just judged")
+        })
+    });
+    if let Some(reason) = held {
+        check.def.r#where = Where::Remote;
+        // Hosted CI may not run it either, so nobody has to wait for it.
+        check.note = Some(Note::NotHere(NotHere {
+            is_check: false,
+            ..reason
+        }));
+    }
+    check
+}
+
+/// The steps in `config/ci.rb`, which the `bin/ci` of Rails runs: `step "Tests", "bin/rails test"`.
+fn rails_steps(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    const FILE: &str = "config/ci.rb";
+    let runner = read_optional(root, "bin/ci")?.unwrap_or_default();
+    if !runner.contains("ci.rb") && !runner.contains("ContinuousIntegration") {
+        return Ok(vec![]);
+    }
+    let Some(text) = read_optional(root, FILE)? else {
+        return Ok(vec![]);
+    };
+    let steps = text.lines().map(str::trim);
+    let steps = steps.filter_map(|line| {
+        let texts: Vec<&str> = line
+            .strip_prefix("step ")?
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        let [title, command @ ..] = &texts[..] else {
+            return None;
+        };
+        let command = command.join(" ");
+        let kind = infer_kind(&format!("{title} {command}"));
+        (!command.is_empty()).then(|| DiscoveredCheck {
+            name: slugify(title),
+            def: make_def(vec![command], true, kind),
+            source: Source::CiEntry,
+            note: None,
+            origin: FILE.to_string(),
+        })
+    });
+    Ok(steps.collect())
 }
 
 fn find(root: &Path) -> Result<Option<DiscoveredCheck>, DiscoverError> {
@@ -38,9 +109,6 @@ fn find(root: &Path) -> Result<Option<DiscoveredCheck>, DiscoverError> {
         && crate::scripts::package_scripts(&text, "package.json")?
             .iter()
             .any(|(name, _)| name == "ci")
-        // One that changes files is no entry point. The steps and scripts behind it are looked at
-        // one by one.
-        && crate::package::held_back(root, None, "npm run ci").is_none()
     {
         let pm = package_manager(root);
         return Ok(Some(found(&[pm, "run", "ci"], "package.json#scripts.ci")));
