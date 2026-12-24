@@ -1076,3 +1076,23 @@
 - Decision: no A2A and no ACP. A2A lets agents give each other tasks, and ACP connects an editor with an agent. In both, preci would have to be an agent or sit between the two, and neither one sees a `git push` that the agent runs in its shell. The command line, the git hook and the MCP server reach the same agents without that.
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
+
+## Checks come from the workflows first, and from the project's own scripts for what is missing
+
+- Date: 2026-12-24
+- Problem: in 13 of 26 popular repos `preci init` found no check that runs on the laptop, and in 16 no test. The first source that gave anything won, also when all that it gave was hosted. Somebody who installed preci there pushed unchecked, and preci didn't say so.
+- Decision: a workflow that gives no lint, no type check or no unit test that runs here leaves a gap, and the scripts of the repo fill it, then the usual command of its language. This replaces "the first source that has checks wins". `.preci.yml` is still never mixed with anything.
+- Decision: reusable workflows and composite actions of the same repo are read as part of the job that calls them, up to four levels deep.
+- Decision: a value counts as real or not by its name and by itself. A phrase that denies production (`not-for-production`) is dropped before the words are judged. A known form of a key, or a random value in a variable for a secret, is held back whatever else it says.
+- Decision: a script is judged by what it runs, also a CI entry point, a target of a Makefile and a script file. This ends the limit "a Makefile target is judged by its name" of the entry above.
+- Decision: end-to-end tests are never run unasked. They need a browser or the running app, and are slow. This changes what an explicit `npx playwright test` in a workflow gave before. The same holds for tests that hosted CI gives a database.
+- Decision: conditions that hold for an ordinary push don't hold a step back. Of a matrix, the leg for Linux and the stable version is taken. A step becomes several checks only for values that are names, such as packages, at most 8, and never when one of them names a release.
+- Decision: steps that only print, and installs that no check needs, are no checks. The same command in two jobs runs once.
+- Decision: more than five hosted steps are one entry for each workflow, or one for all of them with more than five workflows. The entries stay `required` with `where: remote`, because signoff must know that hosted CI checks more than this computer.
+- Decision: what looks like a check and isn't run is offered. `preci init` asks in a terminal with nothing ticked, `--pick` takes a name, and `preci setup --agent` lists the offers and the other steps with their reasons, so that an agent can propose checks and the person decides.
+- Decision: a push for which nothing ran says so, for a person and for an agent. The push goes ahead.
+- Decision: a step that only looks at files (`test -f dist/app.js`) and comes after a hosted step in its job stays hosted, and so do a part of split tests (`TEST_SHARD`), merged reports and `cargo test -- --ignored`. Here they would fail before each push, or pass and say nothing.
+- Decision: a secret that a whole workflow gets holds only the steps back that name it, and the check runs without it. A secret of a job or a step holds back what gets it, except linters.
+- Decision: a linter that would change files is run in the form that only looks, such as `npx eslint .` for `eslint . --fix`, when nothing else gives the lint.
+- Limit: preci doesn't follow a command into the program that it starts. A unit test that opens a database by itself, with nothing in the repo that says so, still runs.
+- Affects: `preci_discover`, `preci init`, `preci setup --agent`, `preci doctor`, the hooks, `docs/concepts.md`. A `.preci.yml` that exists stays as it is.

@@ -8,14 +8,30 @@ modes mean, and what a pass is worth. For a task, take a [guide](README.md#guide
 A check is a command. preci runs the checks that have no dependency on each other in parallel, and
 runs all of them even after one fails.
 
-preci takes the first of these that gives it checks:
+If there is a `.preci.yml`, it alone says what runs. See the [reference](reference/config.md).
+Without one, preci looks in this order:
 
-1. `.preci.yml`. See the [reference](reference/config.md).
-2. A CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci` or `mise run ci`.
-3. The `run:` steps of `.github/workflows/` that are checks. See
-   [below](#steps-of-a-workflow). It does not emulate `uses:` actions.
-4. Common scripts and conventions, such as `npm test`, a Makefile target, `cargo test`,
-   `go test ./...` or `pytest`.
+1. A CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci` or `mise run ci`. preci takes it only
+   if all that it runs can run on your computer.
+2. The `run:` steps of `.github/workflows/` that are checks, also those in reusable workflows and
+   composite actions of the same repo (`uses: ./...`). See [below](#steps-of-a-workflow). Actions of
+   others are not emulated.
+3. For each of lint, types and unit tests that is still missing: the scripts of the repo (package.json,
+   Makefile, justfile, Taskfile, mise, composer) and then the usual command of the language, such as
+   `cargo test`, `go test ./...`, `pytest` or `./gradlew test`.
+
+A command that looks like a check but may need a database, a browser or the running app is not run. preci
+[offers](#checks-that-you-pick) it.
+
+### Checks that you pick
+
+`preci init` lists the commands that it found but doesn't run by itself, with the reason. In a terminal
+it asks which ones to run, and none is ticked. Without a terminal, name them:
+`preci init --yes --pick <name>`. `preci setup --agent` lists the same for an agent under `can_pick`, and the
+steps that were not taken under `not_taken`. The agent can propose checks. You decide.
+
+If nothing can run here, preci says that pushes are not checked: in the setup, in `preci init`, in
+`preci doctor` and at each push.
 
 ### Steps of a workflow
 

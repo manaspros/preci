@@ -12,15 +12,13 @@ rest to GitHub. When a hosted run fails all the same, one command tells you why.
 preci init --yes
 ```
 
-This saves your checks as `.preci.yml`. preci takes the first of these that gives it checks:
-
-1. `.preci.yml`
-2. A CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci` or `mise run ci`
-3. The `run:` steps of `.github/workflows/` that are checks
-4. Common scripts, such as `npm test`, a Makefile target, `cargo test`, `go test ./...` or `pytest`
+This saves your checks as `.preci.yml`. preci looks in your workflows first, also in reusable workflows and
+composite actions of the same repo, and fills what is missing with the scripts of the repo.
+[Where checks come from](../concepts.md#checks)
 
 Steps that stay on GitHub are listed under "Only hosted CI runs these", each with the reason. In the file
-they have `where: remote`. If one of them can run on your laptop after all, delete that line.
+they have `where: remote`. With more than five, the file has one entry for each workflow instead. If a step
+can run on your laptop after all, delete that line, or [pick the check](../concepts.md#checks-that-you-pick).
 
 ## Read a hosted failure
 
@@ -57,8 +55,8 @@ That is a part of its own, with its own rules. See
 Workflow steps are written for a machine that is thrown away. preci runs a step on your computer only if
 it knows every command in it, and each one is a check or does no harm. Checks are tools for tests, lint,
 formatting, types and builds, and scripts whose name says so, such as `npm run lint`, `make ci` or
-`./scripts/ci.sh`. Installing packages into the repo, as `npm ci` does, is fine too. `uses:` actions are
-never run.
+`./scripts/ci.sh`. Installing packages into the repo, as `npm ci` does, is fine too. Actions of others
+(`uses:`) are never run.
 
 These steps stay on GitHub:
 
@@ -69,11 +67,12 @@ These steps stay on GitHub:
   `docker compose up`, and steps that get the address of a database on `localhost`. Here that could be
   your own database. Formatters, linters and type checks such as `cargo clippy` or `eslint` run here all
   the same
-- steps that use production or staging settings, or another computer. `NODE_ENV=production` is fine for a
-  build
+- steps that use production or staging settings, a real key, or another computer. `NODE_ENV=production` is
+  fine for a build, and so is a value that says it is no real one, such as `test-secret-not-for-production`
 - steps that change your files, such as `prettier --write` or `eslint --fix`. `preci init` names the form
   that only checks
 - steps that need a value or a condition that only GitHub knows, or use a variable
+- end-to-end tests, which need a browser or the running app
 - steps for another shell than `bash` or `sh`, or that `cmd` on Windows would read differently
 - steps that preci can't tell apart from these
 
@@ -91,18 +90,21 @@ and then runs a check, such as `pip install` and `pytest`, `preci init` names th
 it as a check of its own.
 
 For `npm run lint` and the like, preci also reads the script in `package.json`, with its `pre` and `post`
-scripts and those that it runs. For `eslint . --fix`, `preci init` names `npx eslint .`. Scripts of other
-packages in a workspace (`--filter`, `-r`) are judged by their name.
+scripts and those that it runs, also in other packages of a workspace and behind `run-s`, `concurrently`,
+`turbo` or `nx`. A script that changes files or publishes doesn't run here: for `eslint . --fix`, preci takes
+`npx eslint .`, which only looks. Targets of a Makefile, justfile, Taskfile or mise, scripts of composer and
+script files such as `bin/test` are read in the same way.
 
-**Two things preci can't see.** A script behind `run-s`, `npm-run-all`, `concurrently` or `turbo` isn't
-read, so an `eslint --fix` behind one of them still runs here. A Makefile target and any other script is
-judged by its name only: if your `make test` also publishes something, write your own checks in
-`.preci.yml`. What that file says is never changed or second-guessed.
+**What preci can't see.** It doesn't follow a program into its own code. If your test runner itself publishes
+something or opens a database, write your own checks in `.preci.yml`. What that file says is never changed
+or second-guessed.
 
 ### Conditions and variables
 
 `always()`, `success()` and `!cancelled()` are no conditions, because the step runs whenever nothing goes
-wrong. A step for `failure()` is left out. If an environment variable has a value that only GitHub knows
+wrong. Conditions that hold for an ordinary push or pull request, such as `github.event_name == 'push'`, or a
+filter for changed files, don't hold a step back either. For a matrix preci takes the values that fit this
+computer, once for each tool or package, and not once for each version. A step for `failure()` is left out. If an environment variable has a value that only GitHub knows
 and the step's text doesn't mention it, the check runs without that variable, and `preci init` says so.
 
 A step with several lines runs in bash and ends at the first line that fails, as on GitHub. See
