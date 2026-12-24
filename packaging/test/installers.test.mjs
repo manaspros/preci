@@ -250,6 +250,15 @@ describe('install.sh', () => {
     assert.match(lastLine(res.out), /^Next: /);
   });
 
+  // As on Alpine: `command -v curl` finds nothing.
+  test('the next command uses wget when there is no curl', async () => {
+    const stubs = 'command() { [ "$*" != "-v curl" ]; }\nwget() { return 1; }\n';
+    const text = fs.readFileSync(script, 'utf8').replaceAll('\r\n', '\n');
+    const res = await run(shell(), ['-s'], { HOME: fresh('sh/wget'), PRECI_DOWNLOAD_BASE: `${base}/absent` }, stubs + text);
+    assert.equal(res.code, 1, res.out);
+    assert.match(lastLine(res.out), /^Next: wget -qO- https:\/\/github\.com\/manaspros\/preci\/releases\/.*install\.sh \| sh$/);
+  });
+
   // The test server is http, so any redirect from it stands for a redirect away from https.
   test('does not follow a redirect to http', { skip: !hasCurl() }, async () => {
     const home = fresh('sh/redirect');
