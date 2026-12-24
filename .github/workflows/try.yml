@@ -1,0 +1,20 @@
+name: try
+on: [push, pull_request]
+permissions: {}
+jobs:
+  covered:
+    if: ${{ github.run_attempt > 1 || (github.base_ref != '' && github.base_ref != 'main') || !contains(vars[format('PRECI_PASSED_{0}', github.event.pull_request.head.sha || github.sha)], format('{0}:try.yml/covered;', github.head_ref || github.ref)) }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ran
+  other:
+    if: ${{ github.run_attempt > 1 || (github.base_ref != '' && github.base_ref != 'main') || !contains(vars[format('PRECI_PASSED_{0}', github.event.pull_request.head.sha || github.sha)], format('{0}:try.yml/other;', github.head_ref || github.ref)) }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ran
+  deploy:
+    needs: covered
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ran
