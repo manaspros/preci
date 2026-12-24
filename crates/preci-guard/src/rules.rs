@@ -91,7 +91,7 @@ pub fn by_name(changes: &[Changed], cfg: &GuardConfig) -> ByName {
     for c in changes {
         // A test file that moves to where no test is looked for is gone as a test.
         let old = c.old_path.as_deref().filter(|_| !tests.is_match(&c.path));
-        let gone = Some(c.path.as_str()).filter(|_| c.deleted).or(old);
+        let gone = c.deleted.then_some(c.path.as_str()).or(old);
         if let Some(path) = gone.filter(|path| tests.is_match(path)) {
             found.flags.push(deleted_test(path));
         }
