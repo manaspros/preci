@@ -115,7 +115,7 @@ impl PartDef {
 }
 
 /// Every part, in the order the guided setup shows them.
-pub static ALL: [PartDef; 16] = [
+pub static ALL: [PartDef; 17] = [
     PartDef {
         name: "claude",
         title: "Claude Code",
@@ -213,6 +213,14 @@ pub static ALL: [PartDef; 16] = [
         remove: crate::cmd::optional::remove_fix,
     },
     PartDef {
+        name: "memory",
+        title: "Safe builds",
+        description: "keep Claude's own builds and tests from filling the memory",
+        on_by_default: false,
+        add: crate::cmd::add::add_memory,
+        remove: crate::cmd::add::remove_memory,
+    },
+    PartDef {
         name: "shared",
         title: "Shared checks",
         description: "use the checks of a central git repo, too",
@@ -299,7 +307,7 @@ mod tests {
         );
         assert!(by_name("flaky").is_some());
         assert!(by_name("nope").is_none());
-        assert_eq!(ALL.len(), 16);
+        assert_eq!(ALL.len(), 17);
         let mut seen = std::collections::HashSet::new();
         assert!(ALL.iter().all(|p| seen.insert(p.name)), "names are unique");
     }

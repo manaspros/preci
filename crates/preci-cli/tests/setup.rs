@@ -167,6 +167,7 @@ fn setup_screen_snapshot() {
      [ ] CI failures   a short digest of a failed GitHub Actions run, through gh
      [ ] Savings       count what preci stopped and skipped, on this computer only
      [ ] Fixes         repair what a formatter or linter found, with a way back
+     [ ] Safe builds   keep Claude's own builds and tests from filling the memory
 
     ✓ Done. Try it: ask Claude to push a change — or run `preci run` now.
     Undo anything with `preci remove <part>`.
@@ -735,6 +736,7 @@ What should preci set up?  (space to toggle, enter to confirm)
  [ ] CI failures   a short digest of a failed GitHub Actions run, through gh
  [ ] Savings       count what preci stopped and skipped, on this computer only
  [ ] Fixes         repair what a formatter or linter found, with a way back
+ [ ] Safe builds   keep Claude's own builds and tests from filling the memory
 
 ✓ Done. Try it: ask Claude to push a change — or run `preci run` now.
 Undo anything with `preci remove <part>`.

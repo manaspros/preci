@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use preci_agents::claude::ClaudePart;
 use preci_agents::claude::registration::config_dir_var;
+use preci_agents::claude::{ClaudePart, MemoryPart};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
 use preci_agents::cursor::CursorPart;
@@ -237,6 +237,7 @@ pub(crate) fn planned(name: &str, project: bool, ctx: &InstallCtx) -> Vec<Edit> 
         "cursor" => Box::new(CursorPart::new()),
         "git-hook" => Box::new(GitHookPart::new()),
         "mcp" => Box::new(McpPart::detected().claude_config_dir(config_dir_var())),
+        "memory" => Box::new(MemoryPart::default().config_dir(config_dir_var())),
         _ => return vec![],
     };
     // A part that cannot be installed here has nothing here.

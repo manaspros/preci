@@ -63,6 +63,40 @@ A [test guard](../concepts.md#test-guard) finding alone depends on your setup. W
 `.preci.yml`, or with the file `preci init` writes, a finding is only shown. In a file without a
 `guard` line, `mode: block` also blocks on findings. In `async` mode nothing is stopped.
 
+## Safe builds
+
+Claude also starts builds and tests of its own, and several at once can fill the memory. This part is off
+until you add it:
+
+```sh
+preci add memory
+```
+
+It adds one more `PreToolUse` hook. When Claude wants to run `npm test`, the hook turns that into
+`preci run -- npm test`. [Your own commands](../concepts.md#your-own-commands) says what that does.
+`preci remove memory` takes the hook out again.
+
+The hook changes only one plain command that preci knows as a build, a test or a lint. It leaves everything
+else as it is: pipes, `&&`, redirections, variables, patterns such as `*.js`, dev servers, watchers,
+and package scripts that preci can't read to the end.
+
+Your permission rules stay as strict as they were. Claude Code looks them up for the changed command
+only, so the hook works around that:
+
+| Your settings | What the hook does |
+|---|---|
+| No rule is about the command | changes it; Claude Code asks you as always |
+| A `deny` or `ask` rule could be about it | nothing |
+| An `allow` rule is about only one of the two forms, or the mode is `auto` | tells Claude the safe command for the next time |
+| The mode is `plan` or `dontAsk`, or the sandbox is on | nothing |
+| Rules on the command line (`--allowedTools`, `--disallowedTools`, `--settings`), or settings that preci can't read | nothing |
+
+- If you are asked about each changed command, allow it in its new form, such as
+  `Bash(preci run -- npm test)`. Don't allow `Bash(preci run *)`: that allows every command, because any can stand
+  behind it.
+- The hook doesn't see functions and aliases of your shell, or rules that you allowed for one session only.
+- If another hook changes the same command, Claude Code takes one of the two changes.
+
 ## Try the hook without Claude
 
 This feeds preci the same JSON Claude Code sends. First save the checks and break a test, as in

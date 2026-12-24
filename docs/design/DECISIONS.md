@@ -1056,3 +1056,17 @@
 - Decision: the hook of the agent then leaves the id of its run for git's hook, with the key of the files, the checks and the base. git's hook takes it once, within 10 minutes, and only when the key is the same. This amends "preci does not dedupe in code".
 - Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
 - Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.
+
+## `preci run -- <command>` and the part `memory`
+
+- Date: 2026-12-24
+- Problem: builds and tests that an agent starts by itself were outside of the shared budget, and could still run the computer out of memory.
+- Decision: `preci run -- <command>` puts one command under the protection of a check. Its streams are preci's own, so preci doesn't read the output. Only what preci measured makes a shortage, never the words of the command.
+- Decision: a shortage ends with exit code 3 and is no pass. Only a command that the rule for workflow steps knows as a check or a build runs a second time.
+- Decision: it stops the command when a shell or agent above it has ended. A killed agent leaves its shells behind, so looking at the parent alone isn't enough.
+- Decision: the part `memory` is a hook of its own and off by default, because it changes what the agent runs.
+- Decision: the hook never returns a permission decision. Claude Code checks its rules for the changed command only (tried with 2.1.358: a deny rule for the old command no longer worked). So the hook changes a command only after it has read all settings files and found no rule that could be about it. In doubt it does nothing.
+- Decision: no hook for Codex. It takes a changed command only together with `allow`, which would skip the person's approval.
+- Limit: rules that a person allowed for one session, aliases and functions of the shell, and changes by other hooks are not visible to the hook.
+- Limit: on macOS and Linux a command from a terminal runs in its own session, without `/dev/tty` and Ctrl Z.
+- Affects: `preci_runner::command`, `preci_discover::typed`, `preci_core::starter`, `preci hook claude memory`.

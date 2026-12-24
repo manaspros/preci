@@ -38,6 +38,12 @@ reused, but a failing push runs the checks twice and both deny it.
 On Windows, `preci add cursor` refuses an install path that would need quoting, such as one with
 spaces.
 
+## Heavy builds and tests
+
+The part `memory` works only with Claude Code, and not with Cursor, so preci can't start its builds and tests safely by itself. Tell it, for example in
+`AGENTS.md`, to start them with `preci run -- <command>`. See
+[Your own commands](../concepts.md#your-own-commands).
+
 ## Next
 
 - [What each agent gets](compare.md)

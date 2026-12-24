@@ -205,6 +205,32 @@ All preci runs of your user share one memory budget. A check that doesn't fit wa
 the report says `NOT CHECKED`, which is never a pass. [Memory](guides/memory.md) has the rules, and the table that says
 when the push goes ahead.
 
+### Your own commands
+
+`preci run -- <command>` runs any one command with the same protection, also outside a git repo:
+
+```sh
+preci run -- cargo test --workspace
+```
+
+- It shares the budget and the line with all checks, gets the same limits for its workers and the same
+  lower priority. preci remembers how much memory it needed.
+- Input, output and exit code are those of the command. preci writes only to stderr, and only when the
+  command has to wait, gets fewer workers or is stopped.
+- When memory runs out, preci stops the command and ends with exit code 3. It says that this is no
+  failure of the code, what used most of the memory, and what to run next. That is never a pass.
+- A build, test or lint that preci knows then runs once more, alone and with fewer workers. Any other command
+  can have changed something, so it never runs twice.
+- If the command fails by itself while little memory was left, its own exit code stays, with a hint.
+- It is no run of the checks: it isn't in `preci status`, and doesn't count for a push, a saved pass
+  or a signoff.
+- The command ends when the shell or the agent that started it does. So don't start a server with it that is
+  meant to stay.
+- On macOS and Linux a command that is started from a terminal gets a session of its own. It can read
+  what you type, and Ctrl C reaches it. It can't open `/dev/tty`, and Ctrl Z doesn't pause it.
+
+`preci add memory` lets [Claude Code](agents/claude-code.md#safe-builds) do this by itself.
+
 ## Long runs
 
 When a coding agent's shell is about to stop waiting, the run goes on in the background, and `preci wait` takes it up.

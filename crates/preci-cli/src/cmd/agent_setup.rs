@@ -38,6 +38,7 @@ fn changes(part: &str) -> &'static str {
         "fix" => {
             "a setting of preci itself; `preci fix` then saves your files in the git folder first"
         }
+        "memory" => "one hook in Claude Code's settings.json",
         "shared" => "one line in .preci.yml, which counts for everyone once it is merged",
         "evals" => "nothing by itself: a person describes the evals in .preci.yml",
         "hosts" => "nothing by itself: a person joins this computer to a server",
@@ -87,6 +88,10 @@ fn why(part: &str, d: &Detection, recommended: bool) -> String {
         "fix" => {
             yes("only when the person wants `preci fix` to change files; `--undo` puts them back")
         }
+        "memory" if d.claude => {
+            yes("only when the person wants preci to start Claude's builds and tests")
+        }
+        "memory" => yes("the `claude` command was not found"),
         "shared" => {
             yes("only when a central repo has checks for this one: `preci add shared owner/name`")
         }

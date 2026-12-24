@@ -18,6 +18,12 @@ preci runs this repo's checks on your machine and tells you what would fail in C
 
 A `guard:` line means preci caught something that looks like weakening the checks (deleted tests, edited CI config, skipped tests). Undo that change instead of working around it. By default it is only a warning; when the digest says `blocked by`, the push waits until the change is undone or a person approves it.
 
+## Heavy builds and tests
+
+Start a build or a test run of your own with `preci run -- <command>`, such as `preci run -- npm test`. The output and the exit code stay the same. It waits until the command fits into the memory that is left, and stops it before the computer runs out.
+
+Exit code 3 with `not enough memory` means that there is no result: neither a pass nor a bug. Do not change code for it. Free some memory (stop servers and other builds that you started), then run the command that the last line names. If it happens again, run a smaller part or tell the user.
+
 ## Getting more detail
 
 - The last line of the digest says how to get more. Use the `preci_search` MCP tool to search the full logs of the run, or use the terminal: `preci search <text>` finds lines in the logs, and `preci log <run> <check> --lines 1-50` shows part of one check's log.

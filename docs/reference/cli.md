@@ -52,7 +52,7 @@ Local CI for coding agents: run your checks before you push.
 
 ###### **Subcommands:**
 
-* `run` — Run the checks for this repo
+* `run` — Run the checks for this repo, or one command of your own after `--`
 * `wait` — Wait for a run to finish and print its digest
 * `mcp` — Serve preci to coding agents over MCP (stdio). Started by the agent, not by hand
 * `ci` — Show why a hosted GitHub Actions run failed (the part `ci`)
@@ -82,9 +82,13 @@ Local CI for coding agents: run your checks before you push.
 
 ## `preci run`
 
-Run the checks for this repo
+Run the checks for this repo, or one command of your own after `--`
 
-**Usage:** `preci run [OPTIONS]`
+**Usage:** `preci run [OPTIONS] [-- <COMMAND>...]`
+
+###### **Arguments:**
+
+* `<COMMAND>` — Run this command instead of the checks, and keep it from running the computer out of memory: `preci run -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there was not enough memory for a result
 
 ###### **Options:**
 
@@ -301,7 +305,7 @@ Add a part of preci: a coding agent, a git hook, shared checks and more
 
 ###### **Arguments:**
 
-* `<PART>` — What to add: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server. Without it, preci lists them and says which are on
+* `<PART>` — What to add: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server. Without it, preci lists them and says which are on
 * `<VALUE>` — For `shared`: the repo with the shared checks, as `owner/name` or `host/owner/name`
 
 ###### **Options:**
@@ -317,7 +321,7 @@ Undo `preci add`
 
 ###### **Arguments:**
 
-* `<PART>` — What to remove: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server
+* `<PART>` — What to remove: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server
 
 ###### **Options:**
 

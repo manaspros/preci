@@ -24,6 +24,7 @@ use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full
 use crate::resolve::{Blocked, Resolved, has_approved, resolve_for_push};
 
 mod agents;
+mod memory;
 
 #[derive(Args, Debug)]
 pub struct HookArgs {
@@ -59,6 +60,8 @@ pub enum ClaudeEvent {
     Stop,
     /// Background companion of `pre-tool-use` for `mode: async`.
     Rewake,
+    /// Before a shell command: start a build or a test with `preci run --`.
+    Memory,
 }
 
 pub fn hook(args: HookArgs) -> i32 {
@@ -73,6 +76,9 @@ pub fn hook(args: HookArgs) -> i32 {
 
 fn claude_hook(claude: ClaudeHookArgs) -> i32 {
     let stdin = read_stdin();
+    if claude.event == ClaudeEvent::Memory {
+        return memory::hook(&stdin);
+    }
     let event = format!("{:?}", claude.event);
     let payload_cwd = (claude.event != ClaudeEvent::PreToolUse
         || match_pre_tool_use(&stdin).is_some())
@@ -94,6 +100,7 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
             quiet_panics();
             guarded(HOOK_TIMEOUT, move || stop(&stdin, &CliBackend))
         }
+        ClaudeEvent::Memory => HookResponse::pass(),
         ClaudeEvent::Rewake => {
             let Some(mut m) = match_pre_tool_use(&stdin) else {
                 return 0;
