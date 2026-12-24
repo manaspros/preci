@@ -6,7 +6,7 @@
 //! copy, and it never comes from a remote. Only one branch and one ref are fetched, by names that
 //! were checked, and always after `--`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use preci_core::atomic;
 use preci_core::git::Repo;
+use preci_core::lock::LockFile;
 use preci_core::proc::command;
 use preci_core::repo_name::RepoName;
 
@@ -426,13 +427,14 @@ async fn must(cmd: Command, what: &str) -> Result<String> {
     }
 }
 
-async fn locked(path: &Path) -> Result<File> {
+async fn locked(path: &Path) -> Result<LockFile> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
         .with_context(|| format!("could not open {}", path.display()))?;
+    let file = LockFile::new(file);
     // Not a blocking wait: the job can be cancelled meanwhile.
     loop {
         match file.try_lock() {
