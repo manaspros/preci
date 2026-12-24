@@ -61,7 +61,8 @@ pub struct PolicyInitArgs {
     /// Folder for the local copy.
     #[arg(long)]
     pub dir: Option<PathBuf>,
-    /// Write the files and print the `gh` commands, but create nothing on GitHub.
+    /// With `--server`: write the files and print the `gh` commands, but create nothing on GitHub.
+    /// Without it that is always so.
     #[arg(long)]
     pub no_create: bool,
 }

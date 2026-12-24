@@ -417,7 +417,7 @@ Create a repo with shared checks. With `--server`, a policy repo with its signin
 
 * `--server <SERVER>` — Your org's preci server, if it has one. Shared checks need none
 * `--dir <DIR>` — Folder for the local copy
-* `--no-create` — Write the files and print the `gh` commands, but create nothing on GitHub
+* `--no-create` — With `--server`: write the files and print the `gh` commands, but create nothing on GitHub. Without it that is always so
 
 ## `preci policy key`
 
