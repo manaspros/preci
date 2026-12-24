@@ -35,6 +35,7 @@ const MAX_LINES_LISTED: usize = 6;
 const MAX_NOT_STARTED_CHARS: usize = 200;
 const MAX_EVAL_CHARS: usize = 240;
 const MAX_SHORTAGE_CHARS: usize = 320;
+const MAX_UNFINISHED_CHARS: usize = 400;
 const MAX_CASE_CHARS: usize = 60;
 const MAX_HOST_CHARS: usize = 40;
 /// Lines about checks that passed with a reservation, and how long each may be.
@@ -280,6 +281,11 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
 /// name.
 fn not_run_lines(report: &RunReport) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(line) = crate::shortage::unfinished_line(report, MAX_UNFINISHED_CHARS) {
+        lines.push(format!("⚠ {line}"));
+        let cut = report.checks.iter().find(|c| c.unfinished());
+        lines.extend(cut.and_then(|c| crate::shortage::advice(c, report)));
+    }
     if let Some(why) = &report.shared_missing {
         lines.push(clip(&format!("⚠ {why}"), MAX_MISSING_CHARS));
     }
@@ -571,7 +577,11 @@ fn more_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) ->
         );
     }
     match units.first() {
-        None if report.changed_during_run.invalidates() => "next: preci run".to_string(),
+        None if report.changed_during_run.invalidates()
+            || report.checks.iter().any(CheckResult::unfinished) =>
+        {
+            "next: preci run".to_string()
+        }
         None => format!("more: {}", command::explain(id)),
         Some(u) if u.not_started => format!("next: {}", unit_command(u, id)),
         Some(u) => {
@@ -799,6 +809,10 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
             not_started: false,
             short: false,
         });
+    }
+    if c.unfinished() {
+        // `not_run_lines` names all of them in one line.
+        return units;
     }
     if let Some(short) = c.not_checked() {
         let mut extra = Vec::new();

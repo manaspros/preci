@@ -17,8 +17,8 @@ use super::command_match::{Shell, find_trigger};
 /// Printed (on stderr, exit 0) whenever preci itself breaks.
 pub const FAIL_OPEN_MESSAGE: &str = "preci: internal error, not blocking (see preci doctor)";
 
-/// How long the checks of a blocking hook may run before preci stops them and lets the agent go
-/// on.
+/// How long the checks of a blocking hook may run before preci stops them. Checks that are done by
+/// then count. For the others the push goes ahead, and the agent reads that they were not checked.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 
 /// Outer limit for the whole hook: the run limit plus time to clean up. It only matters when
@@ -99,7 +99,8 @@ pub struct RunSummary {
     pub digest: String,
     /// True when the run passed with guard warnings: the push goes ahead, and the digest is shown.
     pub warned: bool,
-    /// The run is no pass, but only because this computer lacked memory or disk space for a check.
+    /// The run is no pass, but only because this computer lacked memory, disk space or time for a
+    /// check.
     /// The push goes ahead, and the digest says that it was not checked.
     pub unchecked: bool,
 }

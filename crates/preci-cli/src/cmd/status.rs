@@ -25,6 +25,7 @@ pub struct StatusArgs {
 fn result_word(code: i32, r: &RunReport) -> &'static str {
     match code {
         0 if r.nothing_ran() => "skipped",
+        1 if r.only_short() && r.only_unfinished() => "NOT CHECKED, the push waited long enough",
         1 if r.lets_push_through() => "NOT CHECKED, this computer lacked the memory or disk space",
         1 if r.only_short() => {
             "NOT CHECKED and held, this computer lacked the memory or disk space"

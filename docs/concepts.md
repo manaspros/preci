@@ -210,6 +210,23 @@ when the push goes ahead.
 When a coding agent's shell is about to stop waiting, the run goes on in the background, and `preci wait` takes it up.
 [When an agent is cut off](guides/long-runs.md)
 
+A hook holds a push for at most 25 minutes. Then it stops the checks that still run. What was done
+by then counts: a check that failed stops the push. Otherwise the push goes ahead, and preci says
+`not checked: over 25 minutes` with the names of the checks that were not finished. They never count
+as passed, and the commit gets no signoff mark.
+
+Each pass is saved the moment its check is done. So when a run is stopped, by this limit, by an agent
+or by you, the next one goes on where it stopped. preci also names the check that took longest. If it
+is always too slow for a push, leave it to hosted CI:
+
+```sh
+preci ci-only e2e          # sets `where: remote` in .preci.yml
+preci ci-only e2e --undo
+```
+
+For a push that counts once `.preci.yml` is merged to the default branch, which `preci propose` can
+ask for.
+
 ## Logs and search
 
 Full logs stay on your machine, in `preci/` inside your repo's git folder. `preci search` and
@@ -281,7 +298,8 @@ How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twi
   hook (`preci add git-hook`) sees all of these.
 - The git hook checks your working tree as it is, including uncommitted changes.
 - `git push --no-verify` skips the git hook.
-- Hooks fail open: if preci itself breaks or runs past 25 minutes, the push goes ahead.
+- Hooks fail open: if preci itself breaks, the push goes ahead.
+- A push waits at most 25 minutes for its checks. See [Long runs](#long-runs).
 - Checks run directly on your machine, not in a sandbox.
 - A local pass says nothing about other operating systems.
 

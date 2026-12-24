@@ -15,6 +15,44 @@ pub(crate) fn running(s: &Shortage) -> Option<String> {
     (!s.running.is_empty()).then(|| format!("running then: {}", s.running.join(", ")))
 }
 
+/// `not checked: over 25 minutes. Not finished: e2e, load`. One line for all such checks, since the
+/// reason is the same.
+pub(crate) fn unfinished_line(report: &RunReport, max: usize) -> Option<String> {
+    let cut: Vec<&CheckResult> = report.checks.iter().filter(|c| c.unfinished()).collect();
+    let why = &cut.first()?.not_checked()?.why;
+    let lead = format!("not checked: {why}. Not finished: ");
+    let mut names = String::new();
+    for (i, c) in cut.iter().enumerate() {
+        let more = format!(" and {} more", cut.len() - i);
+        let sep = if i == 0 { "" } else { ", " };
+        let size = |s: &str| s.chars().count();
+        let last = i + 1 == cut.len();
+        let room = if last { 1 } else { size(&more) };
+        if i > 0 && size(&lead) + size(&names) + size(sep) + size(&c.name) + room > max {
+            names.push_str(&more);
+            break;
+        }
+        names.push_str(sep);
+        names.push_str(&c.name);
+    }
+    Some(crate::budget::clip(&format!("{lead}{names}."), max))
+}
+
+/// Where the time went, and the command for a check that always takes so long. It may be one that was
+/// done: the others had to wait for it.
+fn slowest(report: &RunReport) -> Option<String> {
+    let slow = report.checks.iter().max_by_key(|c| c.duration_ms)?;
+    let took = match slow.duration_ms / 1000 {
+        secs @ 0..=99 => format!("{secs}s"),
+        secs => format!("{} min", (secs + 30) / 60),
+    };
+    Some(format!(
+        "Slowest: {} ({took}). To leave it to hosted CI from now on, run `{}`.",
+        slow.name,
+        crate::command::ci_only(&slow.name)
+    ))
+}
+
 /// What may lie behind a failure, without a proof. It never replaces the failure.
 pub fn hint(c: &CheckResult) -> Option<&str> {
     c.resources.as_ref()?.hint.as_deref()
@@ -26,6 +64,18 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
     let what = match s.of {
         Resource::Memory => "memory",
         Resource::Disk => "disk space",
+        Resource::Time => {
+            let what = match report.lets_push_through() {
+                true => "The push goes ahead, and hosted CI checks the rest.",
+                false => {
+                    "Fix the other problems first. What was not finished says nothing about your code."
+                }
+            };
+            return Some(match slowest(report) {
+                Some(slow) => format!("{what} {slow}"),
+                None => what.to_string(),
+            });
+        }
     };
     Some(if report.lets_push_through() {
         "Commit and push: the push goes ahead unchecked, and hosted CI checks it. This says nothing about your code, so don't debug it and don't run it again in a loop.".to_string()

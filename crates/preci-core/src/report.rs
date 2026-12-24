@@ -177,9 +177,11 @@ fn is_zero_u64(n: &u64) -> bool {
 pub enum Resource {
     Memory,
     Disk,
+    /// The push waits only so long, and the check wasn't finished by then.
+    Time,
 }
 
-/// Why a check has no result: the memory or the disk space ran out.
+/// Why a check has no result: the memory, the disk space or the time ran out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shortage {
     pub of: Resource,
@@ -202,6 +204,7 @@ impl Shortage {
             (Resource::Disk, _) => "not enough disk space",
             (Resource::Memory, true) => "not enough memory",
             (Resource::Memory, false) => "was killed, perhaps for memory",
+            (Resource::Time, _) => "not finished in time",
         }
     }
 }
@@ -303,7 +306,12 @@ impl CheckResult {
         self.not_started.is_some() && self.failures.is_empty()
     }
 
-    /// Why the check has no result, when the memory or the disk ran out. `None` when it found real
+    /// Whether the time of a push was over before the check was done.
+    pub fn unfinished(&self) -> bool {
+        self.not_checked().is_some_and(|s| s.of == Resource::Time)
+    }
+
+    /// Why the check has no result, when the memory, the disk or the time ran out. `None` when it found real
     /// problems before that: they count.
     pub fn not_checked(&self) -> Option<&Shortage> {
         let shortage = self.resources.as_ref()?.shortage.as_ref()?;
@@ -501,8 +509,8 @@ impl RunReport {
         self.guard_mode == GuardMode::Block && !self.guard.is_empty()
     }
 
-    /// True when the only thing wrong is that this computer lacked the memory or disk space for a
-    /// check: nothing failed, the guard holds nothing, and the code did not change. Checks that
+    /// True when the only thing wrong is that this computer lacked the memory, disk space or time
+    /// for a check: nothing failed, the guard holds nothing, and the code did not change. Checks that
     /// depend on such a check did not run either.
     pub fn only_short(&self) -> bool {
         let bad =
@@ -515,8 +523,16 @@ impl RunReport {
     }
 
     /// True when a push goes ahead although not everything was checked. The run is no pass.
+    ///
+    /// `on_no_resources` is about memory and disk space. A push never waits longer than the limit.
     pub fn lets_push_through(&self) -> bool {
-        self.only_short() && self.on_no_resources.is_push()
+        self.only_short() && (self.on_no_resources.is_push() || self.only_unfinished())
+    }
+
+    /// True when every check without a result was cut off by the limit of the push.
+    pub fn only_unfinished(&self) -> bool {
+        let mut short = self.checks.iter().filter(|c| c.not_checked().is_some());
+        short.clone().next().is_some() && short.all(CheckResult::unfinished)
     }
 
     /// Process exit code: 0 pass, 1 checks failed, 2 guard block, 3 timeout.

@@ -53,6 +53,12 @@ impl Ctx<'_> {
         def.run = argv;
         let dir = self.run_dir.join("without-quarantined");
         let exec = run_single(&name, &def, root, dir, None, &self.run_options()).await;
+        if exec.unfinished() {
+            notes.push(format!(
+                "`{name}` stays failed although the org's quarantine lists its failures: there was no time left to see whether the rest passes. Run `preci run`"
+            ));
+            return changes;
+        }
         let parsed = read_check(root, root, &name, &def, p.report.as_ref(), &exec);
         let second = Second {
             passed: exec.status == CheckStatus::Passed && parsed.failures.is_empty(),

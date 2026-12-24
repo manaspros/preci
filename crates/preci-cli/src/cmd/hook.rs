@@ -17,6 +17,7 @@ use preci_core::git::{GitError, Repo};
 use preci_core::paths::PreciPaths;
 use preci_core::proc::command;
 use preci_core::report::{CheckStatus, RunReport};
+use preci_runner::Deadline;
 
 use crate::fix::state::key;
 use crate::output::{OutputMode, render};
@@ -116,6 +117,42 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
         log_error("claude", payload_cwd.as_deref(), &event, cause);
     }
     emit(&response)
+}
+
+/// How long a push waits for its checks. Debug builds can shorten it for tests (R7).
+fn push_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(limit) = std::env::var("PRECI_TEST_PUSH_LIMIT")
+        .ok()
+        .and_then(|text| humantime::parse_duration(&text).ok())
+    {
+        return limit;
+    }
+    RUN_TIMEOUT
+}
+
+/// After the limit: time to stop the checks, look at the files once more and save the report.
+const WRAP_UP: Duration = Duration::from_secs(40);
+
+/// Said when not even the checks that were done could be reported, for example because `setup` took
+/// all the time. The push goes ahead.
+fn nothing_finished(repo: &Repo, deadline: Deadline) -> RunSummary {
+    let names = resolve_for_push(repo).map_or_else(
+        |_| "all checks".to_string(),
+        |r| {
+            let names: Vec<String> = r.config.checks.into_keys().collect();
+            names.join(", ")
+        },
+    );
+    RunSummary {
+        exit_code: 1,
+        digest: format!(
+            "preci ⚠ not checked: {}. Not finished: {names}.\nThe push goes ahead, and hosted CI checks it. To see what takes so long, run `preci run`.\n",
+            deadline.shortage().why
+        ),
+        warned: false,
+        unchecked: true,
+    }
 }
 
 /// `cwd` of the hook payload (only read after the fast path, or for non-PreToolUse events).
@@ -611,6 +648,7 @@ impl CliBackend {
                 unchecked: false,
             });
         };
+        let deadline = Deadline::after(push_limit());
         let opts = PipelineOpts {
             only: Vec::new(),
             trigger: Some(trigger),
@@ -620,14 +658,16 @@ impl CliBackend {
             at: None,
             approved: true,
             fresh: false,
+            deadline: Some(deadline),
         };
         let approved = has_approved(&repo);
         let verified = crate::verify::wanted(&repo).map_err(|e| format!("{e:#}"))?;
         let head = repo.head().unwrap_or_default();
-        // Dropping the pipeline future on timeout kills every check's process tree (the runner
+        // The pipeline ends by itself at the deadline. This is for what it can't cut short, such as
+        // `setup`. Dropping the pipeline future on timeout kills every check's process tree (the runner
         // wraps each check in a job object / kill-on-drop), so nothing is left running.
         let run = super::runtime().block_on(async {
-            tokio::time::timeout(RUN_TIMEOUT, async {
+            tokio::time::timeout_at((deadline.at + WRAP_UP).into(), async {
                 if verified {
                     let how = crate::verify::How {
                         approved,
@@ -645,10 +685,7 @@ impl CliBackend {
             .await
         });
         let Ok(run) = run else {
-            return Err(format!(
-                "the checks ran longer than {} minutes and were stopped",
-                RUN_TIMEOUT.as_secs() / 60
-            ));
+            return Ok(nothing_finished(&repo, deadline));
         };
         // Both triggers hold a push or a pull request back.
         if let Ok(checked) = &run {

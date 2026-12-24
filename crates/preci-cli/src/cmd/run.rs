@@ -146,6 +146,7 @@ async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Sa
         at: None,
         approved: args.approved,
         fresh: args.fresh,
+        deadline: None,
     };
     match run_pipeline_full(repo, opts).await {
         Ok(outcome) => {

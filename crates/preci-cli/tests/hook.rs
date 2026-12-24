@@ -497,3 +497,135 @@ fn an_async_run_does_not_claim_that_the_guard_held_the_push() {
         "{explain}"
     );
 }
+
+/// A repo with a remote and these checks, each a line of arguments for the fake tool.
+fn repo_with(top: &str, checks: &[(&str, &str)]) -> (FixtureRepo, tempfile::TempDir) {
+    let fx = fixture("empty");
+    let tool = preci_testkit::fake_tool_path()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let tool = serde_json::to_string(&tool).unwrap();
+    let mut yml = format!("version: 1\n{top}checks:\n");
+    for (name, args) in checks {
+        yml.push_str(&format!("  {name}:\n    run: [{tool}{args}]\n"));
+    }
+    fx.write(".preci.yml", &yml);
+    git(fx.dir.path(), &["add", "-A"]);
+    git(fx.dir.path(), &["commit", "-q", "-m", "checks"]);
+    let remote = tempfile::tempdir().unwrap();
+    let url = remote.path().to_string_lossy().into_owned();
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git(fx.dir.path(), &["remote", "add", "origin", &url]);
+    git(fx.dir.path(), &["push", "-q", "-u", "origin", "main"]);
+    git(fx.dir.path(), &["switch", "-q", "-c", "feature"]);
+    fx.write("work.txt", "work\n");
+    git(fx.dir.path(), &["add", "-A"]);
+    git(fx.dir.path(), &["commit", "-q", "-m", "work"]);
+    (fx, remote)
+}
+
+#[cfg(debug_assertions)] // PRECI_TEST_PUSH_LIMIT is honoured in debug builds only (R7)
+const SHORT_LIMIT: (&str, &str) = ("PRECI_TEST_PUSH_LIMIT", "20s");
+
+#[cfg(debug_assertions)]
+fn push(fx: &FixtureRepo, envs: &[(&str, &str)]) -> Out {
+    let payload = json!({
+        "tool_name": "Bash", "tool_input": {"command": "git push"},
+        "cwd": fx.dir.path().to_string_lossy(),
+    });
+    hook(fx.dir.path(), "pre-tool-use", &payload.to_string(), envs)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn over_the_limit_a_push_goes_ahead_and_names_what_was_not_finished() {
+    let (fx, _remote) = repo_with(
+        "on_no_resources: block\n",
+        &[("quick", ""), ("slow", ", \"--sleep-ms\", \"120000\"")],
+    );
+    let out = push(&fx, &[SHORT_LIMIT]);
+    assert_eq!(out.code, 0, "{} {}", out.stderr, log_text(&fx));
+    assert!(!out.stderr.contains("internal error"), "{}", out.stderr);
+    assert!(
+        out.stdout
+            .contains("not checked: over 20 seconds. Not finished: slow."),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains('✓'), "{}", out.stdout);
+    // Which one to do something about, and how.
+    assert!(
+        out.stdout.contains("Slowest: slow (") && out.stdout.contains("preci ci-only slow"),
+        "{}",
+        out.stdout
+    );
+    // What was finished is kept: the next push doesn't run it again.
+    let out = push(&fx, &[SHORT_LIMIT]);
+    let status = preci_testkit::preci_command()
+        .args(["digest", "--json"])
+        .current_dir(fx.dir.path())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(report["checks"][0]["status"], "cached", "{}", out.stdout);
+    assert_eq!(report["checks"][1]["status"], "failed", "never a pass");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn over_the_limit_a_check_that_failed_holds_the_push() {
+    let (fx, _remote) = repo_with(
+        "",
+        &[
+            ("broken", ", \"--exit\", \"1\""),
+            ("slow", ", \"--sleep-ms\", \"120000\""),
+        ],
+    );
+    let out = push(&fx, &[SHORT_LIMIT]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("1 of 2 checks failed"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("not checked: over 20 seconds. Not finished: slow."),
+        "{}",
+        out.stderr
+    );
+}
+
+/// A run that is killed, as an agent does after its own time limit, keeps what was done by then.
+#[test]
+fn a_pass_is_saved_the_moment_the_check_is_done() {
+    let (fx, _remote) = repo_with(
+        "",
+        &[("quick", ""), ("slow", ", \"--sleep-ms\", \"120000\"")],
+    );
+    let mut child = preci_testkit::preci_command()
+        .args(["run", "--agent"])
+        .current_dir(fx.dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let passes = fx.dir.path().join(".git/preci/cache/pass");
+    let saved = || std::fs::read_dir(&passes).is_ok_and(|mut files| files.next().is_some());
+    let start = Instant::now();
+    while !saved() && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let in_time = saved();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(in_time, "nothing was saved while the slow check ran");
+    let out = preci_testkit::preci_command()
+        .args(["run", "--only", "quick", "--json"])
+        .current_dir(fx.dir.path())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["checks"][0]["status"], "cached", "{report}");
+}

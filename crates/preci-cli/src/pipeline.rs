@@ -26,7 +26,7 @@ use preci_digest::{ParseInput, fallback_failures, missing_program, parse_in, rea
 use preci_flaky::{History, fingerprint};
 use preci_index::Index;
 use preci_runner::cache::{PassCache, Snapshot, affected};
-use preci_runner::{CheckExecution, ExecPlan, Findings, RunEvent, RunOptions, execute};
+use preci_runner::{CheckExecution, Deadline, ExecPlan, Findings, RunEvent, RunOptions, execute};
 
 use crate::hint::{WRITABLE, hinted};
 use crate::prep::{self, Prepared};
@@ -37,11 +37,13 @@ mod condition;
 mod evals;
 mod hosts;
 mod org_proxy;
+mod passes;
 pub(crate) mod progress;
 mod quarantine;
 pub(crate) mod shared;
 
 use condition::{Answer, Facts};
+use passes::Passes;
 
 /// Retention applied after every run (spec §6.6).
 const KEEP_RUNS: usize = 50;
@@ -73,6 +75,8 @@ pub struct PipelineOpts {
     pub approved: bool,
     /// Take no saved pass. The passes of this run are saved.
     pub fresh: bool,
+    /// When a push stops waiting. What is done by then counts, the rest is reported as not checked.
+    pub deadline: Option<Deadline>,
 }
 
 /// A clean checkout of one commit.
@@ -438,8 +442,13 @@ impl Ctx<'_> {
         RunOptions {
             env: self.opts.at.as_ref().and_then(|at| at.env.clone()),
             governed: Some(crate::machine::governed(self.repo, &self.id)),
+            deadline: self.opts.deadline,
             ..RunOptions::default()
         }
+    }
+
+    fn time_is_over(&self) -> bool {
+        self.opts.deadline.is_some_and(|d| d.is_over())
     }
 
     fn runs_on_host(&self, def: &CheckDef) -> bool {
@@ -594,6 +603,16 @@ impl Ctx<'_> {
         // What the first try of a check said. A second one writes the report file again.
         let first_reads: Arc<Mutex<HashMap<String, CheckOutput>>> = Arc::default();
         let reads = Arc::clone(&first_reads);
+        // Files that `run_on_hosts` and the evals are about are the same ones.
+        let passes = Passes::new(
+            self.opts.at.is_none().then(|| cache.clone()),
+            self.repo,
+            hashes
+                .iter()
+                .map(|(name, hash)| (name.clone(), (self.selected[name].clone(), hash.clone())))
+                .collect(),
+            env.clone(),
+        );
         let options = RunOptions {
             findings: Some(Arc::new(move |exec| {
                 readers
@@ -609,7 +628,7 @@ impl Ctx<'_> {
             })),
             ..self.run_options()
         };
-        let local = execute(&plan, &options, move |e| {
+        let local = execute(&plan, &options, |e| {
             // Only now: a check may run in a folder that an earlier check creates.
             if let RunEvent::Started(name) = &e
                 && let Some((cwd, report)) = rooms.get(name)
@@ -617,11 +636,17 @@ impl Ctx<'_> {
                 make_room(cwd, report.as_ref());
             }
             progress.hear(&e);
+            if let RunEvent::Finished(done) = &e
+                && done.status == CheckStatus::Passed
+            {
+                passes.add(&done.name);
+            }
             if let Some(f) = &sink {
                 f(e);
             }
         });
-        let (executions, from_hosts) = tokio::join!(local, self.run_on_hosts(&on_hosts));
+        let (executions, from_hosts) = tokio::join!(local, self.run_on_hosts(&on_hosts, &passes));
+        passes.finish();
         // The results below are evidence for `before` only if those files are still there. An
         // agent often keeps editing while a background run is going.
         let after = if prepared.is_empty() && on_hosts.is_empty() {
@@ -698,7 +723,11 @@ impl Ctx<'_> {
                     .resources
                     .as_ref()
                     .is_some_and(|r| r.shortage.is_some());
-                if short {
+                if entry.exec.unfinished() {
+                    // Half an output is no result, and half a count would look like lost tests.
+                    parsed.failures.clear();
+                    parsed.tests_run = None;
+                } else if short {
                     parsed.failures = crate::machine::found_before(parsed.failures);
                 }
                 // Found in the log only: the check did start, so it may have found real problems.
@@ -789,7 +818,7 @@ impl Ctx<'_> {
             )
         });
         let blocked = failed || !valid || changes.invalidates();
-        ran.extend(self.run_evals(&evals, blocked, &hashes, &env).await);
+        ran.extend(self.run_evals(&evals, blocked, &hashes, &env, &cache).await);
         ran.sort_by_key(|r| self.selected.get_index_of(&r.name));
         for entry in &ran {
             if entry.clean_pass
@@ -1160,6 +1189,10 @@ impl Ctx<'_> {
                 .collect();
             let (def, narrowed) = self.narrowed(&entry.name, &p.def, &failing, &cwd);
             let exec = run_single(&entry.name, &def, root, dir, None, &self.run_options()).await;
+            if exec.unfinished() {
+                // The failure from before stands.
+                return changes;
+            }
             let parsed = read_check(root, root, &entry.name, &def, p.report.as_ref(), &exec);
             let Ok(now) = Snapshot::take(self.repo) else {
                 break;
@@ -1207,6 +1240,9 @@ impl Ctx<'_> {
             }
             let dir = self.run_dir.join("rerun-whole");
             let exec = run_single(&entry.name, &p.def, root, dir, None, &self.run_options()).await;
+            if exec.unfinished() {
+                return changes;
+            }
             let parsed = read_check(root, root, &entry.name, &p.def, p.report.as_ref(), &exec);
             let Ok(now) = Snapshot::take(self.repo) else {
                 return changes;
@@ -1253,7 +1289,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        if candidates.is_empty() || candidates.len() > PROBE_MAX_FAILURES {
+        if candidates.is_empty() || candidates.len() > PROBE_MAX_FAILURES || self.time_is_over() {
             return None;
         }
 
@@ -1321,10 +1357,11 @@ impl Ctx<'_> {
             );
             // A base that cannot even run the check tells us nothing, nor does a selection
             // that matched no test.
-            let usable = (exec.status == CheckStatus::Passed
-                || (exec.status == CheckStatus::Failed
-                    && parsed.structured
-                    && !parsed.failures.is_empty()))
+            let usable = !exec.unfinished()
+                && (exec.status == CheckStatus::Passed
+                    || (exec.status == CheckStatus::Failed
+                        && parsed.structured
+                        && !parsed.failures.is_empty()))
                 && (!narrowed || parsed.tests_run.is_some_and(|n| n > 0));
             if usable {
                 failing_on_base.insert(

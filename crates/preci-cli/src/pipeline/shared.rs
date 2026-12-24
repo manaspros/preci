@@ -86,6 +86,9 @@ pub(super) async fn join(repo: &Repo, resolved: &Resolved, opts: &mut PipelineOp
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(_)) => return Shared::Run(None),
         }
+        if opts.deadline.is_some_and(|d| d.is_over()) {
+            return Shared::Run(None);
+        }
         waited = true;
         if !told
             && let Some(tell) = &opts.on_event

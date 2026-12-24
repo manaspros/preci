@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use preci_core::config::{CheckDef, CheckKind, Where};
 use preci_core::report::{CheckStatus, SkipReason};
-use preci_runner::{CheckExecution, ExecPlan, RunEvent, RunOptions, execute};
+use preci_runner::{CheckExecution, Deadline, ExecPlan, RunEvent, RunOptions, execute};
 use preci_testkit::fake_tool_path;
 
 fn check(args: &[&str]) -> CheckDef {
@@ -478,4 +478,57 @@ async fn timeout_note_is_in_the_log() {
     let log = std::fs::read_to_string(&r.log_path).unwrap();
     assert!(log.contains("stdout line 0"), "{log}");
     assert!(log.contains("preci: killed after the 1s timeout"), "{log}");
+}
+
+/// A push waits only so long. What is done by then counts, and the rest has no result.
+#[tokio::test]
+async fn at_the_deadline_finished_checks_keep_their_result_and_the_others_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut after = check(&[]);
+    after.depends_on = vec!["slow".into()];
+    let p = plan(
+        dir.path(),
+        vec![
+            ("good", check(&[])),
+            ("bad", check(&["--exit", "1"])),
+            ("slow", check(&["--sleep-ms", "60000"])),
+            ("after", after),
+        ],
+    );
+    let limit = Duration::from_secs(8);
+    let options = RunOptions {
+        deadline: Some(Deadline::after(limit)),
+        ..opts(4)
+    };
+    let started = Instant::now();
+    let results = execute(&p, &options, |_| {}).await;
+    assert!(started.elapsed() < Duration::from_secs(40));
+    assert_eq!(find(&results, "good").status, CheckStatus::Passed);
+    assert_eq!(find(&results, "bad").status, CheckStatus::Failed);
+    assert!(!find(&results, "bad").unfinished());
+    for name in ["slow", "after"] {
+        let cut = find(&results, name);
+        // Never a pass, and never taken for one.
+        assert_eq!(cut.status, CheckStatus::Failed, "{name}");
+        assert!(cut.unfinished(), "{name}");
+        let short = cut.resources.as_ref().unwrap().shortage.as_ref().unwrap();
+        assert_eq!(short.why, "over 8 seconds");
+    }
+}
+
+#[tokio::test]
+async fn nothing_starts_after_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("ran");
+    let p = plan(
+        dir.path(),
+        vec![("a", check(&["--touch-file", mark.to_str().unwrap()]))],
+    );
+    let options = RunOptions {
+        deadline: Some(Deadline::after(Duration::ZERO)),
+        ..opts(1)
+    };
+    let results = execute(&p, &options, |_| {}).await;
+    assert!(find(&results, "a").unfinished());
+    assert!(!mark.exists());
 }

@@ -11,6 +11,7 @@ This document contains the help content for the `preci` command-line program.
 * [`preci wait`↴](#preci-wait)
 * [`preci mcp`↴](#preci-mcp)
 * [`preci ci`↴](#preci-ci)
+* [`preci ci-only`↴](#preci-ci-only)
 * [`preci stats`↴](#preci-stats)
 * [`preci fix`↴](#preci-fix)
 * [`preci digest`↴](#preci-digest)
@@ -56,6 +57,7 @@ Local CI for coding agents: run your checks before you push.
 * `wait` — Wait for a run to finish and print its digest
 * `mcp` — Serve preci to coding agents over MCP (stdio). Started by the agent, not by hand
 * `ci` — Show why a hosted GitHub Actions run failed (the part `ci`)
+* `ci-only` — Leave a check that takes too long to hosted CI
 * `stats` — Show what preci stopped and skipped (the part `stats`)
 * `fix` — Repair what a formatter or linter found, and run the check again (the part `fix`)
 * `digest` — Show the digest of a finished run
@@ -130,6 +132,20 @@ Show why a hosted GitHub Actions run failed (the part `ci`)
 * `--wait` — Wait until the runs have finished and print one line
 * `--timeout <TIME>` — How long `--wait` waits, such as `10m` (default 30m)
 * `--json` — Print the result as JSON
+
+## `preci ci-only`
+
+Leave a check that takes too long to hosted CI
+
+**Usage:** `preci ci-only [OPTIONS] <CHECK>`
+
+###### **Arguments:**
+
+* `<CHECK>` — The check, as `preci status` names it
+
+###### **Options:**
+
+* `--undo` — Run it on this computer again
 
 ## `preci stats`
 

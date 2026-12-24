@@ -34,7 +34,9 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use indexmap::IndexMap;
 use preci_core::config::CheckDef;
-use preci_core::report::{CheckStatus, NotStarted, Resource, ResourceUse, SkipReason};
+use preci_core::report::{
+    CheckStatus, NotStarted, Resource, ResourceUse, Shortage, SkipReason, count_of,
+};
 
 use crate::dag::Dag;
 pub use crate::governor::{Governed, Governor};
@@ -67,6 +69,55 @@ pub struct RunOptions {
     /// Asked about a check that failed and seems to have lacked memory or disk space. Without it
     /// only the lines of the output say whether something else is wrong.
     pub findings: Option<ReadFindings>,
+    /// When the caller stops waiting. A check that isn't done by then is stopped and has no
+    /// result: see [`CheckExecution::unfinished`].
+    pub deadline: Option<Deadline>,
+}
+
+/// The end of the time that a push waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadline {
+    pub at: Instant,
+    /// How long that is from the start, for messages.
+    pub limit: Duration,
+}
+
+impl Deadline {
+    pub fn after(limit: Duration) -> Deadline {
+        Deadline {
+            at: Instant::now() + limit,
+            limit,
+        }
+    }
+
+    pub fn is_over(&self) -> bool {
+        Instant::now() >= self.at
+    }
+
+    /// Why a check has no result: `over 25 minutes`.
+    pub fn shortage(&self) -> Shortage {
+        let secs = self.limit.as_secs();
+        let (n, unit) = match secs {
+            60.. => (secs / 60, "minute"),
+            _ => (secs, "second"),
+        };
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
+        Shortage {
+            of: Resource::Time,
+            proven: true,
+            computer: true,
+            why: format!("over {}", count_of(n, unit)),
+            running: Vec::new(),
+        }
+    }
+
+    /// The result of `work`, or `None` once the time is over.
+    pub async fn bound<T>(this: Option<Deadline>, work: impl Future<Output = T>) -> Option<T> {
+        match this {
+            Some(d) => tokio::time::timeout_at(d.at.into(), work).await.ok(),
+            None => Some(work.await),
+        }
+    }
 }
 
 impl RunOptions {
@@ -100,6 +151,7 @@ impl Default for RunOptions {
             env: None,
             governed: None,
             findings: None,
+            deadline: None,
         }
     }
 }
@@ -115,6 +167,14 @@ pub struct CheckExecution {
     /// Set when the command could not be started at all.
     pub not_started: Option<NotStarted>,
     pub resources: Option<Box<ResourceUse>>,
+}
+
+impl CheckExecution {
+    /// Whether the check was stopped, or never started, because the time was over.
+    pub fn unfinished(&self) -> bool {
+        let shortage = self.resources.as_ref().and_then(|r| r.shortage.as_ref());
+        shortage.is_some_and(|s| s.of == Resource::Time)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,8 +234,10 @@ pub async fn execute(
 
     let jobs = opts.jobs.max(1);
     let mut running = FuturesUnordered::new();
+    let mut started: HashMap<String, Instant> = HashMap::new();
+    let is_over = || opts.deadline.is_some_and(|d| d.is_over());
     loop {
-        while running.len() < jobs {
+        while running.len() < jobs && !is_over() {
             let Some(name) = ready.pop_front() else { break };
             if results.contains_key(&name) {
                 continue;
@@ -186,9 +248,10 @@ pub async fn execute(
                 .governed
                 .as_ref()
                 .map(|by| Turn::join(by, &name, def, &plan.repo_root, get));
+            started.insert(name.clone(), Instant::now());
             running.push(run_in_turn(name, def, plan, opts, turn, on_event));
         }
-        let Some(done) = running.next().await else {
+        let Some(Some(done)) = Deadline::bound(opts.deadline, running.next()).await else {
             break;
         };
         let blocks = matches!(done.status, CheckStatus::Failed | CheckStatus::TimedOut);
@@ -202,6 +265,20 @@ pub async fn execute(
         }
     }
 
+    // This stops what still runs, with all that it started.
+    drop(running);
+    if let Some(deadline) = opts.deadline.filter(Deadline::is_over) {
+        for name in &names {
+            if results.contains_key(name) {
+                continue;
+            }
+            let ran_for = started.get(name).map_or(Duration::ZERO, Instant::elapsed);
+            let exec = cut_off(name, plan, deadline, ran_for);
+            on_event(RunEvent::Finished(exec.clone()));
+            results.insert(name.clone(), exec);
+        }
+    }
+
     // Anything left is in a dependency cycle (config validation should have caught it).
     for name in &names {
         if !results.contains_key(name) {
@@ -209,6 +286,34 @@ pub async fn execute(
         }
     }
     names.iter().filter_map(|n| results.remove(n)).collect()
+}
+
+/// The result of a check that wasn't done at the deadline. Its status is `Failed`, because nobody
+/// may take it for a pass.
+fn cut_off(name: &str, plan: &ExecPlan, deadline: Deadline, ran_for: Duration) -> CheckExecution {
+    use std::io::Write;
+    let shortage = deadline.shortage();
+    let log_path = log_path(&plan.run_dir, name);
+    let log = File::options().create(true).append(true).open(&log_path);
+    if let Ok(mut log) = log {
+        let _ = writeln!(
+            log,
+            "preci: not finished: {}, the limit of a push",
+            shortage.why
+        );
+    }
+    CheckExecution {
+        name: name.to_string(),
+        status: CheckStatus::Failed,
+        exit_code: None,
+        duration_ms: u64::try_from(ran_for.as_millis()).unwrap_or(u64::MAX),
+        log_path,
+        not_started: None,
+        resources: Some(Box::new(ResourceUse {
+            shortage: Some(shortage),
+            ..ResourceUse::default()
+        })),
+    }
 }
 
 /// `<run_dir>/<check>.log`, with characters that file systems reject replaced by `_`.
@@ -344,6 +449,7 @@ async fn run_in_turn(
             let of = match guess.of {
                 Resource::Memory => "memory",
                 Resource::Disk => "disk space",
+                Resource::Time => "time",
             };
             let why = format!("it may have run out of {of}: {}", guess.why);
             if guess.of == Resource::Memory && turn.again(share.workers, said == Some(Said::JsHeap))

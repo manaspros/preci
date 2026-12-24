@@ -112,6 +112,12 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
         }
     }
 
+    if let Some(line) = crate::shortage::unfinished_line(report, usize::MAX) {
+        out.push(p.yellow(&format!("⚠ {line}")));
+        let cut = report.checks.iter().find(|c| c.unfinished());
+        out.extend(cut.and_then(|c| crate::shortage::advice(c, report)));
+    }
+
     out.push(String::new());
     for c in &report.checks {
         check_section(&mut out, c, report, &p);
@@ -183,6 +189,15 @@ fn check_section(out: &mut Vec<String>, c: &CheckResult, report: &RunReport, p: 
             out.push(format!("{} {}  skipped, {why}", p.dim("-"), c.name));
         }
         CheckStatus::Failed | CheckStatus::TimedOut => {
+            if let Some(short) = c.not_checked().filter(|_| c.unfinished()) {
+                out.push(format!(
+                    "{} {}  {} {took}",
+                    p.yellow("⚠"),
+                    p.bold(&c.name),
+                    p.yellow(&format!("not finished, not checked: {}", short.why))
+                ));
+                return;
+            }
             if let Some(short) = c.not_checked() {
                 out.push(format!(
                     "{} {}  {} {took}",
