@@ -11,7 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use preci_attest::keys::SecretKey;
-use preci_testkit::{fake_tool_path, preci_command, sandboxed};
+use preci_testkit::{fake_tool_path, preci_command, sandboxed, write_program};
 use support::{Fake, bundle};
 
 fn ran(cmd: &mut Command) -> Output {
@@ -133,12 +133,7 @@ fn a_push_of_an_agent_is_signed_too() {
     let hook = root.join(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     let script = preci_agents::githook::script(&preci_testkit::preci_exe());
-    std::fs::write(&hook, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&hook, script);
     git(root, &["checkout", "-q", "-b", "feature"]);
     std::fs::write(root.join("new.txt"), "x").unwrap();
     git(root, &["add", "-A"]);

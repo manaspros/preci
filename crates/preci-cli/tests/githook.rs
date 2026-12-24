@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use preci_agents::githook::script;
-use preci_testkit::{FixtureRepo, fake_tool_path, fixture};
+use preci_testkit::{FixtureRepo, fake_tool_path, fixture, write_program};
 use serde_json::json;
 
 const AGENT_ENV: [&str; 5] = [
@@ -65,12 +65,7 @@ fn repo(mode: &str, exit: i32) -> (FixtureRepo, tempfile::TempDir) {
     let hooks = fx.repo.common_dir.join("hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("pre-push");
-    std::fs::write(&hook, script(&preci_exe())).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&hook, script(&preci_exe()));
     (fx, remote)
 }
 
@@ -163,12 +158,7 @@ fn githook_script_does_not_block_when_preci_is_gone() {
     let hooks = fx.repo.common_dir.join("hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("pre-push");
-    std::fs::write(&hook, script(Path::new("/no/such/preci"))).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&hook, script(Path::new("/no/such/preci")));
     let remote = tempfile::tempdir().unwrap();
     git_ok(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
     git_ok(
