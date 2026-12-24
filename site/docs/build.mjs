@@ -15,7 +15,9 @@ import { Marked } from 'marked';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '../..');
-const OUT = join(ROOT, 'target/site');
+// The preview and the tests have folders of their own, so that a build beside them clears nothing they use.
+const AS_PROGRAM = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
+export const OUT = join(ROOT, !AS_PROGRAM ? 'target/site-test' : process.argv.includes('--serve') ? 'target/site-preview' : 'target/site');
 const SITE = 'https://preci.manaschoudhary.dev';
 const REPO = 'https://github.com/manaspros/preci';
 // In the repo, but not for people who use preci.
@@ -298,7 +300,7 @@ function report() {
   return problems.length;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+if (AS_PROGRAM) {
   const bad = report();
   if (process.argv.includes('--serve')) {
     serve(Number(process.env.PORT ?? 4000));

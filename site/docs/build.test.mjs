@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { build, colour, menu, plain, slug } from './build.mjs';
+import { OUT, build, colour, menu, plain, slug } from './build.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -48,7 +48,7 @@ test('every message in docs/troubleshooting.md is in the code', () => {
 
 test('the plain files have no link that leads nowhere', () => {
   build();
-  const out = join(ROOT, 'target/site/docs');
+  const out = join(OUT, 'docs');
   for (const file of readdirSync(out, { recursive: true }).map(String).filter((f) => f.endsWith('.md'))) {
     for (const [, href] of readFileSync(join(out, file), 'utf8').matchAll(/\]\((?![a-z]+:|#)([^)\s#]+)[^)]*\)/gi)) {
       assert.ok(existsSync(join(out, file, '..', href)), `${file}: ${href}`);
