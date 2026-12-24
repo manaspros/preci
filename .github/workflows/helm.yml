@@ -1,13 +1,16 @@
 name: helm
 
+# preci checks our own pushes (.preci.yml), so a push starts nothing here. This runs for pull
+# requests, whose authors may not have preci, before a release and by hand.
 # A pull request runs once per commit, and a newer commit stops the older run.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Not `github.workflow`: in a called run that is the caller's name, the same for every file.
+  group: helm-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

@@ -1,25 +1,154 @@
-# preci checks itself. The full test suite and the exit tests take too long for every push, so
-# they stay in hosted CI (.github/workflows/).
+# preci checks itself. A push is checked here, on the computer that pushes. What a Windows laptop
+# can't check (Linux, macOS, Docker, Kubernetes, VS Code itself) is in .github/workflows/ and runs
+# for pull requests and before a release.
+#
+# The exit tests (tests/e2e, ignored by default) are not here yet. A hook lets a push go ahead
+# unchecked after 25 minutes, so they wait for a measurement. They run on Windows in e2e.yml.
 version: 1
 checks:
+  # Quick ones first.
   format:
     kind: lint
     run: ["cargo", "fmt", "--all", "--check"]
     fix: ["cargo", "fmt", "--all"]
+  install-sh-syntax:
+    kind: lint
+    run: ["sh", "-n", "install/install.sh"]
+    paths: ["install/**"]
+  site-sh-syntax:
+    kind: lint
+    run: ["sh", "-n", "site/install.sh"]
+    paths: ["site/**"]
+  # A dead link, a page that the menu lacks, or a quoted message that preci no longer prints.
+  website:
+    kind: test
+    shell: true
+    run: |
+      npm ci --ignore-scripts --prefix site/docs
+      npm test --prefix site/docs
+      npm run build --prefix site/docs
+    paths: ["docs/**", "site/**", "SECURITY.md", "crates/**/*.rs"]
+    timeout: 10m
+  # wizard/dist is committed, so that building preci-server needs no Node.
+  wizard:
+    kind: test
+    shell: true
+    run: |
+      npm ci --prefix wizard --no-audit --no-fund
+      npm run check --prefix wizard
+      npm test --prefix wizard
+      npm run build --prefix wizard
+      git diff --exit-code HEAD -- wizard/dist
+      test -z "$(git ls-files --others --exclude-standard wizard/dist)"
+    paths: ["wizard/**"]
+    timeout: 10m
+  # The tests inside VS Code are in vscode.yml.
+  vscode-unit:
+    kind: test
+    shell: true
+    run: |
+      npm ci --prefix editors/vscode
+      npm test --prefix editors/vscode
+    paths: ["editors/vscode/**"]
+    timeout: 10m
+
   clippy:
     kind: lint
-    run: ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+    run: ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
     depends_on: [format]
-    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock"]
-  unit:
-    kind: test
-    run: ["cargo", "test", "--locked", "-p", "preci-core", "-p", "preci-digest", "-p", "preci-guard", "-p", "preci-when"]
+    # What the Rust build and tests read.
+    paths: &rust
+      - "crates/**"
+      - "tests/**"
+      - "xtask/**"
+      - "examples/**"
+      - "schemas/**"
+      - "templates/**"
+      - "wizard/dist/**"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+    timeout: 20m
+
+  # Built once. The tests below then only run, several at the same time.
+  build-tests:
+    kind: build
+    run: ["cargo", "test", "--workspace", "--locked", "--no-run"]
     depends_on: [format]
-    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock"]
-  test:
+    paths: *rust
+    timeout: 25m
+  # The tests of the command line, by the first letter of their file. A new file lands in one of them.
+  cli-a-d:
     kind: test
-    run: ["cargo", "test", "--workspace"]
-    where: remote   # more than 20 minutes on a laptop
+    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--test", "[a-d]*"]
+    depends_on: [build-tests]
+    paths: *rust
+    timeout: 20m
+  cli-e-h:
+    kind: test
+    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--test", "[e-h]*"]
+    depends_on: [build-tests]
+    paths: *rust
+    timeout: 20m
+  cli-r:
+    kind: test
+    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--lib", "--bins", "--test", "r*"]
+    depends_on: [build-tests]
+    paths: *rust
+    timeout: 20m
+  cli-other:
+    kind: test
+    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--test", "[i-q]*", "--test", "[s-z]*"]
+    depends_on: [build-tests]
+    paths: *rust
+    timeout: 20m
+  server:
+    kind: test
+    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-server"]
+    depends_on: [build-tests]
+    paths: *rust
+    timeout: 20m
+  crates:
+    kind: test
+    run: ["cargo", "test", "--locked", "--no-fail-fast", "--workspace", "--exclude", "preci-cli", "--exclude", "preci-server"]
+    depends_on: [build-tests]
+    paths: *rust
+    timeout: 20m
+
+  # The generated reference is current, and the commands in the docs work as written.
+  docs:
+    kind: test
+    run: ["cargo", "run", "-p", "xtask", "--", "docs", "--check", "--check-commands"]
+    depends_on: [build-tests]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "xtask/**"
+      - "crates/**"
+      - "examples/**"
+      - "schemas/**"
+      - "Cargo.lock"
+    timeout: 15m
+  # release.test.mjs reads release.yml.
+  installers:
+    kind: test
+    run: ["node", "--test", "packaging/test/installers.test.mjs", "packaging/test/release.test.mjs"]
+    depends_on: [build-tests]
+    paths:
+      - "install/**"
+      - "packaging/**"
+      - "packages/npm/**"
+      - "Cargo.toml"
+      - ".github/workflows/release.yml"
+    timeout: 15m
+  # The oldest Rust that Cargo.toml promises (`rust-version`). Keep the two in step.
+  msrv:
+    kind: build
+    run: ["cargo", "check", "--workspace", "--locked"]
+    env: { RUSTUP_TOOLCHAIN: "1.89" }
+    depends_on: [build-tests]
+    paths: *rust
+    timeout: 20m
 triggers: [push]
 mode: block
 guard: warn

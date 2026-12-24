@@ -1,10 +1,10 @@
 name: vscode
 
+# preci runs the unit tests for our own pushes (.preci.yml). This runs for pull requests, before a
+# release and by hand.
 on:
-  push:
-    paths:
-      - "editors/vscode/**"
-      - ".github/workflows/vscode.yml"
+  workflow_call:
+  workflow_dispatch:
   pull_request:
     paths:
       - "editors/vscode/**"
@@ -46,6 +46,6 @@ jobs:
           npx --yes @vscode/vsce@3.6.0 package --no-dependencies --out preci.vsix
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: preci-vsix-${{ matrix.os }}
+          name: vscode-vsix-${{ matrix.os }}
           path: editors/vscode/preci.vsix
           if-no-files-found: error

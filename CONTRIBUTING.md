@@ -14,6 +14,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 preci supports Linux, macOS and Windows. Keep paths, processes and line endings in mind for all
 three.
 
+## How changes are checked
+
+This repo uses preci. With preci installed, run `preci add git-hook`, and each push is checked on
+your computer with the checks in `.preci.yml`. A push of a branch without a pull request starts
+nothing on GitHub.
+
+- A pull request runs on GitHub too, on Linux, macOS and Windows, because its author may not have
+  preci: `ci.yml`, `e2e.yml`, `compose.yml`, `helm.yml`, and `vscode.yml` or `release.yml` when it
+  touches their files.
+- A release tag runs `before-release.yml` before it publishes. It calls the first five of those.
+  Start it by hand when a change could behave differently elsewhere:
+  `gh workflow run before-release.yml --ref <branch>`.
+- A merge into `main` starts only `site.yml`, which publishes the website, when the website's files
+  changed.
+
+The exit tests in `tests/e2e` are not in `.preci.yml`. Run one with
+`cargo test -p preci-e2e --test local -- --include-ignored` (also `phase1`, `phase2`, `phase3`).
+
 ## Crate map
 
 | Crate | What is in it |
@@ -87,7 +105,8 @@ npm start --prefix site/docs
 
 ## Releases
 
-A pushed `v*` tag publishes through `.github/workflows/release.yml`. Its publishing jobs are in the
+A pushed `v*` tag publishes through `.github/workflows/release.yml`, after `before-release.yml` is
+green. Its publishing jobs are in the
 GitHub environment `release`, which asks nobody until you add a reviewer: on GitHub, open
 **Settings > Environments > release**, turn on **Required reviewers** and add one. Keep the
 publishing tokens as secrets of that environment.
