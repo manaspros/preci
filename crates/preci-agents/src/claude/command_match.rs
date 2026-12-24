@@ -96,6 +96,53 @@ pub fn find_trigger(command: &str, shell: Shell) -> Option<TriggerMatch> {
     scan(command, shell, 0, &Place::default())
 }
 
+/// [`find_trigger`] for a command that is written for PowerShell or for bash, nobody knows which.
+///
+/// Text for PowerShell can look like a push to bash, because the two end a quote in different places.
+/// So where PowerShell finds none, only a plain command of a text that bash can read to its end
+/// counts, such as `git \` with `push` in the next line. Where both find one and don't agree, the
+/// syntax decides. When it says nothing, the folder is not certain.
+pub fn find_in_either(command: &str) -> Option<TriggerMatch> {
+    let power = find_trigger(command, Shell::PowerShell);
+    let read = split(command, Shell::Posix);
+    if read.torn {
+        return power;
+    }
+    let Some(power) = power else {
+        let plain = !read.hints.power && read.parts.iter().any(is_plain_trigger);
+        return plain.then(|| find_trigger(command, Shell::Posix)).flatten();
+    };
+    let Some(posix) = find_trigger(command, Shell::Posix) else {
+        return Some(power);
+    };
+    let what = |m: &TriggerMatch| {
+        let place = (m.dir.clone(), m.elsewhere, m.more);
+        (m.trigger, place, m.sources.clone(), m.sends)
+    };
+    if what(&power) == what(&posix) || read.hints.power {
+        return Some(power);
+    }
+    if read.hints.posix || split(command, Shell::PowerShell).torn {
+        return Some(posix);
+    }
+    Some(TriggerMatch {
+        elsewhere: true,
+        settled: false,
+        alone: false,
+        ..power
+    })
+}
+
+/// Whether `part` is itself a push or a new PR, and nothing that another program may run.
+fn is_plain_trigger(part: &Part) -> bool {
+    let Part::Command(words) = part else {
+        return false;
+    };
+    let program = skip_prefix(words).first().map(|word| program_name(word));
+    program.is_some_and(|p| p == "git" || p == "gh")
+        && classify(words, Shell::Posix, 0, &Place::default()).is_some()
+}
+
 /// The folder a command runs in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Place {
@@ -504,8 +551,39 @@ enum Link {
     Background,
 }
 
+/// Syntax outside quotes that only one of the shells has. Read as [`Shell::Posix`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Hints {
+    posix: bool,
+    power: bool,
+}
+
+impl Hints {
+    /// What the first word of a command says.
+    fn first_word(&mut self, word: &str) {
+        self.posix |= matches!(
+            word,
+            "then" | "do" | "fi" | "done" | "esac" | "export" | "["
+        );
+        let lower = word.to_ascii_lowercase();
+        let capital = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
+        // `Get-Item`
+        let cmdlet = word.split_once('-').is_some_and(|(verb, noun)| {
+            let letters = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric());
+            capital(verb) && capital(noun) && letters(verb) && letters(noun)
+        });
+        self.power |= cmdlet
+            || lower.starts_with("$env:")
+            || matches!(
+                lower.as_str(),
+                "sl" | "chdir" | "set-location" | "push-location" | "pop-location"
+            );
+    }
+}
+
 struct Parsed {
     parts: Vec<Part>,
+    hints: Hints,
     /// The texts of here-documents that no shell reads directly.
     texts: Vec<String>,
     /// The text ended inside a quote, a substitution or a here-document.
@@ -519,6 +597,7 @@ fn split(input: &str, shell: Shell) -> Parsed {
     reader.read(false);
     Parsed {
         parts: reader.parts,
+        hints: reader.hints,
         texts: reader.texts,
         torn: reader.torn,
     }
@@ -547,6 +626,7 @@ struct Reader<'a> {
     /// Where the commands of this line start in `parts`.
     line: usize,
     torn: bool,
+    hints: Hints,
 }
 
 impl<'a> Reader<'a> {
@@ -564,6 +644,7 @@ impl<'a> Reader<'a> {
             waiting: Vec::new(),
             line: 0,
             torn: false,
+            hints: Hints::default(),
         }
     }
 
@@ -596,6 +677,7 @@ impl<'a> Reader<'a> {
         self.end_word();
         if !self.words.is_empty() {
             let words = std::mem::take(&mut self.words);
+            self.hints.first_word(&words[0]);
             self.parts.push(Part::Command(words));
         }
     }
@@ -651,6 +733,7 @@ impl<'a> Reader<'a> {
         while let Some(c) = self.next() {
             match c {
                 '\'' => {
+                    self.look_for_here_string();
                     self.in_word = true;
                     self.quoted_text(false);
                 }
@@ -660,6 +743,7 @@ impl<'a> Reader<'a> {
                     self.quoted_text(true);
                 }
                 '"' => {
+                    self.look_for_here_string();
                     self.in_word = true;
                     self.double_quoted();
                 }
@@ -684,9 +768,13 @@ impl<'a> Reader<'a> {
                 }
                 // A backslash escapes in POSIX shells, never in PowerShell. Windows paths have it as
                 // a separator, so keep it unless it escapes a quote, a space or the end of the line.
-                '\\' if self.posix() && self.skip_line_end() => {}
+                '\\' if self.posix() && self.skip_line_end() => {
+                    // `cd C:\x\` at the end of a line is a path.
+                    self.hints.posix |= !self.in_word;
+                }
                 '\\' if self.posix() => {
                     let escaped = self.peek().filter(|c| matches!(c, '"' | '\'' | ' '));
+                    self.backslash_hints();
                     self.at += usize::from(escaped.is_some());
                     self.add(escaped.unwrap_or('\\'));
                 }
@@ -743,6 +831,23 @@ impl<'a> Reader<'a> {
         }
         self.end_command();
         self.torn |= inside || !self.waiting.is_empty();
+    }
+
+    /// After a quote: `@'` at the end of a line starts a text in PowerShell.
+    fn look_for_here_string(&mut self) {
+        let line_ends = matches!(self.peek(), Some('\r' | '\n'));
+        self.hints.power |= line_ends && self.word == "@";
+    }
+
+    /// After a backslash outside quotes: `C:\x` is for PowerShell, `my\ repo` for bash.
+    fn backslash_hints(&mut self) {
+        let drive = matches!(self.word.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+        self.hints.power |= drive;
+        let goes_on = |c: &char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '(');
+        self.hints.posix |= self.peek() == Some(' ')
+            && self.in_word
+            && !self.word.contains('\\')
+            && self.text.get(self.at + 1).is_some_and(goes_on);
     }
 
     /// After a character that joins lines: skip the end of this one.
@@ -826,6 +931,8 @@ impl<'a> Reader<'a> {
             self.at += 1;
         }
         self.torn |= self.peek().is_none();
+        // PowerShell's way to write a quote.
+        self.hints.power |= self.text.get(start) == Some(&'"');
         let text = self.text[start..self.at].iter().collect();
         self.at += 1;
         self.in_word = true;

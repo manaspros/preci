@@ -57,8 +57,8 @@ such as `&` or `~`. Install preci in a folder without them. With the install scr
 `PRECI_INSTALL_DIR` first.
 
 Codex runs commands in PowerShell there, or in bash if the model asks for it, and calls both `Bash`.
-preci reads a command both ways, so a path such as `cd "C:\work\"` leads to the right repo, and
-what is a push in one of the two shells is checked.
+preci reads a command both ways, so a path such as `cd "C:\work\"` leads to the right repo, and a
+push is checked in both shells. If the folder depends on the shell, preci says that it isn't certain.
 
 ## Next
 

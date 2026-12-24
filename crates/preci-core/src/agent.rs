@@ -103,6 +103,16 @@ pub fn detect(get: Get) -> Option<Agent> {
     found(get).first().copied()
 }
 
+/// The variable that makes [`detect`] find an agent.
+pub fn variable(get: Get) -> Option<&'static str> {
+    variables().find(|name| set(get, name))
+}
+
+/// [`variable`] in the real environment.
+pub fn variable_now() -> Option<&'static str> {
+    variable(&|name| std::env::var(name).ok())
+}
+
 /// [`detect`] for the real environment.
 pub fn detect_now() -> Option<Agent> {
     detect(&|name| std::env::var(name).ok())
@@ -201,7 +211,9 @@ mod tests {
     #[test]
     fn ci_hides_no_agent_from_what_asks_who_it_is() {
         for var in variables() {
-            assert!(name(&[(var, "1"), ("CI", "true")]).is_some(), "{var}");
+            let pairs = [(var, "1"), ("CI", "true")];
+            assert!(name(&pairs).is_some(), "{var}");
+            assert_eq!(variable(&env(&pairs)), Some(var));
         }
     }
 

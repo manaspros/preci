@@ -12,13 +12,13 @@ use preci_core::config::{Mode, Trigger};
 use serde::Deserialize;
 
 pub use super::command_match::Sends;
-use super::command_match::{Shell, find_trigger};
+use super::command_match::{Shell, TriggerMatch, find_in_either, find_trigger};
 
 /// Printed (on stderr, exit 0) whenever preci itself breaks.
 pub const FAIL_OPEN_MESSAGE: &str = "preci: internal error, not blocking (see preci doctor)";
 
-/// The tool of an agent that doesn't say whether it runs PowerShell or bash. A command counts as a
-/// push when one of the two would push.
+/// The tool of an agent that doesn't say whether it runs PowerShell or bash. See
+/// [`super::find_in_either`].
 pub const EITHER_SHELL: &str = "PowerShell or bash";
 
 /// The name for the shell tool of an agent that calls every shell the same. On Windows the
@@ -332,16 +332,13 @@ fn real_path(dir: &str) -> PathBuf {
 /// the command. `None` means "not a push or PR": exit 0 at once.
 pub fn match_pre_tool_use(stdin: &str) -> Option<Matched> {
     let payload: Payload = serde_json::from_str(stdin).ok()?;
-    let shells: &[Shell] = match payload.tool_name?.as_str() {
-        "Bash" => &[Shell::Posix],
-        "PowerShell" => &[Shell::PowerShell],
-        EITHER_SHELL => &[Shell::PowerShell, Shell::Posix],
+    let find: fn(&str) -> Option<TriggerMatch> = match payload.tool_name?.as_str() {
+        "Bash" => |command| find_trigger(command, Shell::Posix),
+        "PowerShell" => |command| find_trigger(command, Shell::PowerShell),
+        EITHER_SHELL => find_in_either,
         _ => return None,
     };
-    let command = payload.tool_input?.command?;
-    let found = shells
-        .iter()
-        .find_map(|shell| find_trigger(&command, *shell))?;
+    let found = find(&payload.tool_input?.command?)?;
     let started_in = payload.cwd.filter(|c| !c.as_os_str().is_empty());
     // `cd <dir> && git push` and `git -C <dir> push` push that repo, not the one Claude works in.
     let cwd = match found.dir.filter(|_| !found.elsewhere) {

@@ -901,19 +901,19 @@ fn apply_to_file(
         write_atomic(path, bytes)?;
     }
     let missing = file.ancestors().skip(1).take_while(|dir| !dir.exists());
-    let missing: Vec<PathBuf> = missing.map(Path::to_path_buf).collect();
+    let missing: Vec<&Path> = missing.collect();
     if work != current {
         write_user_file(file, work.as_deref())?;
     }
     for (part, edit) in mine {
-        let made_folders = match recorded(manifest, part, edit) {
-            _ if skill_levels(edit).is_none() => None,
-            Some(old) => old.made_folders.clone().map(|mut made| {
-                made.extend(missing.iter().cloned());
-                made
-            }),
-            None => Some(missing.clone()),
-        };
+        let made_folders = skill_levels(edit).and_then(|levels| {
+            let mut made = match recorded(manifest, part, edit) {
+                Some(old) => old.made_folders.clone()?,
+                None => Vec::new(),
+            };
+            made.extend(missing.iter().take(levels).map(|dir| dir.to_path_buf()));
+            Some(made)
+        });
         for twin in manifest.entries.iter_mut().filter(|e| is_twin(e, file)) {
             twin.edit.kind = edit.kind.clone();
         }
@@ -1292,14 +1292,20 @@ fn tidy_folders(edit: &Edit, made: Option<&[PathBuf]>) {
     if edit.file.exists() {
         return;
     }
-    for dir in edit.file.ancestors().skip(1).take(levels) {
-        // On Windows, removing a link to a folder that isn't empty works.
-        let link = fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink());
-        if link || made.is_some_and(|made| !made.iter().any(|m| m == dir)) {
-            break;
+    // On Windows, removing a link to a folder that isn't empty works.
+    let is_link = |dir: &Path| fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink());
+    // `remove_dir` fails, on purpose, for a folder that is not empty.
+    if let Some(made) = made {
+        // They can be on both sides of a link, so go by the list, the deepest first.
+        let mut made: Vec<&PathBuf> = made.iter().filter(|dir| !is_link(dir)).collect();
+        made.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        for dir in made {
+            let _ = fs::remove_dir(dir);
         }
-        // Fails, on purpose, for a folder that is not empty.
-        if fs::remove_dir(dir).is_err() {
+        return;
+    }
+    for dir in edit.file.ancestors().skip(1).take(levels) {
+        if is_link(dir) || fs::remove_dir(dir).is_err() {
             break;
         }
     }
@@ -1328,13 +1334,8 @@ fn remove_from_file(
     let twin = manifest.entries.iter_mut().find(|e| is_twin(e, file));
     if let Some(twin) = twin.filter(|_| skill_levels(&first.edit).is_some()) {
         // The other part now has to remove the folders that this one made.
-        let made = first.made_folders.as_deref().unwrap_or_default();
-        let theirs = twin.edit.file.ancestors().zip(file.ancestors()).skip(1);
-        let theirs = theirs.filter(|(_, own)| made.iter().any(|m| m == own));
-        let theirs: Vec<PathBuf> = theirs.map(|(dir, _)| dir.to_path_buf()).collect();
-        if let Some(folders) = &mut twin.made_folders {
-            folders.extend(theirs);
-        }
+        let made = twin.made_folders.take().zip(first.made_folders.clone());
+        twin.made_folders = made.map(|(theirs, ours)| [theirs, ours].concat());
         out.notes.push(format!(
             "preci: {} is also the skill of `{}`, through a link, so it stays.",
             shown(file),

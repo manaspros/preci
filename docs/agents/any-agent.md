@@ -83,9 +83,12 @@ look with `preci status` yourself.
   hook there. If you later add the event to the other file by hand, move all of them into one file.
   A `settings.json` that isn't valid JSON is left alone, and preci says so. With `hooksDisabled`
   in one of these files Droid runs no hooks, and `preci status` tells you.
-- **Hooks of other agents.** The Cursor app, Grok Build in the terminal and Devin also load the
-  hooks of `preci add claude`. Those leave a push to the agent's own part if it is installed and
-  works. If not, they check the push themselves.
+- **Hooks of other agents.** The Cursor app and Grok Build in the terminal also load the hooks of
+  `preci add claude`. Those leave a push to the agent's own part if it is installed and works. If
+  not, they check the push themselves.
+- **Devin with the hooks of Claude Code.** Devin loads them too, but its shell tool is called `exec`
+  and the hook asks for `Bash` or `PowerShell`. Devin's documentation doesn't say that it translates
+  the name. So don't count on them before a push: use `preci add devin` or the git hook.
 - **Devin** gets `~/.config/devin/config.json`, on Windows `%APPDATA%\devin\config.json`. preci
   speaks up once in each turn. A config file with comments can't be changed by preci: it says so
   and leaves the file alone.

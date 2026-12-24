@@ -595,7 +595,13 @@ fn agent_cannot_approve() {
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern");
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{name}: {}", text(&out));
-        assert!(text(&out).contains("needs a human"), "{}", text(&out));
+        let said = text(&out);
+        assert!(said.contains("needs a human"), "{said}");
+        assert!(said.contains(&format!("{name} is set")), "{said}");
+        assert!(
+            said.trim_end().ends_with(": preci approve policy"),
+            "{said}"
+        );
     }
     assert_asks(&c, "--exit 0");
 }

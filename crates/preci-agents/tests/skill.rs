@@ -143,3 +143,23 @@ fn a_file_that_two_parts_share_through_a_link_stays_for_the_other() {
         assert!(theirs.is_dir(), "the link is the user's");
     }
 }
+
+/// The folders that preci made go with the last part, also when a link leads to them.
+#[test]
+fn no_folder_of_precis_stays_behind_a_link() {
+    let claude = ClaudePart::new(false).mcp(false);
+    for at in ["skills", "skills/preci"] {
+        for order in [["claude", "skill"], ["skill", "claude"]] {
+            let (_dir, ctx, file) = world();
+            apply(&[&SkillPart], &ctx, false).unwrap();
+            let (agents, theirs) = (ctx.home.join(".agents"), ctx.home.join(".claude"));
+            link(&theirs.join(at), &agents.join(at)).unwrap();
+            apply(&[&claude], &ctx, false).unwrap();
+            remove(order[0], &ctx).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
+            remove(order[1], &ctx).unwrap();
+            assert!(!agents.exists(), "{at}, {order:?}");
+            assert!(theirs.is_dir(), "{at}, {order:?}");
+        }
+    }
+}

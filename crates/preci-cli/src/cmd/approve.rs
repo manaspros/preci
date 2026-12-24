@@ -253,10 +253,17 @@ impl<'a> Asks<'a> {
     }
 
     pub fn refuse(&self) -> i32 {
-        eprintln!(
-            "{} needs a human at a terminal — ask the user to run: {self}",
-            self.command
-        );
+        match preci_core::agent::variable_now() {
+            // It can also be a person who has the variable set for another reason.
+            Some(name) => eprintln!(
+                "{} needs a human at a terminal, and {name} is set, so a coding agent may have started this. An agent has to ask the user. If you are the user, open a terminal that no agent started, or unset {name} in yours, and run there: {self}",
+                self.command
+            ),
+            None => eprintln!(
+                "{} needs a human at a terminal — ask the user to run: {self}",
+                self.command
+            ),
+        }
         1
     }
 }
