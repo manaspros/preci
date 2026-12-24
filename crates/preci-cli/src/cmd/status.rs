@@ -403,7 +403,8 @@ pub fn status(args: StatusArgs) -> i32 {
         println!("  installed:");
         for (part, edits, files) in &parts {
             let s = if *edits == 1 { "" } else { "s" };
-            let beta = if part == "cursor" { " (beta)" } else { "" };
+            let new = part == "cursor" || preci_agents::claude_like::by_name(part).is_some();
+            let beta = if new { " (beta)" } else { "" };
             println!("    {part}{beta}: {edits} edit{s} ({})", files.join(", "));
         }
     }

@@ -1,7 +1,7 @@
 //! Pushes in long commands: a missed one goes out unchecked without a word.
 
-use preci_agents::claude::hook::match_pre_tool_use;
-use preci_agents::claude::{Sends, Shell, TriggerMatch, find_trigger};
+use preci_agents::claude::hook::{EITHER_SHELL, match_pre_tool_use};
+use preci_agents::claude::{Sends, Shell, TriggerMatch, find_in_either, find_trigger};
 
 fn missed(command: &str) -> bool {
     let payload = serde_json::json!({
@@ -235,4 +235,116 @@ fn the_refs_of_all_pushes_are_known() {
     ] {
         assert_eq!(posix(command).sources, sources, "{command}");
     }
+}
+
+/// In PowerShell a backslash is only a backslash.
+#[test]
+fn a_backslash_hides_no_push_in_powershell() {
+    for (command, dir) in [
+        ("git -C C:\\repo\\ push", Some("C:\\repo\\")),
+        ("git -C \"C:\\my repo\\\" push", Some("C:\\my repo\\")),
+        ("git -C 'C:\\my repo\\' push", Some("C:\\my repo\\")),
+        ("cd C:\\x\\; git push", Some("C:\\x\\")),
+        ("cd C:\\x\\\ngit push", Some("C:\\x\\")),
+        ("cd C:\\x\\\r\ngit push", Some("C:\\x\\")),
+        ("cd \"C:\\x\\\"\ngit push", Some("C:\\x\\")),
+        ("git push origin main\\", None),
+        ("echo C:\\$(git push)", None),
+        ("echo @\"\nC:\\$(git push)\n\"@", None),
+        ("git `\npush", None),
+    ] {
+        let found = find_trigger(command, Shell::PowerShell);
+        let found = found.unwrap_or_else(|| panic!("missed: {command}"));
+        assert_eq!(found.dir.as_deref(), dir, "{command}");
+    }
+}
+
+/// Codex can start bash on Windows, and its hook doesn't say which shell it is.
+#[test]
+fn where_the_shell_is_not_known_one_of_the_readings_is_enough() {
+    let pushes = |command: &str| {
+        let input = serde_json::json!({"tool_name": EITHER_SHELL, "cwd": "/work/app",
+                                       "tool_input": {"command": command}});
+        match_pre_tool_use(&input.to_string()).is_some()
+    };
+    assert!(pushes("git \\\npush"));
+    assert!(pushes("git `\npush"));
+    assert!(pushes("git -C C:\\repo\\ push"));
+    assert!(!pushes("git status"));
+    assert!(!pushes("echo 'git push'"));
+}
+
+fn either(command: &str) -> Option<TriggerMatch> {
+    find_in_either(command)
+}
+
+/// What is text in PowerShell must not become a push because bash would read it otherwise.
+#[test]
+fn a_text_for_powershell_is_no_push_in_bash() {
+    for command in [
+        "git commit -m @'\nRun checks, don't skip them.\n`git push` waits\n'@",
+        "git commit -m @'\nIt's late, don't wait.\ngit push comes later\nThat's it, isn't it?\n'@",
+        "git commit -m @'\r\nDon't\r\ngit push now\r\nit's early\r\n'@",
+        "Write-Host \"C:\\dir\\\"; Write-Host \"run git push\"",
+        "git commit -m \"C:\\dir\\\"; Write-Host \"x; git push\"",
+        "git commit -m \"a `\"b`\" c; git push; d `\"e`\" f\"",
+        "Write-Host 'say `git push`'",
+        "git status",
+    ] {
+        assert_eq!(either(command), None, "{command}");
+    }
+}
+
+#[test]
+fn a_push_in_bash_is_seen_where_the_shell_is_not_known() {
+    for command in [
+        "git \\\npush",
+        "git \\\r\n  push origin main",
+        "git add -A && git commit -m \"it's done\" && git \\\n push",
+        "FOO=1 git \\\npush",
+        "gh pr \\\n create",
+    ] {
+        assert!(either(command).is_some(), "missed: {command}");
+    }
+}
+
+#[test]
+fn the_folder_is_the_one_of_the_shell_that_the_command_is_written_for() {
+    for (command, dir) in [
+        ("cd /c/my\\ repo && git push", Some("/c/my repo")),
+        ("git -C /c/my\\ repo push", Some("/c/my repo")),
+        (
+            "cd a; if true; then cd b; cd ..; fi; cd /c/x; git push",
+            Some("/c/x"),
+        ),
+        (
+            "cd /c/x && git commit -m \"a \\\"b\" && git push",
+            Some("/c/x"),
+        ),
+        ("cd C:\\x\\ ; git push", Some("C:\\x\\")),
+        ("cd C:\\x\\ && git push", Some("C:\\x\\")),
+        ("cd C:\\x\\\ngit status; git push", Some("C:\\x\\")),
+        ("cd \"C:\\x\\\"; git push", Some("C:\\x\\")),
+        ("Set-Location C:\\x; git push", Some("C:\\x")),
+        ("Set-Location sub; git push", Some("sub")),
+        ("cd sub && git push", Some("sub")),
+        ("git push", None),
+    ] {
+        let found = either(command).unwrap_or_else(|| panic!("missed: {command}"));
+        assert_eq!(
+            (found.dir.as_deref(), found.elsewhere),
+            (dir, false),
+            "{command}"
+        );
+    }
+    let long = either("git push origin \\\n  feat").unwrap();
+    assert_eq!(long.sources, ["feat"]);
+}
+
+/// Bash comes back from the folder in the parentheses, PowerShell doesn't.
+#[test]
+fn a_folder_that_depends_on_the_shell_is_not_certain() {
+    let found = either("(cd sub; git status); git push").unwrap();
+    assert!(found.elsewhere);
+    assert!(!found.alone && !found.settled);
 }
