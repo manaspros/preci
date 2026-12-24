@@ -57,7 +57,7 @@ No. A check that passed is reused until something it watches changes, and a chec
 
 ### Can my agent cheat?
 
-It is harder than without preci. A push is checked with the checks of the base branch, so editing `.preci.yml` in the same
+It is harder than without preci. A push is checked with the checks of the default branch, so editing `.preci.yml` in the same
 push doesn't help. The [test guard](concepts.md#test-guard) names tests that were deleted, skipped or weakened. An agent
 can't approve that itself. But it works with your permissions: this stops mistakes and shortcuts, not an attacker.
 

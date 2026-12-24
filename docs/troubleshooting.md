@@ -232,8 +232,8 @@ and the column. After the change, `preci doctor` reads the file again.
 
 ### `checks modified locally`
 
-Your `.preci.yml` differs from the one on the base branch. `preci run` uses yours. A push is checked with the
-one on the base branch until your change is merged. `preci propose` opens the pull request.
+Your `.preci.yml` differs from the one on the default branch. `preci run` uses yours. A push is checked with the
+one on the default branch until your change is merged. `preci propose` opens the pull request.
 
 ### `in .preci.yml without effect`
 

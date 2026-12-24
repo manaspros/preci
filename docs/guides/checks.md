@@ -129,7 +129,7 @@ Every run lists it as off, with the reason, so that nobody forgets it. It never 
 
 3. Once it is merged, it counts for everyone.
 
-Until then a push is checked with the file on the base branch. So nobody, and no agent, can make a push green
+Until then a push is checked with the file on the default branch. So nobody, and no agent, can make a push green
 by editing the checks in the same push. See [Changes to the checks](../concepts.md#changes-to-the-checks).
 
 ## Next
