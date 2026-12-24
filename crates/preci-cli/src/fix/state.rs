@@ -1201,7 +1201,7 @@ pub(crate) fn differ_from_head(repo: &Repo) -> Result<BTreeSet<String>> {
         "-z",
         "HEAD",
     ];
-    Ok(names(&git(repo, &args)?))
+    Ok(names(&repo.look(&args)?))
 }
 
 fn names(out: &[u8]) -> BTreeSet<String> {

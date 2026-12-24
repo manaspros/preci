@@ -368,6 +368,37 @@ fn looking_never_writes_the_index() {
         let before = std::fs::read(&index).unwrap();
         repo.command().arg("status").output().unwrap();
         repo.submodule_edits("inner").unwrap();
+        // The new time alone is no change.
+        let changed = Repo::discover(folder).unwrap().unwrap().changed("HEAD");
+        let changed = changed.unwrap().files;
+        assert!(!changed.contains("seen.txt"), "{changed:?}");
         assert!(before == std::fs::read(&index).unwrap(), "{folder:?}");
     }
+}
+
+#[test]
+fn a_line_is_followed_back_to_the_commit() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let lines = |all: &[&str]| all.join("\n") + "\n";
+    std::fs::write(
+        dir.join("a [1].txt"),
+        lines(&["1", "2", "3", "4", "5", "6"]),
+    )
+    .unwrap();
+    std::fs::write(dir.join("same.txt"), "x\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "lines"]);
+    // Two before, `2` edited, `4` gone, one more at the end. Not staged.
+    let now = lines(&["a", "b", "1", "-- x", "3", "5", "6", "7"]);
+    std::fs::write(dir.join("a [1].txt"), now).unwrap();
+    std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    let files = ["a [1].txt", "same.txt", "new.txt"].map(String::from);
+    let moved = repo.moved_lines("HEAD", &files.into()).unwrap();
+    let before: Vec<Option<u32>> = (1..=8).map(|l| moved["a [1].txt"].before(l)).collect();
+    let expected = [None, None, Some(1), None, Some(3), Some(5), Some(6), None];
+    assert_eq!(before, expected);
+    assert_eq!(moved["same.txt"].before(1), Some(1));
+    assert_eq!(moved["new.txt"].before(1), None);
 }

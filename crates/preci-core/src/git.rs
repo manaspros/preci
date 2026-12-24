@@ -583,6 +583,89 @@ impl Repo {
         Ok(id)
     }
 
+    /// Copy the index to `to`. `Ok(false)` when there is none yet.
+    fn copy_index(&self, to: &Path) -> Result<bool> {
+        let index = self.git_ok(&["rev-parse", "--git-path", "index"])?;
+        // A relative answer is one from `root`.
+        let index = self.root.join(index.trim_end_matches(['\r', '\n']));
+        match std::fs::copy(&index, to) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        // git reads a file again that is as new as the index. With a newer time on the copy it would
+        // trust an entry for a file that was edited right after `git add`.
+        let time = std::fs::metadata(&index)?.modified()?;
+        let copy = std::fs::File::options().write(true).open(to)?;
+        copy.set_modified(time)?;
+        Ok(true)
+    }
+
+    /// What `git <args>` prints about the working copy, for a `git diff` that names files. git notes
+    /// in the index which of them only have a new time, and its lock would make a `git add` fail that
+    /// runs right now. Told not to, it names those files as changed. So it gets a copy.
+    pub fn look(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let place = tempfile::tempdir()?;
+        let index = place.path().join("index");
+        self.copy_index(&index)?;
+        self.look_with(&index, args)
+    }
+
+    fn look_with(&self, index: &Path, args: &[&str]) -> Result<Vec<u8>> {
+        let mut git = self.command();
+        git.args(["-c", "core.splitIndex=false"])
+            .env("GIT_INDEX_FILE", index);
+        let out = run(git, args)?;
+        match out.code {
+            0 => Ok(out.stdout),
+            _ => Err(failed(args, &out)),
+        }
+    }
+
+    /// Where the lines of `files` were in the commit `from`, for the files as they are now.
+    pub fn moved_lines(
+        &self,
+        from: &str,
+        files: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Moved>> {
+        let mut moved = BTreeMap::new();
+        if files.is_empty() {
+            return Ok(moved);
+        }
+        let place = tempfile::tempdir()?;
+        let index = place.path().join("index");
+        self.index_that_hides_nothing(&index, true)?;
+        for file in files {
+            // Nothing in `.gitattributes` or in someone's settings may change what is read here.
+            let diff = self.look_with(
+                &index,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    "--text",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--no-renames",
+                    "--inter-hunk-context=0",
+                    "-U0",
+                    from,
+                    "--",
+                    file,
+                ],
+            )?;
+            // An untracked file is in no diff.
+            let spec = format!("{from}:{file}");
+            let is_new = diff.is_empty() && self.git(&["cat-file", "-e", &spec])?.code != 0;
+            let lines = match is_new {
+                true => Moved::New,
+                false => Moved::Lines(hunks(&String::from_utf8_lossy(&diff))),
+            };
+            moved.insert(file.clone(), lines);
+        }
+        Ok(moved)
+    }
+
     /// Write a copy of the index to `to`, without the marks that tell git not to look at a file
     /// (`git update-index --skip-worktree` and `--assume-unchanged`). The times in it stay, so git
     /// still reads only the files that were touched. Returns whether there was such a mark.
@@ -590,16 +673,9 @@ impl Repo {
     /// A sparse checkout marks the files that it leaves out. Those count as deleted only with
     /// `also_missing`.
     pub fn index_that_hides_nothing(&self, to: &Path, also_missing: bool) -> Result<bool> {
-        let index = self.git_ok(&["rev-parse", "--git-path", "index"])?;
-        // A relative answer is one from `root`.
-        let index = self.root.join(index.trim_end_matches(['\r', '\n']));
-        std::fs::copy(&index, to)?;
-        // git reads a file again that is as new as the index. With a newer time on the copy it would
-        // trust an entry for a file that was edited right after `git add`.
-        let time = std::fs::metadata(&index)?.modified()?;
-        let copy = std::fs::File::options().write(true).open(to)?;
-        copy.set_modified(time)?;
-        drop(copy);
+        if !self.copy_index(to)? {
+            return Ok(false);
+        }
         let (mut skipped, mut assumed) = (String::new(), String::new());
         let listed = self.git_ok(&["ls-files", "-v", "-z"])?;
         // `<letter> <path>`: `S` for skip-worktree, a small letter for assume-unchanged, `s` for both.
@@ -692,14 +768,14 @@ impl Repo {
     pub fn changed(&self, base: &str) -> Result<Changed> {
         let from = self.merge_base(base)?.unwrap_or_else(|| base.to_string());
         let mut changed = Changed::default();
-        let diffs: [Vec<&str>; 3] = [
+        let diffs: [Vec<&str>; 2] = [
             [&DIFF_NAMES[..], &[&from, "HEAD"]].concat(),
             [&DIFF_NAMES[..], &["--cached"]].concat(),
-            DIFF_NAMES.to_vec(),
         ];
         for args in &diffs {
             changed.read(&self.git_ok(args)?);
         }
+        changed.read(&text(&DIFF_NAMES, self.look(&DIFF_NAMES)?)?);
         let new = self.git_ok(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         for path in split_nul(&new) {
             // `inner/`: a repo in a folder that git doesn't track.
@@ -908,6 +984,62 @@ impl Repo {
             })
             .collect())
     }
+}
+
+/// What happened to the lines of a file since a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Moved {
+    /// The commit doesn't have the file.
+    New,
+    /// The file has these changes, in order.
+    Lines(Vec<Hunk>),
+}
+
+/// `@@ -<old>,<gone> +<new>,<added> @@`, without lines around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hunk {
+    gone: u32,
+    new: u32,
+    added: u32,
+}
+
+impl Moved {
+    /// Where `line` was. `None` when it was added or changed since.
+    pub fn before(&self, line: u32) -> Option<u32> {
+        let Moved::Lines(hunks) = self else {
+            return None;
+        };
+        let (mut gone, mut added) = (0, 0);
+        for hunk in hunks {
+            // Without new lines, `new` is the line above the gap.
+            let first = hunk.new + u32::from(hunk.added == 0);
+            if line < first {
+                break;
+            }
+            if line < first + hunk.added {
+                return None;
+            }
+            gone += hunk.gone;
+            added += hunk.added;
+        }
+        (line + gone).checked_sub(added)
+    }
+}
+
+/// The changes in a diff of one file with `-U0`. Every line of the file starts with `+` or `-` there.
+fn hunks(diff: &str) -> Vec<Hunk> {
+    let range = |text: &str| -> Option<(u32, u32)> {
+        let (start, count) = text[1..].split_once(',').unwrap_or((&text[1..], "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    diff.lines()
+        .filter_map(|line| {
+            let mut parts = line.strip_prefix("@@ ")?.split(' ');
+            let (_, gone) = range(parts.next()?)?;
+            let (new, added) = range(parts.next()?)?;
+            Some(Hunk { gone, new, added })
+        })
+        .collect()
 }
 
 /// A program that Git for Windows brings along, such as `bin/bash.exe`. Asks git where it is.

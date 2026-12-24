@@ -283,12 +283,14 @@ fn find_edit(repo: &Repo, remote: &str) -> Outcome<Edit> {
     let (old, new) = (blobs(&start)?, blobs(&base.tip)?);
 
     let mut changed = BTreeSet::new();
-    for args in [
-        &["diff", "--name-only", "--no-renames", "-z", &start][..],
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    ] {
-        let listed = git(root, args)
-            .map_err(|why| format!("git could not list your changes: {why}. Run `git status`."))?;
+    let unlisted =
+        |why: String| format!("git could not list your changes: {why}. Run `git status`.");
+    let edited = repo
+        .look(&["diff", "--name-only", "--no-renames", "-z", &start])
+        .map_err(|e| unlisted(e.to_string()))?;
+    let untracked =
+        git(root, &["ls-files", "--others", "--exclude-standard", "-z"]).map_err(unlisted)?;
+    for listed in [String::from_utf8_lossy(&edited).into_owned(), untracked] {
         changed.extend(
             listed
                 .split('\0')
