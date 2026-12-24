@@ -10,7 +10,7 @@
 <h1 align="center">Stop paying for CI runs that were always going to fail</h1>
 
 preci runs your CI checks on your laptop before `git push`. You pay less for hosted CI, your coding
-agent burns fewer tokens, and everyone on the repo runs the same checks.
+agent burns fewer tokens, and everyone who uses it runs the same checks.
 
 ```sh
 cargo install --git https://github.com/manaspros/preci preci-cli --locked
@@ -22,9 +22,10 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
 
 **Pay less**
 
-- **Failed pushes cost $0.** They stop before a hosted run starts.
-- **Passed commits can skip hosted CI**, with [`signoff`](docs/getting-started/team.md#let-hosted-ci-skip-passed-commits).
-- **See what you saved.** `stats` estimates the hosted minutes.
+- **A push that fails here costs $0.** It stops before a hosted run starts.
+- **Passed commits can skip hosted CI**, with [`signoff`](docs/getting-started/team.md#let-hosted-ci-skip-passed-commits),
+  if every required check runs on your laptop.
+- **See what you saved.** `stats` estimates the hosted minutes of stopped pushes.
 
 **Save tokens**
 
@@ -41,12 +42,13 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
 - **Passed checks are reused** until something changes. The rest run in parallel.
 - **Lint and formatting repaired** with `preci fix`, only when asked. `--undo` takes it back.
 - **Many agents, one memory budget.** A check of preci that doesn't fit waits. Out of memory is never
-  a pass. [More](docs/concepts.md#memory) <!-- p7 -->
-- **Long runs go on** when your agent's shell stops waiting.
+  a pass: hosted CI checks it then. [More](docs/concepts.md#memory) <!-- p7 -->
+- **Long runs go on** when Claude Code's shell stops waiting.
 
 **Same CI for everyone**
 
 - **The checks live in your repo**, not in one person's setup. A change counts once it is merged.
+  You approve new commands once per computer.
 - **Nothing to move.** preci finds them in your scripts and GitHub workflows.
 - **Turn a check off, with a reason.** Every run lists it as off.
 - **A warning when tests are deleted or skipped** to get to green.
@@ -66,8 +68,8 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
 
 <p align="center"><sub>A real commit from building preci: one line in <code>Cargo.toml</code> twice. Cost at GitHub's list price.</sub></p>
 
-A push that passes still starts one hosted run, unless you add `signoff`. Main branch, releases and
-deploys stay hosted. On public repos GitHub's standard runners are free: you save time, not money.
+A push that passes still starts your hosted workflows, unless you add `signoff`. Releases and deploys
+stay hosted. On public repos GitHub's standard runners are free: you save time, not money.
 
 <details>
 <summary>The blocked push as text</summary>
