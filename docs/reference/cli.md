@@ -90,10 +90,6 @@ Run the checks for this repo
 
 **Usage:** `preci run [OPTIONS]`
 
-###### **Arguments:**
-
-* `<COMMAND>` — Not taken: see [`super::Cli::typed`]. Here only to say so
-
 ###### **Options:**
 
 * `--only <ONLY>` — Run only these checks (comma-separated names)

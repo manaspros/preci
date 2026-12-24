@@ -34,7 +34,8 @@ pub struct RunArgs {
     /// Print the run report as JSON.
     #[arg(long)]
     pub json: bool,
-    /// Not taken: see [`super::Cli::typed`]. Here only to say so.
+    // A command belongs to `Cli::typed`. This is only here to say so.
+    /// Not taken: `preci run` starts no command.
     #[arg(hide = true, trailing_var_arg = true)]
     pub command: Vec<String>,
     /// Used by `--detach` to give the background run its id.
