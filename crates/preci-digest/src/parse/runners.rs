@@ -12,10 +12,12 @@ use std::sync::LazyLock;
 use preci_core::report::Failure;
 use regex::Regex;
 
-use super::{Cx, MAX_LOOKS};
+use super::Cx;
 
 /// How deep in the repo a package is looked for.
 const DEPTH: usize = 3;
+/// How many files of a package are looked for in its folder.
+const MAX_LOOKS: usize = 500;
 
 fn pattern(p: &str) -> Regex {
     Regex::new(p).expect("valid regex")

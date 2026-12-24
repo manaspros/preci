@@ -20,7 +20,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
 use preci_core::config::{CheckKind, ParserKind, ReportFormat, ReportSpec};
 use preci_core::report::{Failure, Novelty};
@@ -227,10 +227,12 @@ pub(crate) struct Cx<'a> {
     own: Vec<String>,
     /// Absolute paths that were asked for before. Finding out about one can take a look at the disk.
     paths: Mutex<HashMap<String, String>>,
+    /// The root without links.
+    real_root: OnceLock<Option<PathBuf>>,
 }
 
 /// For more absolute paths than this the disk isn't asked whether they lead into the root by a link.
-const MAX_LOOKS: usize = 500;
+const MAX_LOOKS: usize = 100;
 
 impl<'a> Cx<'a> {
     fn new(check: &'a str, kind: CheckKind, root: Option<&'a Path>) -> Cx<'a> {
@@ -240,6 +242,7 @@ impl<'a> Cx<'a> {
             root,
             own: root.map(own_prefixes).unwrap_or_default(),
             paths: Mutex::default(),
+            real_root: OnceLock::new(),
         }
     }
 }
@@ -294,6 +297,13 @@ impl Cx<'_> {
             return raw;
         };
         if let Some(own) = preci_core::paths::strip_root_as_written(&raw, root) {
+            return own;
+        }
+        let real = self.real_root.get_or_init(|| root.canonicalize().ok());
+        let own = real
+            .as_deref()
+            .and_then(|real| preci_core::paths::strip_root_as_written(&raw, real));
+        if let Some(own) = own {
             return own;
         }
         let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
@@ -398,13 +408,6 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Make `raw` relative to `root` when it is absolute and lives under it.
-pub(crate) fn relative_path(raw: &str, root: Option<&Path>) -> String {
-    let path = tidy_path(raw);
-    root.and_then(|root| preci_core::paths::strip_root(&path, root))
-        .unwrap_or(path)
 }
 
 /// A path or `file://` URI with `/` and without `./` in front.
