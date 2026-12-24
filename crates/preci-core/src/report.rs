@@ -565,9 +565,9 @@ impl RunReport {
     }
 
     /// True when a push goes ahead although not everything was checked. The run is no pass. Never
-    /// while a check that central rules require has not run.
+    /// while a check that central rules require has no result.
     ///
-    /// `on_no_resources` is about memory and disk space. A push never waits longer than the limit.
+    /// `on_no_resources` is about memory and disk space.
     ///
     /// So does one that only fails like the base: see [`OnBase::Same`].
     pub fn lets_push_through(&self) -> bool {
@@ -602,14 +602,25 @@ impl RunReport {
         self.checks.iter().any(old) && self.lets_push_through()
     }
 
-    /// The checks that central rules require and that did not run, because they wait for a person or
-    /// for a check that failed.
+    /// The checks that central rules require and that have no result: they wait for a person or for a
+    /// check that failed, or they were not finished when the push stopped waiting.
     pub fn missing_central(&self) -> impl Iterator<Item = &CheckResult> {
         let missing = |c: &&CheckResult| {
             let reasons = [SkipReason::NotApproved, SkipReason::DependencyFailed];
-            c.central && reasons.map(CheckStatus::Skipped).contains(&c.status)
+            c.central && (reasons.map(CheckStatus::Skipped).contains(&c.status) || c.unfinished())
         };
         self.checks.iter().filter(missing)
+    }
+
+    /// True when somebody has to repair something that this change broke: it isn't old, and it isn't
+    /// only that a check has no result.
+    pub fn has_new_problems(&self) -> bool {
+        let new = |c: &CheckResult| {
+            matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut)
+                && c.not_checked().is_none()
+                && c.on_base != Some(OnBase::Same)
+        };
+        self.checks.iter().any(new) || self.guard_blocked() || self.changed_during_run.invalidates()
     }
 
     /// The checks that wait for a person's approval.

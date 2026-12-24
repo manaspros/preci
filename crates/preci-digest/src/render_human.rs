@@ -326,6 +326,9 @@ fn next_command(report: &RunReport) -> String {
     if report.only_waits() {
         return "preci approve policy".to_string();
     }
+    if report.only_old() {
+        return "git push".to_string();
+    }
     let id = report.id.0.as_str();
     // Same order as the agent digest: NEW first, then untagged, base failures, flakes.
     let first = report

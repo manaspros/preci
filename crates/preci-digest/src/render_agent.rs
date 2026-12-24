@@ -580,16 +580,21 @@ pub(crate) fn open_failures(c: &CheckResult) -> impl Iterator<Item = &Failure> {
     })
 }
 
-/// The command that repairs what failed, when there is one.
+/// The command that repairs what failed, when there is one. Never for what is old: the digest says to
+/// leave that.
 pub(crate) fn fix_command(report: &RunReport) -> Option<String> {
-    let mut fixable = report.checks.iter().filter(|c| c.fixable);
-    let first = fixable.next()?;
+    let fixable = report.checks.iter().filter(|c| c.fixable);
+    let (old, new): (Vec<_>, Vec<_>) =
+        fixable.partition(|c| c.on_base == Some(preci_core::report::OnBase::Same));
+    let first = new.first()?;
+    let short = first.name.chars().count() <= MAX_HINT_CHECK_CHARS;
     // Without a name it repairs all that failed.
-    let one = fixable.next().is_none() && first.name.chars().count() <= MAX_HINT_CHECK_CHARS;
-    Some(match one {
-        true => command::fix(&first.name),
-        false => "preci fix".to_string(),
-    })
+    match (short, old.is_empty()) {
+        (true, false) => Some(command::fix(&first.name)),
+        (true, true) if new.len() == 1 => Some(command::fix(&first.name)),
+        (_, true) => Some("preci fix".to_string()),
+        (false, false) => None,
+    }
 }
 
 fn footer_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) -> String {

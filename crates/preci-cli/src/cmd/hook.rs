@@ -166,14 +166,30 @@ const WRAP_UP: Duration = Duration::from_secs(40);
 
 /// Said when there is no report in time, for example because `setup` took all of it.
 fn no_report(repo: &Repo, run_id: &str, deadline: Deadline) -> RunSummary {
-    let names = resolve_for_push(repo).map(|r| r.config.checks.into_keys().collect());
+    let resolved = resolve_for_push(repo).ok();
     let run_dir = PreciPaths::for_repo(repo).runs.join(run_id);
     let finished = crate::pipeline::progress::finished(&run_dir);
-    without_report(names.ok(), &finished, &deadline.shortage().why)
+    let required = resolved.as_ref().and_then(|r| {
+        let central = &r.approved()?.from_policy;
+        let mut checks = r.config.checks.iter();
+        let open = checks.find(|(name, def)| {
+            def.required && central.contains(*name) && !finished.all.contains(name)
+        });
+        open.map(|(name, _)| name.clone())
+    });
+    let names = resolved.map(|r| r.config.checks.into_keys().collect());
+    let why = deadline.shortage().why;
+    without_report(names, &finished, required.as_deref(), &why)
 }
 
-/// The push goes ahead, unless a check is known to have failed.
-fn without_report(names: Option<Vec<String>>, finished: &Finished, why: &str) -> RunSummary {
+/// The push goes ahead, unless a check is known to have failed, or the shared rules require one that
+/// was not finished: `required`.
+fn without_report(
+    names: Option<Vec<String>>,
+    finished: &Finished,
+    required: Option<&str>,
+    why: &str,
+) -> RunSummary {
     let open = names.map_or_else(
         || "all checks".to_string(),
         |mut names| {
@@ -186,11 +202,14 @@ fn without_report(names: Option<Vec<String>>, finished: &Finished, why: &str) ->
         false => format!(" Not finished: {open}."),
     };
     let failed = finished.failed.join(", ");
-    let digest = match failed.is_empty() {
-        true => format!(
+    let digest = match (failed.is_empty(), required) {
+        (true, Some(check)) => format!(
+            "preci ⚠ not checked: {why}.{open}\nThe push is held: the shared rules require {check}. Run `preci run`, which waits until all checks are done, then push again.\n"
+        ),
+        (true, None) => format!(
             "preci ⚠ not checked: {why}.{open}\nThe push goes ahead, and hosted CI checks it. To see what takes so long, run `preci run`.\n"
         ),
-        false => format!(
+        (false, _) => format!(
             "preci ✗ failed: {failed}. There was no time for a report ({why}).{open}\nThe push is held. Run `preci run`, fix what it finds, then push again.\n"
         ),
     };
@@ -198,7 +217,7 @@ fn without_report(names: Option<Vec<String>>, finished: &Finished, why: &str) ->
         exit_code: 1,
         digest,
         warned: false,
-        unchecked: finished.failed.is_empty(),
+        unchecked: finished.failed.is_empty() && required.is_none(),
     }
 }
 
@@ -452,7 +471,7 @@ impl HookBackend for CliBackend {
             Ok(files) => {
                 return Some(LeftOut {
                     text: format!(
-                        "preci: the checks passed only with what `preci fix` changed, and the commit you push doesn't have that: {}. Run `{}`, then push again.\n",
+                        "preci: the checks ran with what `preci fix` changed, and the commit you push doesn't have that: {}. Run `{}`, then push again.\n",
                         preci_core::report::name_some(&files),
                         crate::fix::commit_command(&files)
                     ),
@@ -1110,21 +1129,26 @@ mod tests {
     fn without_a_report_a_known_failure_holds_the_push() {
         let names = |all: &[&str]| all.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
         let checks = || Some(names(&["lint", "unit", "e2e"]));
-        let nothing = without_report(checks(), &Finished::default(), "over 25 minutes");
+        let nothing = without_report(checks(), &Finished::default(), None, "over 25 minutes");
         assert!(nothing.unchecked, "{}", nothing.digest);
         assert!(nothing.digest.contains("Not finished: lint, unit, e2e."));
         assert!(nothing.digest.contains("The push goes ahead"));
+
+        let required = without_report(checks(), &Finished::default(), Some("e2e"), "x");
+        assert!(!required.unchecked, "{}", required.digest);
+        let says = "The push is held: the shared rules require e2e.";
+        assert!(required.digest.contains(says), "{}", required.digest);
 
         let mut finished = Finished {
             all: names(&["lint"]),
             failed: vec![],
         };
-        let some = without_report(checks(), &finished, "over 25 minutes");
+        let some = without_report(checks(), &finished, None, "over 25 minutes");
         assert!(some.unchecked && some.digest.contains("Not finished: unit, e2e."));
 
         finished.all.push("unit".into());
         finished.failed.push("unit".into());
-        let held = without_report(checks(), &finished, "over 25 minutes");
+        let held = without_report(checks(), &finished, None, "over 25 minutes");
         assert!(!held.unchecked, "{}", held.digest);
         assert!(held.digest.contains("failed: unit."), "{}", held.digest);
         assert!(
