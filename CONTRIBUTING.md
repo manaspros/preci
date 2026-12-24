@@ -73,6 +73,18 @@ cargo run -p xtask -- docs --check-commands  # run the marked commands in the do
 In a doc, `<!-- run -->` before a `sh` block makes the last command run it in a throwaway copy of a
 fixture repo, with a temporary home folder. The markers are described in `xtask/src/commands.rs`.
 
+The website is built from the same files. Look at it on http://localhost:4000/docs/ while you write (needs Node 20
+or newer):
+
+```sh
+npm start --prefix site/docs
+```
+
+- `docs/README.md` is the start page and the menu. A page that it doesn't list fails the build, and so does a dead link.
+- A page starts with what the reader gets from it, and ends with **Next**.
+- Each fact has one place. Link to it instead of repeating it.
+- A heading in `docs/troubleshooting.md` that quotes a message must match the text in the code. A test checks it.
+
 ## Releases
 
 A pushed `v*` tag publishes through `.github/workflows/release.yml`. Its publishing jobs are in the
