@@ -104,6 +104,10 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
     };
     Some(if report.lets_push_through() {
         "Commit and push: the push goes ahead unchecked, and hosted CI checks it. This says nothing about your code, so don't debug it and don't run it again in a loop.".to_string()
+    } else if report.missing_central().next().is_some() {
+        format!(
+            "Commit your work and tell the user that the push waits for a check that the shared rules require. This says nothing about your code: the computer lacked {what}. Don't run it again in a loop."
+        )
     } else if report.only_short() {
         format!(
             "Commit your work and tell the user that this repo holds a push that wasn't checked (`on_no_resources: block`). This says nothing about your code, and running it in a loop won't help while the computer lacks {what}."

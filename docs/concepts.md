@@ -207,6 +207,8 @@ One new check doesn't stop the others:
   command that approves it: `preci approve policy`. A person runs that in a terminal. An agent can't.
 - If all others pass, the push goes ahead. The new check counts as not run, never as passed. The commit
   isn't marked as checked, so hosted CI runs. `preci run` exits with 2.
+- A new check that shared checks or an org's policy require holds the push until a person approved it.
+  With `required: false` it doesn't.
 
 This stays strict: nothing runs that nobody approved. If a command in `setup` is new, or if no check is
 left that may run, preci runs nothing. While something waits, a check that you changed only in your copy

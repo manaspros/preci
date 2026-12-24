@@ -1116,3 +1116,12 @@
 - Limit: Any change of `.preci.yml` on the default branch, also of its line endings, counts as having
   seen the workflows of that time. A check that was named and not added by then isn't named again.
 - Affects: `main_branch.rs`, `drift.rs`, `resolve.rs`, `ci_change.rs`, `pipeline.rs`, `propose.rs`.
+
+## A required central check that did not run holds the push
+
+- Date: 2026-12-24
+- Decision: a check that an org policy or a central repo defines and requires holds the push while it waits for a person's approval. The same goes for one that was skipped because a check it needs failed, whatever that failure was.
+- Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off on every computer where nobody has approved it yet.
+- Not changed: a new check from the repo's own `.preci.yml`, or a central one with `required: false`, waits and the push goes ahead. A central check that is limited to other files or another system is not needed for this push, so it holds nothing.
+- The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
+- Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.

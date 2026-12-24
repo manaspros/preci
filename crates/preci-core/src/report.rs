@@ -146,6 +146,9 @@ pub struct CheckResult {
     /// base wasn't asked, and for all other checks. It never changes `status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_base: Option<OnBase>,
+    /// The rules of an org or a central repo require the check. A push needs its result then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub central: bool,
 }
 
 /// Whether a failed check fails in the same way on the base.
@@ -565,7 +568,8 @@ impl RunReport {
             && !self.changed_during_run.invalidates()
     }
 
-    /// True when a push goes ahead although not everything was checked. The run is no pass.
+    /// True when a push goes ahead although not everything was checked. The run is no pass. Never
+    /// while a check that central rules require has not run.
     ///
     /// `on_no_resources` is about memory and disk space. A push never waits longer than the limit.
     ///
@@ -581,8 +585,11 @@ impl RunReport {
         let bad =
             |c: &&CheckResult| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut);
         let mut bad = self.checks.iter().filter(bad).peekable();
+        // In the other modes nothing holds a push, so this doesn't either.
+        let holds = matches!(self.mode, None | Some(Mode::Block));
         (bad.peek().is_some() || self.waiting().next().is_some())
             && bad.all(goes)
+            && (self.missing_central().next().is_none() || !holds)
             && !self.guard_blocked()
             && !self.changed_during_run.invalidates()
     }
@@ -591,6 +598,16 @@ impl RunReport {
     pub fn only_old(&self) -> bool {
         let old = |c: &CheckResult| matches!(c.on_base, Some(OnBase::Same { .. }));
         self.checks.iter().any(old) && self.lets_push_through()
+    }
+
+    /// The checks that central rules require and that did not run, because they wait for a person or
+    /// for a check that failed.
+    pub fn missing_central(&self) -> impl Iterator<Item = &CheckResult> {
+        let missing = |c: &&CheckResult| {
+            let reasons = [SkipReason::NotApproved, SkipReason::DependencyFailed];
+            c.central && reasons.map(CheckStatus::Skipped).contains(&c.status)
+        };
+        self.checks.iter().filter(missing)
     }
 
     /// The checks that wait for a person's approval.

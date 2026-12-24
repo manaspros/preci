@@ -53,6 +53,9 @@ It lists the commands. If you trust them, type the code that it shows, then push
 
 An agent gets `needs a human at a terminal` and has to ask you.
 
+If only some of the checks are new, the others run. `The push is held: the shared rules require lint.`
+means that one of the new ones is required by the shared checks, so the push waits for the approval.
+
 ### `the checks take longer than your tool may wait`
 
 Nothing is wrong. The agent's shell would have stopped waiting, so the run went on in the background. Run

@@ -139,8 +139,7 @@ impl Ctx<'_> {
     fn comparable(&self, r: &Ran, base: &str) -> Result<Findings, OnBase> {
         let unclear = |why: String| Err(OnBase::Unclear { why });
         let def = &self.selected[&r.name];
-        let central = |a: &preci_core::policy::Effective| a.from_policy.contains(&r.name);
-        if def.required && self.approved.as_ref().is_some_and(central) {
+        if self.required_centrally(&r.name) {
             return Err(OnBase::Required);
         }
         if let Some(host) = &r.ran_on {

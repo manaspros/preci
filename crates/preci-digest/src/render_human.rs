@@ -88,6 +88,7 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
         p.dim(&format!("(run {id}, {}{base})", secs(report.duration_ms)))
     ));
 
+    out.extend(crate::old::push_line(report));
     if let Some(line) = changed_line(report) {
         out.push(p.yellow(&line));
     }
