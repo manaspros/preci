@@ -19,10 +19,9 @@ and changes only which `preci` the hook calls. If the hook no longer calls preci
 replaces it, after copying your version to `replaced/` in preci's config folder. It prints the path.
 `preci remove git-hook` leaves an edited hook in place and says so.
 
-The hook records the path of the `preci` you ran. [Install preci](../getting-started/install.md)
-to a fixed place before `preci add git-hook`. The same
-goes for the agent hooks. If that path goes away, for example after switching Node versions with
-nvm, the hook lets every push through. Run `preci add git-hook` again.
+The hook records the path of the `preci` you ran, and so do the agent hooks. [Install preci](../getting-started/install.md)
+to a fixed place first: one in a `target` folder goes away with the next `cargo clean`. If the path is gone, for example
+after switching Node versions with nvm, the hook lets every push through. Run `preci add git-hook` again.
 
 ## What it does
 

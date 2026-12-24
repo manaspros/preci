@@ -66,6 +66,8 @@ pub const SKILL: &str = include_str!("skill.md");
 /// Hook timeout in seconds: 30 minutes, above preci's own 25 minute fail-open limit.
 const HOOK_TIMEOUT_SECS: u64 = 1800;
 const STOP_TIMEOUT_SECS: u64 = 60;
+/// How a file that is shared calls preci.
+const BY_NAME: &str = "preci";
 const MATCHER: &str = "Bash|PowerShell";
 
 /// Installs preci into Claude Code.
@@ -123,6 +125,11 @@ impl ClaudePart {
     pub fn mcp(mut self, mcp: bool) -> ClaudePart {
         self.mcp = mcp;
         self
+    }
+
+    /// Whether what a project install writes can start preci on this computer.
+    pub fn name_on_path() -> bool {
+        on_path(BY_NAME)
     }
 
     /// True when a `claude` program can be found on PATH.
@@ -191,7 +198,13 @@ impl Part for ClaudePart {
     fn plan(&self, ctx: &InstallCtx) -> Result<Vec<Edit>> {
         let dir = self.dot_claude(ctx)?;
         let settings = dir.join("settings.json");
-        let exe = &ctx.preci_exe;
+        // A project's files are for everybody who clones the repo, so they can't hold a path of this
+        // computer. Claude Code finds a bare name on PATH. Where there is none, the hook doesn't
+        // start, and that blocks nothing (see the top of this file).
+        let exe = match self.project {
+            true => Path::new(BY_NAME),
+            false => &ctx.preci_exe,
+        };
         let group = |sub: &str, timeout: u64, extra: serde_json::Value| {
             let mut handler = hook_handler(exe, sub, timeout);
             if let (Some(h), Some(e)) = (handler.as_object_mut(), extra.as_object()) {

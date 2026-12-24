@@ -1128,3 +1128,72 @@ fn m11_user_and_project_damage_each_get_their_fix() {
         1
     );
 }
+
+// ---- what a repo shares with everyone who clones it ----------------------------------------
+
+/// The files of a project install get committed, so they must not hold a path of this computer.
+#[test]
+fn a_project_install_works_on_every_computer() {
+    let env = Env::new();
+    let fx = repo();
+    let dir = fx.dir.path();
+    env.ok(dir, &["add", "claude", "--project"]);
+    let settings = read(&dir.join(".claude/settings.json"));
+    assert_eq!(
+        settings.matches("\"command\": \"preci\"").count(),
+        3,
+        "{settings}"
+    );
+    let folder = env.exe.parent().unwrap().file_name().unwrap();
+    assert!(!settings.contains(&*folder.to_string_lossy()), "{settings}");
+    let calls = env.calls();
+    let add = calls.lines().find(|l| l.contains("mcp add")).unwrap();
+    assert!(add.trim_end().ends_with("-- preci mcp"), "{add}");
+    env.run(dir, &["doctor"]).lacks("add claude --project");
+
+    // A second time changes nothing, and a removal takes it all out.
+    env.ok(dir, &["add", "claude", "--project"]);
+    assert_eq!(read(&dir.join(".claude/settings.json")), settings);
+    env.ok(dir, &["remove", "claude"]);
+    let left = dir.join(".claude/settings.json");
+    assert_eq!(hooks_calling(&left, "pre-tool-use"), 0);
+}
+
+/// An older preci wrote its own path there. Adding again repairs that and adds no second hook.
+#[test]
+fn a_project_install_with_a_path_of_one_computer_is_repaired() {
+    let env = Env::new();
+    let fx = repo();
+    let dir = fx.dir.path();
+    env.ok(dir, &["add", "claude", "--project"]);
+    let file = dir.join(".claude/settings.json");
+    let new = read(&file);
+    let old = env.exe.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        &file,
+        new.replace("\"command\": \"preci\"", &format!("\"command\": \"{old}\"")),
+    )
+    .unwrap();
+    env.ok(dir, &["add", "claude", "--project"]);
+    let now = read(&file);
+    assert_eq!(hooks_calling(&file, "pre-tool-use"), 1, "{now}");
+    assert_eq!(now.matches("\"command\": \"preci\"").count(), 3, "{now}");
+}
+
+/// Without `preci` on PATH the hooks do nothing, and installing again would not change that.
+#[test]
+fn a_project_install_says_when_preci_is_not_on_the_path() {
+    let env = Env::new();
+    let fx = repo();
+    let dir = fx.dir.path();
+    let without = |args: &[&str]| {
+        let mut cmd = env.cmd(dir, args);
+        let has = |d: &PathBuf| ["preci", "preci.exe"].iter().any(|n| d.join(n).is_file());
+        let mut path = vec![env.tmp.path().join("bin")];
+        path.extend(clean_path().into_iter().filter(|d| !has(d)));
+        cmd.env("PATH", std::env::join_paths(path).unwrap());
+        run(cmd)
+    };
+    without(&["add", "claude", "--project"]).has("not on your PATH");
+    without(&["doctor"]).has("not on your PATH");
+}
