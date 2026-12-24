@@ -7,7 +7,8 @@ coding agent.
 
 You need:
 
-- `preci` on your `PATH`. See [install](../../README.md#install).
+- `preci` on your `PATH`. See [install](../../README.md#install). Building it takes git 2.30 or newer, Rust
+  1.89 or newer, and a few minutes.
 - A repo cloned from a remote, on its default branch, whose tests run on your machine.
 
 The examples below use a small Python project with a `pytest` suite. Run the commands in a POSIX

@@ -1,58 +1,76 @@
-<p align="center">
-  <img src="docs/assets/banner.svg" alt="preci. Failed pushes stop on your laptop." width="100%">
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/hero-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/assets/hero-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+  <img src="docs/assets/hero-light.svg" width="100%" alt="preci runs your CI checks locally. The name is split by a line: pre is your laptop, ci is hosted CI. Every push from you and your agents is checked on the laptop first. This push failed there, so 16 hosted CI jobs never start and $0.41 is not spent.">
+</picture>
 </p>
 
-<h3 align="center">Stop paying for CI runs that were always going to fail</h3>
+<h1 align="center">Stop paying for CI runs that were always going to fail</h1>
 
-<p align="center">
-  <a href="#-install"><b>🚀 Install</b></a> &nbsp;&nbsp;
-  <a href="#-what-your-agent-sees"><b>👀 See it</b></a> &nbsp;&nbsp;
-  <a href="#-pick-your-parts"><b>🧩 Parts</b></a> &nbsp;&nbsp;
-  <a href="#-limits"><b>🚧 Limits</b></a> &nbsp;&nbsp;
-  <a href="#-docs"><b>📚 Docs</b></a>
-</p>
-
-Your coding agent pushes, hosted CI fails, you pay. It fixes one line and does it again.
-**preci runs your checks on your laptop first**, so a push that fails never gets there.
-
-<p align="center">
-  <img src="docs/assets/how-it-works.png" alt="Without preci, an agent's push starts 16 hosted CI jobs, 15 fail, and it costs $0.41. With preci, the laptop stops the same push in 8 seconds, no hosted job starts, and it costs $0." width="100%">
-</p>
-
-<p align="center"><i>A real commit from building preci: one line in <code>Cargo.toml</code> twice. Cost at GitHub's list price.</i></p>
-
-- 💸 **Failed pushes cost $0.** They stop on your laptop.
-- 🤖 **Your agent reads 12 lines, not 7,027.** The test, the line, the next command.
-- 🧠 **Your laptop stays usable.** All agents share one memory budget.
-- 🔌 **No account, no server.** Just the `git` and `gh` you already have.
-- 🆓 **Free and open source.** For Claude Code, Codex and plain `git push`.
-
-## 🚀 Install
-
-You need git 2.30+ and [Rust](https://rustup.rs) 1.89+. Building takes a few minutes.
+preci runs your CI checks on your laptop before `git push`. You pay less for hosted CI, your coding
+agent burns fewer tokens, and everyone on the repo runs the same checks.
 
 ```sh
 cargo install --git https://github.com/manaspros/preci preci-cli --locked
 ```
 
-Then, in your repo:
+Then run `preci` in your repo. Free and open source, for Claude Code, Codex and plain `git push`.
 
-```sh
-preci
-```
+## Highlights
 
-It finds the checks you already have, and asks before it changes anything.
+**Pay less**
 
-![The guided setup: a list of parts to turn on, such as Claude Code, Codex and the git hook](docs/assets/setup.png)
+- **Failed pushes cost $0.** They stop before a hosted run starts.
+- **Passed commits can skip hosted CI**, with [`signoff`](docs/getting-started/team.md#let-hosted-ci-skip-passed-commits).
+- **See what you saved.** `stats` estimates the hosted minutes.
 
-First time? [Start here](docs/getting-started/solo.md). Agent doing the setup? Give it [this page](docs/agents/install.md).
+**Save tokens**
 
-## 👀 What your agent sees
+- **Only the problem, not the log.** The test, the line, the next command: 99.7% less to read in the
+  run below.
+- **Hosted failures, just as short**, with `preci ci`.
+- **Search in the full logs** instead of reading them, with `mcp`.
+- **No hunting for old bugs.** `NEW` is yours. `BASE-FAILING` was broken before you, and still stops the
+  push. `FLAKY` passes and fails on the same code.
 
-![Left: the 7,027 line log of one failed CI run. Right: the 12 lines preci hands the agent](docs/assets/digest.png)
+**Build faster**
+
+- **No waiting for a hosted runner** to hear that a test fails.
+- **Passed checks are reused** until something changes. The rest run in parallel.
+- **Lint and formatting repaired** with `preci fix`, only when asked. `--undo` takes it back.
+- **Many agents, one memory budget.** A check of preci that doesn't fit waits. Out of memory is never
+  a pass. [More](docs/concepts.md#memory) <!-- p7 -->
+- **Long runs go on** when your agent's shell stops waiting.
+
+**Same CI for everyone**
+
+- **The checks live in your repo**, not in one person's setup. A change counts once it is merged.
+- **Nothing to move.** preci finds them in your scripts and GitHub workflows.
+- **Turn a check off, with a reason.** Every run lists it as off.
+- **A warning when tests are deleted or skipped** to get to green.
+- **Same checks in many repos**, if you want that.
+- **Take only the parts you want.** No account, no server.
+
+## Reduce your GitHub Actions cost
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/how-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/assets/how-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-dark.svg">
+  <img src="docs/assets/how-light.svg" width="100%" alt="The same broken push, twice. Without preci: 16 hosted jobs start, 15 fail, 17 billed minutes, $0.41, and the agent pushes again. With preci: the push is stopped on the laptop after about 8 seconds, the agent gets a few lines that say what to fix, 0 hosted jobs start, $0.">
+</picture>
+</p>
+
+<p align="center"><sub>A real commit from building preci: one line in <code>Cargo.toml</code> twice. Cost at GitHub's list price.</sub></p>
+
+A push that passes still starts one hosted run, unless you add `signoff`. Main branch, releases and
+deploys stay hosted. On public repos GitHub's standard runners are free: you save time, not money.
 
 <details>
-<summary>The blocked push from the first picture, as text</summary>
+<summary>The blocked push as text</summary>
 
 ```text
 $ git push
@@ -71,74 +89,81 @@ Next step:
 
 </details>
 
-## 💰 What you pay
+## CI for coding agents
 
-| | Hosted CI only | With preci |
-|---|---|---|
-| ❌ Push fails | A hosted run, every time | **Nothing** |
-| ✅ Push passes | A hosted run | **Nothing** with [signoff](docs/getting-started/team.md#let-hosted-ci-skip-passed-commits), otherwise one run |
-| 🚢 Main branch, releases, deploys | Hosted | Still hosted. Keep it that way |
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/digest-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/assets/digest-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/digest-dark.svg">
+  <img src="docs/assets/digest-light.svg" width="100%" alt="One failed CI run, drawn to scale with one mark per line: a log of 7,027 lines, next to the 12 lines preci gives the agent.">
+</picture>
+</p>
 
-Public repo? GitHub's standard runners are free there, so you save the waiting, not the money.
-`preci add stats` estimates the minutes you saved.
+## Install
 
-## 🔧 How it works
+```sh
+cargo install --git https://github.com/manaspros/preci preci-cli --locked
+cd your-repo
+preci
+```
 
-1. **Find.** preci reads your scripts and GitHub workflows, and writes the checks to `.preci.yml`.
-   You can edit it.
-2. **Check.** You or your agent push. The checks run first, and if one fails, the push stops.
-3. **Fix.** The agent gets at most 1,600 characters, fixes it and tries again on your laptop.
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/setup-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/assets/setup-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/setup-dark.svg">
+  <img src="docs/assets/setup-light.svg" width="100%" alt="The guided setup in the terminal: a list of parts to turn on, such as Claude Code, Codex and the git hook.">
+</picture>
+</p>
 
-A workflow step runs locally only if preci knows every command in it as a check. Releases, deploys,
-installs and anything unknown stay in hosted CI, with the reason shown.
+[Start here](docs/getting-started/solo.md), or [let your agent do it](docs/agents/install.md).
 
-**Low on memory?** A check waits, or runs with fewer workers, which can take longer. If memory still
-runs out, the result says `not enough memory`, never "passed". The push then goes ahead unchecked,
-so your agent isn't stuck and hosted CI decides. `on_no_resources: block` holds it instead.
-[More](docs/concepts.md#memory)
+## Shared CI checks for many repos
 
-## 🧩 Pick your parts
+Optional: many repos can use the checks of one git repo. [Set up a team](docs/getting-started/team.md)
 
-`preci add` lists them all. `preci remove <part>` takes one out, with everything it wrote to your
-agent's settings.
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/central-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/assets/central-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/central-dark.svg">
+  <img src="docs/assets/central-light.svg" width="100%" alt="Example of shared CI checks for many repos: the central git repo acme/ci-checks has the checks test and lint on, and e2e off with the reason &#x27;The test account is locked&#x27;. After one merged pull request there, the repos web, api and app all run test and lint, and e2e is off in all three.">
+</picture>
+</p>
 
-| Part | What you get |
+## Parts
+
+`preci add` lists them. `preci remove <part>` takes one out.
+
+| Group | Parts |
 |---|---|
-| 🤖 `claude`, `codex`, `git-hook` | Checks run when that agent, or you, push |
-| 🔎 `mcp` | The agent searches full logs instead of reading them |
-| 🚨 `guard` | A warning when tests are deleted or skipped to get to green |
-| 🎲 `flaky` | Tests that only fail sometimes get a label |
-| 📡 `ci` | `preci ci` shows hosted failures in the same short form |
-| 🔧 `fix` | `preci fix` repairs formatting and lint, `--undo` takes it back |
-| ✅ `signoff` | Hosted CI skips commits that passed here |
-| 👥 `shared` | One git repo holds the checks for many repos |
+| On from the start | `guard`, `flaky` |
+| Check your pushes | `claude`, `codex`, `git-hook`, `copilot` and `cursor` (both beta) |
+| Extras | `mcp` (log search), `signoff`, `stats`, `ci`, `fix`, `shared` |
+| Rarer | `evals` measures prompts within a budget, `hosts` runs checks on another computer, `server` signs results |
 
-**Team or company?** Same setup. Shared checks live in one git repo and change when a pull request
-is merged there. A check turned off there is off everywhere, with who and why.
-[Set up a team](docs/getting-started/team.md)
+## Limits
 
-## 🚧 Limits
-
-- **It's new.** Mostly run on Windows so far. The code builds for macOS and Linux.
-- **It isn't proof.** Anyone can write the signoff line by hand. For signed results there is an
-  optional [server](docs/getting-started/org-self-host.md).
-- **It isn't a sandbox.** Checks run with your permissions, and only on your operating system.
-- **It isn't a lock.** `git push --no-verify` skips the git hook.
-- A test that already fails on the base branch still blocks the push, with a label that says so.
-- A pass is reused until a file git knows changes. A new `.env` or tool version isn't noticed, but
-  `preci run --fresh` runs everything again.
+- **New.** Mostly run on Windows so far. The code builds for macOS and Linux.
+- **Not all of CI.** Steps that preci doesn't know stay hosted, with the reason.
+- **Not proof.** Anyone can write the signoff line by hand. An optional
+  [server](docs/getting-started/org-self-host.md) signs results.
+- **Not a sandbox.** Checks run with your permissions, and only on your operating system.
+- **Not a lock.** `git push --no-verify` skips the git hook.
+- A new `.env` or tool version isn't noticed. `preci run --fresh` checks again.
 - On a busy computer a push takes longer.
 
 [All concepts and limits](docs/concepts.md)
 
-## 📚 Docs
+## Docs
 
-- Setup: [on your own](docs/getting-started/solo.md), [team](docs/getting-started/team.md),
+- **Setup:** [on your own](docs/getting-started/solo.md), [team](docs/getting-started/team.md),
   [for an agent](docs/agents/install.md)
-- Agents: [Claude Code](docs/agents/claude-code.md), [Codex](docs/agents/codex.md),
+- **Agents:** [Claude Code](docs/agents/claude-code.md), [Codex](docs/agents/codex.md),
   [Copilot CLI](docs/agents/copilot.md) and [Cursor](docs/agents/cursor.md) (both beta),
   [git hook](docs/agents/git-hook.md)
-- Reference: [command line](docs/reference/cli.md), [`.preci.yml`](docs/reference/config.md),
+- **Reference:** [command line](docs/reference/cli.md), [`.preci.yml`](docs/reference/config.md),
   [MCP tools](docs/reference/mcp.md)
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
 
