@@ -1,0 +1,201 @@
+//! What the scripts in a `package.json` do.
+//!
+//! `npm run lint` is a check by its name. In many projects it is `eslint . --fix`, and that changes
+//! the user's files. So the text of a script is read, but only for commands that change files or
+//! publish. Any other command is fine: most scripts start a program that no list knows.
+
+use std::path::Path;
+
+use crate::shell;
+use crate::verdict::{self, tool_name};
+use crate::{NotHere, Why, read_optional};
+
+/// The reason why a script that this step runs has to stay in hosted CI. `None` also when there is
+/// no such script: then only its name counts. `dir` is the folder that the step starts in.
+pub(crate) fn held_back(root: &Path, dir: Option<&str>, step: &str) -> Option<NotHere> {
+    let start = enter(&[], dir.unwrap_or("."))?;
+    let mut now = Some(start.clone());
+    let mut outer = vec![];
+    for command in shell::commands(step)? {
+        // A `cd` in a subshell ends with it.
+        match command.scope {
+            1 => outer.push(now.clone()),
+            -1 => now = outer.pop().unwrap_or(now),
+            _ => {}
+        }
+        let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+        let words = verdict::without_keywords(&words);
+        if let ["cd" | "pushd", to] = words {
+            now = now.and_then(|n| enter(&n, to));
+            continue;
+        }
+        let Some(folder) = &now else { continue };
+        let Some(call) = script_call(words) else {
+            continue;
+        };
+        let Some(folder) = call
+            .folder
+            .map_or(Some(folder.clone()), |f| enter(folder, f))
+        else {
+            continue;
+        };
+        let file = match folder.is_empty() {
+            true => "package.json".to_string(),
+            false => format!("{}/package.json", folder.join("/")),
+        };
+        // A file that can't be read says nothing, so the name has to do.
+        let Some(text) = read_optional(root, &file).ok().flatten() else {
+            continue;
+        };
+        let Ok(scripts) = crate::scripts::package_scripts(&text, &file) else {
+            continue;
+        };
+        if let Some(mut reason) = read(&scripts, &call, &mut vec![]) {
+            // The command would run in another folder than the step.
+            reason.check = reason.check.filter(|_| folder == start);
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// The folder `to`, seen from `from`. `None` if it isn't inside the repo or not known.
+fn enter(from: &[String], to: &str) -> Option<Vec<String>> {
+    if to.starts_with(['/', '-', '~']) || to.contains(['\\', ':', '$']) {
+        return None;
+    }
+    let mut out = from.to_vec();
+    for part in to.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            part => out.push(part.to_string()),
+        }
+    }
+    Some(out)
+}
+
+struct Call<'a> {
+    manager: &'a str,
+    script: &'a str,
+    folder: Option<&'a str>,
+}
+
+/// `npm test`, `pnpm --dir web run lint`, `yarn lint`, also behind `npx c8` or `timeout 60`.
+fn script_call<'a>(words: &[&'a str]) -> Option<Call<'a>> {
+    // They pick other packages of the workspace, whose scripts are not read.
+    const PACKAGES: &[&str] = &["--filter", "-F", "--workspace", "-w", "--workspaces", "-r"];
+    const FOLDER: &[&str] = &["--prefix", "-C", "--dir", "--cwd"];
+    let managers = ["npm", "pnpm", "yarn", "bun"];
+    let at = words
+        .iter()
+        .position(|w| managers.contains(&tool_name(w)))?;
+    let manager = tool_name(words[at]);
+    let mut folder = None;
+    let mut run = false;
+    let mut args = words[at + 1..].iter().copied();
+    while let Some(arg) = args.next() {
+        let (option, value) = match arg.split_once('=') {
+            Some((option, value)) => (option, Some(value)),
+            None => (arg, None),
+        };
+        // `yarn -w` and `pnpm -w` mean the root.
+        if PACKAGES.contains(&option) && !(option == "-w" && manager != "npm") {
+            return None;
+        } else if FOLDER.contains(&option) {
+            folder = value.or_else(|| args.next());
+        } else if arg.starts_with('-') {
+        } else if !run && ["run", "run-script"].contains(&arg) {
+            run = true;
+        } else {
+            let script = match arg {
+                _ if run => arg,
+                // `bun test` is a test runner of its own.
+                "test" | "t" if manager != "bun" => "test",
+                // Without `run`, npm has no scripts of other names.
+                _ if manager == "npm" => return None,
+                "test" | "install" | "add" | "remove" | "exec" | "dlx" | "x" | "workspace"
+                | "workspaces" | "audit" | "publish" | "pack" | "version" | "build"
+                    if manager == "bun" || arg != "build" =>
+                {
+                    return None;
+                }
+                _ => arg,
+            };
+            return Some(Call {
+                manager,
+                script,
+                folder,
+            });
+        }
+    }
+    None
+}
+
+/// Reads a script with its `pre` and `post` scripts, and the scripts that these run.
+fn read(scripts: &[(String, String)], call: &Call, seen: &mut Vec<String>) -> Option<NotHere> {
+    let name = call.script;
+    if seen.iter().any(|s| s == name) || !scripts.iter().any(|(s, _)| s == name) {
+        return None;
+    }
+    seen.push(name.to_string());
+    for name in [
+        format!("pre{name}"),
+        name.to_string(),
+        format!("post{name}"),
+    ] {
+        let Some((_, text)) = scripts.iter().find(|(s, _)| *s == name) else {
+            continue;
+        };
+        for command in shell::commands(text).unwrap_or_default() {
+            let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+            let words = verdict::without_keywords(&words);
+            let found = verdict::script_harm(words).map(|why| {
+                let form =
+                    (why == Why::Rewrites).then(|| verdict::checking_form(verdict::started(words)));
+                NotHere {
+                    why,
+                    line: format!("{name}: {}", words.join(" ")),
+                    check: form.flatten().map(|f| startable(call.manager, &f)),
+                    is_check: true,
+                }
+            });
+            let inner = script_call(words).filter(|c| c.folder.is_none());
+            let found = found.or_else(|| read(scripts, &inner?, seen));
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
+/// In a script `eslint` is found in `node_modules`. Elsewhere it needs `npx` in front.
+fn startable(manager: &str, command: &str) -> String {
+    const PACKAGES: [&str; 11] = [
+        "prettier",
+        "eslint",
+        "biome",
+        "oxlint",
+        "stylelint",
+        "xo",
+        "standard",
+        "jest",
+        "vitest",
+        "playwright",
+        "markdownlint-cli2",
+    ];
+    let first = command.split(' ').next().unwrap_or("");
+    if !PACKAGES.contains(&first) {
+        return command.to_string();
+    }
+    let start = match manager {
+        "yarn" => "yarn",
+        "pnpm" => "pnpm exec",
+        "bun" => "bunx",
+        _ => "npx",
+    };
+    format!("{start} {command}")
+}

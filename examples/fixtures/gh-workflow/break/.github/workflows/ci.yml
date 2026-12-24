@@ -1,0 +1,16 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: lint
+        run: echo "lint ok"
+      - name: test
+        run: exit 1
+      - uses: some/unknown@v1

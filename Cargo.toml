@@ -1,0 +1,143 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/preci-core",
+    "crates/preci-discover",
+    "crates/preci-runner",
+    "crates/preci-digest",
+    "crates/preci-index",
+    "crates/preci-guard",
+    "crates/preci-flaky",
+    "crates/preci-agents",
+    "crates/preci-testkit",
+    "crates/preci-fake-tool",
+    "crates/preci-mcp",
+    "crates/preci-attest",
+    "crates/preci-evals",
+    "crates/preci-llm",
+    "crates/preci-when",
+    "crates/preci-client",
+    "crates/preci-server",
+    "crates/preci-cli",
+    "tests/e2e",
+    "tests/stubs",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/manaspros/preci"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# The CEL interpreter is several times slower unoptimized, and tests time its iteration limit.
+[profile.dev.package.cel]
+opt-level = 3
+
+[workspace.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+# Internal crates.
+preci-core = { path = "crates/preci-core" }
+preci-discover = { path = "crates/preci-discover" }
+preci-runner = { path = "crates/preci-runner" }
+preci-digest = { path = "crates/preci-digest" }
+preci-index = { path = "crates/preci-index" }
+preci-guard = { path = "crates/preci-guard" }
+preci-flaky = { path = "crates/preci-flaky" }
+preci-agents = { path = "crates/preci-agents" }
+preci-testkit = { path = "crates/preci-testkit" }
+preci-mcp = { path = "crates/preci-mcp" }
+preci-attest = { path = "crates/preci-attest" }
+preci-client = { path = "crates/preci-client" }
+preci-evals = { path = "crates/preci-evals" }
+preci-llm = { path = "crates/preci-llm" }
+preci-when = { path = "crates/preci-when" }
+preci-server = { path = "crates/preci-server" }
+preci-stubs = { path = "tests/stubs" }
+
+# YAML: serde_yaml is archived. We use serde_norway (a maintained fork of it)
+# over serde_yaml_ng: it was released more recently (0.9.42, 2024-12) than
+# serde_yaml_ng (0.10.0, 2024-05) and exposes error line/column locations,
+# which `parse_config` needs for its error messages.
+serde_norway = "0.9"
+
+# Serialization and data.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_jcs = "1"
+indexmap = { version = "2", features = ["serde"] }
+humantime = "2"
+schemars = { version = "1", features = ["indexmap2"] }
+sha2 = "0.11"
+# Only for git's own object ids, never to protect anything.
+sha1 = "0.11"
+hex = "0.4"
+
+# Signatures.
+ed25519-dalek = "3"
+base64 = "0.23"
+getrandom = "0.4"
+
+# Errors, logging, time.
+thiserror = "2"
+anyhow = "1"
+# The limit is for preci-server's log and must stay: at `trace`, ureq logs whole requests with their
+# tokens.
+log = { version = "0.4", features = ["max_level_debug"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+
+# CLI, filesystem and text.
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+regex = "1"
+globset = "0.4"
+walkdir = "2"
+console = "0.16"
+dialoguer = { version = "0.12", default-features = false }
+
+# Storage, runtime, MCP.
+rusqlite = { version = "0.44", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
+
+# Org server and client. TLS is rustls with ring: ureq's own default pulls in aws-lc, which needs a
+# C build on every OS. A program must install the ring provider before its first TLS connection.
+axum = "0.8"
+postgres = "0.19"
+tokio-postgres-rustls = "0.14"
+rustls-native-certs = "0.8"
+openidconnect = { version = "4.1", default-features = false }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rpassword = "7"
+rust-embed = "8"
+url = "2"
+
+# Model proxy: streams answers through without holding them back.
+futures-util = "0.3"
+
+# Conditions in `when`. 0.16 is the first release that can cap iterations.
+cel = { version = "0.16.1", default-features = false, features = ["regex"] }
+
+# Server secrets.
+hmac = "0.13"
+subtle = "2.6"
+
+# Dev and test.
+tempfile = "3"
+http-body = "1"
+proptest = "1"
+rsa = "0.9"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tower = { version = "0.5", features = ["util"] }
+insta = "1"
+assert_cmd = "2"

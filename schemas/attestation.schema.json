@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "preci verified run statement",
+  "description": "The in-toto Statement v1 inside the DSSE envelope (payloadType application/vnd.in-toto+json) that a device signs after a verified run.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["_type", "subject", "predicateType", "predicate"],
+  "properties": {
+    "_type": { "const": "https://in-toto.io/Statement/v1" },
+    "subject": {
+      "description": "The commit that was checked.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "digest"],
+        "properties": {
+          "name": { "type": "string", "description": "The repo, such as github.com/acme/app." },
+          "digest": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["gitCommit"],
+            "properties": { "gitCommit": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "predicateType": { "const": "https://github.com/manaspros/preci/attestation/run/v1" },
+    "predicate": { "$ref": "#/$defs/RunPredicate" }
+  },
+  "$defs": {
+    "RunPredicate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nonce", "device_id", "base_commit", "tree", "config_hash", "config_format", "bundle_version",
+        "compliance", "result", "checks", "guard", "platform", "preci_version", "started_at", "finished_at"
+      ],
+      "properties": {
+        "nonce": { "type": "string", "description": "Issued by the server for this repo, commit and device. Used once." },
+        "device_id": { "type": "string" },
+        "base_commit": { "type": "string" },
+        "tree": { "type": "string", "description": "The git tree of the commit." },
+        "config_hash": { "type": "string", "description": "SHA-256 of the canonical JSON of the config that ran." },
+        "config_format": { "type": "integer", "minimum": 0 },
+        "bundle_version": { "type": "integer", "minimum": 0 },
+        "compliance": { "enum": ["compliant", "stale", "modified", "unknown"] },
+        "result": { "enum": ["PASSED", "FAILED"] },
+        "checks": { "type": "array", "items": { "$ref": "#/$defs/CheckOutcome" } },
+        "guard": { "type": "array", "items": { "$ref": "#/$defs/GuardFlag" } },
+        "platform": { "$ref": "#/$defs/Platform" },
+        "agent": { "type": "string", "description": "The coding agent that asked for the run. Left out when there was none." },
+        "preci_version": { "type": "string" },
+        "started_at": { "type": "integer", "description": "Seconds since 1970, UTC." },
+        "finished_at": { "type": "integer", "description": "Seconds since 1970, UTC." },
+        "host_runs": {
+          "description": "Statements that build hosts signed with their own keys, for the checks they ran. Left out when there are none.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/Envelope" }
+        }
+      }
+    },
+    "CheckOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "status", "required", "duration_ms"],
+      "properties": {
+        "name": { "type": "string" },
+        "status": { "enum": ["passed", "failed", "timed_out", "skipped"] },
+        "required": { "type": "boolean" },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "eval": { "$ref": "#/$defs/EvalResult" },
+        "quarantined": {
+          "description": "Failed tests that the org's quarantine file is said to excuse. Left out when there are none.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "toolchain": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Tool versions in the check's folder and with its variables. Left out when they are not known."
+        }
+      }
+    },
+    "EvalResult": {
+      "description": "What an eval measured. Case names and the reason in words are never sent, because they can quote prompts. Scores are in basis points: 10000 is a score of 1.0.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "pairs", "trials", "head_bp", "removed", "changed", "tokens"],
+      "properties": {
+        "verdict": { "enum": ["passed", "regressed", "inconclusive", "below_minimum", "partial", "no_base"] },
+        "base_commit": { "type": "string" },
+        "pairs": { "type": "integer", "minimum": 0, "description": "Cases that both sides have, with the same input." },
+        "trials": { "type": "integer", "minimum": 0 },
+        "confidence": { "type": "integer", "minimum": 0, "description": "How sure the interval is, in percent." },
+        "head_bp": { "type": "integer" },
+        "base_bp": { "type": "integer" },
+        "interval_bp": {
+          "description": "The confidence interval of head minus base: lower and upper end.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "integer" }
+        },
+        "removed": { "type": "integer", "minimum": 0, "description": "Cases of the base that the change no longer has." },
+        "changed": { "type": "integer", "minimum": 0, "description": "Cases whose input the change edited." },
+        "tokens": { "type": "integer", "minimum": 0 },
+        "micro_usd": { "type": "integer", "minimum": 0 },
+        "proxy_runs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "Envelope": {
+      "description": "A DSSE envelope.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["payload", "payloadType", "signatures"],
+      "properties": {
+        "payload": { "type": "string" },
+        "payloadType": { "type": "string" },
+        "signatures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["keyid", "sig"],
+            "properties": { "keyid": { "type": "string" }, "sig": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "GuardFlag": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "file", "line", "message"],
+      "properties": {
+        "rule": {
+          "enum": [
+            "test_count_drop", "skip_marker_added", "test_file_deleted", "assertions_reduced",
+            "protected_file_edited", "suppression_added"
+          ]
+        },
+        "file": { "type": ["string", "null"] },
+        "line": { "type": ["integer", "null"], "minimum": 0 },
+        "message": { "const": "", "description": "Always empty: messages can quote source code." }
+      }
+    },
+    "Platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "arch", "toolchain"],
+      "properties": {
+        "os": { "enum": ["linux", "macos", "windows"] },
+        "arch": { "type": "string" },
+        "toolchain": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Tool versions at the top of the repo. For what a check ran with, see its own."
+        }
+      }
+    }
+  }
+}

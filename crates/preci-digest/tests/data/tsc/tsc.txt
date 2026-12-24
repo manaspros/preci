@@ -1,0 +1,2 @@
+src/api/typeerr.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.
+src/api/typeerr.ts(3,21): error TS2552: Cannot find name 'undefinedName'. Did you mean 'undefined'?

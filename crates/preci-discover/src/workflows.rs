@@ -1,0 +1,678 @@
+//! Checks from `.github/workflows/*.yml`.
+//!
+//! Each job step becomes one check named `<job>/<step-slug>`:
+//!
+//! * A `run:` step that is clearly a check runs through the shell, as GitHub does.
+//! * `uses:` setup steps (checkout, `setup-*`, caches) are dropped: the machine is already set up.
+//! * Known wrapper actions (see [`WRAPPERS`]) become the CLI they wrap.
+//! * A step that runs only after a failure is dropped.
+//! * Everything else is [`Where::Remote`], with a [`Note`] that says why: other actions, steps that
+//!   change the computer or the outside world (see [`crate::verdict`]), steps of a job that
+//!   deploys, and steps that need a value or a condition that only GitHub knows.
+//!
+//! Only workflows that run on `push`, `pull_request`, `pull_request_target` or
+//! `workflow_dispatch` are CI; release, schedule and `workflow_run` workflows are skipped, and so
+//! are those for pushed tags only.
+//!
+//! Order is kept among the checks that run here: each waits for the one before it in its job, and
+//! the first one of a job waits for the last one of every job in its `needs:`. Nothing waits for a
+//! remote check.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use indexmap::IndexMap;
+use preci_core::config::{CheckKind, Where};
+use serde::Deserialize;
+use serde_norway::Value;
+
+use crate::condition::{Runs, runs};
+use crate::{
+    DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
+    package, slugify, verdict,
+};
+
+/// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
+/// Matched case-insensitively against the part of `uses:` before `@`.
+const WRAPPERS: &[(&str, &[&str], CheckKind)] = &[
+    (
+        "golangci/golangci-lint-action",
+        &["golangci-lint", "run"],
+        CheckKind::Lint,
+    ),
+    (
+        "pre-commit/action",
+        &["pre-commit", "run", "--all-files"],
+        CheckKind::Lint,
+    ),
+];
+
+/// Known actions with a name like `setup-node`, which only install a tool. Another one could do
+/// more: `acme/setup-and-test`.
+const SETUP_OWNERS: &[&str] = &[
+    "actions",
+    "android-actions",
+    "actions-rust-lang",
+    "arduino",
+    "astral-sh",
+    "aws-actions",
+    "azure",
+    "bazel-contrib",
+    "bazelbuild",
+    "browser-actions",
+    "conda-incubator",
+    "denoland",
+    "docker",
+    "erlef",
+    "extractions",
+    "google-github-actions",
+    "gradle",
+    "hashicorp",
+    "julia-actions",
+    "mamba-org",
+    "microsoft",
+    "mlugg",
+    "moonrepo",
+    "nuget",
+    "opentofu",
+    "oven-sh",
+    "r-lib",
+    "ruby",
+    "sbt",
+    "shivammathur",
+    "supabase",
+    "swift-actions",
+];
+
+/// Actions that only prepare the runner. Matched like [`WRAPPERS`].
+const SETUP_ACTIONS: &[&str] = &[
+    "actions/checkout",
+    "actions/cache",
+    "actions/upload-artifact",
+    "actions/download-artifact",
+    "dtolnay/rust-toolchain",
+    "swatinem/rust-cache",
+    "pnpm/action-setup",
+];
+
+/// Events that mean "this workflow is the repo's CI".
+const CI_EVENTS: &[&str] = &[
+    "push",
+    "pull_request",
+    "pull_request_target",
+    "workflow_dispatch",
+];
+
+#[derive(Debug, Default, Deserialize)]
+struct Workflow {
+    /// A string, a list of strings, or a map keyed by event name.
+    #[serde(default)]
+    on: Option<Value>,
+    /// Names can be numbers too.
+    #[serde(default)]
+    name: Option<Value>,
+    #[serde(default)]
+    permissions: Option<Value>,
+    #[serde(default)]
+    env: BTreeMap<String, Value>,
+    #[serde(default)]
+    defaults: Option<Defaults>,
+    #[serde(default)]
+    jobs: IndexMap<String, Job>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Job {
+    #[serde(default)]
+    name: Option<Value>,
+    #[serde(default)]
+    environment: Option<Value>,
+    /// Without it, those of the workflow hold.
+    #[serde(default)]
+    permissions: Option<Value>,
+    /// Databases and the like that GitHub starts for the job, empty.
+    #[serde(default)]
+    services: Option<Value>,
+    #[serde(default)]
+    container: Option<Value>,
+    #[serde(default)]
+    needs: Option<Value>,
+    #[serde(default, rename = "if")]
+    condition: Option<Value>,
+    #[serde(default)]
+    uses: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, Value>,
+    #[serde(default)]
+    defaults: Option<Defaults>,
+    #[serde(default)]
+    steps: Vec<Step>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Defaults {
+    #[serde(default)]
+    run: Option<RunDefaults>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunDefaults {
+    #[serde(default)]
+    shell: Option<String>,
+    #[serde(default, rename = "working-directory")]
+    working_directory: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Step {
+    #[serde(default, rename = "if")]
+    condition: Option<Value>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    run: Option<String>,
+    #[serde(default)]
+    uses: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, Value>,
+    #[serde(default, rename = "working-directory")]
+    working_directory: Option<String>,
+    #[serde(default)]
+    shell: Option<String>,
+}
+
+/// What the steps of a job get from the workflow around it.
+#[derive(Clone)]
+struct Outer {
+    writes: bool,
+    env: BTreeMap<String, String>,
+    shell: Option<String>,
+    dir: Option<String>,
+}
+
+impl Outer {
+    fn with(mut self, env: &BTreeMap<String, Value>, defaults: Option<&Defaults>) -> Outer {
+        self.env.extend(stringify_env(env));
+        if let Some(run) = defaults.and_then(|d| d.run.as_ref()) {
+            self.shell = run.shell.clone().or(self.shell);
+            self.dir = run.working_directory.clone().or(self.dir);
+        }
+        self
+    }
+}
+
+pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    let dir = root.join(".github").join("workflows");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(vec![]);
+    };
+    let mut files: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    let mut used = HashSet::new();
+    for file in files {
+        let rel = format!(".github/workflows/{file}");
+        let text =
+            std::fs::read_to_string(dir.join(&file)).map_err(|source| DiscoverError::Io {
+                path: rel.clone(),
+                source,
+            })?;
+        let workflow: Workflow =
+            serde_norway::from_str(&text).map_err(|e| DiscoverError::Parse {
+                path: rel.clone(),
+                reason: e.to_string(),
+            })?;
+        if !is_ci_workflow(workflow.on.as_ref()) {
+            continue;
+        }
+        // `release.yml` can build and test too, so its name alone doesn't rule out a job.
+        let releases = verdict::names_a_release(&file)
+            || workflow
+                .name
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(verdict::names_a_release);
+        let mut infos: IndexMap<String, JobInfo> = IndexMap::new();
+        for (job_id, job) in workflow.jobs {
+            let needs = names_in(job.needs.as_ref());
+            let permissions = job.permissions.as_ref().or(workflow.permissions.as_ref());
+            let outer = Outer {
+                writes: releases || may_write(permissions),
+                env: BTreeMap::new(),
+                shell: None,
+                dir: None,
+            }
+            .with(&workflow.env, workflow.defaults.as_ref())
+            .with(&job.env, job.defaults.as_ref());
+            let (first, last) = job_checks(root, &rel, &job_id, job, outer, &mut used, &mut out);
+            infos.insert(job_id, JobInfo { needs, first, last });
+        }
+        link_needs(&infos, &mut out);
+    }
+    Ok(out)
+}
+
+/// Adds the checks of one job. Returns the index of the first one that runs here, or of the first
+/// one if none does, and the name of the last one that runs here.
+fn job_checks(
+    root: &Path,
+    file: &str,
+    job_id: &str,
+    job: Job,
+    outer: Outer,
+    used: &mut HashSet<String>,
+    out: &mut Vec<DiscoveredCheck>,
+) -> (Option<usize>, Option<String>) {
+    let job_runs = runs(job.condition.as_ref());
+    if job_runs == Runs::No {
+        return (None, None);
+    }
+    let origin = format!("{file}#{job_id}");
+    let start = out.len();
+    let title = job.name.as_ref().and_then(Value::as_str).unwrap_or(job_id);
+    let release = release_job(job_id, title, job.environment.as_ref());
+    let writes =
+        outer.writes || verdict::names_a_release(job_id) || verdict::names_a_release(title);
+
+    // The same address means the user's own database here, and tests often empty theirs.
+    let surroundings = [
+        ("services", job.services.as_ref()),
+        ("container", job.container.as_ref()),
+    ];
+    let mut services = surroundings.into_iter().find_map(|(key, value)| {
+        value.filter(|v| !v.is_null()).map(|v| {
+            let names = v.as_mapping().map(|m| m.keys().filter_map(Value::as_str));
+            let names = names.map_or_else(
+                || v.as_str().unwrap_or("").to_string(),
+                |n| n.collect::<Vec<_>>().join(", "),
+            );
+            reason(Why::Services, &format!("{key}: {names}"))
+        })
+    });
+
+    let mut first = None;
+    let mut last: Option<String> = None;
+    let mut push = |slug: String, mut check: DiscoveredCheck, not_here: Option<NotHere>| {
+        check.name = unique(used, format!("{job_id}/{slug}"));
+        check.origin.clone_from(&origin);
+        // Steps of a job run in order, so each waits for the one before it that runs here.
+        check.def.depends_on.extend(last.clone());
+        match not_here {
+            Some(reason) => {
+                check.def.r#where = Where::Remote;
+                check.note = Some(Note::NotHere(reason));
+            }
+            None => {
+                first.get_or_insert(out.len());
+                last = Some(check.name.clone());
+            }
+        }
+        out.push(check);
+    };
+
+    // A job that calls a reusable workflow has no steps of its own.
+    if let Some(uses) = &job.uses {
+        let (check, reason) = action(uses);
+        push(String::new(), check, Some(reason));
+        return (Some(start), None);
+    }
+
+    let mut started = None;
+    for (index, step) in job.steps.iter().enumerate() {
+        let step_runs = runs(step.condition.as_ref());
+        if step_runs == Runs::No {
+            continue;
+        }
+        // What an earlier step starts is as empty as a database in `services:`.
+        let starts = match (&step.run, &step.uses) {
+            (Some(run), _) => verdict::starts_a_service(run),
+            (None, Some(uses)) => verdict::action_starts_a_service(uses).then(|| uses.clone()),
+            (None, None) => None,
+        };
+        if services.is_none() {
+            services = started.take();
+        }
+        started = starts.map(|line| reason(Why::Services, &line)).or(started);
+        let condition = [
+            (job_runs, job.condition.as_ref()),
+            (step_runs, step.condition.as_ref()),
+        ]
+        .into_iter()
+        .find(|(answer, _)| *answer == Runs::Maybe)
+        .map(|(_, condition)| {
+            let text = condition.and_then(Value::as_str).unwrap_or("if:");
+            reason(Why::Condition, text)
+        });
+        let fallback = format!("step-{}", index + 1);
+        if let Some(run) = &step.run {
+            let text = run.trim_end().to_string();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let label = step
+                .name
+                .clone()
+                .unwrap_or_else(|| first_line(&text).to_string());
+            let slug = non_empty(slugify(&label), &fallback);
+            let mut env = outer.env.clone();
+            env.extend(stringify_env(&step.env));
+            let dir = step.working_directory.clone().or_else(|| outer.dir.clone());
+            let shell = step.shell.as_ref().or(outer.shell.as_ref());
+            let other_shell = shell.filter(|s| !is_posix(s));
+
+            // A linter needs no database, so neither the service nor its address matters to it.
+            let in_job = services.is_some();
+            let services = services
+                .clone()
+                .or_else(|| {
+                    verdict::local_store(&text, &env).map(|line| reason(Why::Services, &line))
+                })
+                .filter(|_| !verdict::only_reads(&text));
+            let mut without = vec![];
+            if services.is_none() && in_job {
+                env.retain(|name, value| {
+                    let service = verdict::names_a_service(name, value);
+                    if service {
+                        without.push(name.clone());
+                    }
+                    !service
+                });
+            }
+
+            let judged = verdict::judge(&text, dir.as_deref(), writes);
+            // A harmful variable is a reason too, but a command says more.
+            let judged = match judged {
+                Err(r) if !r.why.may_be_a_check() => Err(r),
+                judged => verdict::judge_env(&env).and(judged),
+            };
+            let (harmful, unclear) = match judged {
+                Err(r) if r.why.may_be_a_check() => (None, Some(r)),
+                other => (other.err(), None),
+            };
+            let not_here = harmful
+                .or_else(|| verdict::production(&text, &env))
+                .or_else(|| package::held_back(root, dir.as_deref(), &text))
+                .or_else(|| release.clone())
+                .or_else(|| other_shell.map(|s| reason(Why::Shell, &format!("shell: {s}"))))
+                .or_else(|| needs_github(&text, dir.as_deref(), &env))
+                .or(condition)
+                .or(services)
+                .or(unclear)
+                .map(|n| {
+                    let title = step.name.as_deref().unwrap_or("");
+                    let is_check = n.check.is_some()
+                        || verdict::title_names_a_check(title)
+                        || !verdict::surely_no_check(&text);
+                    NotHere { is_check, ..n }
+                });
+
+            if not_here.is_none() {
+                env.retain(|name, value| {
+                    let known = !value.contains("${{");
+                    if !known {
+                        without.push(name.clone());
+                    }
+                    known
+                });
+            }
+            let mut def = make_def(
+                vec![with_shell(&text, shell)],
+                true,
+                infer_kind(&format!("{label} {text}")),
+            );
+            def.cwd = dir.map(PathBuf::from);
+            def.env = env;
+            let check = DiscoveredCheck {
+                name: String::new(),
+                def,
+                source: Source::Workflow,
+                note: (!without.is_empty()).then_some(Note::Without(without)),
+                origin: String::new(),
+            };
+            push(slug, check, not_here);
+        } else if let Some(uses) = &step.uses {
+            let name = uses.split('@').next().unwrap_or(uses).to_lowercase();
+            if is_setup(&name) {
+                continue;
+            }
+            let slug = non_empty(slugify(name.rsplit('/').next().unwrap_or(&name)), &fallback);
+            match WRAPPERS.iter().find(|(wrapper, ..)| *wrapper == name) {
+                Some((_, cli, kind)) => {
+                    let check = DiscoveredCheck {
+                        name: String::new(),
+                        def: make_def(argv(cli), false, *kind),
+                        source: Source::Workflow,
+                        note: None,
+                        origin: String::new(),
+                    };
+                    push(
+                        slug,
+                        check,
+                        release.clone().or(condition).or_else(|| services.clone()),
+                    );
+                }
+                None => {
+                    let (check, reason) = action(uses);
+                    push(slug, check, Some(reason));
+                }
+            }
+        }
+    }
+    let any = (out.len() > start).then_some(start);
+    (first.or(any), last)
+}
+
+/// The text as it stands in the check. preci runs one line in the system's own shell, but a second
+/// line makes it use bash. So a step that asks for a shell gets the options that GitHub gives it as
+/// a line of its own.
+fn with_shell(text: &str, shell: Option<&String>) -> String {
+    let one_line = text.trim().lines().count() == 1;
+    match shell.filter(|_| one_line).map(|s| s.trim()) {
+        Some("bash") => format!("set -eo pipefail\n{text}"),
+        Some(shell) if is_posix(shell) => format!("set -e\n{text}"),
+        // GitHub ends `npm test; echo done` at the first failure.
+        None if one_line && text.contains(';') => format!("set -e\n{text}"),
+        _ => text.to_string(),
+    }
+}
+
+/// `bash`, `sh`, or one of them with options as in `bash -e {0}`. preci runs a step in such a shell.
+fn is_posix(shell: &str) -> bool {
+    let mut words = shell.split_whitespace();
+    matches!(words.next(), Some("bash" | "sh"))
+        && words.all(|w| w == "{0}" || w == "pipefail" || w.starts_with('-') && !w.contains('c'))
+}
+
+fn reason(why: Why, text: &str) -> NotHere {
+    NotHere {
+        why,
+        line: first_line(text).trim().to_string(),
+        check: None,
+        is_check: true,
+    }
+}
+
+/// Set when all of a job is about a release: it has a deploy environment, or its name says so and
+/// doesn't also name a check, as `build-and-deploy` does.
+fn release_job(id: &str, title: &str, environment: Option<&Value>) -> Option<NotHere> {
+    if let Some(environment) = environment.filter(|e| !e.is_null()) {
+        let name = environment.get("name").unwrap_or(environment);
+        let name = name.as_str().unwrap_or("set");
+        return Some(reason(Why::ReleaseJob, &format!("environment: {name}")));
+    }
+    let named = [id, title]
+        .into_iter()
+        .find(|n| verdict::names_a_release(n))?;
+    let checks = [id, title].into_iter().any(verdict::names_a_check);
+    (!checks).then(|| reason(Why::ReleaseJob, named))
+}
+
+/// Whether `permissions:` lets the job change something on GitHub.
+fn may_write(permissions: Option<&Value>) -> bool {
+    match permissions {
+        Some(Value::String(all)) => all == "write-all",
+        Some(Value::Mapping(map)) => map.values().any(|v| v.as_str() == Some("write")),
+        _ => false,
+    }
+}
+
+/// Set when the step can't do without a value that only GitHub can work out. A variable that the
+/// step doesn't mention isn't one of them, unless it holds a secret or the result of another step.
+fn needs_github(text: &str, dir: Option<&str>, env: &BTreeMap<String, String>) -> Option<NotHere> {
+    const GITHUB_ONLY: [&str; 7] = [
+        "secrets", "github.", "vars.", "needs.", "steps.", "inputs.", "fromJSON",
+    ];
+    if let Some(line) = text.lines().chain(dir).find(|l| l.contains("${{")) {
+        return Some(reason(Why::OnlyOnGitHub, line));
+    }
+    env.iter()
+        .filter(|(_, value)| value.contains("${{"))
+        .find(|(name, value)| {
+            text.contains(name.as_str()) || GITHUB_ONLY.iter().any(|g| value.contains(g))
+        })
+        .map(|(name, value)| reason(Why::OnlyOnGitHub, &format!("{name}: {value}")))
+}
+
+/// What `link_needs` needs to know about a job once its steps are turned into checks.
+struct JobInfo {
+    needs: Vec<String>,
+    /// Index in the output of the job's first check that runs here, or else of its first one.
+    first: Option<usize>,
+    /// Name of the job's last check that runs here.
+    last: Option<String>,
+}
+
+/// Make the first check of each job wait for the last one of every job in `needs:`. A needed job
+/// of which nothing runs here passes its own needs through.
+fn link_needs(infos: &IndexMap<String, JobInfo>, out: &mut [DiscoveredCheck]) {
+    fn tails(
+        id: &str,
+        infos: &IndexMap<String, JobInfo>,
+        seen: &mut HashSet<String>,
+    ) -> Vec<String> {
+        let Some(info) = infos.get(id) else {
+            return vec![];
+        };
+        if let Some(last) = &info.last {
+            return vec![last.clone()];
+        }
+        if !seen.insert(id.to_string()) {
+            return vec![];
+        }
+        info.needs
+            .iter()
+            .flat_map(|n| tails(n, infos, seen))
+            .collect()
+    }
+
+    for (id, info) in infos {
+        let Some(first) = info.first else { continue };
+        let mut seen = HashSet::from([id.clone()]);
+        for need in &info.needs {
+            for dep in tails(need, infos, &mut seen) {
+                let deps = &mut out[first].def.depends_on;
+                if !deps.contains(&dep) {
+                    deps.push(dep);
+                }
+            }
+        }
+    }
+}
+
+/// `needs: a` or `needs: [a, b]` as a list of job ids.
+fn names_in(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Sequence(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// True when the workflow's `on:` includes a CI event. A workflow with no `on:` is kept.
+fn is_ci_workflow(on: Option<&Value>) -> bool {
+    let events: Vec<String> = match on {
+        None => return true,
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Sequence(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        Some(Value::Mapping(map)) => map
+            .iter()
+            .filter(|(event, filter)| event.as_str() != Some("push") || !tags_only(filter))
+            .filter_map(|(k, _)| k.as_str().map(str::to_string))
+            .collect(),
+        Some(_) => return true,
+    };
+    events.iter().any(|e| CI_EVENTS.contains(&e.as_str()))
+}
+
+/// GitHub starts a push workflow that names tags and no branches only for tags.
+fn tags_only(filter: &Value) -> bool {
+    let has = |key: &str| filter.get(key).is_some();
+    (has("tags") || has("tags-ignore")) && !has("branches") && !has("branches-ignore")
+}
+
+fn is_setup(action: &str) -> bool {
+    let repo = action.rsplit('/').next().unwrap_or(action);
+    let owner = action.split('/').next().unwrap_or(action);
+    SETUP_ACTIONS.contains(&action) || (repo.starts_with("setup-") && SETUP_OWNERS.contains(&owner))
+}
+
+/// A check for an action or a reusable workflow. `run` is only there to show what it was.
+fn action(uses: &str) -> (DiscoveredCheck, NotHere) {
+    let check = DiscoveredCheck {
+        name: String::new(),
+        def: make_def(vec![uses.to_string()], false, CheckKind::Other),
+        source: Source::Workflow,
+        note: None,
+        origin: String::new(),
+    };
+    let is_check = !verdict::action_is_no_check(uses);
+    let why = reason(Why::Action, uses);
+    (check, NotHere { is_check, ..why })
+}
+
+fn stringify_env(env: &BTreeMap<String, Value>) -> BTreeMap<String, String> {
+    env.iter()
+        .filter_map(|(k, v)| match v {
+            Value::String(s) => Some((k.clone(), s.clone())),
+            Value::Bool(b) => Some((k.clone(), b.to_string())),
+            Value::Number(n) => Some((k.clone(), n.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}
+
+fn non_empty(slug: String, fallback: &str) -> String {
+    if slug.is_empty() {
+        fallback.to_string()
+    } else {
+        slug
+    }
+}
+
+/// `name`, or `name-2`, `name-3`... if it is already taken.
+fn unique(used: &mut HashSet<String>, name: String) -> String {
+    let name = name.trim_end_matches('/').to_string();
+    let mut candidate = name.clone();
+    let mut n = 2;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{name}-{n}");
+        n += 1;
+    }
+    candidate
+}

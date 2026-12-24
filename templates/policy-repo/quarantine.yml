@@ -1,0 +1,15 @@
+# Flaky tests that may fail for a while without failing their check. A test listed here is still
+# run, and every result shows it as quarantined. Nothing else can excuse a test: teams/<name>.yml,
+# repos/<name>.yml and a repo's own .preci.yml can't.
+#
+# An entry names one test of one check in one repo, exactly as the digest names it. It counts up to
+# and including the day in `until` (UTC), which can be 30 days ahead at most, and then ends by
+# itself. Add one with `preci quarantine add`, or by hand:
+#
+# quarantine:
+#   - repo: app
+#     check: test
+#     test: "auth › rejects expired token"
+#     until: 2027-01-05
+#     reason: "Depends on the clock. Being fixed in #123."
+quarantine: []

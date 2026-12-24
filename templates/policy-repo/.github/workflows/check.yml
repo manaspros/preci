@@ -1,0 +1,42 @@
+# Lists every problem in the policy files of a pull request.
+# It must stay without access to the signing key: anyone who can open a pull request can
+# change this file.
+name: check
+
+on: pull_request
+
+permissions:
+  contents: read
+  # To check where the preci download was built.
+  attestations: read
+
+env:
+  PRECI_VERSION: "0.0.0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install preci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive=preci-x86_64-unknown-linux-musl.tar.gz
+          cd "$(mktemp -d)"
+          curl -fsSLO "https://github.com/manaspros/preci/releases/download/v$PRECI_VERSION/$archive"
+          # Release files can be replaced. This checks with GitHub that preci's release workflow
+          # built this file from this version's tag. Nothing downloaded may run before it.
+          gh attestation verify "$archive" \
+            --repo manaspros/preci \
+            --signer-workflow manaspros/preci/.github/workflows/release.yml \
+            --source-ref "refs/tags/v$PRECI_VERSION" \
+            --deny-self-hosted-runners
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$archive" -C "$HOME/.local/bin" preci
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: preci policy check

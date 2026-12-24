@@ -1,0 +1,31 @@
+[package]
+name = "preci-llm"
+description = "preci model call metering: budgets, usage and a loopback proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+preci-core.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+indexmap.workspace = true
+rustls.workspace = true
+serde.workspace = true
+# Not `preserve_order`: features apply to every crate of a build.
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+ureq.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

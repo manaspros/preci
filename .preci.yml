@@ -1,0 +1,25 @@
+# preci checks itself. The full test suite and the exit tests take too long for every push, so
+# they stay in hosted CI (.github/workflows/).
+version: 1
+checks:
+  format:
+    kind: lint
+    run: ["cargo", "fmt", "--all", "--check"]
+    fix: ["cargo", "fmt", "--all"]
+  clippy:
+    kind: lint
+    run: ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+    depends_on: [format]
+    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock"]
+  unit:
+    kind: test
+    run: ["cargo", "test", "--locked", "-p", "preci-core", "-p", "preci-digest", "-p", "preci-guard", "-p", "preci-when"]
+    depends_on: [format]
+    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock"]
+  test:
+    kind: test
+    run: ["cargo", "test", "--workspace"]
+    where: remote   # more than 20 minutes on a laptop
+triggers: [push]
+mode: block
+guard: warn

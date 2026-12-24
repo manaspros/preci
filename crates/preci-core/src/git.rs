@@ -1,0 +1,956 @@
+//! Git access by shelling out to `git`. No git library, so behavior matches what the user's
+//! own `git` does (config, hooks-free plumbing, worktrees).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
+
+use crate::proc::{command, git_as_called};
+
+/// Settings that keep `git commit`, `git fetch` and others from cleaning up the user's repo on the
+/// side. That clean-up also forgets worktrees whose folder can't be seen right now.
+pub const NO_UPKEEP: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+
+/// Settings of a person that change what git prints or which files it names. preci reads the
+/// output, so every call in a [`Repo`] turns them off. A diff that is read line by line needs
+/// `--no-ext-diff` and `--no-textconv` as well, for which there is no setting.
+pub const PLAIN_OUTPUT: [&str; 26] = [
+    "-c",
+    "core.quotepath=off",
+    "-c",
+    "color.ui=false",
+    "-c",
+    "color.diff=false",
+    "-c",
+    "color.status=false",
+    "-c",
+    "color.branch=false",
+    "-c",
+    "column.ui=never",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.relative=false",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "diff.ignoreSubmodules=none",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+];
+
+/// The names of changed files. The last option: `.gitmodules` can hide a submodule from a diff, and
+/// wins over the setting in [`PLAIN_OUTPUT`].
+const DIFF_NAMES: [&str; 5] = [
+    "diff",
+    "--raw",
+    "--no-renames",
+    "-z",
+    "--ignore-submodules=none",
+];
+
+pub type Result<T> = std::result::Result<T, GitError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    #[error(
+        "could not start `git` ({0}). Install git and make sure it is on your PATH, then run `git --version`."
+    )]
+    Spawn(#[from] std::io::Error),
+    #[error(
+        "`git {args}` failed (exit {code}): {stderr}. Run that command yourself in the repo to see why."
+    )]
+    Failed {
+        args: String,
+        code: i32,
+        stderr: String,
+    },
+    #[error(
+        "`git {args}` printed text that is not UTF-8. Rename the odd file or branch, then run `git status`."
+    )]
+    NotUtf8 { args: String },
+    /// git's `safe.directory` protection. `fix` is the command git itself suggests.
+    #[error(
+        "git refuses to use this repo, because another user owns the folder `{dir}`. If you trust it, run `{fix}`."
+    )]
+    NotTrusted { dir: String, fix: String },
+}
+
+/// A discovered repository: the working tree root and the shared `.git` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    pub root: PathBuf,
+    pub common_dir: PathBuf,
+    /// Set when git cannot find the repo from `root` by itself, because it was named with
+    /// `GIT_DIR` and `GIT_WORK_TREE` (or `git --git-dir=... --work-tree=...`).
+    git_dir: Option<PathBuf>,
+}
+
+/// An entry of a commit's file list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub path: String,
+    /// `100644`, `100755` for a file that may be run, `120000` for a link, `160000` for a submodule.
+    pub mode: String,
+    /// The blob id, or for a submodule the commit it is pinned to.
+    pub id: String,
+    pub submodule: bool,
+}
+
+/// In bytes. See [`Repo::files_id`].
+pub const LARGE_FILE: u64 = 50 * 1024 * 1024;
+
+/// See [`Repo::hidden_changes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenChange {
+    pub path: String,
+    /// The file is missing, as those that a sparse checkout leaves out.
+    pub not_here: bool,
+    /// A submodule or a link: see [`Changed::folders`].
+    pub folder: bool,
+}
+
+/// See [`Repo::changed`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changed {
+    pub files: BTreeSet<String>,
+    /// Those of `files` that can stand for a whole folder, because they are a submodule or a link,
+    /// or were one before, or a repo that git doesn't track. git names them and not what changed
+    /// under them.
+    pub folders: BTreeSet<String>,
+}
+
+impl Changed {
+    /// Take in what `git diff --raw -z` says.
+    fn read(&mut self, raw: &str) {
+        let mut fields = split_nul(raw);
+        // `:<mode before> <mode after> <id> <id> <status>`, then the path.
+        while let (Some(about), Some(path)) = (fields.next(), fields.next()) {
+            let mut modes = about.trim_start_matches(':').split(' ').take(2);
+            self.add(path, modes.any(is_folder));
+        }
+    }
+
+    fn add(&mut self, path: &str, folder: bool) {
+        self.files.insert(path.to_string());
+        if folder {
+            self.folders.insert(path.to_string());
+        }
+    }
+}
+
+/// Whether git's mode is that of a submodule or a link.
+fn is_folder(mode: &str) -> bool {
+    matches!(mode, "160000" | "120000")
+}
+
+/// An entry of `git ls-files -v` for a file that git was told not to look at: a small letter for
+/// "assume unchanged", `S` or `s` for "skip worktree".
+fn hidden(entry: &str) -> Option<(char, &str)> {
+    let (flag, rest) = entry.split_once(' ')?;
+    let flag = flag.chars().next()?;
+    (flag == 'S' || flag.is_ascii_lowercase()).then(|| (flag.to_ascii_uppercase(), rest))
+}
+
+/// A file or submodule in the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tracked {
+    pub path: String,
+    /// See [`TreeEntry::mode`].
+    pub mode: String,
+    /// git was told not to look at the file (`skip-worktree`, also in a sparse checkout, or
+    /// `assume-unchanged`), so it names no edit of it.
+    pub hidden: bool,
+}
+
+struct Output {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn in_dir(mut git: Command, dir: &Path) -> Command {
+    git.arg("-C").arg(dir).args(PLAIN_OUTPUT);
+    git
+}
+
+fn run(mut git: Command, args: &[&str]) -> Result<Output> {
+    let out = git
+        .args(args)
+        // Stable English messages: we match on a few of them below.
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()?;
+    Ok(Output {
+        code: out.status.code().unwrap_or(-1),
+        stdout: out.stdout,
+        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    })
+}
+
+/// [`run`] with `stdin`. It comes from a file, so that neither side waits for the other.
+fn run_with(mut git: Command, args: &[&str], stdin: &str) -> Result<Output> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(stdin.as_bytes())?;
+    file.seek(SeekFrom::Start(0))?;
+    git.stdin(file);
+    run(git, args)
+}
+
+fn failed(args: &[&str], out: &Output) -> GitError {
+    GitError::Failed {
+        args: args.join(" "),
+        code: out.code,
+        stderr: out.stderr.clone(),
+    }
+}
+
+fn text(args: &[&str], bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| GitError::NotUtf8 {
+        args: args.join(" "),
+    })
+}
+
+fn split_nul(s: &str) -> impl Iterator<Item = &str> {
+    s.split('\0').filter(|p| !p.is_empty())
+}
+
+/// The refusal of `safe.directory`, with the command git prints for it.
+fn not_trusted(stderr: &str) -> Option<GitError> {
+    let (_, rest) = stderr.split_once("detected dubious ownership in repository at '")?;
+    let dir = rest.split('\'').next()?.to_string();
+    let fix = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("git config "))
+        .map_or_else(
+            || format!("git config --global --add safe.directory '{dir}'"),
+            str::to_string,
+        );
+    Some(GitError::NotTrusted { dir, fix })
+}
+
+/// The repo that `git` finds, and its own git folder (a linked worktree has one of its own).
+fn find(git: Command) -> Result<Option<(Repo, PathBuf)>> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+        "--git-dir",
+    ];
+    let out = run(git, &args)?;
+    if out.code != 0 {
+        // A bare repo has no files to work with.
+        if ["not a git repository", "must be run in a work tree"]
+            .iter()
+            .any(|m| out.stderr.contains(m))
+        {
+            return Ok(None);
+        }
+        return Err(not_trusted(&out.stderr).unwrap_or_else(|| failed(&args, &out)));
+    }
+    let stdout = text(&args, out.stdout)?;
+    let mut lines = stdout.lines().map(PathBuf::from);
+    let (Some(root), Some(common_dir), Some(git_dir)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Ok(None);
+    };
+    let repo = Repo {
+        root,
+        common_dir,
+        git_dir: None,
+    };
+    Ok(Some((repo, git_dir)))
+}
+
+impl Repo {
+    /// Find the repo containing `start`, or the one that `GIT_DIR` and `GIT_WORK_TREE` name: git
+    /// sets them for its hooks, and a caller may have. `Ok(None)` when there is none, or when it
+    /// is bare, which has no working tree.
+    pub fn discover(start: &Path) -> Result<Option<Repo>> {
+        let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if !["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+            .into_iter()
+            .any(set)
+        {
+            return Ok(find(in_dir(command("git"), start))?.map(|(repo, _)| repo));
+        }
+        let Some((named, git_dir)) = find(in_dir(git_as_called(), start))? else {
+            return Ok(None);
+        };
+        // Usually the variables name the repo git would find anyway. Then nothing is special about
+        // it. With `GIT_DIR` alone git takes any folder for the root of the working tree, so a
+        // subfolder of the repo is not believed.
+        if let Ok(Some((plain, plain_dir))) = find(in_dir(command("git"), &named.root))
+            && plain_dir == git_dir
+            && (plain.root == named.root || !set("GIT_WORK_TREE"))
+        {
+            return Ok(Some(plain));
+        }
+        Ok(Some(Repo {
+            git_dir: Some(git_dir),
+            ..named
+        }))
+    }
+
+    /// `git` in this repo, without the caller's variables. Every git call of preci starts here.
+    pub fn command(&self) -> Command {
+        let mut git = in_dir(command("git"), &self.root);
+        git.args(NO_UPKEEP);
+        if let Some(dir) = &self.git_dir {
+            git.arg("--git-dir").arg(dir);
+            git.arg("--work-tree").arg(&self.root);
+        }
+        git
+    }
+
+    /// The checkout that `git worktree add` made of this repo in `root`. It has a git folder and an
+    /// index of its own, which git finds from there, also when this repo was named with `GIT_DIR`.
+    pub fn linked_worktree(&self, root: PathBuf) -> Repo {
+        Repo {
+            root,
+            common_dir: self.common_dir.clone(),
+            git_dir: None,
+        }
+    }
+
+    /// Make `cmd`, another preci started in `root`, find this same repo.
+    pub fn hand_over(&self, cmd: &mut Command) {
+        if let Some(dir) = &self.git_dir {
+            cmd.env("GIT_DIR", dir).env("GIT_WORK_TREE", &self.root);
+        }
+    }
+
+    fn git(&self, args: &[&str]) -> Result<Output> {
+        run(self.command(), args)
+    }
+
+    fn git_ok(&self, args: &[&str]) -> Result<String> {
+        let out = self.git(args)?;
+        if out.code != 0 {
+            return Err(failed(args, &out));
+        }
+        text(args, out.stdout)
+    }
+
+    /// The commit id `HEAD` points at. Errors in a repo with no commits yet.
+    pub fn head(&self) -> Result<String> {
+        Ok(self.git_ok(&["rev-parse", "HEAD"])?.trim().to_string())
+    }
+
+    /// The branch to compare against, as a name usable with `merge_base` and `changed_files`.
+    /// In order: what `origin/HEAD` names, `origin/main` or `origin/master` (a pushed repo often
+    /// has no `origin/HEAD`), the remote branch that the local `main` or `master` follows, that
+    /// local branch, `None`. A remote name that does not resolve to a commit is skipped.
+    pub fn default_branch(&self) -> Result<Option<String>> {
+        let args = [
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ];
+        let out = self.git(&args)?;
+        if out.code == 0 {
+            let name = text(&args, out.stdout)?.trim().to_string();
+            if !name.is_empty() && self.resolves_to_commit(&name)? {
+                return Ok(Some(name));
+            }
+        }
+        for candidate in ["main", "master"] {
+            if self.resolves_to_commit(&format!("refs/remotes/origin/{candidate}"))? {
+                return Ok(Some(format!("origin/{candidate}")));
+            }
+        }
+        for candidate in ["main", "master"] {
+            let refname = format!("refs/heads/{candidate}");
+            if self.resolves_to_commit(&refname)? {
+                let upstream = self.remote_upstream(&refname)?;
+                return Ok(Some(upstream.unwrap_or_else(|| candidate.to_string())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The remote branch that the local branch `refname` follows, such as `company/main`, when
+    /// it has been fetched.
+    fn remote_upstream(&self, refname: &str) -> Result<Option<String>> {
+        let args = ["for-each-ref", "--format=%(upstream)", refname];
+        let out = self.git(&args)?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        let full = text(&args, out.stdout)?.trim().to_string();
+        match full.strip_prefix("refs/remotes/") {
+            Some(name) if self.resolves_to_commit(&full)? => Ok(Some(name.to_string())),
+            _ => Ok(None),
+        }
+    }
+
+    /// The branch that is checked out, without `refs/heads/`. `None` when `HEAD` is detached.
+    pub fn current_branch(&self) -> Result<Option<String>> {
+        let args = ["symbolic-ref", "--quiet", "HEAD"];
+        let out = self.git(&args)?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        let full = text(&args, out.stdout)?;
+        Ok(full.trim().strip_prefix("refs/heads/").map(str::to_string))
+    }
+
+    fn resolves_to_commit(&self, name: &str) -> Result<bool> {
+        Ok(self.commit_of(name)?.is_some())
+    }
+
+    /// The commit `rev` names, looking through annotated tags. `Ok(None)` when it names none.
+    pub fn commit_of(&self, rev: &str) -> Result<Option<String>> {
+        self.object_of(rev, "commit")
+    }
+
+    /// The id of the files `rev` holds. Two commits with the same tree have the same files.
+    pub fn tree_of(&self, rev: &str) -> Result<Option<String>> {
+        self.object_of(rev, "tree")
+    }
+
+    fn object_of(&self, rev: &str, kind: &str) -> Result<Option<String>> {
+        let spec = format!("{rev}^{{{kind}}}");
+        let args = ["rev-parse", "--verify", "--quiet", &spec];
+        let out = self.git(&args)?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        Ok(Some(text(&args, out.stdout)?.trim().to_string()))
+    }
+
+    /// The files that differ from `HEAD`, also staged ones, and the new ones that git doesn't ignore.
+    /// A new folder is named once, with a `/` at its end.
+    pub fn not_committed(&self) -> Result<Vec<String>> {
+        let out = self.git_ok(&[
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--untracked-files=normal",
+            "-z",
+        ])?;
+        // `XY <path>`
+        Ok(split_nul(&out)
+            .filter_map(|e| e.get(3..).map(str::to_string))
+            .collect())
+    }
+
+    /// The tree id that the files would have in a commit made of all of them as they are now:
+    /// edited, staged, deleted and new ones, without those that git ignores. When all of it is
+    /// committed, it is [`Repo::tree_of`] `HEAD`. What no commit of this repo can hold adds a `+` and
+    /// a hash: edits and new files in a submodule, and a repo without commits in a folder. New and
+    /// edited files over [`LARGE_FILE`] do that, too, until they are committed.
+    ///
+    /// Works on a copy of the index and writes its objects to a temporary folder, so nothing in the
+    /// repo changes.
+    pub fn files_id(&self) -> Result<String> {
+        let path_of = |what: &str| -> Result<PathBuf> {
+            let out = self.git_ok(&["rev-parse", "--git-path", what])?;
+            // A relative answer is one from `root`.
+            Ok(self.root.join(out.trim_end_matches(['\r', '\n'])))
+        };
+        let place = tempfile::tempdir()?;
+        let (index, objects) = (place.path().join("index"), place.path().join("objects"));
+        std::fs::create_dir(&objects)?;
+        let real = path_of("objects")?.to_string_lossy().replace('\\', "/");
+        let ask = |args: &[&str]| -> Result<String> {
+            let mut git = self.command();
+            git.args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.safecrlf=false",
+                "-c",
+                "advice.addEmbeddedRepo=false",
+                "-c",
+                "core.sparseCheckout=false",
+            ])
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_OBJECT_DIRECTORY", &objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &real);
+            let out = run(git, args)?;
+            match out.code {
+                0 => text(args, out.stdout),
+                _ => Err(failed(args, &out)),
+            }
+        };
+        // The copy knows which files are as they were, so git reads only the others. In a fresh
+        // index it would read them all.
+        if path_of("index")?.exists() {
+            self.index_that_hides_nothing(&index, true)?;
+        } else if self.resolves_to_commit("HEAD")? {
+            ask(&["read-tree", "HEAD"])?;
+        }
+        // git would copy all of a large file, for each run and each question of the Stop hook. These
+        // count by size and time instead.
+        let differ = ask(&[
+            "ls-files",
+            "--modified",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?;
+        let mut large: BTreeMap<&str, String> = BTreeMap::new();
+        for path in split_nul(&differ) {
+            if let Ok(about) = std::fs::symlink_metadata(self.root.join(path))
+                && about.is_file()
+                && about.len() > LARGE_FILE
+            {
+                large.insert(path, format!("{} {:?}", about.len(), about.modified().ok()));
+            }
+        }
+        let mut empty_repos: Vec<String> = Vec::new();
+        while let Err(e) = {
+            let without: Vec<String> = empty_repos
+                .iter()
+                .map(String::as_str)
+                .chain(large.keys().copied())
+                .map(|path| format!(":(exclude,top,literal){path}"))
+                .collect();
+            let mut args = vec!["add", "--all", "--", "."];
+            args.extend(without.iter().map(String::as_str));
+            ask(&args)
+        } {
+            // `error: 'inner/' does not have a commit checked out`
+            let path = match &e {
+                GitError::Failed { stderr, .. } => stderr.lines().find_map(|line| {
+                    let line = line.strip_suffix("' does not have a commit checked out")?;
+                    Some(line.split_once('\'')?.1.trim_end_matches('/').to_string())
+                }),
+                _ => None,
+            };
+            match path.filter(|path| !empty_repos.contains(path)) {
+                Some(path) => empty_repos.push(path),
+                None => return Err(e),
+            }
+        }
+        let mut id = ask(&["write-tree"])?.trim().to_string();
+        let mut edits = Sha256::new();
+        let mut edited = false;
+        let mut add = |path: &str, state: &str| {
+            edited = true;
+            for text in [path, state] {
+                edits.update(text);
+                edits.update([0]);
+            }
+        };
+        for entry in split_nul(&ask(&["ls-files", "--stage", "-z"])?) {
+            let Some((about, path)) = entry
+                .strip_prefix("160000 ")
+                .and_then(|e| e.split_once('\t'))
+            else {
+                continue;
+            };
+            // `git add` leaves out one that `.gitmodules` says to ignore.
+            if let Some(state) = self.submodule_state(path)?
+                && about.split(' ').next() != Some(&state)
+            {
+                add(path, &state);
+            }
+        }
+        for (path, about) in &large {
+            add(path, about);
+        }
+        for path in &empty_repos {
+            let git = in_dir(command("git"), &self.root.join(path));
+            if let Some((inner, _)) = find(git)? {
+                add(path, &inner.files_id()?);
+            }
+        }
+        if edited {
+            id.push('+');
+            id.push_str(&hex::encode(edits.finalize()));
+        }
+        Ok(id)
+    }
+
+    /// Write a copy of the index to `to`, without the marks that tell git not to look at a file
+    /// (`git update-index --skip-worktree` and `--assume-unchanged`). The times in it stay, so git
+    /// still reads only the files that were touched. Returns whether there was such a mark.
+    ///
+    /// A sparse checkout marks the files that it leaves out. Those count as deleted only with
+    /// `also_missing`.
+    pub fn index_that_hides_nothing(&self, to: &Path, also_missing: bool) -> Result<bool> {
+        let index = self.git_ok(&["rev-parse", "--git-path", "index"])?;
+        // A relative answer is one from `root`.
+        let index = self.root.join(index.trim_end_matches(['\r', '\n']));
+        std::fs::copy(&index, to)?;
+        // git reads a file again that is as new as the index. With a newer time on the copy it would
+        // trust an entry for a file that was edited right after `git add`.
+        let time = std::fs::metadata(&index)?.modified()?;
+        let copy = std::fs::File::options().write(true).open(to)?;
+        copy.set_modified(time)?;
+        drop(copy);
+        let (mut skipped, mut assumed) = (String::new(), String::new());
+        let listed = self.git_ok(&["ls-files", "-v", "-z"])?;
+        // `<letter> <path>`: `S` for skip-worktree, a small letter for assume-unchanged, `s` for both.
+        for (mark, path) in split_nul(&listed).filter_map(|e| e.split_once(' ')) {
+            let skip = mark.eq_ignore_ascii_case("s");
+            if skip && !also_missing && self.root.join(path).symlink_metadata().is_err() {
+                continue;
+            }
+            for (is_set, paths) in [
+                (skip, &mut skipped),
+                (
+                    mark.starts_with(|c: char| c.is_ascii_lowercase()),
+                    &mut assumed,
+                ),
+            ] {
+                if is_set {
+                    paths.push_str(path);
+                    paths.push('\0');
+                }
+            }
+        }
+        for (flag, paths) in [
+            ("--no-skip-worktree", &skipped),
+            ("--no-assume-unchanged", &assumed),
+        ] {
+            if !paths.is_empty() {
+                let mut git = self.command();
+                git.args([
+                    "-c",
+                    "core.sparseCheckout=false",
+                    "-c",
+                    "core.splitIndex=false",
+                ])
+                .env("GIT_INDEX_FILE", to);
+                let args = ["update-index", flag, "-z", "--stdin"];
+                let out = run_with(git, &args, paths)?;
+                if out.code != 0 {
+                    return Err(failed(&args, &out));
+                }
+            }
+        }
+        Ok(!(skipped.is_empty() && assumed.is_empty()))
+    }
+
+    /// The best common ancestor of `HEAD` and `other`. `Ok(None)` when the histories are
+    /// unrelated; an error when `other` does not exist.
+    pub fn merge_base(&self, other: &str) -> Result<Option<String>> {
+        let args = ["merge-base", "HEAD", other];
+        let out = self.git(&args)?;
+        match out.code {
+            0 => Ok(Some(text(&args, out.stdout)?.trim().to_string())),
+            // git exits 1 with no message when there is simply no common ancestor.
+            1 if out.stderr.is_empty() => Ok(None),
+            _ => Err(failed(&args, &out)),
+        }
+    }
+
+    /// The contents of `path` at `rev`. `Ok(None)` when the file does not exist at that rev.
+    pub fn show(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        let spec = format!("{rev}:{path}");
+        let args = ["show", spec.as_str()];
+        let out = self.git(&args)?;
+        if out.code == 0 {
+            return Ok(Some(text(&args, out.stdout)?));
+        }
+        let missing = out.stderr.contains("does not exist in")
+            || out.stderr.contains("exists on disk, but not in");
+        if missing {
+            Ok(None)
+        } else {
+            Err(failed(&args, &out))
+        }
+    }
+
+    /// Files changed relative to `base`: committed since the merge-base with `base`, plus staged,
+    /// unstaged and untracked. Paths are repo-relative with `/` separators, sorted, without
+    /// duplicates. Renames appear as a delete plus an add.
+    pub fn changed_files(&self, base: &str) -> Result<Vec<String>> {
+        Ok(self.changed(base)?.files.into_iter().collect())
+    }
+
+    /// The same between two commits, without what isn't committed.
+    pub fn changed_between(&self, base: &str, head: &str) -> Result<Changed> {
+        let mut changed = Changed::default();
+        changed.read(&self.git_ok(&[&DIFF_NAMES[..], &[base, head, "--"]].concat())?);
+        Ok(changed)
+    }
+
+    /// [`Repo::changed_files`], and which of them stand for more files than git names.
+    pub fn changed(&self, base: &str) -> Result<Changed> {
+        let from = self.merge_base(base)?.unwrap_or_else(|| base.to_string());
+        let mut changed = Changed::default();
+        let diffs: [Vec<&str>; 3] = [
+            [&DIFF_NAMES[..], &[&from, "HEAD"]].concat(),
+            [&DIFF_NAMES[..], &["--cached"]].concat(),
+            DIFF_NAMES.to_vec(),
+        ];
+        for args in &diffs {
+            changed.read(&self.git_ok(args)?);
+        }
+        let new = self.git_ok(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        for path in split_nul(&new) {
+            // `inner/`: a repo in a folder that git doesn't track.
+            changed.add(path, path.ends_with('/') || self.is_link(path));
+        }
+        for file in self.hidden_changes()?.into_iter().filter(|f| !f.not_here) {
+            changed.add(&file.path, file.folder);
+        }
+        Ok(changed)
+    }
+
+    fn is_link(&self, path: &str) -> bool {
+        let about = std::fs::symlink_metadata(self.root.join(path));
+        about.is_ok_and(|is| is.is_symlink())
+    }
+
+    /// The files that differ from the index although git was told not to look at them, with
+    /// `git update-index --skip-worktree` or `--assume-unchanged`, or with a sparse checkout.
+    pub fn hidden_changes(&self) -> Result<Vec<HiddenChange>> {
+        let listed = self.git_ok(&["ls-files", "-v", "--stage", "-z"])?;
+        let mut changes = Vec::new();
+        // The files that are there, with the blob id from the index.
+        let mut there: Vec<(&str, &str)> = Vec::new();
+        let mut folders: BTreeSet<&str> = BTreeSet::new();
+        for entry in split_nul(&listed) {
+            // `<flag> <mode> <id> <stage>\t<path>`
+            let Some((flag, (about, path))) =
+                hidden(entry).and_then(|(flag, rest)| Some((flag, rest.split_once('\t')?)))
+            else {
+                continue;
+            };
+            let mut about = about.split(' ');
+            let (mode, id) = (about.next(), about.next().unwrap_or_default());
+            if mode.is_some_and(is_folder) || self.is_link(path) {
+                folders.insert(path);
+            }
+            let mut change = |not_here| {
+                changes.push(HiddenChange {
+                    path: path.to_string(),
+                    not_here,
+                    folder: folders.contains(path),
+                });
+            };
+            match std::fs::symlink_metadata(self.root.join(path)) {
+                Err(_) => change(flag == 'S'),
+                Ok(_) if mode == Some("160000") => {
+                    if self.submodule_state(path)?.is_some_and(|state| state != id) {
+                        change(false);
+                    }
+                }
+                Ok(is) if is.is_file() => there.push((path, id)),
+                Ok(_) => change(false),
+            }
+        }
+        // git reads one path per line here.
+        let (there, odd): (Vec<_>, Vec<_>) = there
+            .into_iter()
+            .partition(|(path, _)| !path.contains(['\n', '"']));
+        let mut differs: Vec<&str> = odd.into_iter().map(|(path, _)| path).collect();
+        if !there.is_empty() {
+            let paths: String = there.iter().map(|(path, _)| format!("{path}\n")).collect();
+            let args = ["hash-object", "--stdin-paths"];
+            let out = run_with(self.command(), &args, &paths)?;
+            if out.code != 0 {
+                return Err(failed(&args, &out));
+            }
+            let now = text(&args, out.stdout)?;
+            let pairs = now.lines().zip(&there);
+            differs.extend(
+                pairs
+                    .filter(|(now, (_, id))| now != id)
+                    .map(|(_, (path, _))| *path),
+            );
+        }
+        changes.extend(differs.into_iter().map(|path| HiddenChange {
+            path: path.to_string(),
+            not_here: false,
+            folder: folders.contains(path),
+        }));
+        Ok(changes)
+    }
+
+    /// Every file and submodule at `rev`.
+    pub fn tree_entries(&self, rev: &str) -> Result<Vec<TreeEntry>> {
+        let out = self.git_ok(&["ls-tree", "-r", "-z", rev])?;
+        // Each entry: "<mode> <type> <id>\t<path>"
+        Ok(split_nul(&out)
+            .filter_map(|entry| {
+                let (meta, path) = entry.split_once('\t')?;
+                let mut parts = meta.split(' ');
+                let mode = parts.next()?.to_string();
+                let kind = parts.next()?;
+                Some(TreeEntry {
+                    path: path.to_string(),
+                    mode,
+                    id: parts.next()?.to_string(),
+                    submodule: kind == "commit",
+                })
+            })
+            .collect())
+    }
+
+    /// Every file and submodule in the index.
+    pub fn tracked(&self) -> Result<Vec<Tracked>> {
+        let out = self.git_ok(&["ls-files", "-v", "--stage", "-z"])?;
+        // Each entry: "<tag> <mode> <id> <stage>\t<path>"
+        Ok(split_nul(&out)
+            .filter_map(|entry| {
+                let (about, path) = entry.split_once('\t')?;
+                let (tag, about) = about.split_once(' ')?;
+                Some(Tracked {
+                    path: path.to_string(),
+                    mode: about.split(' ').next()?.to_string(),
+                    hidden: tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()),
+                })
+            })
+            .collect())
+    }
+
+    /// What is checked out in the submodule at `path`: its commit, followed by a hash of the edits
+    /// to the files it tracks if there are any. New files don't count, as a build can leave some
+    /// there. `Ok(None)` when it is not checked out.
+    pub fn submodule_edits(&self, path: &str) -> Result<Option<String>> {
+        let dir = self.root.join(path);
+        // Without this, git would answer for the repo around it.
+        if !dir.join(".git").exists() {
+            return Ok(None);
+        }
+        let ask = |args: &[&str]| -> Result<Option<Vec<u8>>> {
+            let out = run(in_dir(command("git"), &dir), args)?;
+            Ok((out.code == 0).then_some(out.stdout))
+        };
+        let Some(head) = ask(&["rev-parse", "HEAD"])? else {
+            return Ok(None);
+        };
+        let mut state = String::from_utf8_lossy(&head).trim().to_string();
+        let edits = ask(&["diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"])?;
+        if let Some(edits) = edits.filter(|e| !e.is_empty()) {
+            state.push('+');
+            state.push_str(&hex::encode(Sha256::digest(&edits)));
+        }
+        Ok(Some(state))
+    }
+
+    /// What is checked out in the submodule at `path`: its commit, followed by a `+` and the
+    /// [`Repo::files_id`] if its files are not those of the commit. New files count, too, unless the
+    /// submodule ignores them. `Ok(None)` when it is not checked out.
+    pub fn submodule_state(&self, path: &str) -> Result<Option<String>> {
+        let dir = self.root.join(path);
+        // Without this, git would answer for the repo around it.
+        if !dir.join(".git").exists() {
+            return Ok(None);
+        }
+        let Some((inner, _)) = find(in_dir(command("git"), &dir))? else {
+            return Ok(None);
+        };
+        let Some(mut state) = inner.commit_of("HEAD")? else {
+            return Ok(None);
+        };
+        let files = inner.files_id()?;
+        if inner.tree_of("HEAD")?.as_ref() != Some(&files) {
+            state.push('+');
+            state.push_str(&files);
+        }
+        Ok(Some(state))
+    }
+
+    /// What is at `path` now: a hash of a file's bytes, where a link leads and the file there, or
+    /// the state of a submodule or another repo in this one. `Ok(None)` when none of these is there. An error means
+    /// that something is there and can't be read, which is not the same.
+    pub fn content_id(&self, path: &str) -> std::io::Result<Option<String>> {
+        let full = self.root.join(path);
+        let about = match std::fs::symlink_metadata(&full) {
+            Ok(about) => about,
+            // The second: a folder on the way is a file now.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if about.is_symlink() {
+            let to = std::fs::read_link(&full)?;
+            let to = Sha256::digest(to.as_os_str().as_encoded_bytes());
+            // The file it leads to can be outside of the repo, where git sees no change.
+            let behind = std::fs::read(&full).unwrap_or_default();
+            let behind = hex::encode(Sha256::digest(behind));
+            return Ok(Some(format!("link {} {behind}", hex::encode(to))));
+        }
+        if about.is_dir() {
+            return self.submodule_state(path).map_err(std::io::Error::other);
+        }
+        Ok(Some(hex::encode(Sha256::digest(std::fs::read(&full)?))))
+    }
+
+    /// The commit that the next commit pins each submodule to, by path.
+    pub fn pinned_submodules(&self) -> Result<BTreeMap<String, String>> {
+        let out = self.git_ok(&["ls-files", "--stage", "-z"])?;
+        // Each entry: "<mode> <id> <stage>\t<path>"
+        Ok(split_nul(&out)
+            .filter_map(|entry| {
+                let (about, path) = entry.strip_prefix("160000 ")?.split_once('\t')?;
+                Some((path.to_string(), about.split(' ').next()?.to_string()))
+            })
+            .collect())
+    }
+}
+
+/// A program that Git for Windows brings along, such as `bin/bash.exe`. Asks git where it is.
+#[cfg(windows)]
+pub fn program_of_git(path: &str) -> Option<PathBuf> {
+    let out = command("git").arg("--exec-path").output().ok()?;
+    let exec = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    // `Git\mingw64\libexec\git-core`, or without `mingw64`.
+    let found = exec
+        .ancestors()
+        .skip(2)
+        .take(2)
+        .map(|root| root.join(path))
+        .find(|p| p.is_file())?;
+    Some(found.components().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_linked_worktree_has_its_own_git_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (work, store) = (tmp.path().join("work"), tmp.path().join("store"));
+        std::fs::create_dir(&work).unwrap();
+        // As `GIT_DIR` and `GIT_WORK_TREE` name it: there is no `.git` in `work`.
+        let repo = Repo {
+            root: work,
+            common_dir: store.clone(),
+            git_dir: Some(store),
+        };
+        repo.git_ok(&["init", "-q"]).unwrap();
+        repo.git_ok(&["config", "user.name", "t"]).unwrap();
+        repo.git_ok(&["config", "user.email", "t@example.com"])
+            .unwrap();
+        repo.git_ok(&["commit", "-q", "--allow-empty", "-m", "one"])
+            .unwrap();
+        let side = tmp.path().join("side");
+        let dir = side.to_str().unwrap();
+        repo.git_ok(&["worktree", "add", "-q", "--detach", dir])
+            .unwrap();
+        let folder = |r: &Repo| r.git_ok(&["rev-parse", "--absolute-git-dir"]).unwrap();
+        let linked = repo.linked_worktree(side.clone());
+        assert!(folder(&linked).contains("worktrees"), "{}", folder(&linked));
+        assert_eq!(linked.head().unwrap(), repo.head().unwrap());
+        // Another root alone would use the index of `work`.
+        let moved = Repo { root: side, ..repo };
+        assert!(!folder(&moved).contains("worktrees"));
+    }
+}

@@ -1,0 +1,389 @@
+//! Lets checks run only while they fit this computer, and says what happened when they didn't.
+//!
+//! One [`Governor`] serves a preci process. It joins the line of all preci processes of this user
+//! ([`crate::budget`]), knows what each check needed before ([`crate::history`]), gives its tools
+//! a share of the cores ([`crate::tame`]) and runs a check that ran out of memory once more,
+//! alone and with fewer workers.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use preci_core::config::CheckDef;
+use preci_core::report::{Resource, ResourceUse, Shortage, size_of};
+
+use crate::budget::{Answer, Budget, Claim, INSIDE, Need, Slot, Waiting, inside_another};
+use crate::history::{self, Known};
+use crate::machine::Machine;
+use crate::tame::{self, Limits};
+
+/// How long a check waits for the checks of other preci runs.
+const WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
+const ASK_AGAIN: Duration = Duration::from_millis(300);
+/// The most that one pause between two questions adds to the wait. A longer one means that the
+/// computer slept, and the others with it.
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
+/// At first, because checks that become ready together start one after the other.
+const ASK_SOON: Duration = Duration::from_millis(30);
+
+pub struct Governor {
+    dir: Option<PathBuf>,
+    budget: Arc<Budget>,
+    /// The id that checks find in [`INSIDE`].
+    inside: String,
+    wait_limit: Duration,
+    /// Taken instead of a look at this computer.
+    machine: Option<Machine>,
+}
+
+/// The run that asks, as other runs and people see it.
+#[derive(Clone)]
+pub struct Governed {
+    pub governor: Arc<Governor>,
+    /// The id of the run.
+    pub run: String,
+    /// For people: the repo or worktree.
+    pub place: String,
+    /// The same for every worktree of a repo.
+    pub scope: String,
+}
+
+impl Governor {
+    /// `dir`: the folder that every preci of this user shares. Without one, only the checks of
+    /// this process are weighed against each other.
+    pub fn new(dir: Option<PathBuf>) -> Arc<Governor> {
+        Governor::on(None, dir)
+    }
+
+    /// Plan as if this computer had what `machine` says.
+    #[doc(hidden)]
+    pub fn on(machine: Option<Machine>, dir: Option<PathBuf>) -> Arc<Governor> {
+        // Our memory is part of what the outer check was given. If we waited in line for it to
+        // end, neither would.
+        let inside = dir.as_deref().is_some_and(inside_another);
+        let budget = Budget::open(dir.as_deref().filter(|_| !inside));
+        let outer = std::env::var(INSIDE).ok().filter(|_| inside);
+        Arc::new(Governor {
+            inside: outer.unwrap_or_else(|| budget.id.clone()),
+            budget: Arc::new(budget),
+            dir,
+            wait_limit: wait_limit(),
+            machine,
+        })
+    }
+
+    pub fn is_inside_another(&self) -> bool {
+        self.inside != self.budget.id
+    }
+}
+
+fn wait_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("PRECI_TEST_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    WAIT_LIMIT
+}
+
+/// One check on its way through the line.
+pub(crate) struct Turn {
+    by: Governed,
+    key: String,
+    known: Option<Known>,
+    own_limit: Option<u64>,
+    /// What it needs, as far as the kind of tool says it.
+    guess: Need,
+    what: String,
+    slot: Option<Arc<Slot>>,
+    /// Set for the second try.
+    retry: Option<Retry>,
+    waited: Duration,
+}
+
+struct Retry {
+    workers: usize,
+    js_heap_mb: Option<u64>,
+}
+
+/// What a check that may start now gets.
+#[derive(Default)]
+pub(crate) struct Share {
+    pub workers: usize,
+    pub limits: Limits,
+    pub inside: Option<String>,
+}
+
+impl Turn {
+    /// Join the line now, so that the checks that become ready together know of each other.
+    pub(crate) fn join(
+        by: &Governed,
+        name: &str,
+        def: &CheckDef,
+        root: &Path,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Turn {
+        let key = history::key(&by.scope, name, def);
+        let dir = by.governor.dir.as_deref();
+        let known = dir.and_then(|d| history::recall(d, &key));
+        let machine = by.governor.machine.or_else(Machine::read);
+        let cores = machine.map_or_else(crate::machine::cores, |m| m.cores);
+        let mut guess = history::guess(def);
+        if tame::runs_cargo(def)
+            && let Some(jobs) = tame::own_cargo_jobs(def, root, cores, get)
+        {
+            // It starts that many, whatever its share is, so a smaller share needs no less.
+            guess = Need {
+                base: guess.with(jobs),
+                per_worker: 0,
+            };
+        }
+        let mut turn = Turn {
+            guess,
+            by: by.clone(),
+            key,
+            known,
+            own_limit: def.memory,
+            what: format!("{name} of {}", by.place),
+            slot: None,
+            retry: None,
+            waited: Duration::ZERO,
+        };
+        turn.enter();
+        turn
+    }
+
+    fn enter(&mut self) {
+        let known = self.known.as_ref().filter(|k| k.peak > 0);
+        let mut need = known.map_or(self.guess, |k| k.need(self.guess));
+        if let Some(limit) = self.own_limit
+            && need.with(crate::machine::cores()) > limit
+        {
+            need = Need {
+                base: limit,
+                per_worker: 0,
+            };
+        }
+        let remembered = self.known.as_ref().and_then(|k| k.most_workers);
+        let claim = Claim {
+            n: 0,
+            owner: String::new(),
+            run: self.by.run.clone(),
+            what: self.what.clone(),
+            since: 0,
+            running: false,
+            need,
+            most_workers: match &self.retry {
+                Some(retry) => retry.workers,
+                None => remembered.unwrap_or(usize::MAX),
+            },
+            alone: self.retry.is_some(),
+            planned: 0,
+            used: 0,
+            passed: 0,
+            asked: 0,
+        };
+        self.slot = Some(Arc::new(self.by.governor.budget.join(claim)));
+    }
+
+    /// Wait until the check may start. `tell` hears each time its place in the line changes.
+    pub(crate) async fn wait(
+        &mut self,
+        def: &CheckDef,
+        root: &Path,
+        get: impl Fn(&str) -> Option<String>,
+        tell: impl Fn(String),
+    ) -> Result<Share, Shortage> {
+        let started = Instant::now();
+        let slot = Arc::clone(
+            self.slot
+                .as_ref()
+                .expect("a turn starts by joining the line"),
+        );
+        let mut told: Option<Waiting> = None;
+        let mut behind_others = Duration::ZERO;
+        let mut asked = Instant::now();
+        let (machine, workers) = loop {
+            let Some(machine) = self.by.governor.machine.or_else(Machine::read) else {
+                // Nothing to plan with. Then only the cores are shared out.
+                slot.insist(0);
+                break (None, crate::machine::cores());
+            };
+            let answer = slot.ask(&machine);
+            behind_others += counted(asked.elapsed());
+            asked = Instant::now();
+            let waiting = match answer {
+                Answer::Start { workers, .. } => break (Some(machine), workers),
+                Answer::Wait(waiting) => waiting,
+                Answer::Busy => {
+                    tokio::time::sleep(ASK_AGAIN).await;
+                    continue;
+                }
+            };
+            if told.as_ref() != Some(&waiting) {
+                tell(line_of(&waiting));
+                told = Some(waiting.clone());
+            }
+            if waiting.for_others_only {
+                if behind_others >= self.by.governor.wait_limit {
+                    let need = self.least_need();
+                    if machine.room > need.saturating_add(machine.low()) {
+                        slot.insist(need);
+                        break (Some(machine), 1);
+                    }
+                    self.waited += started.elapsed();
+                    return Err(Shortage {
+                        of: Resource::Memory,
+                        proven: true,
+                        computer: !machine.own_limit,
+                        why: format!(
+                            "it waited {} for memory. It needs about {}, and this computer has {} left",
+                            minutes(behind_others),
+                            size_of(need),
+                            size_of(machine.available)
+                        ),
+                        running: waiting.for_,
+                    });
+                }
+            } else {
+                behind_others = Duration::ZERO;
+            }
+            let pause = if started.elapsed() < Duration::from_secs(1) {
+                ASK_SOON
+            } else {
+                ASK_AGAIN
+            };
+            tokio::time::sleep(pause).await;
+        };
+        self.waited += started.elapsed();
+        let cores = machine.map_or_else(crate::machine::cores, |m| m.cores);
+        let heap = match &self.retry {
+            Some(retry) => retry.js_heap_mb,
+            None => self.known.as_ref().and_then(|k| k.js_heap_mb),
+        };
+        Ok(Share {
+            workers,
+            limits: tame::limits(def, root, workers, cores, heap, get),
+            inside: Some(self.by.governor.inside.clone()),
+        })
+    }
+
+    fn least_need(&self) -> u64 {
+        let known = self.known.as_ref().filter(|k| k.peak > 0);
+        let need = known.map_or(self.guess, |k| k.need(self.guess));
+        need.with(1).min(self.own_limit.unwrap_or(u64::MAX))
+    }
+
+    pub(crate) fn slot(&self) -> Option<Arc<Slot>> {
+        self.slot.clone()
+    }
+
+    pub(crate) fn usual_peak(&self) -> Option<u64> {
+        self.known.as_ref().map(|k| k.peak).filter(|p| *p > 0)
+    }
+
+    pub(crate) fn beside(&self) -> Vec<String> {
+        self.slot.as_ref().map(|s| s.beside()).unwrap_or_default()
+    }
+
+    /// Give the memory back.
+    pub(crate) fn leave(&mut self) {
+        self.slot = None;
+    }
+
+    /// Queue again after `shortage`, once: alone, and with a quarter of the workers.
+    pub(crate) fn again(&mut self, workers: usize, js_heap: bool) -> bool {
+        if self.retry.is_some() {
+            return false;
+        }
+        self.leave();
+        let js_heap_mb = js_heap.then(Machine::read).flatten().map(|m| {
+            // Node takes 2 to 4 GB by itself, depending on its version and the computer.
+            let mb = |bytes: u64| bytes >> 20;
+            mb(m.available / 4 * 3)
+                .min(mb(m.total / 2))
+                .clamp(2048, 8192)
+        });
+        self.retry = Some(Retry {
+            workers: (workers / 4).max(1),
+            js_heap_mb,
+        });
+        self.enter();
+        true
+    }
+
+    /// Keep what this run showed for the next one.
+    pub(crate) fn learn(&self, passed: bool, peak: u64, ms: u64, workers: usize) {
+        let Some(dir) = self.by.governor.dir.as_deref() else {
+            return;
+        };
+        if peak == 0 || (!passed && self.usual_peak().is_some_and(|usual| peak < usual)) {
+            // A check that fails early needs less than one that doesn't.
+            return;
+        }
+        history::remember(dir, &self.key, |known| {
+            known.measured(peak, workers, self.guess);
+            if passed {
+                known.ms = ms;
+            }
+            if let Some(retry) = self.retry.as_ref().filter(|_| passed) {
+                known.most_workers = Some(retry.workers);
+                known.js_heap_mb = retry.js_heap_mb;
+                known.limited_at = crate::budget::now_ms();
+            }
+        });
+    }
+
+    pub(crate) fn report(&self, peak: u64, limits: &Limits) -> ResourceUse {
+        ResourceUse {
+            peak_bytes: peak,
+            // Asking takes a moment, too.
+            waited_ms: match u64::try_from(self.waited.as_millis()).unwrap_or(u64::MAX) {
+                ms if ms < 200 => 0,
+                ms => ms,
+            },
+            limits: limits.shown(),
+            retried: self.retry.is_some(),
+            shortage: None,
+            hint: None,
+        }
+    }
+}
+
+fn minutes(d: Duration) -> String {
+    match d.as_secs() {
+        s if s < 90 => format!("{s} seconds"),
+        s => format!("{} minutes", s / 60),
+    }
+}
+
+fn line_of(w: &Waiting) -> String {
+    let shown = w.for_.iter().take(3).map(|n| format!("`{n}`"));
+    let more = match w.for_.len() {
+        0..=3 => String::new(),
+        n => format!(" and {} more", n - 3),
+    };
+    format!(
+        "waiting for memory, number {} in line, after {}{more}",
+        w.place,
+        shown.collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// How much of the time between two questions counts as waiting.
+fn counted(since_last: Duration) -> Duration {
+    since_last.min(LONGEST_PAUSE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_night_asleep_is_no_long_wait() {
+        assert_eq!(counted(ASK_AGAIN), ASK_AGAIN);
+        assert!(counted(Duration::from_secs(8 * 60 * 60)) < WAIT_LIMIT / 10);
+    }
+}

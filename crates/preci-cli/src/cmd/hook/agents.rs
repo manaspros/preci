@@ -1,0 +1,587 @@
+//! `preci hook codex|copilot|cursor <event>` and `preci hook git pre-push`.
+//!
+//! Codex's hook payload and exit codes match Claude Code's closely enough that both share one
+//! decision path (`preci_agents::claude::hook`). The git hook has no payload: it runs the checks
+//! for the repo it is started in.
+
+use clap::{Args, ValueEnum};
+use preci_agents::claude::hook::{
+    BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, config_block_message,
+    guarded, match_pre_tool_use, pre_tool_use, stop, unchecked_message,
+};
+use preci_agents::{copilot, cursor};
+use preci_core::config::{Mode, Trigger};
+
+use super::{CliBackend, OutputMode, emit, force_panic_for_tests, log_error, payload_cwd};
+use super::{NOT_HEAD_NOTE, others_note, quiet_panics, read_stdin};
+use crate::cmd::wait::{Waited, wait_for_done};
+use crate::pipeline::shared;
+
+#[derive(Args, Debug)]
+pub struct CodexHookArgs {
+    #[arg(value_enum)]
+    pub event: CodexEvent,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexEvent {
+    /// Before a shell command: run the checks when it is a push or PR.
+    PreToolUse,
+    /// When the agent is about to stop: ask for a run if changes are unchecked.
+    Stop,
+}
+
+pub fn codex_hook(args: CodexHookArgs) -> i32 {
+    let stdin = read_stdin();
+    let event = format!("{:?}", args.event);
+    let (response, cwd) = match args.event {
+        CodexEvent::PreToolUse => {
+            // Fast path: nothing below runs unless this is a push or PR command.
+            let Some(m) = match_pre_tool_use(&stdin) else {
+                return 0;
+            };
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                pre_tool_use(&stdin, &CliBackend)
+            });
+            (response, m.cwd)
+        }
+        CodexEvent::Stop => {
+            let cwd = payload_cwd(&stdin);
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                stop(&stdin, &CliBackend)
+            });
+            // Also covers a fail-open response: Codex wants JSON on every exit-0 Stop.
+            (stop_json(response), cwd)
+        }
+    };
+    if let Some(cause) = &response.cause {
+        log_error("codex", cwd.as_deref(), &event, cause);
+    }
+    emit(&response)
+}
+
+/// Codex wants JSON on stdout whenever Stop exits 0, and has no `additionalContext` for Stop:
+/// the way to hand the agent a message is `{"decision":"block","reason":...}`, which continues
+/// the turn once (`stop_hook_active` ends the loop). Anything quiet becomes `{}`.
+fn stop_json(mut response: HookResponse) -> HookResponse {
+    if response.exit_code != 0 {
+        return response;
+    }
+    let context = serde_json::from_str::<serde_json::Value>(&response.stdout)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/hookSpecificOutput/additionalContext")
+                .and_then(|t| t.as_str().map(str::to_string))
+        });
+    response.stdout = match context {
+        Some(reason) => format!(
+            "{}\n",
+            serde_json::json!({"decision": "block", "reason": reason})
+        ),
+        None => "{}\n".to_string(),
+    };
+    response
+}
+
+#[derive(Args, Debug)]
+pub struct CopilotHookArgs {
+    #[arg(value_enum)]
+    pub event: CodexEvent,
+}
+
+/// Copilot denies the tool call on any non-zero exit, so every path here ends in exit 0.
+pub fn copilot_hook(args: CopilotHookArgs) -> i32 {
+    let stdin = copilot::claude_payload(&read_stdin());
+    let event = format!("{:?}", args.event);
+    let (response, cwd) = match args.event {
+        CodexEvent::PreToolUse => {
+            let Some(m) = match_pre_tool_use(&stdin) else {
+                return 0;
+            };
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                pre_tool_use(&stdin, &CliBackend)
+            });
+            (copilot::finish_pre_tool_use(response), m.cwd)
+        }
+        CodexEvent::Stop => {
+            let cwd = payload_cwd(&stdin);
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                stop(&stdin, &CliBackend)
+            });
+            (copilot::finish_stop(response), cwd)
+        }
+    };
+    if let Some(cause) = &response.cause {
+        log_error("copilot", cwd.as_deref(), &event, cause);
+    }
+    emit(&response)
+}
+
+#[derive(Args, Debug)]
+pub struct CursorHookArgs {
+    #[arg(value_enum)]
+    pub event: CursorEvent,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorEvent {
+    /// Before a shell command: run the checks when it is a push or PR.
+    BeforeShellExecution,
+}
+
+/// Cursor blocks on anything but valid JSON, so every path here prints a permission.
+pub fn cursor_hook(args: CursorHookArgs) -> i32 {
+    let event = format!("{:?}", args.event);
+    let stdin = cursor::claude_payload(&read_stdin());
+    let Some(m) = match_pre_tool_use(&stdin) else {
+        return emit(&cursor::finish(HookResponse::pass()));
+    };
+    quiet_panics();
+    let response = cursor::finish(guarded(HOOK_TIMEOUT, move || {
+        force_panic_for_tests();
+        pre_tool_use(&stdin, &CliBackend)
+    }));
+    if let Some(cause) = &response.cause {
+        log_error("cursor", m.cwd.as_deref(), &event, cause);
+    }
+    emit(&response)
+}
+
+#[derive(Args, Debug)]
+pub struct GitHookArgs {
+    /// The hook to run. Git passes the remote name and URL after it.
+    #[arg(value_enum)]
+    pub hook: GitEvent,
+    /// What git passes to the hook: the remote's name, then its URL. Signoff uses the name.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub rest: Vec<String>,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitEvent {
+    /// Run the checks before `git push` sends anything.
+    PrePush,
+}
+
+/// Most of git's ref list we read: one line per ref, so this is far more than a push needs.
+const REF_LIST_CAP: u64 = 1024 * 1024;
+
+/// What the ref lines on stdin say about the push.
+#[derive(Debug, PartialEq, Eq)]
+enum PushPlan {
+    /// Check the repo as it is (HEAD is pushed, or git told us nothing).
+    Check {
+        /// The other refs that go along, as (name, object id). Their code is not checked.
+        others: Vec<(String, String)>,
+    },
+    /// Every ref is a delete or a tag: there is no new branch code to check.
+    NothingToCheck,
+    /// Only commits other than HEAD are being pushed.
+    NotHead,
+}
+
+/// `<local ref> <local sha> <remote ref> <remote sha>` per line. A tag never starts a check, but
+/// it is listed among the others when branches are pushed with it.
+fn plan_push(refs: &str, head: &str) -> PushPlan {
+    let mut others: Vec<(String, String)> = Vec::new();
+    let (mut seen_any, mut seen_branch, mut seen_head) = (false, false, false);
+    for line in refs.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(local_ref), Some(sha)) = (f.next(), f.next()) else {
+            continue;
+        };
+        seen_any = true;
+        if sha.bytes().all(|b| b == b'0') {
+            continue;
+        }
+        let tag = local_ref.strip_prefix("refs/tags/");
+        seen_branch |= tag.is_none();
+        if sha == head {
+            seen_head |= tag.is_none();
+            continue;
+        }
+        let name = tag
+            .or_else(|| local_ref.strip_prefix("refs/heads/"))
+            .unwrap_or(local_ref);
+        let entry = (name.to_string(), sha.to_string());
+        if !others.contains(&entry) {
+            others.push(entry);
+        }
+    }
+    if seen_head || !seen_any {
+        PushPlan::Check { others }
+    } else if seen_branch {
+        PushPlan::NotHead
+    } else {
+        PushPlan::NothingToCheck
+    }
+}
+
+/// The ref list git writes to stdin, bounded. Not read from a terminal (a hand-run hook would
+/// wait forever). A read error is an error: the caller fails open.
+fn read_ref_list() -> Result<String, String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Ok(String::new());
+    }
+    let mut buf = Vec::new();
+    stdin
+        .take(REF_LIST_CAP)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read the ref list git sent: {e}"))?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Exit 1 (blocking the push) when the checks fail in `mode: block`, or on a guard block.
+pub fn git_hook(args: GitHookArgs) -> i32 {
+    let GitEvent::PrePush = args.hook;
+    quiet_panics();
+    // Git passes the remote's name (or URL) first.
+    let remote = args.rest.first().cloned();
+    let response = guarded(HOOK_TIMEOUT, move || {
+        force_panic_for_tests();
+        read_ref_list()
+            .map_err(BackendError::from)
+            .and_then(|refs| {
+                if let Some(held) = old_mark(&refs) {
+                    return Ok(held);
+                }
+                let answer = pre_push(&refs, remote.as_deref())?;
+                // The checks may have failed for a commit that was marked before.
+                Ok(match answer.exit_code {
+                    0 => old_mark(&refs).unwrap_or(answer),
+                    _ => answer,
+                })
+            })
+            .unwrap_or_else(|e| match e {
+                BackendError::Config(problem) => HookResponse {
+                    exit_code: 1,
+                    stderr: config_block_message(&problem),
+                    ..HookResponse::pass()
+                },
+                BackendError::Unchecked(problem) => HookResponse {
+                    stderr: unchecked_message(&problem),
+                    ..HookResponse::pass()
+                },
+                BackendError::Internal(cause) => HookResponse::fail_open(cause),
+            })
+    });
+    if let Some(cause) = &response.cause {
+        log_error("git", None, "pre-push", cause);
+    }
+    emit(&response)
+}
+
+/// Hold a push that sends a mark which is not about its commit. git has chosen the commit already, so
+/// it can't be taken off here.
+fn old_mark(refs: &str) -> Option<HookResponse> {
+    let repo = super::repo_at(None).ok()??;
+    let head = repo.head().ok();
+    for line in refs.lines() {
+        let mut fields = line.split_whitespace();
+        let (name, id) = (fields.next()?, fields.next()?);
+        if id.bytes().all(|b| b == b'0') {
+            continue;
+        }
+        let Some(commit) = repo.commit_of(id).ok().flatten() else {
+            continue;
+        };
+        if !super::has_old_mark(&repo, &commit)
+            || preci_agents::signoff::is_pushed(&repo, &commit).unwrap_or(false)
+        {
+            continue;
+        }
+        let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+        let how = match head.as_ref() == Some(&commit) {
+            true => "Run `preci signoff --clear`, then push again".to_string(),
+            false => format!(
+                "Check it out with `git switch {name}`, run `preci signoff --clear`, then push again"
+            ),
+        };
+        return Some(HookResponse {
+            exit_code: 1,
+            stderr: super::held_for_mark(&format!("The last commit of `{name}`"), &how),
+            ..HookResponse::pass()
+        });
+    }
+    None
+}
+
+const NO_REPO: &str = "git started its pre-push hook, but preci found no repo with files to check here (a bare repo has none). Push from a checkout of the repo, or run `preci doctor`.";
+
+fn pre_push(refs: &str, remote: Option<&str>) -> Result<HookResponse, BackendError> {
+    let backend = CliBackend;
+    // A push that only deletes refs (or sends tags) has nothing to check: leave before any
+    // config is read.
+    if plan_push(refs, "") == PushPlan::NothingToCheck {
+        return Ok(HookResponse::pass());
+    }
+    // git runs this hook for a repo, so finding none is a problem, and never a pass.
+    let Some(repo) = super::repo_to_check(None)? else {
+        return Ok(HookResponse {
+            stderr: unchecked_message(NO_REPO),
+            ..HookResponse::pass()
+        });
+    };
+    let mode = backend.mode(None, Trigger::Push);
+    if mode == Ok(None) {
+        return Ok(HookResponse::pass());
+    }
+    let head = repo.head().map_err(|e| e.to_string())?;
+    let PushPlan::Check { others } = plan_push(refs, &head) else {
+        return Ok(HookResponse {
+            stderr: format!("{NOT_HEAD_NOTE}\n"),
+            ..HookResponse::pass()
+        });
+    };
+    // Before a problem with the config is one: this push may be what repairs it.
+    let beside: Vec<&(String, String)> = others.iter().filter(|(_, sha)| *sha != head).collect();
+    if beside.is_empty()
+        && let Some(text) = super::only_ci(&repo)
+    {
+        return Ok(HookResponse {
+            stderr: text,
+            ..HookResponse::pass()
+        });
+    }
+    // Only now: a broken config must not hold a push that would not have been checked.
+    let Some(mode) = mode? else {
+        return Ok(HookResponse::pass());
+    };
+    // An annotated tag has its own id; when it names HEAD, its code is what gets checked.
+    let unchecked: Vec<String> = others
+        .into_iter()
+        .filter(|(_, sha)| repo.commit_of(sha).ok().flatten().as_ref() != Some(&head))
+        .map(|(name, _)| name)
+        .collect();
+    let mut response = check_head(&backend, mode, remote, refs)?;
+    if let Some(note) = others_note(&unchecked) {
+        response.stderr.insert_str(0, &format!("{note}\n"));
+    }
+    Ok(response)
+}
+
+/// A coding agent runs `git push` in a tool call that may end before the checks do. Run them in
+/// the background, and when the time is nearly up hold the push and say how to wait. The next push
+/// of the same takes the result, whatever it is: also a run without a result is one, and an agent
+/// could never deliver if each push started over.
+///
+/// `None`: they can't run this way.
+fn within(patience: std::time::Duration, mode: Mode, refs: &str) -> Result<Option<Within>, String> {
+    // A signed run starts over each time.
+    let Some(repo) = super::repo_at(None)? else {
+        return Ok(None);
+    };
+    if crate::verify::wanted(&repo).unwrap_or(true) || crate::machine::inside_a_check() {
+        return Ok(None);
+    }
+    let key = shared::key_of_push(&repo, refs);
+    if let Some(key) = &key
+        && let Some(id) = shared::left_by_the_last_push(&repo, key)
+    {
+        let dir = preci_core::paths::PreciPaths::for_repo(&repo)
+            .runs
+            .join(&id);
+        match wait_for_done(&dir, patience, &|| false) {
+            Waited::Going => return Ok(Some(Within::GoesOn(goes_on(&id, mode)))),
+            Waited::Gone => {}
+            Waited::Done => {
+                shared::taken_by_a_push(&repo, key);
+                if let Some(summary) = summary_of(&repo, &id) {
+                    return Ok(Some(Within::Done(summary)));
+                }
+            }
+        }
+    }
+    // Approved: a push must not choose its own checks.
+    let args = ["--agent", "--for-push", "--approved"].map(String::from);
+    let id = match crate::background::run(&repo, &args, patience) {
+        Ok(crate::background::Ended::HandedOver { id }) => id,
+        Ok(crate::background::Ended::Said { id, .. }) => {
+            return Ok(summary_of(&repo, &id).map(Within::Done));
+        }
+        Err(_) => return Ok(None),
+    };
+    if let Some(key) = &key {
+        shared::leave_for_the_next_push(&repo, key, &id);
+    }
+    Ok(Some(Within::GoesOn(goes_on(&id, mode))))
+}
+
+/// The answer to git when run `id` takes longer than the agent waits.
+fn goes_on(id: &str, mode: Mode) -> HookResponse {
+    let wait = crate::background::how_to_wait(id);
+    let held = mode == Mode::Block;
+    let what = if held {
+        "so this push did not happen yet. When they pass, push again: that is quick then"
+    } else {
+        "and this push goes ahead before they are done"
+    };
+    HookResponse {
+        exit_code: i32::from(held),
+        stderr: format!(
+            "preci: the checks take longer than your tool may wait, {what}. Run {id} goes on in the background. {wait}\n"
+        ),
+        ..HookResponse::pass()
+    }
+}
+
+enum Within {
+    Done(RunSummary),
+    GoesOn(HookResponse),
+}
+
+/// The saved result of run `id`. `None`: it left no report, so nothing is known.
+fn summary_of(repo: &preci_core::git::Repo, id: &str) -> Option<RunSummary> {
+    let dir = preci_core::paths::PreciPaths::for_repo(repo).runs.join(id);
+    let read = |name: &str| std::fs::read(dir.join(name)).ok();
+    let report: preci_core::report::RunReport =
+        serde_json::from_slice(&read("report.json")?).ok()?;
+    if dir.join("error.txt").exists() {
+        return None;
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&read("meta.json")?).ok()?;
+    let notes: Vec<String> = meta["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(String::from))
+        .collect();
+    super::count_if_held(repo, &report.commit, &report, report.exit_code());
+    Some(RunSummary {
+        exit_code: report.exit_code(),
+        warned: super::worth_a_word(&report),
+        unchecked: report.lets_push_through(),
+        digest: crate::output::render(&report, OutputMode::Agent, &notes, false),
+    })
+}
+
+/// Run the checks on HEAD and answer git.
+fn check_head(
+    backend: &CliBackend,
+    mode: Mode,
+    remote: Option<&str>,
+    refs: &str,
+) -> Result<HookResponse, String> {
+    if mode == Mode::Async {
+        let id = backend.start_detached_inner(None, remote)?;
+        return Ok(HookResponse {
+            stderr: format!(
+                "preci: started the checks in the background (run {id}). See the result with `preci wait {id}`.\n"
+            ),
+            ..HookResponse::pass()
+        });
+    }
+    let early = match crate::background::patience_now() {
+        Some(patience) => within(patience, mode, refs)?,
+        None => None,
+    };
+    let mut summary = match early {
+        Some(Within::GoesOn(response)) => return Ok(response),
+        Some(Within::Done(summary)) => summary,
+        None => backend.run_inner(None, Trigger::Push, OutputMode::Human, remote)?,
+    };
+    if summary.exit_code == 0
+        && let Some(left) = backend.left_out(None, &[])
+    {
+        summary.leave_out(left);
+    }
+    if summary.exit_code == 0 {
+        let mut said = String::new();
+        // Signoff: post the commit status once the push has landed. Never amends here, and
+        // never changes the answer to git.
+        if preci_agents::settings::load_default().signoff && !super::signs_results(None) {
+            match backend.signoff_from_pre_push(remote) {
+                Ok(Some(why)) => said = format!("{why}\n"),
+                Ok(None) => {}
+                Err(cause) => log_error("signoff", None, "pre-push", &cause),
+            }
+        }
+        // A guard warning is shown, but the push goes ahead.
+        if summary.warned {
+            said.push_str(&summary.digest);
+        }
+        return Ok(HookResponse {
+            stderr: said,
+            ..HookResponse::pass()
+        });
+    }
+    Ok(HookResponse {
+        exit_code: i32::from(summary.holds(mode)),
+        stdout: String::new(),
+        stderr: summary.digest,
+        cause: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "a1b2c3";
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+
+    fn check(others: &[(&str, &str)]) -> PushPlan {
+        PushPlan::Check {
+            others: others
+                .iter()
+                .map(|(name, sha)| (name.to_string(), sha.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn push_plans() {
+        let line = |r: &str, sha: &str| format!("{r} {sha} {r} {ZERO}\n");
+        let delete = format!("(delete) {ZERO} refs/heads/x abc\n");
+        let head = line("refs/heads/a", HEAD);
+        let other = line("refs/heads/b", "ffff");
+        let tag = line("refs/tags/v1", "eeee");
+        for (refs, plan) in [
+            (String::new(), check(&[])),
+            (head.clone(), check(&[])),
+            (delete.clone(), PushPlan::NothingToCheck),
+            (tag.clone(), PushPlan::NothingToCheck),
+            (line("refs/tags/v1", HEAD), PushPlan::NothingToCheck),
+            (other.clone(), PushPlan::NotHead),
+            (format!("{other}{tag}"), PushPlan::NotHead),
+            (format!("{head}{other}"), check(&[("b", "ffff")])),
+            (format!("{other}{head}"), check(&[("b", "ffff")])),
+            (format!("{delete}{head}"), check(&[])),
+            (format!("{head}{tag}"), check(&[("v1", "eeee")])),
+            (format!("{head}{}", line("refs/heads/b", HEAD)), check(&[])),
+        ] {
+            assert_eq!(plan_push(&refs, HEAD), plan, "{refs}");
+        }
+    }
+
+    #[test]
+    fn stop_output_is_always_json_and_never_additional_context() {
+        let quiet = stop_json(HookResponse::pass());
+        assert_eq!(quiet.stdout, "{}\n");
+        let open = stop_json(HookResponse::fail_open("boom"));
+        assert_eq!(open.stdout, "{}\n");
+        assert_eq!(open.exit_code, 0);
+        assert!(open.stderr.contains("not blocking"));
+        let ctx = serde_json::json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "run preci"}});
+        let r = stop_json(HookResponse {
+            stdout: format!("{ctx}\n"),
+            ..HookResponse::pass()
+        });
+        let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(v["decision"], "block");
+        assert_eq!(v["reason"], "run preci");
+        assert!(v.get("hookSpecificOutput").is_none());
+        let blocked = stop_json(HookResponse::block("no".into()));
+        assert_eq!((blocked.exit_code, blocked.stdout.as_str()), (2, ""));
+    }
+}

@@ -1,0 +1,21 @@
+preci is installed. It will answer at {{ .Values.publicUrl }}
+{{- if not .Values.ingress.enabled }}
+
+No Ingress was made, so point your own proxy at the Service {{ include "preci.fullname" . }}, port {{ int .Values.service.port }}.
+{{- end }}
+{{- if not (hasPrefix "https://" .Values.publicUrl) }}
+
+publicUrl isn't https, so logins and tokens cross the network unencrypted. Use https for more than a trial.
+{{- end }}
+{{- if not .Values.database.existingSecret }}
+
+The data is in SQLite on the volume data-{{ include "preci.fullname" . }}-0. Back it up; uninstalling keeps it.
+{{- end }}
+
+Check that it answers:
+
+  helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}
+
+To finish setup, open the link this prints. It prints nothing once setup is finished.
+
+  kubectl logs --namespace {{ .Release.Namespace }} statefulset/{{ include "preci.fullname" . }} | grep -F '/setup?token='

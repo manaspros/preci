@@ -1,0 +1,44 @@
+[package]
+name = "preci-e2e"
+description = "preci end-to-end exit tests: the built binary, driven as a user and an agent would"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "lib.rs"
+
+[[test]]
+name = "local"
+path = "local.rs"
+
+[[test]]
+name = "phase1"
+path = "phase1.rs"
+
+[[test]]
+name = "phase2"
+path = "phase2.rs"
+
+[[test]]
+name = "phase3"
+path = "phase3.rs"
+
+[dev-dependencies]
+preci-attest.workspace = true
+preci-client.workspace = true
+preci-core.workspace = true
+preci-server.workspace = true
+preci-stubs.workspace = true
+preci-testkit.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+tempfile.workspace = true
+ureq.workspace = true

@@ -1,0 +1,10 @@
+{
+  "_source": "Written by hand from the field table under 'JSON result' at https://code.claude.com/docs/en/plugin-evals (read 2026-12-22). The tool's source is not public.",
+  "schemaVersion": 1, "partial": false,
+  "aggregates": { "overallScore": 0.75, "casesPassed": 1, "casesTotal": 2 },
+  "cases": [
+    { "name": "writes-a-changelog", "aggregates": { "score": 1.0 }, "arms": { "with": [{ "error": null }] } },
+    { "name": "asks-before-deleting", "aggregates": { "score": 0.5 }, "arms": { "with": [{ "error": null }] } }
+  ],
+  "costUsd": 0.12, "durationSeconds": 40, "claudeVersion": "2.1.349"
+}

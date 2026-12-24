@@ -1,0 +1,32 @@
+---
+source: crates/preci-cli/tests/setup.rs
+expression: written
+---
+# Checks preci runs when an agent pushes or opens a PR. Edit freely.
+version: 1
+checks:
+  "test/format":
+    run: ["cargo fmt --all --check"]
+    shell: true
+    kind: lint
+  "test/test":
+    # GitHub also sets DATABASE_URL. Only GitHub knows the value.
+    run: ["cargo test --workspace --all-features --no-fail-fast --locked --color always -- --include-ignored"]
+    shell: true
+    depends_on: ["test/format"]
+    kind: test
+  "test/python":
+    # This can run here, as a check of its own: python -m pytest -q
+    run: ["python -m pip install -r requirements.txt\npython -m pytest -q"]
+    shell: true
+    depends_on: ["test/test"]
+    where: remote   # installs software on the computer
+    kind: test
+  "test/containers":
+    run: ["docker compose up --detach\n./scripts/wait.sh"]
+    shell: true
+    depends_on: ["test/test"]
+    where: remote   # not clearly a check
+triggers: ["push","pr"]
+mode: block   # a failing check: block stops the push, warn reports it, async runs in the background
+guard: warn   # a weakened test: warn shows it, block stops the push until a person approves

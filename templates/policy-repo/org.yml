@@ -1,0 +1,49 @@
+# The checks every repo of the org inherits. Try a change with `preci policy check`.
+# teams/<name>.yml and repos/<name>.yml add to this file and can only make it stricter.
+
+# The GitHub organization that owns the repos.
+name: "your-org"
+
+# draft: published, not used. report: results are labelled, nothing is blocked.
+# enforce: the preci/verified check requires these checks. Move one step at a time.
+stage: draft
+
+# What a failing check does on a laptop: async, warn or block.
+mode: block
+
+# Beginnings of the commands that policy files may use, compared argument by argument.
+# A check whose command is not covered here cannot be released.
+allow:
+  - [npm, ci]
+  - [npm, run]
+  - [npm, test]
+
+# Environment variables that checks in policy files may set in `env`, by exact name. Some, such as
+# PATH or NODE_OPTIONS, can make an allowed command run another program.
+# allow_env: [CI]
+
+# Commands that prepare a clean checkout before the checks run.
+setup:
+  - [npm, ci]
+
+checks:
+  test:
+    run: [npm, test]
+    kind: test
+    timeout: 10m
+    # Teams and repos may change these fields of this check, and no others.
+    overridable: [timeout]
+    # `eval`, `host` and `when` are fields like any other: unless they are listed, a repo can't add
+    # a condition to this check, move it to a build host or make its eval easier to pass.
+
+# How evals reach their models through the preci server, and what the org may use in a day.
+# The prices are examples in US dollars per million tokens. They win over those in a check.
+# model_proxy:
+#   required: true
+#   tokens_per_day: 5000000
+#   prices:
+#     some-model: { input: "3.00", output: "15.00" }
+
+# Files whose changes the test guard flags for review.
+protected:
+  - ".github/workflows/**"

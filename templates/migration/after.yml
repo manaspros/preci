@@ -1,0 +1,27 @@
+# After: hosted CI runs on the default branch, and on a pull request only when the preci
+# server asks for it. `preci_legs` names the legs it wants, such as {"test":["windows-latest"]}.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      preci_legs:
+        type: string
+        default: ""
+
+jobs:
+  test:
+    if: ${{ !inputs.preci_legs || fromJSON(inputs.preci_legs).test }}
+    strategy:
+      matrix:
+        os: ${{ fromJSON(inputs.preci_legs || '{"test":["ubuntu-latest","windows-latest"]}').test }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm test

@@ -1,0 +1,19 @@
+{"ImportPath":"example.com/demo/bad [example.com/demo/bad.test]","Action":"build-output","Output":"# example.com/demo/bad [example.com/demo/bad.test]\n"}
+{"ImportPath":"example.com/demo/bad [example.com/demo/bad.test]","Action":"build-output","Output":"bad\\f.go:3:23: cannot use \"x\" (untyped string constant) as int value in return statement\n"}
+{"ImportPath":"example.com/demo/bad [example.com/demo/bad.test]","Action":"build-fail"}
+{"Time":"2026-12-24T05:20:29.7580747+05:30","Action":"start","Package":"example.com/demo/bad"}
+{"Time":"2026-12-24T05:20:29.7586026+05:30","Action":"output","Package":"example.com/demo/bad","Output":"FAIL\texample.com/demo/bad [build failed]\n","OutputType":"frame"}
+{"Time":"2026-12-24T05:20:29.7586026+05:30","Action":"fail","Package":"example.com/demo/bad","Elapsed":0.001,"FailedBuild":"example.com/demo/bad [example.com/demo/bad.test]"}
+{"Time":"2026-12-24T05:20:31.9555414+05:30","Action":"start","Package":"example.com/demo/slow"}
+{"Time":"2026-12-24T05:20:33.7453894+05:30","Action":"run","Package":"example.com/demo/slow","Test":"TestQuick"}
+{"Time":"2026-12-24T05:20:33.7453894+05:30","Action":"output","Package":"example.com/demo/slow","Test":"TestQuick","Output":"=== RUN   TestQuick\n","OutputType":"frame"}
+{"Time":"2026-12-24T05:20:33.7453894+05:30","Action":"output","Package":"example.com/demo/slow","Test":"TestQuick","Output":"    s_test.go:5: quick is wrong\n","OutputType":"error"}
+{"Time":"2026-12-24T05:20:33.7458967+05:30","Action":"output","Package":"example.com/demo/slow","Test":"TestQuick","Output":"--- FAIL: TestQuick (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T05:20:33.7458967+05:30","Action":"fail","Package":"example.com/demo/slow","Test":"TestQuick","Elapsed":0}
+{"Time":"2026-12-24T05:20:33.7458967+05:30","Action":"run","Package":"example.com/demo/slow","Test":"TestHangs"}
+{"Time":"2026-12-24T05:20:33.7458967+05:30","Action":"output","Package":"example.com/demo/slow","Test":"TestHangs","Output":"=== RUN   TestHangs\n","OutputType":"frame"}
+{"Time":"2026-12-24T05:20:35.7488688+05:30","Action":"output","Package":"example.com/demo/slow","Test":"TestHangs","Output":"panic: test timed out after 2s\n"}
+{"Time":"2026-12-24T05:20:35.7488688+05:30","Action":"output","Package":"example.com/demo/slow","Test":"TestHangs","Output":"\trunning tests:\n"}
+{"Time":"2026-12-24T05:20:35.7488688+05:30","Action":"output","Package":"example.com/demo/slow","Test":"TestHangs","Output":"\t\tTestHangs (2s)\n"}
+{"Time":"2026-12-24T05:20:35.7629484+05:30","Action":"output","Package":"example.com/demo/slow","Output":"FAIL\texample.com/demo/slow\t3.803s\n","OutputType":"frame"}
+{"Time":"2026-12-24T05:20:35.7629484+05:30","Action":"fail","Package":"example.com/demo/slow","Elapsed":3.807}

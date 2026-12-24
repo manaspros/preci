@@ -1,0 +1,67 @@
+[package]
+name = "preci-cli"
+description = "preci command line and run pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+preci-core.workspace = true
+preci-discover.workspace = true
+preci-runner.workspace = true
+preci-digest.workspace = true
+preci-index.workspace = true
+preci-guard.workspace = true
+preci-flaky.workspace = true
+preci-agents.workspace = true
+preci-attest.workspace = true
+preci-client.workspace = true
+preci-evals.workspace = true
+preci-llm.workspace = true
+preci-when.workspace = true
+preci-mcp.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+console.workspace = true
+dialoguer.workspace = true
+getrandom = "0.4"
+globset.workspace = true
+humantime.workspace = true
+indexmap.workspace = true
+notify = "8.2"
+regex.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+ureq.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+preci-server = { workspace = true, features = ["testutil"] }
+preci-stubs.workspace = true
+insta.workspace = true
+serde_norway.workspace = true
+rusqlite.workspace = true
+assert_cmd.workspace = true
+preci-testkit.workspace = true
+serde_json.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "preci"
+path = "src/main.rs"

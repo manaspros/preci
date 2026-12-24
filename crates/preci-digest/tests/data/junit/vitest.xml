@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="15" failures="2" errors="0" time="1.627">
+    <testsuite name="src/auth/login.test.ts" timestamp="2026-12-21T13:28:35.130Z" hostname="host" tests="13" failures="1" errors="0" skipped="1" time="0.0150955">
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; accepts a valid token" time="0.0023739">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; returns the user name" time="0.0005012">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; accepts a token on its last second" time="0.0004974">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; returns no user for an expired token" time="0.0003351">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; keeps the user across refresh" time="0.0002449">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; extends expiry on refresh" time="0.0002643">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; refreshed tokens are valid" time="0.0002548">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; rejects a token from long ago" time="0.0002848">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; refreshes session" time="0">
+            <skipped/>
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; rejects a token from an hour ago" time="0.0010355">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; treats future tokens as live" time="0.0008348">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; does not mutate the token on refresh" time="0.002608">
+        </testcase>
+        <testcase classname="src/auth/login.test.ts" name="auth &gt; rejects expired token" time="0.002627">
+            <failure message="expected 401, received 200" type="Error">
+Error: expected 401, received 200
+ ❯ src/auth/login.test.ts:58:98
+            </failure>
+        </testcase>
+    </testsuite>
+    <testsuite name="src/billing/cents.test.ts" timestamp="2026-12-21T13:28:35.158Z" hostname="host" tests="2" failures="1" errors="0" skipped="0" time="0.0191554">
+        <testcase classname="src/billing/cents.test.ts" name="billing &gt; rounds cents" time="0.0134235">
+            <failure message="expected 1 to be 1.01 // Object.is equality" type="AssertionError">
+AssertionError: expected 1 to be 1.01 // Object.is equality
+
+- Expected
++ Received
+
+- 1.01
++ 1
+
+ ❯ src/billing/cents.test.ts:6:31
+            </failure>
+        </testcase>
+        <testcase classname="src/billing/cents.test.ts" name="billing &gt; sums prices" time="0.0019587">
+        </testcase>
+    </testsuite>
+</testsuites>

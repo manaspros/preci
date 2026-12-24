@@ -1,0 +1,434 @@
+//! `preci hook git pre-push` and `preci hook codex ...` through the real binary.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use preci_agents::githook::script;
+use preci_testkit::{FixtureRepo, fake_tool_path, fixture};
+use serde_json::json;
+
+const AGENT_ENV: [&str; 5] = [
+    "CLAUDECODE",
+    "CODEX_SANDBOX",
+    "CURSOR_AGENT",
+    "COPILOT_AGENT",
+    "PRECI_HUMAN",
+];
+
+fn preci_exe() -> std::path::PathBuf {
+    preci_testkit::preci_exe()
+}
+
+fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+    preci_testkit::sandboxed("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .expect("run git")
+}
+
+fn git_ok(dir: &Path, args: &[&str]) {
+    let out = git(dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn quoted(p: &Path) -> String {
+    serde_json::to_string(&p.to_string_lossy().replace('\\', "/")).unwrap()
+}
+
+/// A repo whose only check runs the fake tool, which exits `exit`, plus a bare `origin` with the
+/// pre-push hook installed.
+fn repo(mode: &str, exit: i32) -> (FixtureRepo, tempfile::TempDir) {
+    let fx = fixture("empty");
+    fx.write(
+        ".preci.yml",
+        &format!(
+            "version: 1\nmode: {mode}\nchecks:\n  fake:\n    run: [{}, \"--exit\", \"{exit}\"]\n",
+            quoted(&fake_tool_path())
+        ),
+    );
+    git_ok(fx.dir.path(), &["add", "-A"]);
+    git_ok(fx.dir.path(), &["commit", "-q", "-m", "checks"]);
+    let remote = tempfile::tempdir().unwrap();
+    git_ok(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git_ok(
+        fx.dir.path(),
+        &["remote", "add", "origin", &remote.path().to_string_lossy()],
+    );
+    let hooks = fx.repo.common_dir.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    std::fs::write(&hook, script(&preci_exe())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (fx, remote)
+}
+
+fn remote_has_main(remote: &Path) -> bool {
+    git(remote, &["rev-parse", "--verify", "-q", "refs/heads/main"])
+        .status
+        .success()
+}
+
+fn hook_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = preci_testkit::preci_command();
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for v in AGENT_ENV {
+        cmd.env_remove(v);
+    }
+    cmd
+}
+
+fn run_hook(mut cmd: Command, stdin: &str) -> (i32, String, String) {
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn githook_blocks_push_to_local_remote() {
+    let (fx, remote) = repo("block", 1);
+    let out = git(fx.dir.path(), &["push", "origin", "main"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the push must fail: {stderr}");
+    assert!(stderr.contains("preci"), "{stderr}");
+    assert!(
+        stderr.contains("fake"),
+        "the digest names the check: {stderr}"
+    );
+    assert!(!remote_has_main(remote.path()), "nothing may be pushed");
+}
+
+#[test]
+fn githook_lets_a_passing_push_through() {
+    let (fx, remote) = repo("block", 0);
+    let out = git(fx.dir.path(), &["push", "origin", "main"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(remote_has_main(remote.path()));
+}
+
+#[test]
+fn githook_warn_mode_prints_the_digest_and_pushes() {
+    let (fx, remote) = repo("warn", 1);
+    let out = git(fx.dir.path(), &["push", "origin", "main"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("fake"), "{stderr}");
+    assert!(remote_has_main(remote.path()));
+}
+
+#[cfg(debug_assertions)] // PRECI_FORCE_PANIC is honoured in debug builds only (R7)
+#[test]
+fn githook_fails_open_and_logs() {
+    let (fx, _remote) = repo("block", 1);
+    let mut cmd = hook_cmd(fx.dir.path(), &["hook", "git", "pre-push", "origin", "x"]);
+    cmd.env("PRECI_FORCE_PANIC", "1");
+    let (code, _, stderr) = run_hook(cmd, "");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("preci: internal error, not blocking (see preci doctor)"),
+        "{stderr}"
+    );
+    let log =
+        std::fs::read_to_string(fx.repo.common_dir.join("preci").join("hook-errors.log")).unwrap();
+    assert!(log.contains("git pre-push"), "{log}");
+}
+
+#[test]
+fn githook_script_does_not_block_when_preci_is_gone() {
+    let fx = fixture("empty");
+    let hooks = fx.repo.common_dir.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    std::fs::write(&hook, script(Path::new("/no/such/preci"))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let remote = tempfile::tempdir().unwrap();
+    git_ok(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git_ok(
+        fx.dir.path(),
+        &["remote", "add", "origin", &remote.path().to_string_lossy()],
+    );
+    let out = git(fx.dir.path(), &["push", "origin", "main"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn codex_payload(dir: &Path, command: &str) -> String {
+    json!({
+        "session_id": "s", "hook_event_name": "PreToolUse", "model": "gpt-5",
+        "tool_name": "Bash", "tool_input": {"command": command},
+        "cwd": dir.to_string_lossy(),
+    })
+    .to_string()
+}
+
+#[test]
+fn codex_pre_tool_use_blocks_a_failing_push_with_exit_2() {
+    let (fx, _remote) = repo("block", 1);
+    let cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "pre-tool-use"]);
+    let (code, _, stderr) = run_hook(cmd, &codex_payload(fx.dir.path(), "git push origin main"));
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.starts_with("preci ✗"), "{stderr}");
+}
+
+#[test]
+fn codex_pre_tool_use_ignores_other_commands() {
+    let fx = fixture("empty");
+    let cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "pre-tool-use"]);
+    let (code, stdout, stderr) = run_hook(cmd, &codex_payload(fx.dir.path(), "ls -la"));
+    assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "", ""));
+}
+
+#[test]
+fn codex_stop_answers_with_json_when_there_is_nothing_to_say() {
+    let fx = fixture("empty");
+    let cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "stop"]);
+    let payload = json!({"hook_event_name": "Stop", "cwd": fx.dir.path().to_string_lossy()});
+    let (code, stdout, _) = run_hook(cmd, &payload.to_string());
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "{}");
+}
+
+#[test]
+fn githook_delete_only_push_passes_in_block_mode() {
+    let (fx, remote) = repo("block", 1);
+    // Put a branch on the remote without the hook, then delete it with the hook in place.
+    git_ok(
+        fx.dir.path(),
+        &["push", "--no-verify", "origin", "main:feature"],
+    );
+    let out = git(fx.dir.path(), &["push", "origin", "--delete", "feature"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !git(
+            remote.path(),
+            &["rev-parse", "--verify", "-q", "refs/heads/feature"]
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn githook_push_of_another_commit_is_skipped_with_a_note() {
+    let (fx, remote) = repo("block", 1);
+    git_ok(fx.dir.path(), &["checkout", "-q", "-b", "other"]);
+    fx.write("other.txt", "x");
+    git_ok(fx.dir.path(), &["add", "-A"]);
+    git_ok(fx.dir.path(), &["commit", "-q", "-m", "other"]);
+    git_ok(fx.dir.path(), &["checkout", "-q", "main"]);
+    let out = git(fx.dir.path(), &["push", "origin", "other"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "preci: pushing a commit other than HEAD — not checked (run preci run on it first)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        git(
+            remote.path(),
+            &["rev-parse", "--verify", "-q", "refs/heads/other"]
+        )
+        .status
+        .success()
+    );
+    // The checked push of HEAD is still blocked.
+    let out = git(fx.dir.path(), &["push", "origin", "main"]);
+    assert!(!out.status.success());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn codex_hooks_fail_open() {
+    let (fx, _remote) = repo("block", 1);
+    let mut cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "pre-tool-use"]);
+    cmd.env("PRECI_FORCE_PANIC", "1");
+    let (code, stdout, stderr) =
+        run_hook(cmd, &codex_payload(fx.dir.path(), "git push origin main"));
+    assert_eq!((code, stdout.as_str()), (0, ""));
+    assert!(stderr.contains("preci: internal error, not blocking (see preci doctor)"));
+
+    let mut cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "stop"]);
+    cmd.env("PRECI_FORCE_PANIC", "1");
+    let payload = json!({"hook_event_name": "Stop", "cwd": fx.dir.path().to_string_lossy()});
+    let (code, stdout, stderr) = run_hook(cmd, &payload.to_string());
+    assert_eq!(code, 0);
+    assert_eq!(
+        stdout.trim(),
+        "{}",
+        "Stop must still print JSON when failing open"
+    );
+    assert!(stderr.contains("not blocking"), "{stderr}");
+    let log =
+        std::fs::read_to_string(fx.repo.common_dir.join("preci").join("hook-errors.log")).unwrap();
+    assert!(
+        log.contains("codex PreToolUse") && log.contains("codex Stop"),
+        "{log}"
+    );
+}
+
+#[test]
+fn codex_stop_hands_the_agent_a_decision_block_outside_block_mode() {
+    let (fx, _remote) = repo("warn", 0);
+    git_ok(fx.dir.path(), &["checkout", "-q", "-b", "feat"]);
+    fx.write("new.txt", "change");
+    git_ok(fx.dir.path(), &["add", "-A"]);
+    git_ok(fx.dir.path(), &["commit", "-q", "-m", "change"]);
+    let cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "stop"]);
+    let payload = json!({"hook_event_name": "Stop", "cwd": fx.dir.path().to_string_lossy()});
+    let (code, stdout, stderr) = run_hook(cmd, &payload.to_string());
+    assert_eq!(code, 0, "{stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect(&stdout);
+    assert_eq!(v["decision"], "block", "{stdout}");
+    assert!(v["reason"].as_str().unwrap().contains("preci run"));
+    assert!(v.get("hookSpecificOutput").is_none());
+}
+
+/// git sets `GIT_DIR` for hooks when the push starts in a linked worktree. A test suite that
+/// makes its own temp repo must still write there, not to the branch being pushed.
+#[test]
+fn a_push_from_a_linked_worktree_keeps_the_checks_out_of_the_users_repo() {
+    let (fx, remote) = repo("block", 0);
+    let scratch = tempfile::tempdir().unwrap();
+    let tmp = quoted(scratch.path());
+    let tmp = tmp.trim_matches('"');
+    fx.write(
+        ".preci.yml",
+        &format!(
+            "version: 1\nmode: block\nchecks:\n  suite:\n    shell: true\n    run: ['git -C {tmp} init -q && git -C {tmp} -c user.name=x -c user.email=x@example.com commit -q --allow-empty -m suite']\n  needs-file:\n    run: [{}, \"--wait-for-file\", needed.txt, \"--wait-cap-ms\", \"100\"]\n",
+            quoted(&fake_tool_path())
+        ),
+    );
+    fx.write("needed.txt", "x\n");
+    git_ok(fx.dir.path(), &["add", "-A"]);
+    git_ok(fx.dir.path(), &["commit", "-q", "-m", "suite check"]);
+    let trees = tempfile::tempdir().unwrap();
+    let wt = trees.path().join("w");
+    git_ok(
+        fx.dir.path(),
+        &["worktree", "add", "-q", "-b", "w", &wt.to_string_lossy()],
+    );
+    let rev = |dir: &Path, r: &str| {
+        String::from_utf8(git(dir, &["rev-parse", r]).stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let before = rev(&wt, "HEAD");
+
+    let out = git(&wt, &["push", "origin", "w"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        rev(&wt, "HEAD"),
+        before,
+        "the check moved the user's branch"
+    );
+    assert_eq!(rev(remote.path(), "refs/heads/w"), before);
+    let log = git(scratch.path(), &["log", "--format=%s"]);
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "suite");
+
+    // The worktree's own commit is what gets checked, not the main checkout's.
+    std::fs::remove_file(wt.join("needed.txt")).unwrap();
+    git_ok(&wt, &["commit", "-q", "-am", "breaks"]);
+    let out = git(&wt, &["push", "origin", "w"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("needs-file"), "{stderr}");
+    assert_eq!(rev(remote.path(), "refs/heads/w"), before);
+}
+
+/// [`repo`] with an `other` branch one commit ahead of `main`, and `main` checked out.
+fn repo_with_other(exit: i32) -> (FixtureRepo, tempfile::TempDir) {
+    let (fx, remote) = repo("block", exit);
+    git_ok(fx.dir.path(), &["checkout", "-q", "-b", "other"]);
+    git_ok(
+        fx.dir.path(),
+        &["commit", "-q", "--allow-empty", "-m", "other"],
+    );
+    git_ok(fx.dir.path(), &["checkout", "-q", "main"]);
+    (fx, remote)
+}
+
+#[test]
+fn githook_checks_head_when_other_refs_are_pushed_with_it() {
+    for args in [
+        &["push", "origin", "main", "other"][..],
+        &["push", "origin", "--all"],
+        &["push", "origin", ":gone", "main"],
+        &["push", "origin", "main", "v-old"],
+    ] {
+        let (fx, remote) = repo_with_other(1);
+        git_ok(fx.dir.path(), &["tag", "v-old", "other"]);
+        git_ok(
+            fx.dir.path(),
+            &["push", "-q", "--no-verify", "origin", "other:gone"],
+        );
+        let out = git(fx.dir.path(), args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("fake"), "{args:?}: {stderr}");
+        assert!(!remote_has_main(remote.path()), "{args:?}");
+    }
+}
+
+#[test]
+fn githook_names_the_refs_it_did_not_check() {
+    let (fx, remote) = repo_with_other(0);
+    let dir = fx.dir.path();
+    git_ok(dir, &["tag", "v-old", "other"]);
+    git_ok(dir, &["tag", "-a", "v-head", "-m", "release"]);
+    let out = git(dir, &["push", "origin", "main", "other", "v-old", "v-head"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(remote_has_main(remote.path()));
+    let note = stderr
+        .lines()
+        .find(|l| l.contains("not checked"))
+        .unwrap_or_else(|| panic!("no note: {stderr}"));
+    assert!(
+        note.contains("`other`") && note.contains("`v-old`"),
+        "{note}"
+    );
+    // An annotated tag of HEAD is the code that was checked.
+    assert!(
+        !note.contains("v-head") && !note.contains("`main`"),
+        "{note}"
+    );
+}

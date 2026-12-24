@@ -1,0 +1,423 @@
+//! Postgres: a small pool of blocking clients.
+//!
+//! `tls.rs` decides whether a connection is encrypted.
+
+use std::fmt;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use postgres::types::private::BytesMut;
+use postgres::types::{FromSql, IsNull, ToSql, Type};
+use postgres::{Client, Config};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use super::{
+    Failed, Row, Store, TxMark, Val, check_text, check_version, explain, not_in_tx, schema, tls,
+};
+use crate::settings::{Advised, DatabaseUrl};
+
+const MAX_CLIENTS: usize = 8;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A client idle for longer is checked before use: the database may have restarted since.
+const CHECK_AFTER: Duration = Duration::from_secs(5);
+/// Any number works, as long as every preci-server uses the same one.
+const MIGRATION_LOCK: i64 = 0x7072_6563_6900;
+/// How long a request waits for a free client. Without a limit, a database that stopped answering
+/// would hold every request.
+const CLIENT_WAIT: Duration = Duration::from_secs(10);
+/// How long Postgres may work on one statement. Ours take milliseconds.
+const STATEMENT_TIMEOUT: &str = "30s";
+/// How long a connection may be silent before we look, and how long an answer may then take. The
+/// system's own default is hours, and after a failover nobody closes the old connection.
+const SILENCE: Duration = Duration::from_secs(30);
+const PROBE_EVERY: Duration = Duration::from_secs(5);
+const PROBES: u32 = 3;
+
+/// Opens connections.
+pub(super) struct Connector {
+    config: Config,
+    tls: MakeRustlsConnect,
+}
+
+struct PostgresStore {
+    connector: Connector,
+    client_wait: Duration,
+    pool: Mutex<Pool>,
+    returned: Condvar,
+}
+
+#[derive(Default)]
+struct Pool {
+    idle: Vec<(Client, Instant)>,
+    /// Idle and lent-out clients together.
+    open: usize,
+}
+
+impl Connector {
+    /// Reads the address. The error never contains it, because it holds the password.
+    pub(super) fn new(url: &DatabaseUrl) -> Result<Self> {
+        let not_a_url = || {
+            anyhow!(
+                "PRECI_DATABASE_URL (or --database-url) isn't a valid Postgres address. It should look like postgres://user:password@host:5432/database"
+            )
+        };
+        let text = url.expose();
+        if !text.starts_with("postgres://") && !text.starts_with("postgresql://") {
+            return Err(not_a_url());
+        }
+        let settings = tls::Settings::take_from(text);
+        // The parser's own error can quote parts of the URL, so it is dropped.
+        let mut config: Config = settings.address.parse().map_err(|_| not_a_url())?;
+        config.connect_timeout(CONNECT_TIMEOUT);
+        config.application_name("preci-server");
+        config.keepalives_idle(SILENCE);
+        config.keepalives_interval(PROBE_EVERY);
+        config.keepalives_retries(PROBES);
+        // Linux only; it also covers data that was sent and never acknowledged.
+        config.tcp_user_timeout(SILENCE);
+        let tls = settings.apply(&mut config)?;
+        Ok(Self { config, tls })
+    }
+
+    pub(super) fn connect(&self) -> Result<Client> {
+        let mut client = self.config.connect(self.tls.clone()).map_err(|error| {
+            let advice = tls::advice(&error)
+                .map(|advice| format!(". {advice}"))
+                .unwrap_or_default();
+            anyhow::Error::new(error).context(format!(
+                "could not connect to the Postgres database from PRECI_DATABASE_URL{advice}"
+            ))
+        })?;
+        // One in the address wins.
+        let chosen = self.config.get_options();
+        if !chosen.is_some_and(|options| options.contains("statement_timeout")) {
+            client.batch_execute(&format!("SET statement_timeout = '{STATEMENT_TIMEOUT}'"))?;
+        }
+        Ok(client)
+    }
+}
+
+/// Connects to Postgres. The error never contains the URL, which holds the password.
+pub fn open_postgres(url: &DatabaseUrl) -> Result<Arc<dyn Store>> {
+    let store = PostgresStore {
+        connector: Connector::new(url)?,
+        client_wait: CLIENT_WAIT,
+        pool: Mutex::default(),
+        returned: Condvar::new(),
+    };
+    // Before anything is written: a refused database stays untouched.
+    let rows = store.query("SELECT current_setting('server_encoding') AS encoding", &[])?;
+    let encoding = rows.first().context("Postgres didn't name its encoding")?;
+    require_utf8(encoding.text("encoding")?)?;
+    store
+        .transaction(&mut |tx| {
+            // CREATE … IF NOT EXISTS can still clash when two servers start at once.
+            tx.with(|tx| Ok(tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])?))?;
+            check_version(tx)?;
+            tx.with(|tx| {
+                Ok(tx.batch_execute(&schema(
+                    "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+                ))?)
+            })
+        })
+        .map_err(|error| {
+            explain(error, || {
+                "could not set up the Postgres database from PRECI_DATABASE_URL".into()
+            })
+        })?;
+    Ok(Arc::new(store))
+}
+
+/// Any other encoding refuses some names and messages, which would fail much later as a 500.
+fn require_utf8(encoding: &str) -> Result<()> {
+    if encoding != "UTF8" {
+        return Err(Advised(format!(
+            "The Postgres database from PRECI_DATABASE_URL uses the encoding {encoding}, and preci-server needs UTF8 to store every name and message. Create a UTF-8 database, then point PRECI_DATABASE_URL at it:\n  createdb --encoding=UTF8 --locale=C --template=template0 preci_utf8"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+impl PostgresStore {
+    /// Lends a client to `run`. A client that broke, or whose user panicked, isn't reused.
+    fn with<T>(&self, run: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        let mut lent = self.borrow()?;
+        let client = lent.client.as_mut().expect("just borrowed");
+        let result = run(client);
+        lent.reusable = !client.is_closed();
+        result
+    }
+
+    fn transaction(&self, f: &mut dyn FnMut(&PostgresTx<'_, '_>) -> Result<()>) -> Result<()> {
+        let _mark = TxMark::set()?;
+        self.with(|client| {
+            // Dropping it without a commit rolls back.
+            let mut transaction = client.transaction()?;
+            let tx = PostgresTx {
+                transaction: Mutex::new(&mut transaction),
+                failed: Failed::default(),
+            };
+            f(&tx)?;
+            tx.failed.check()?;
+            Ok(transaction.commit()?)
+        })
+    }
+
+    fn borrow(&self) -> Result<Lent<'_>> {
+        let deadline = Instant::now() + self.client_wait;
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        let idle = loop {
+            if let Some(idle) = pool.idle.pop() {
+                break Some(idle);
+            }
+            if pool.open < MAX_CLIENTS {
+                pool.open += 1;
+                break None;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("all {MAX_CLIENTS} connections to Postgres are busy, or it doesn't answer");
+            }
+            pool = self
+                .returned
+                .wait_timeout(pool, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        };
+        drop(pool);
+        // From here `lent` gives the slot back, also when connecting fails.
+        let mut lent = Lent {
+            store: self,
+            client: None,
+            reusable: false,
+        };
+        if let Some((mut client, since)) = idle
+            && (since.elapsed() < CHECK_AFTER || client.is_valid(CHECK_AFTER).is_ok())
+        {
+            lent.client = Some(client);
+        } else {
+            lent.client = Some(self.connector.connect()?);
+        }
+        Ok(lent)
+    }
+}
+
+impl Drop for PostgresStore {
+    /// Closing a client blocks, which panics on an async thread, and the last `App` may be dropped on one.
+    fn drop(&mut self) {
+        let pool = std::mem::take(self.pool.get_mut().unwrap_or_else(PoisonError::into_inner));
+        if !pool.idle.is_empty() {
+            let _ = std::thread::spawn(move || drop(pool)).join();
+        }
+    }
+}
+
+struct Lent<'a> {
+    store: &'a PostgresStore,
+    client: Option<Client>,
+    reusable: bool,
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        let client = self.client.take().filter(|_| self.reusable);
+        let mut pool = self
+            .store
+            .pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match client {
+            Some(client) => pool.idle.push((client, Instant::now())),
+            None => pool.open -= 1,
+        }
+        drop(pool);
+        self.store.returned.notify_one();
+    }
+}
+
+impl Store for PostgresStore {
+    fn exec(&self, sql: &str, args: &[Val]) -> Result<u64> {
+        not_in_tx()?;
+        self.with(|client| exec(client, sql, args))
+    }
+
+    fn query(&self, sql: &str, args: &[Val]) -> Result<Vec<Row>> {
+        not_in_tx()?;
+        self.with(|client| query(client, sql, args))
+    }
+
+    fn tx(&self, f: &mut dyn FnMut(&dyn Store) -> Result<()>) -> Result<()> {
+        self.transaction(&mut |tx| f(tx))
+    }
+}
+
+struct PostgresTx<'a, 'b> {
+    /// A mutex only because `Store` works through `&self`.
+    transaction: Mutex<&'a mut postgres::Transaction<'b>>,
+    failed: Failed,
+}
+
+impl<'b> PostgresTx<'_, 'b> {
+    fn with<T>(&self, run: impl FnOnce(&mut postgres::Transaction<'b>) -> Result<T>) -> Result<T> {
+        let mut transaction = self
+            .transaction
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.failed.note(run(&mut transaction))
+    }
+}
+
+impl Store for PostgresTx<'_, '_> {
+    fn exec(&self, sql: &str, args: &[Val]) -> Result<u64> {
+        self.with(|transaction| exec(transaction, sql, args))
+    }
+
+    fn query(&self, sql: &str, args: &[Val]) -> Result<Vec<Row>> {
+        self.with(|transaction| query(transaction, sql, args))
+    }
+
+    fn tx(&self, _: &mut dyn FnMut(&dyn Store) -> Result<()>) -> Result<()> {
+        bail!("a transaction can't start inside another one")
+    }
+}
+
+fn exec(client: &mut impl postgres::GenericClient, sql: &str, args: &[Val]) -> Result<u64> {
+    check_text(args)?;
+    let args: Vec<Param> = args.iter().map(Param).collect();
+    Ok(client.execute(sql, &as_params(&args))?)
+}
+
+fn query(client: &mut impl postgres::GenericClient, sql: &str, args: &[Val]) -> Result<Vec<Row>> {
+    check_text(args)?;
+    let args: Vec<Param> = args.iter().map(Param).collect();
+    let rows = client.query(sql, &as_params(&args))?;
+    let Some(first) = rows.first() else {
+        return Ok(Vec::new());
+    };
+    let columns: Arc<[String]> = first
+        .columns()
+        .iter()
+        .map(|column| column.name().to_string())
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let values = (0..columns.len())
+                .map(|index| Ok(row.try_get::<_, Decoded>(index)?.0))
+                .collect::<Result<_>>()?;
+            Ok(Row {
+                columns: columns.clone(),
+                values,
+            })
+        })
+        .collect()
+}
+
+fn as_params<'a>(args: &'a [Param<'a>]) -> Vec<&'a (dyn ToSql + Sync)> {
+    args.iter().map(|arg| arg as &(dyn ToSql + Sync)).collect()
+}
+
+struct Param<'a>(&'a Val);
+
+/// The Postgres library logs parameters at debug level, and some are secrets.
+impl fmt::Debug for Param<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("…")
+    }
+}
+
+type SqlError = Box<dyn std::error::Error + Sync + Send>;
+
+impl ToSql for Param<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, SqlError> {
+        match self.0 {
+            Val::Null => Ok(IsNull::Yes),
+            Val::Int(value) if *ty == Type::INT8 => value.to_sql(ty, out),
+            // Postgres types `$1` in expressions such as `5 + $1` as a 32-bit integer.
+            Val::Int(value) if *ty == Type::INT4 => i32::try_from(*value)?.to_sql(ty, out),
+            Val::Text(value) if <String as ToSql>::accepts(ty) => value.to_sql(ty, out),
+            Val::Int(_) => Err(format!("a number can't be used where Postgres wants {ty}").into()),
+            Val::Text(_) => Err(format!("text can't be used where Postgres wants {ty}").into()),
+        }
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    postgres::types::to_sql_checked!();
+}
+
+struct Decoded(Val);
+
+impl<'a> FromSql<'a> for Decoded {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, SqlError> {
+        let value = match *ty {
+            Type::INT8 => Val::Int(i64::from_sql(ty, raw)?),
+            Type::INT4 => Val::Int(i32::from_sql(ty, raw)?.into()),
+            Type::BOOL => Val::Int(bool::from_sql(ty, raw)?.into()),
+            _ => Val::Text(String::from_sql(ty, raw)?),
+        };
+        Ok(Self(value))
+    }
+
+    fn from_sql_null(_: &Type) -> Result<Self, SqlError> {
+        Ok(Self(Val::Null))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::INT8 | Type::INT4 | Type::BOOL) || <String as FromSql>::accepts(ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connector() -> Connector {
+        let url = "postgres://preci:x@127.0.0.1:1/preci";
+        Connector::new(&DatabaseUrl::new(url)).unwrap()
+    }
+
+    #[test]
+    fn a_silent_connection_is_noticed_within_a_minute() {
+        let config = connector().config;
+        assert_eq!(config.get_tcp_user_timeout(), Some(&SILENCE));
+        assert!(config.get_keepalives());
+        assert_eq!(config.get_keepalives_interval(), Some(PROBE_EVERY));
+        assert_eq!(config.get_keepalives_retries(), Some(PROBES));
+        assert_eq!(config.get_keepalives_idle(), SILENCE);
+        assert!(SILENCE + PROBE_EVERY * PROBES <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn waiting_for_a_client_ends() {
+        let store = PostgresStore {
+            connector: connector(),
+            client_wait: Duration::from_millis(50),
+            pool: Mutex::new(Pool {
+                idle: Vec::new(),
+                open: MAX_CLIENTS,
+            }),
+            returned: Condvar::new(),
+        };
+        let error = store.query("SELECT 1", &[]).unwrap_err().to_string();
+        assert!(error.contains("busy"), "{error}");
+    }
+
+    #[test]
+    fn only_utf8_is_accepted() {
+        assert!(require_utf8("UTF8").is_ok());
+        for encoding in ["SQL_ASCII", "WIN1252", "LATIN1"] {
+            let error = require_utf8(encoding).unwrap_err().to_string();
+            assert!(error.contains(encoding), "{error}");
+            assert!(
+                error.ends_with(
+                    "createdb --encoding=UTF8 --locale=C --template=template0 preci_utf8"
+                ),
+                "{error}"
+            );
+        }
+    }
+}

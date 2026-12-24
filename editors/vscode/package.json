@@ -1,0 +1,120 @@
+{
+  "name": "preci",
+  "displayName": "preci",
+  "description": "Run your repo's preci checks and see the failures in the editor.",
+  "version": "0.1.0",
+  "publisher": "preci",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/manaspros/preci.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Testing",
+    "Linters"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:.git"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "preci runs the checks of the repo, which run code from it."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "preci.run",
+        "title": "Run checks",
+        "category": "preci",
+        "icon": "$(play)"
+      },
+      {
+        "command": "preci.rerunFailed",
+        "title": "Rerun failed checks",
+        "category": "preci",
+        "icon": "$(debug-rerun)"
+      },
+      {
+        "command": "preci.showDigest",
+        "title": "Show digest of the last run",
+        "category": "preci",
+        "icon": "$(output)"
+      },
+      {
+        "command": "preci.setup",
+        "title": "Set up preci",
+        "category": "preci",
+        "icon": "$(gear)"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "preci.checks",
+          "name": "preci checks"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "preci.checks",
+        "contents": "No run to show yet.\n[Run checks](command:preci.run)\n[Set up preci](command:preci.setup)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "preci.run",
+          "when": "view == preci.checks",
+          "group": "navigation@1"
+        },
+        {
+          "command": "preci.rerunFailed",
+          "when": "view == preci.checks",
+          "group": "navigation@2"
+        },
+        {
+          "command": "preci.showDigest",
+          "when": "view == preci.checks",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "preci",
+      "properties": {
+        "preci.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Full path to the `preci` program. Leave it empty to find `preci` on your PATH."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --outfile=dist/extension.js",
+    "test": "npm run compile && node --test out/test/preci.test.js out/test/problems.test.js",
+    "test:host": "npm run compile && npm run build && node out/test/suite/run.js",
+    "vscode:prepublish": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/vscode": "1.90.0",
+    "@vscode/test-electron": "3.1.0",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

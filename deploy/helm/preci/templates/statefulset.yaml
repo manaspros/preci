@@ -1,0 +1,143 @@
+{{- include "preci.validate" . -}}
+{{- $postgres := ne .Values.database.existingSecret "" -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "preci.fullname" . }}
+  labels:
+    {{- include "preci.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  # One server: its background jobs assume no other. A StatefulSet also stops the old pod before it
+  # starts the new one, so two never share the SQLite file.
+  replicas: {{ int .Values.replicas }}
+  serviceName: {{ include "preci.fullname" . }}
+  selector:
+    matchLabels:
+      {{- include "preci.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "preci.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+      {{- if .Values.database.caCertificate }}
+      annotations:
+        checksum/database-ca: {{ .Values.database.caCertificate | sha256sum }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: {{ include "preci.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: PRECI_DATA
+              value: /data
+            - name: PRECI_LISTEN
+              value: 0.0.0.0:8787
+            - name: PRECI_PUBLIC_URL
+              value: {{ .Values.publicUrl | quote }}
+            - name: PRECI_GITHUB_URL
+              value: {{ .Values.github.url | quote }}
+            - name: PRECI_GITHUB_API_URL
+              value: {{ .Values.github.apiUrl | quote }}
+            {{- if $postgres }}
+            - name: PRECI_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.secretKey | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8787
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.database.caCertificate }}
+            - name: database-ca
+              mountPath: /etc/preci/database-ca
+              readOnly: true
+            {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if $postgres }}
+        # Postgres holds everything. The server only needs the folder to exist.
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.database.caCertificate }}
+        - name: database-ca
+          secret:
+            secretName: {{ include "preci.fullname" . }}-database-ca
+        {{- end }}
+  {{- if not $postgres }}
+  # Kubernetes keeps this claim when the pod is deleted and when the release is uninstalled.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "preci.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}
+  {{- end }}

@@ -1,0 +1,44 @@
+[package]
+name = "preci-runner"
+description = "preci DAG scheduler and process runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures-util = "0.3.34"
+globset.workspace = true
+hex.workspace = true
+indexmap.workspace = true
+num_cpus = "1.17.0"
+os_pipe = "1.2.4"
+preci-core.workspace = true
+process-wrap = { version = "11", features = ["tokio1"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "param", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+memory-stats = "1.2.0"
+preci-testkit.workspace = true
+tempfile.workspace = true

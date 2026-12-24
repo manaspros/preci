@@ -1,0 +1,15 @@
+# Postgres from a Secret, with the options that add manifests.
+publicUrl: https://preci.example.com
+database:
+  existingSecret: preci-database
+  # Not a real certificate: the render doesn't read it.
+  caCertificate: "example certificate authority\n"
+ingress:
+  enabled: true
+  className: nginx
+  tlsSecret: preci-tls
+networkPolicy:
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx

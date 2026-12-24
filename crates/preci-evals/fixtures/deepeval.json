@@ -1,0 +1,21 @@
+{
+  "_source": "Written by hand. Shape: TestRun in deepeval/test_run/test_run.py, LLMApiTestCase and ConversationalApiTestCase in deepeval/test_run/api.py, MetricData in deepeval/tracing/api.py, names from deepeval/test_case/api.py (main, read 2026-12-22). Written with by_alias and exclude_none.",
+  "testCases": [
+    {
+      "name": "test_refund", "input": "Can I get a refund?", "actualOutput": "Yes.", "expectedOutput": "Yes, within 30 days.",
+      "flaky": false, "success": false, "order": 0,
+      "metricsData": [
+        { "name": "Answer Relevancy", "threshold": 0.5, "success": true, "score": 1.0, "flaky": false, "inputTokenCount": 100, "outputTokenCount": 20 },
+        { "name": "Correctness [GEval]", "threshold": 0.5, "success": false, "score": 0.4, "flaky": false, "inputTokenCount": 60, "outputTokenCount": 20 }
+      ]
+    },
+    { "name": "test_case_1", "input": "What are your opening hours?", "actualOutput": "9 to 5", "flaky": false, "success": true, "order": 1 }
+  ],
+  "conversationalTestCases": [
+    {
+      "name": "test_chat", "success": true, "flaky": false, "scenario": "A customer changes an address", "turns": [],
+      "metricsData": [{ "name": "Role Adherence", "threshold": 0.5, "success": true, "score": 0.75, "flaky": false }]
+    }
+  ],
+  "metricsScores": [], "testPassed": 2, "testFailed": 1, "runDuration": 1.5, "official": false
+}

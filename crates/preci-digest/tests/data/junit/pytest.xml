@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="2" time="1.873" timestamp="2026-12-21T19:01:00.794296+05:30" hostname="host"><testcase classname="tests.test_text" name="test_slugify" time="0.441"><failure message="AssertionError: assert 'hello_big_world' == 'hello-big-world'&#10;  &#10;  #x1B[0m#x1B[91m- hello-big-world#x1B[39;49;00m#x1B[90m#x1B[39;49;00m&#10;  ?      ^   ^#x1B[90m#x1B[39;49;00m&#10;  #x1B[92m+ hello_big_world#x1B[39;49;00m#x1B[90m#x1B[39;49;00m&#10;  ?      ^   ^#x1B[90m#x1B[39;49;00m">def test_slugify():
+&gt;       assert slugify("Hello Big World") == "hello-big-world"
+E       AssertionError: assert 'hello_big_world' == 'hello-big-world'
+E         
+E         #x1B[0m#x1B[91m- hello-big-world#x1B[39;49;00m#x1B[90m#x1B[39;49;00m
+E         ?      ^   ^#x1B[90m#x1B[39;49;00m
+E         #x1B[92m+ hello_big_world#x1B[39;49;00m#x1B[90m#x1B[39;49;00m
+E         ?      ^   ^#x1B[90m#x1B[39;49;00m
+
+tests\test_text.py:5: AssertionError</failure></testcase><testcase classname="tests.test_text" name="test_truncate" time="0.001" /></testsuite></testsuites>

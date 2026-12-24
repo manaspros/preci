@@ -1,0 +1,13 @@
+{
+  "_source": "Written by hand. Shape: EvalLog, EvalSample and EvalStats in inspect_ai/log/_log.py, Score and value_to_float in inspect_ai/scorer/_metric.py, ModelUsage in inspect_ai/model/_model_output.py (main, read 2026-12-22). A score that is not a number is written as a bare NaN.",
+  "version": 2, "status": "success",
+  "eval": { "task": "arithmetic", "model": "anthropic/stub" },
+  "stats": { "model_usage": { "anthropic/stub": { "input_tokens": 200, "output_tokens": 50, "total_tokens": 250 }, "anthropic/judge": { "input_tokens": 40, "output_tokens": 10, "total_tokens": 50 } } },
+  "samples": [
+    { "id": 1, "epoch": 1, "input": "1+1", "target": "2", "scores": { "match": { "value": "C" } } },
+    { "id": 2, "epoch": 1, "input": "2+2", "target": "4", "scores": { "match": { "value": "I" }, "judge": { "value": 0.5 } } },
+    { "id": "partly", "epoch": 1, "input": [{ "id": "msg-random-1", "role": "user", "content": "3+3" }], "target": ["6"], "scores": { "match": { "value": "P" } } },
+    { "id": "silent", "epoch": 1, "input": "4+4", "target": "8", "scores": { "match": { "value": "N" } } },
+    { "id": "flag", "epoch": 1, "input": "5+5", "target": "10", "scores": { "match": { "value": true } } }
+  ]
+}

@@ -1,0 +1,29 @@
+# Paste this into your GitHub Actions workflow, then adjust the job to your own.
+#
+# Signoff is honor-system: it tells reviewers that the pusher says checks passed.
+# preci adds a `Preci-Verified: <run id> <tree id>` trailer to the last commit before a push,
+# so CI can skip work the pusher already ran locally.
+name: ci
+on:
+  # Only `push`: a pull request shows the result of its newest commit anyway. With
+  # `pull_request` here as well, GitHub would report this job a second time as skipped, and
+  # skipped counts as a success, next to a push that failed.
+  push:
+
+jobs:
+  # The condition is on the job, so no runner starts for a commit with the trailer.
+  # `head_commit` is the newest commit of the push. The tree id stands for the files of a commit:
+  # a trailer that an amend, a rebase or a squash took along to other files doesn't count.
+  checks:
+    if: ${{ !contains(github.event.head_commit.message, 'Preci-Verified:') || !contains(github.event.head_commit.message, github.event.head_commit.tree_id) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make ci
+
+# After a merge this runs once more on your main branch, unless the merge is a squash or a rebase
+# that kept the message and holds exactly the files that were checked.
+#
+# A push to a fork doesn't start this workflow. If you take pull requests from forks, add a
+# second workflow file on `pull_request`, with a job of another name and this condition:
+#   if: ${{ github.event.pull_request.head.repo.fork }}

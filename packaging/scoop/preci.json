@@ -1,0 +1,17 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Local CI for coding agents: run your checks before you push.",
+  "homepage": "https://github.com/{{REPO}}",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/{{REPO}}/releases/download/v{{VERSION}}/preci-x86_64-pc-windows-msvc.zip",
+      "hash": "{{SHA256:x86_64-pc-windows-msvc}}"
+    },
+    "arm64": {
+      "url": "https://github.com/{{REPO}}/releases/download/v{{VERSION}}/preci-aarch64-pc-windows-msvc.zip",
+      "hash": "{{SHA256:aarch64-pc-windows-msvc}}"
+    }
+  },
+  "bin": "preci.exe"
+}

@@ -1,0 +1,5 @@
+[
+  { "id": "greets", "input": "hello", "score": 1, "_source": "preci's own format, see docs/evals.md" },
+  { "id": "no-input", "score": 0.5 },
+  { "id": 7, "input": { "b": 1, "a": 2 }, "score": 0 }
+]

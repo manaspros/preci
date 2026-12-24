@@ -1,0 +1,14 @@
+# For the exit test only, on top of deploy/docker-compose.yml:
+#   docker compose -f deploy/docker-compose.yml -f tests/e2e/compose.override.yml up
+#
+# The server takes an http identity provider only on a loopback address. The test's stubs listen on
+# the loopback of the host, so here the server shares the host's network. Needs Compose 2.24.4 or
+# newer, for !reset.
+services:
+  server:
+    network_mode: host
+    networks: !reset []
+    ports: !reset []
+    environment:
+      # Without this, the shared network would open the server to other computers.
+      PRECI_LISTEN: 127.0.0.1:8787

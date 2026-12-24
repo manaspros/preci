@@ -1,0 +1,1037 @@
+openapi: 3.1.0
+info:
+  title: preci org server
+  version: "1"
+  description: Every error is JSON with `error`, `message` and `next`, a command to run.
+paths:
+  /healthz:
+    get:
+      summary: "The server is up."
+      security: []
+      responses:
+        "200":
+          description: Done
+          content: { text/plain: { schema: { type: string } } }
+  /:
+    get:
+      summary: "Who is signed in, and where the work is done. Sign-in ends up here."
+      security: []
+      responses:
+        "200":
+          description: Done
+          content: { text/html: { schema: { type: string } } }
+        default: { $ref: "#/components/responses/Error" }
+  /assets/{file}:
+    get:
+      summary: "The script and the style of the setup wizard."
+      security: []
+      parameters:
+        - { name: file, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /setup:
+    get:
+      summary: "First-run setup page. The link in the server log carries the setup token."
+      security: []
+      parameters:
+        - { name: token, in: query, required: false, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content: { text/html: { schema: { type: string } } }
+        "303":
+          description: Setup is finished. Redirect to the start page.
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/setup/status:
+    get:
+      summary: "What is set up so far."
+      security: [{ setup: [] }]
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [oidc, admin_signed_in, not_admin, github_app, bundle_key, first_bundle, repos, server]
+                properties:
+                  oidc:
+                    type: boolean
+                  admin_signed_in:
+                    type: boolean
+                  not_admin:
+                    description: People who signed in and are not an admin, until there is an admin. Those marked not_verified can be confirmed.
+                    type: array
+                    items:
+                      type: object
+                      required: [issuer, subject, email, name, expected, why]
+                      properties:
+                        issuer: { type: string }
+                        subject: { type: string }
+                        email: { type: string }
+                        name: { type: [string, "null"] }
+                        expected: { type: string }
+                        why: { type: string, enum: [other_address, not_verified] }
+                  github_app:
+                    type: boolean
+                  bundle_key:
+                    type: boolean
+                  first_bundle:
+                    type: boolean
+                  repos:
+                    type: integer
+                  server:
+                    description: The address people use for this server.
+                    type: string
+                  install_url:
+                    description: Where to choose the repos of the registered GitHub App.
+                    type: [string, "null"]
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/setup/finish:
+    post:
+      summary: "Close setup for good. Refused with 409 while a step is missing."
+      security: [{ setup: [] }]
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/setup/oidc:
+    post:
+      summary: "Save the sign-in provider, after its discovery document was read. Once an admin has signed in, the setup token gets 403."
+      security: [{ setup: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [issuer, client_id, client_secret, admin_email]
+              properties:
+                issuer:
+                  type: string
+                client_id:
+                  type: string
+                client_secret:
+                  type: string
+                admin_email:
+                  type: string
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/setup/admin:
+    get:
+      summary: "Who signed in with the admin's address and isn't an admin, because the provider doesn't call the address verified."
+      security: [{ setup: [] }]
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [people]
+                properties:
+                  people:
+                    description: Newest first.
+                    type: array
+                    items:
+                      type: object
+                      required: [issuer, subject, email, name, last_login_at]
+                      properties:
+                        issuer: { type: string }
+                        subject: { type: string }
+                        email: { type: string }
+                        name: { type: [string, "null"] }
+                        last_login_at: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      summary: "Make one of them the first admin. Refused with 409 when there is an admin."
+      security: [{ setup: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [issuer, subject]
+              properties:
+                issuer:
+                  type: string
+                subject:
+                  type: string
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/setup/github-app:
+    get:
+      summary: "The GitHub App manifest and the state to post with it. Once an admin has signed in, the setup token gets 403."
+      security: [{ setup: [] }]
+      parameters:
+        - { name: org, in: query, required: false, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [manifest, state, register_url]
+                properties:
+                  register_url:
+                    description: Where to post the manifest, with `state` added to the query.
+                    type: string
+                  manifest:
+                    type: object
+                  state:
+                    type: string
+        default: { $ref: "#/components/responses/Error" }
+  /setup/github-app/callback:
+    get:
+      summary: "GitHub returns here after the App was created."
+      security: []
+      parameters:
+        - { name: code, in: query, required: true, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+      responses:
+        "303":
+          description: Redirect
+        default: { $ref: "#/components/responses/Error" }
+  /auth/login:
+    get:
+      summary: "Start web sign-in."
+      security: []
+      responses:
+        "303":
+          description: Redirect
+        default: { $ref: "#/components/responses/Error" }
+  /auth/callback:
+    get:
+      summary: "The sign-in provider returns here."
+      security: []
+      parameters:
+        - { name: code, in: query, required: true, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+      responses:
+        "303":
+          description: Redirect
+        default: { $ref: "#/components/responses/Error" }
+  /auth/logout:
+    post:
+      summary: "End the web session."
+      security: [{ web: [] }]
+      responses:
+        "303":
+          description: Redirect
+        default: { $ref: "#/components/responses/Error" }
+  /login/cli:
+    get:
+      summary: "Page that asks whether to connect a computer."
+      security: []
+      parameters:
+        - { name: redirect_uri, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge_method, in: query, required: true, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: device_name, in: query, required: true, schema: { type: string } }
+        - { name: public_key, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content: { text/html: { schema: { type: string } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      summary: "Agree on that page; redirects to the computer with a one-time code."
+      security: [{ web: [] }]
+      responses:
+        "303":
+          description: Redirect
+        default: { $ref: "#/components/responses/Error" }
+  /login/device:
+    get:
+      summary: "Page for typing the code another computer shows."
+      security: []
+      responses:
+        "200":
+          description: Done
+          content: { text/html: { schema: { type: string } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      summary: "Agree or refuse on that page."
+      security: [{ web: [] }]
+      responses:
+        "200":
+          description: Done
+          content: { text/html: { schema: { type: string } } }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/login/token:
+    post:
+      summary: "Swap a one-time code for an enrolled device."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, code_verifier]
+              properties:
+                code:
+                  type: string
+                code_verifier:
+                  type: string
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, expires_at, suspended]
+                properties:
+                  device_id:
+                    type: string
+                  expires_at:
+                    type: integer
+                  suspended:
+                    description: "Why no result of this person counts until an admin restores one of their devices, or null."
+                    type: [string, "null"]
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/login/device:
+    post:
+      summary: "Start a device-code login (RFC 8628)."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_name, public_key]
+              properties:
+                device_name:
+                  type: string
+                public_key:
+                  type: string
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_code, user_code, verification_uri, interval, expires_in]
+                properties:
+                  device_code:
+                    type: string
+                  user_code:
+                    type: string
+                  verification_uri:
+                    type: string
+                  interval:
+                    type: integer
+                  expires_in:
+                    type: integer
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/login/device/token:
+    post:
+      summary: "Ask whether the device code was approved."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_code]
+              properties:
+                device_code:
+                  type: string
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, expires_at, suspended]
+                properties:
+                  device_id:
+                    type: string
+                  expires_at:
+                    type: integer
+                  suspended:
+                    description: "Why no result of this person counts until an admin restores one of their devices, or null."
+                    type: [string, "null"]
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/login/enroll:
+    post:
+      summary: "Enroll a build host with a one-time token."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, device_name, public_key]
+              properties:
+                token:
+                  type: string
+                device_name:
+                  type: string
+                public_key:
+                  type: string
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, expires_at, suspended]
+                properties:
+                  device_id:
+                    type: string
+                  expires_at:
+                    type: integer
+                  suspended:
+                    description: "Why no result of this person counts until an admin restores one of their devices, or null."
+                    type: [string, "null"]
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/session/challenge:
+    post:
+      summary: "Get a challenge to sign. Works once, for 60 seconds."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_id]
+              properties:
+                device_id:
+                  type: string
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge]
+                properties:
+                  challenge:
+                    type: string
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/session:
+    post:
+      summary: "Swap the signed challenge for a token that lasts 1 hour."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [envelope]
+              properties:
+                envelope:
+                  $ref: "#/components/schemas/Envelope"
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expires_at]
+                properties:
+                  token:
+                    type: string
+                  expires_at:
+                    type: integer
+        default: { $ref: "#/components/responses/Error" }
+  /webhooks/github:
+    post:
+      summary: "GitHub webhook. The body is checked against X-Hub-Signature-256."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "202":
+          description: Stored; handled later
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/bundle-keys:
+    post:
+      summary: "Register a key that may sign policy bundles."
+      security: [{ setup: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [public_key]
+              properties:
+                public_key:
+                  type: string
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/bundles:
+    put:
+      summary: "Publish a policy bundle. The signature is the credential. 429 after too many unknown signatures."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Envelope"
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/bundles/latest:
+    get:
+      summary: "The newest policy bundle. The ETag is its version."
+      security: [{ device: [] }, { host: [] }]
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/nonces:
+    post:
+      summary: "Get a nonce for one run of one commit. Lasts 60 minutes. 409 when the policy has expired, 429 after too many runs."
+      security: [{ device: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repo, commit]
+              properties:
+                repo:
+                  type: string
+                commit:
+                  type: string
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nonce, bundle_version, expires_at]
+                properties:
+                  nonce:
+                    type: string
+                  bundle_version:
+                    type: integer
+                  expires_at:
+                    type: integer
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/attestations:
+    post:
+      summary: "Submit a signed result."
+      security: [{ device: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [envelope, digest]
+              properties:
+                envelope:
+                  $ref: "#/components/schemas/Envelope"
+                digest:
+                  type: string
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, reason, url]
+                properties:
+                  accepted:
+                    type: boolean
+                  reason:
+                    type: [string, "null"]
+                  url:
+                    type: [string, "null"]
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/fingerprints:
+    post:
+      summary: "Report test results by fingerprint."
+      security: [{ device: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repo, seen]
+              properties:
+                repo:
+                  type: string
+                seen:
+                  type: array
+                  items: { $ref: "#/components/schemas/Seen" }
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+    get:
+      summary: "Fingerprints known to be flaky in a repo."
+      security: [{ device: [] }]
+      parameters:
+        - { name: repo, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fingerprints]
+                properties:
+                  fingerprints:
+                    type: array
+                    items: {}
+        default: { $ref: "#/components/responses/Error" }
+  /webhooks/gitlab:
+    post:
+      summary: "GitLab events. Signed with the signing token (`webhook-signature`)."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "202":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /webhooks/bitbucket:
+    post:
+      summary: "Bitbucket events. Signed with the webhook secret (`X-Hub-Signature`)."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "202":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/host-jobs:
+    post:
+      summary: "Ask for checks of a pushed commit to run on a build host. Names only, never commands."
+      security: [{ device: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repo, commit, checks, labels, os, queue_seconds]
+              properties:
+                repo: { type: string }
+                commit: { type: string }
+                checks: { type: array, items: { type: string } }
+                labels: { type: array, items: { type: string } }
+                os: { type: array, items: { enum: [linux, macos, windows] } }
+                queue_seconds: { type: integer }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/host-jobs/{id}:
+    get:
+      summary: "How a job is doing. Only for the device that asked."
+      security: [{ device: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, host, result]
+                properties:
+                  state: { enum: [queued, running, done, failed, cancelled] }
+                  host: { type: [string, "null"] }
+                  result: { type: [object, "null"] }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/host-jobs/{id}/cancel:
+    post:
+      summary: "Stop a job. Only for the device that asked."
+      security: [{ device: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/host-jobs/{id}/beat:
+    post:
+      summary: "The host is still working on the job. Extends its lease."
+      security: [{ host: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cancelled]
+                properties:
+                  cancelled: { type: boolean }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/host-jobs/{id}/result:
+    post:
+      summary: "The signed result of the host that holds the job."
+      security: [{ host: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [envelope, report]
+              properties:
+                envelope: { $ref: "#/components/schemas/Envelope" }
+                report: { type: object }
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/host/claim:
+    post:
+      summary: "A build host asks for the oldest job it may run."
+      security: [{ host: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [os, arch]
+              properties:
+                os: { enum: [linux, macos, windows] }
+                arch: { type: string }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, repo, commit, checks, nonce, lease_until]
+                properties:
+                  id: { type: integer }
+                  repo: { type: string }
+                  commit: { type: string }
+                  checks: { type: array, items: { type: string } }
+                  nonce: { type: string }
+                  lease_until: { type: integer }
+        "204":
+          description: Nothing to do
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/llm/runs:
+    post:
+      summary: "Start one trial of an eval. The token works for 2 hours, for this run only. A build host needs a running job for the same repo, commit and check."
+      security: [{ device: [] }, { host: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repo, commit, check, trial, budget]
+              properties:
+                repo: { type: string }
+                commit: { type: string }
+                check: { type: string }
+                trial: { type: integer }
+                budget: { $ref: "#/components/schemas/Budget" }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, token, budget, expires_at]
+                properties:
+                  id: { type: string }
+                  token: { type: string }
+                  budget: { $ref: "#/components/schemas/Budget" }
+                  expires_at: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/llm/runs/{id}:
+    get:
+      summary: "What a run has spent. Only for the device that started it."
+      security: [{ device: [] }, { host: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [spent, calls, cached]
+                properties:
+                  spent: { $ref: "#/components/schemas/Budget" }
+                  calls: { type: integer }
+                  cached: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+  /llm/{provider}/{*path}:
+    get:
+      summary: "Read from the provider, such as its list of models. Passed on with the org key."
+      security: [{ llm_run: [] }]
+      parameters:
+        - { name: "provider", in: path, required: true, schema: { type: string } }
+        - { name: "*path", in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema: { type: object }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      summary: "Call a model. Passed on with the org key, within the budget of the run."
+      security: [{ llm_run: [] }]
+      parameters:
+        - { name: "provider", in: path, required: true, schema: { type: string } }
+        - { name: "*path", in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema: { type: object }
+        default: { $ref: "#/components/responses/Error" }
+  /scim/v2/ServiceProviderConfig:
+    get:
+      summary: "What this SCIM server supports."
+      security: [{ scim: [] }]
+      responses:
+        "200":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { type: object }
+        default: { $ref: "#/components/responses/ScimError" }
+  /scim/v2/ResourceTypes:
+    get:
+      summary: "The one resource type: users."
+      security: [{ scim: [] }]
+      responses:
+        "200":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { type: object }
+        default: { $ref: "#/components/responses/ScimError" }
+  /scim/v2/Schemas:
+    get:
+      summary: "The attributes of a user."
+      security: [{ scim: [] }]
+      responses:
+        "200":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { type: object }
+        default: { $ref: "#/components/responses/ScimError" }
+  /scim/v2/Users:
+    get:
+      summary: "Find people. Filters: `userName eq` and `externalId eq`."
+      security: [{ scim: [] }]
+      parameters:
+        - { name: "filter", in: query, required: false, schema: { type: string } }
+        - { name: "startIndex", in: query, required: false, schema: { type: integer } }
+        - { name: "count", in: query, required: false, schema: { type: integer } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { type: object }
+        default: { $ref: "#/components/responses/ScimError" }
+    post:
+      summary: "Add a person."
+      security: [{ scim: [] }]
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema: { $ref: "#/components/schemas/ScimUser" }
+      responses:
+        "201":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { $ref: "#/components/schemas/ScimUser" }
+        default: { $ref: "#/components/responses/ScimError" }
+  /scim/v2/Users/{id}:
+    get:
+      summary: "One person."
+      security: [{ scim: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { $ref: "#/components/schemas/ScimUser" }
+        default: { $ref: "#/components/responses/ScimError" }
+    put:
+      summary: "Replace a person. `active: false` ends their access."
+      security: [{ scim: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema: { $ref: "#/components/schemas/ScimUser" }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { $ref: "#/components/schemas/ScimUser" }
+        default: { $ref: "#/components/responses/ScimError" }
+    patch:
+      summary: "Change a person. `active: false` ends their access."
+      security: [{ scim: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/scim+json:
+              schema: { $ref: "#/components/schemas/ScimUser" }
+        default: { $ref: "#/components/responses/ScimError" }
+    delete:
+      summary: "Remove a person. This ends their access; the row stays."
+      security: [{ scim: [] }]
+      parameters:
+        - { name: "id", in: path, required: true, schema: { type: string } }
+      responses:
+        "204":
+          description: Done
+        default: { $ref: "#/components/responses/ScimError" }
+components:
+  securitySchemes:
+    device: { type: http, scheme: bearer, description: "A person's CLI token from /api/v1/session. A build host's token gets 403." }
+    host: { type: http, scheme: bearer, description: "A build host's CLI token from /api/v1/session. A person's token gets 403." }
+    web: { type: apiKey, in: cookie, name: __Host-preci_session, description: A signed-in person. The cookie is preci_session on plain http. Writes also need a matching Origin. }
+    setup: { type: http, scheme: bearer, description: The setup token from the server log. Works until setup is finished. }
+    scim: { type: http, scheme: bearer, description: The token from `preci-server admin scim-token`. }
+    llm_run: { type: http, scheme: bearer, description: The token from /api/v1/llm/runs. Also accepted in x-api-key. }
+  responses:
+    Error:
+      description: What happened, and what to do next.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ScimError:
+      description: What went wrong, in SCIM's own form (RFC 7644, section 3.12).
+      content:
+        application/scim+json:
+          schema: { type: object }
+  schemas:
+    Budget:
+      description: Caps or amounts. One that is missing is not limited or not known.
+      type: object
+      properties:
+        tokens: { type: integer }
+        micro_usd: { type: integer }
+    ScimUser:
+      description: A user as in RFC 7643, section 4.1. Attributes that preci doesn't use are ignored.
+      type: object
+      required: [userName]
+      properties:
+        id: { type: string }
+        userName: { type: string }
+        externalId: { type: string }
+        active: { type: boolean }
+    Error:
+      type: object
+      required: [error, message, next]
+      properties:
+        error: { type: string }
+        message: { type: string }
+        next: { type: string }
+    Envelope:
+      description: A DSSE envelope.
+      type: object
+      required: [payload, payloadType, signatures]
+      properties:
+        payload: { type: string }
+        payloadType: { type: string }
+        signatures:
+          type: array
+          items:
+            type: object
+            required: [sig]
+            properties:
+              keyid: { type: string }
+              sig: { type: string }
+    Seen:
+      type: object
+      required: [fingerprint, commit, passed]
+      properties:
+        fingerprint: { type: string }
+        commit: { type: string }
+        passed: { type: boolean }

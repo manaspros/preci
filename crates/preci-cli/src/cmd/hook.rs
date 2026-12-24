@@ -1,0 +1,1002 @@
+//! `preci hook claude <event>`: the entry points Claude Code calls.
+//!
+//! Keep the start of this file cheap. A call that is not a push or PR command must parse stdin
+//! and exit without opening SQLite, reading config or running git (spec: under 20 ms).
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use clap::{Args, Subcommand, ValueEnum};
+use preci_agents::claude::hook::{
+    BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, LeftOut, Matched, RUN_TIMEOUT,
+    RunSummary, Sends, StopStatus, guarded, holds_push, match_pre_tool_use, pre_tool_use, stop,
+};
+use preci_core::config::{Config, ConfigError, Mode, Trigger, parse_config};
+use preci_core::git::{GitError, Repo};
+use preci_core::paths::PreciPaths;
+use preci_core::proc::command;
+use preci_core::report::{CheckStatus, RunReport};
+
+use crate::fix::state::key;
+use crate::output::{OutputMode, render};
+use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full};
+use crate::resolve::{Blocked, Resolved, has_approved, resolve_for_push};
+
+mod agents;
+
+#[derive(Args, Debug)]
+pub struct HookArgs {
+    #[command(subcommand)]
+    pub agent: HookAgent,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HookAgent {
+    /// Hook entry points for Claude Code. Claude Code runs these; you do not.
+    Claude(ClaudeHookArgs),
+    /// Hook entry points for the Codex CLI. Codex runs these; you do not.
+    Codex(agents::CodexHookArgs),
+    /// Hook entry points for git. Git runs these; you do not.
+    Git(agents::GitHookArgs),
+    /// Hook entry points for the Copilot CLI. Copilot runs these; you do not.
+    Copilot(agents::CopilotHookArgs),
+    /// Hook entry point for Cursor. Cursor runs it; you do not.
+    Cursor(agents::CursorHookArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ClaudeHookArgs {
+    #[arg(value_enum)]
+    pub event: ClaudeEvent,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeEvent {
+    /// Before a shell command: run the checks when it is a push or PR.
+    PreToolUse,
+    /// When the agent is about to stop: ask for a run if changes are unchecked.
+    Stop,
+    /// Background companion of `pre-tool-use` for `mode: async`.
+    Rewake,
+}
+
+pub fn hook(args: HookArgs) -> i32 {
+    match args.agent {
+        HookAgent::Claude(claude) => claude_hook(claude),
+        HookAgent::Codex(codex) => agents::codex_hook(codex),
+        HookAgent::Git(git) => agents::git_hook(git),
+        HookAgent::Copilot(copilot) => agents::copilot_hook(copilot),
+        HookAgent::Cursor(cursor) => agents::cursor_hook(cursor),
+    }
+}
+
+fn claude_hook(claude: ClaudeHookArgs) -> i32 {
+    let stdin = read_stdin();
+    let event = format!("{:?}", claude.event);
+    let payload_cwd = (claude.event != ClaudeEvent::PreToolUse
+        || match_pre_tool_use(&stdin).is_some())
+    .then(|| payload_cwd(&stdin))
+    .flatten();
+    let response = match claude.event {
+        ClaudeEvent::PreToolUse => {
+            // Fast path: nothing below runs unless this is a push or PR command.
+            if match_pre_tool_use(&stdin).is_none() {
+                return 0;
+            }
+            quiet_panics();
+            guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                pre_tool_use(&stdin, &CliBackend)
+            })
+        }
+        ClaudeEvent::Stop => {
+            quiet_panics();
+            guarded(HOOK_TIMEOUT, move || stop(&stdin, &CliBackend))
+        }
+        ClaudeEvent::Rewake => {
+            let Some(mut m) = match_pre_tool_use(&stdin) else {
+                return 0;
+            };
+            m.look_at_folder();
+            quiet_panics();
+            let started = SystemTime::now();
+            guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                let cwd = m.cwd.as_deref();
+                // Then the blocking hook started no run.
+                if m.alone && CliBackend.only_ci(cwd, &m.sources).is_some() {
+                    return HookResponse::pass();
+                }
+                rewake(cwd, m.trigger, started, m.call.as_deref())
+            })
+        }
+    };
+    if let Some(cause) = &response.cause {
+        log_error("claude", payload_cwd.as_deref(), &event, cause);
+    }
+    emit(&response)
+}
+
+/// `cwd` of the hook payload (only read after the fast path, or for non-PreToolUse events).
+fn payload_cwd(stdin: &str) -> Option<PathBuf> {
+    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    let cwd = PathBuf::from(v.get("cwd")?.as_str()?);
+    (!cwd.as_os_str().is_empty()).then_some(cwd)
+}
+
+/// Largest size of `hook-errors.log` before its oldest half is dropped.
+const LOG_CAP: u64 = 1024 * 1024;
+
+/// Append one line saying why a hook failed open, to `<state>/hook-errors.log`. Best effort: a
+/// problem here must never change what the hook does.
+pub(crate) fn log_error(agent: &str, cwd: Option<&Path>, event: &str, cause: &str) {
+    let Ok(Some(repo)) = repo_at(cwd) else {
+        return;
+    };
+    let state = PreciPaths::for_repo(&repo).state;
+    if std::fs::create_dir_all(&state).is_err() {
+        return;
+    }
+    let path = state.join("hook-errors.log");
+    let when = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let cause: String = cause.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = format!("{when} {agent} {event}: {cause}\n");
+    append_capped(&path, &line, LOG_CAP);
+}
+
+fn append_capped(path: &Path, line: &str, cap: u64) {
+    use std::io::Write;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > cap)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let mut cut = bytes.len() / 2;
+        // keep whole lines: start after the next newline
+        if let Some(nl) = bytes[cut..].iter().position(|b| *b == b'\n') {
+            cut += nl + 1;
+        }
+        let _ = std::fs::write(path, &bytes[cut..]);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn emit(r: &HookResponse) -> i32 {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(r.stdout.as_bytes());
+    let _ = out.flush();
+    let mut err = std::io::stderr();
+    let _ = err.write_all(r.stderr.as_bytes());
+    let _ = err.flush();
+    r.exit_code
+}
+
+/// Hook input is one small JSON document; cap what is read so a bad caller cannot stall us.
+fn read_stdin() -> String {
+    let mut buf = Vec::new();
+    let _ = std::io::stdin().take(4 * 1024 * 1024).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// A panic in a hook is reported by [`guarded`] as a fail-open message; the default panic output
+/// would only add noise.
+fn quiet_panics() {
+    std::panic::set_hook(Box::new(|_| {}));
+}
+
+/// Test hook (debug builds only, R7): `PRECI_FORCE_PANIC` makes the hook crash.
+fn force_panic_for_tests() {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("PRECI_FORCE_PANIC").is_some_and(|v| !v.is_empty()) {
+        panic!("PRECI_FORCE_PANIC is set");
+    }
+}
+
+fn repo_at(cwd: Option<&Path>) -> Result<Option<Repo>, String> {
+    let dir = dir_of(cwd)?;
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    Repo::discover(&dir).map_err(|e| e.to_string())
+}
+
+fn dir_of(cwd: Option<&Path>) -> Result<PathBuf, String> {
+    match cwd {
+        Some(c) => Ok(c.to_path_buf()),
+        None => std::env::current_dir().map_err(|e| e.to_string()),
+    }
+}
+
+/// [`repo_at`] for what decides about a push: a repo that git refuses for its owner is for the
+/// user to fix, and is not let through as a problem of preci.
+fn repo_to_check(cwd: Option<&Path>) -> Result<Option<Repo>, BackendError> {
+    let dir = dir_of(cwd)?;
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    Repo::discover(&dir).map_err(|e| match e {
+        GitError::NotTrusted { .. } if lets_failures_through(&dir) => {
+            BackendError::Unchecked(e.to_string())
+        }
+        GitError::NotTrusted { .. } => BackendError::Config(e.to_string()),
+        e => BackendError::Internal(e.to_string()),
+    })
+}
+
+/// Whether the `.preci.yml` around `dir` says that a failing check does not hold the push. Read
+/// without git. An org policy or shared checks can be stricter than the file, so a file with one of
+/// them does not count.
+fn lets_failures_through(dir: &Path) -> bool {
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .and_then(|root| std::fs::read_to_string(root.join(".preci.yml")).ok())
+        .and_then(|text| parse_config(&text).ok())
+        .is_some_and(|config| {
+            config.org.is_none() && config.shared.is_none() && config.mode != Mode::Block
+        })
+}
+
+/// Said when nothing that is pushed was checked.
+const NOT_HEAD_NOTE: &str =
+    "preci: pushing a commit other than HEAD — not checked (run preci run on it first)";
+
+/// Most ref names [`others_note`] lists.
+const MAX_NAMED_REFS: usize = 10;
+
+/// Said when HEAD is pushed (and checked) together with refs that are not. `None` for no refs.
+fn others_note(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut list: Vec<String> = names
+        .iter()
+        .take(MAX_NAMED_REFS)
+        .map(|n| format!("`{n}`"))
+        .collect();
+    if names.len() > MAX_NAMED_REFS {
+        list.push(format!("{} more", names.len() - MAX_NAMED_REFS));
+    }
+    Some(format!(
+        "preci: only HEAD is checked — not checked: {} (check one out and run preci run)",
+        list.join(", ")
+    ))
+}
+
+struct CliBackend;
+
+/// What the checks of a push ran on.
+enum Checked {
+    WorkingCopy(crate::pipeline::RunOutcome),
+    /// A clean copy of the commit, in an org repo.
+    Commit(crate::verify::VerifiedRun),
+}
+
+impl HookBackend for CliBackend {
+    fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Mode>, BackendError> {
+        let Some(repo) = repo_to_check(cwd)? else {
+            return Ok(None);
+        };
+        if repo.head().is_err() {
+            return Ok(None);
+        }
+        let resolved = resolve_as(&repo, |repo| {
+            // Merged, it would stop everyone's checks. The approved ones can't find that.
+            crate::ci_change::no_mistake(repo)?;
+            resolve_for_push(repo)
+        })?;
+        let config = &resolved.config;
+        // Shared checks that can't run are worth a word, also when there are no others.
+        let nothing = config.checks.is_empty() && resolved.shared_missing.is_none();
+        if nothing || !config.triggers.contains(&trigger) {
+            return Ok(None);
+        }
+        Ok(Some(config.mode))
+    }
+
+    fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, String> {
+        self.run_inner(cwd, trigger, OutputMode::Agent, None)
+    }
+
+    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, String> {
+        self.start_detached_inner(cwd, None)
+    }
+
+    fn started_for(&self, cwd: Option<&Path>, id: &str, call: &str) -> Result<(), String> {
+        let repo = repo_at(cwd)?.ok_or("not a git repository")?;
+        let file = PreciPaths::for_repo(&repo).runs.join(id).join(CALL);
+        preci_core::atomic::write(&file, call).map_err(|e| e.to_string())
+    }
+
+    fn stop_status(&self, cwd: Option<&Path>) -> Result<StopStatus, BackendError> {
+        self.stop_status_inner(cwd)
+    }
+
+    fn unchecked_note(&self, cwd: Option<&Path>, sources: &[String]) -> Option<String> {
+        let repo = repo_at(cwd).ok()??;
+        let head = repo.head().ok()?;
+        // A name that is no commit yet (`git checkout -b x && git push origin x`) says nothing.
+        let commits: Vec<(&String, String)> = sources
+            .iter()
+            .filter_map(|s| Some((s, repo.commit_of(s).ok()??)))
+            .collect();
+        let others: Vec<String> = commits
+            .iter()
+            .filter(|(_, commit)| *commit != head)
+            .map(|(name, _)| (*name).clone())
+            .collect();
+        if others.is_empty() {
+            None
+        } else if others.len() == commits.len() {
+            Some(NOT_HEAD_NOTE.to_string())
+        } else {
+            others_note(&others)
+        }
+    }
+
+    fn only_ci(&self, cwd: Option<&Path>, sources: &[String]) -> Option<String> {
+        let repo = repo_at(cwd).ok()??;
+        let head = repo.head().ok()?;
+        let is_head = |name: &String| repo.commit_of(name).ok().flatten().as_ref() == Some(&head);
+        // Without a name, git's settings can make a push send more than the current branch.
+        if !sources.iter().all(is_head) || (sources.is_empty() && pushes_more(&repo)) {
+            return None;
+        }
+        only_ci(&repo)
+    }
+
+    fn left_out(&self, cwd: Option<&Path>, sources: &[String]) -> Option<LeftOut> {
+        let repo = repo_at(cwd).ok()??;
+        // Signed checks run on a clean copy of the commit.
+        if crate::verify::wanted(&repo).unwrap_or(false) {
+            return None;
+        }
+        let head = repo.head().ok()?;
+        let is_head = |name: &String| repo.commit_of(name).ok().flatten().as_ref() == Some(&head);
+        if !sources.iter().all(is_head) {
+            return None;
+        }
+        match crate::fix::state::not_committed(&repo, true) {
+            Ok(files) if files.is_empty() => {}
+            Ok(files) => {
+                return Some(LeftOut {
+                    text: format!(
+                        "preci: the checks passed only with what `preci fix` changed, and the commit you push doesn't have that: {}. Run `{}`, then push again.\n",
+                        preci_core::report::name_some(&files),
+                        crate::fix::commit_command(&files)
+                    ),
+                    holds: true,
+                });
+            }
+            Err(e) => {
+                return Some(LeftOut {
+                    holds: e.is::<crate::fix::state::Refused>(),
+                    text: format!(
+                        "preci: could not tell whether the commit has what `preci fix` changed: {e:#}. See `git status`\n"
+                    ),
+                });
+            }
+        }
+        let changed = crate::fix::state::differ_from_head(&repo).ok()?;
+        let text = match changed.len() {
+            0 => return None,
+            1 => "preci: 1 changed file is not in this push, but was part of the check.\n".into(),
+            n => format!(
+                "preci: {n} changed files are not in this push, but were part of the check.\n"
+            ),
+        };
+        Some(LeftOut { text, holds: false })
+    }
+
+    /// Signoff, step one: add the `Preci-Verified` trailer while the agent's `git push` is still
+    /// held (the amend must come before git picks the commit to send), then start the poster
+    /// that posts the status once the amended commit is on the remote.
+    fn after_green_push(
+        &self,
+        cwd: Option<&Path>,
+        push: &Matched,
+    ) -> Result<Option<String>, String> {
+        if !preci_agents::settings::load_default().signoff || signs_results(cwd) {
+            return Ok(None);
+        }
+        if !push.settled {
+            return Ok(Some(
+                "preci: not marked: something runs before the push and can change the commit. To get the mark, run `git push` on its own.".into(),
+            ));
+        }
+        // Signoff never changes what the hook decides: its failures are logged, not raised.
+        Ok(self.signoff_before_push(cwd, push).unwrap_or_else(|cause| {
+            log_error("signoff", cwd, "PreToolUse", &cause);
+            None
+        }))
+    }
+
+    /// Also without signoff: a mark can come from another computer, or from before it was off.
+    fn old_mark(&self, cwd: Option<&Path>, push: &Matched) -> Option<LeftOut> {
+        use preci_agents::signoff::{
+            Mark, OffOutcome, is_pushed, mark_of, marked_branches, take_mark_off,
+        };
+        let repo = repo_at(cwd).ok()??;
+        let head = repo.head().ok()?;
+        let held = |text| Some(LeftOut { text, holds: true });
+        let every = push.sends == Sends::Every || (push.sources.is_empty() && pushes_more(&repo));
+        let mut sends_head = every || push.sources.is_empty();
+        let names = match every {
+            true => marked_branches(&repo).unwrap_or_default(),
+            false => push.sources.clone(),
+        };
+        for name in &names {
+            let Some(commit) = repo.commit_of(name).ok().flatten() else {
+                // A variable, or a branch that the command makes first.
+                sends_head = true;
+                continue;
+            };
+            if commit == head {
+                sends_head = true;
+            } else if has_old_mark(&repo, &commit) && !is_pushed(&repo, &commit).unwrap_or(false) {
+                return held(held_for_mark(
+                    &format!("The last commit of `{name}`"),
+                    &format!("Check it out with `git switch {name}`, then push it from there"),
+                ));
+            }
+        }
+        if !sends_head {
+            return None;
+        }
+        // `git commit --amend --no-edit && git push` takes a good mark along to other files.
+        let marked = mark_of(&repo, &head).is_ok_and(|mark| mark != Mark::None);
+        if !(has_old_mark(&repo, &head) || (marked && !push.settled)) {
+            return None;
+        }
+        match take_mark_off(&repo, &push.sources, false) {
+            Ok(OffOutcome::Off) => Some(LeftOut {
+                text: "preci: took an old `Preci-Verified:` line off the last commit, because no passing run checked exactly its files. Hosted CI checks it.\n".into(),
+                holds: false,
+            }),
+            Ok(OffOutcome::Pushed) => None,
+            Ok(OffOutcome::Stuck(_)) if !push.settled => held(held_for_mark(
+                "The last commit",
+                "The command can take that line along to other files. Run what comes before the push first, then `git push` on its own",
+            )),
+            Ok(OffOutcome::Stuck(how)) => held(held_for_mark("The last commit", &how)),
+            Err(e) => {
+                log_error("signoff", cwd, "PreToolUse", &e.to_string());
+                held(held_for_mark(
+                    "The last commit",
+                    "git could not change the message. To see why, run `preci signoff --clear`",
+                ))
+            }
+        }
+    }
+}
+
+/// The config, telling a `.preci.yml` the user has to fix from a failure of preci itself.
+fn resolve(repo: &Repo) -> Result<Config, BackendError> {
+    resolve_as(repo, crate::resolve::resolve).map(|r| r.config)
+}
+
+fn resolve_as(
+    repo: &Repo,
+    how: impl Fn(&Repo) -> anyhow::Result<Resolved>,
+) -> Result<Resolved, BackendError> {
+    let resolved = how(repo).and_then(|r| match crate::trust::gate(repo, &r)? {
+        Some(waiting) => Err(Blocked(waiting.message()).into()),
+        None => Ok(r),
+    });
+    resolved.map_err(|e| {
+        let unreadable = std::fs::read_to_string(repo.root.join(".preci.yml"))
+            .is_err_and(|io| io.kind() != std::io::ErrorKind::NotFound);
+        let message = format!("{e:#}");
+        if unreadable || e.is::<ConfigError>() || e.is::<Blocked>() {
+            BackendError::Config(message)
+        } else {
+            BackendError::Internal(message)
+        }
+    })
+}
+
+/// What to say when `HEAD` changes only CI files, compared to the default branch.
+fn only_ci(repo: &Repo) -> Option<String> {
+    let change = crate::ci_change::of_head(repo).filter(|change| change.is_only_ci(repo))?;
+    // The guard's own list of files holds even when the shared checks can't be read.
+    let guard = preci_agents::settings::load_default().guard.then(|| {
+        let resolved = resolve_for_push(repo).ok();
+        crate::pipeline::guard_config(resolved.as_ref().and_then(Resolved::approved))
+    });
+    Some(change.goes_ahead(repo, guard.as_ref()))
+}
+
+/// For `preci stats`. A push that goes ahead unchecked was not stopped.
+fn count_if_held(repo: &Repo, head: &str, report: &RunReport, exit_code: i32) {
+    let mode = report.mode.unwrap_or(Mode::Block);
+    if holds_push(mode, exit_code) && !report.lets_push_through() {
+        super::stats::record_blocked(repo, head);
+    }
+}
+
+/// Whether `git push` without a name may send other branches than the current one.
+fn pushes_more(repo: &Repo) -> bool {
+    let set = |args: &[&str]| {
+        let out = repo.command().arg("config").args(args).output();
+        out.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let default = set(&["--get", "push.default"]);
+    let remotes = set(&["--get-regexp", r"^remote\..*\.(push|mirror)$"]);
+    !default.is_ok_and(|text| text != "matching") || !remotes.is_ok_and(|text| text.is_empty())
+}
+
+/// True where the org server gets signed results. Signoff is off there: its trailer would change
+/// the commit that was signed.
+fn signs_results(cwd: Option<&Path>) -> bool {
+    let Ok(Some(repo)) = repo_at(cwd) else {
+        return false;
+    };
+    crate::verify::wanted(&repo).unwrap_or(false)
+}
+
+impl CliBackend {
+    /// Returns why the commit got no mark, if there is something to say.
+    fn signoff_before_push(
+        &self,
+        cwd: Option<&Path>,
+        push: &Matched,
+    ) -> Result<Option<String>, String> {
+        use preci_agents::signoff::{TrailerOutcome, default_push_remote, maybe_add_trailer};
+        let Some(repo) = repo_at(cwd)? else {
+            return Ok(None);
+        };
+        let Some((report, config)) = run_of(&repo, "HEAD")? else {
+            return Ok(None);
+        };
+        let outcome =
+            maybe_add_trailer(&repo, &report, &config, &push.sources).map_err(|e| e.to_string())?;
+        let mut note = None;
+        match outcome {
+            TrailerOutcome::Added | TrailerOutcome::SkippedAlreadyPresent => {}
+            // The run is good, only the message stays. The status needs no amend.
+            TrailerOutcome::SkippedTied(_) => note = outcome.note(),
+            // It was signed off when it was first pushed.
+            TrailerOutcome::SkippedAlreadyPushed => return Ok(None),
+            other => return Ok(other.note()),
+        }
+        let sha = repo.head().map_err(|e| e.to_string())?;
+        let remote = push.remote.clone();
+        let remote = remote.unwrap_or_else(|| default_push_remote(&repo));
+        super::signoff::spawn_status_post(&repo, &sha, &remote)?;
+        Ok(note)
+    }
+
+    /// Signoff for the git pre-push hook, which cannot amend (git has already chosen the commit
+    /// to send): only start the poster, and only when the run vouches for this exact, clean HEAD.
+    fn signoff_from_pre_push(&self, remote: Option<&str>) -> Result<Option<String>, String> {
+        use preci_agents::signoff::{TrailerOutcome, default_push_remote, why_not};
+        let Some(repo) = repo_at(None)? else {
+            return Ok(None);
+        };
+        let head = repo.head().map_err(|e| e.to_string())?;
+        let Some((report, config)) = run_of(&repo, "HEAD")? else {
+            return Ok(None);
+        };
+        let left = repo.not_committed().map_err(|e| e.to_string())?;
+        if !left.is_empty() {
+            return Ok(TrailerOutcome::SkippedDirtyTree(left).note());
+        }
+        if let Some(why) = why_not(&repo, &report, &config, &head).map_err(|e| e.to_string())? {
+            return Ok(why.note());
+        }
+        let remote = remote.map_or_else(|| default_push_remote(&repo), str::to_string);
+        super::signoff::spawn_status_post(&repo, &head, &remote)?;
+        Ok(None)
+    }
+
+    fn run_inner(
+        &self,
+        cwd: Option<&Path>,
+        trigger: Trigger,
+        out: OutputMode,
+        remote: Option<&str>,
+    ) -> Result<RunSummary, String> {
+        let Some(repo) = repo_at(cwd)? else {
+            return Ok(RunSummary {
+                exit_code: 0,
+                digest: String::new(),
+                warned: false,
+                unchecked: false,
+            });
+        };
+        let opts = PipelineOpts {
+            only: Vec::new(),
+            trigger: Some(trigger),
+            agent: out == OutputMode::Agent,
+            run_id: None,
+            on_event: None,
+            at: None,
+            approved: true,
+            fresh: false,
+        };
+        let approved = has_approved(&repo);
+        let verified = crate::verify::wanted(&repo).map_err(|e| format!("{e:#}"))?;
+        let head = repo.head().unwrap_or_default();
+        // Dropping the pipeline future on timeout kills every check's process tree (the runner
+        // wraps each check in a job object / kill-on-drop), so nothing is left running.
+        let run = super::runtime().block_on(async {
+            tokio::time::timeout(RUN_TIMEOUT, async {
+                if verified {
+                    let how = crate::verify::How {
+                        approved,
+                        ..Default::default()
+                    };
+                    crate::verify::run_verified_as(&repo, &head, opts, how)
+                        .await
+                        .map(Checked::Commit)
+                } else {
+                    run_pipeline_full(&repo, opts)
+                        .await
+                        .map(Checked::WorkingCopy)
+                }
+            })
+            .await
+        });
+        let Ok(run) = run else {
+            return Err(format!(
+                "the checks ran longer than {} minutes and were stopped",
+                RUN_TIMEOUT.as_secs() / 60
+            ));
+        };
+        // Both triggers hold a push or a pull request back.
+        if let Ok(checked) = &run {
+            let outcome = match checked {
+                Checked::WorkingCopy(o) => o,
+                Checked::Commit(run) => &run.outcome,
+            };
+            count_if_held(&repo, &head, &outcome.report, outcome.exit_code);
+        }
+        match run {
+            Ok(Checked::WorkingCopy(o)) => Ok(RunSummary {
+                exit_code: o.exit_code,
+                unchecked: o.report.lets_push_through(),
+                warned: worth_a_word(&o.report),
+                digest: render(&o.report, out, &o.notes, false),
+            }),
+            Ok(Checked::Commit(run)) => {
+                // Also a failed one: the pull request says so then.
+                let sent = match crate::verify::save_for_sending(&repo, &head, &run) {
+                    Ok(true) => crate::verify::outbox::start_sender(&repo, &head, remote),
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(format!("{e:#}")),
+                };
+                if let Err(cause) = sent {
+                    log_error("verify", cwd, "submit", &cause);
+                }
+                let o = &run.outcome;
+                let mut digest = render(&o.report, out, &o.notes, false);
+                // A push that is held needs only what to fix.
+                let remarks = match o.exit_code {
+                    0 => crate::verify::remarks(&run),
+                    _ => Vec::new(),
+                };
+                for line in &remarks {
+                    digest.push_str(line);
+                    digest.push('\n');
+                }
+                Ok(RunSummary {
+                    exit_code: o.exit_code,
+                    unchecked: o.report.lets_push_through(),
+                    warned: worth_a_word(&o.report) || !remarks.is_empty(),
+                    digest,
+                })
+            }
+            Err(e) => match e.downcast_ref::<PipelineError>() {
+                Some(PipelineError::NoChecks | PipelineError::NoCommits) => Ok(RunSummary {
+                    exit_code: 0,
+                    digest: String::new(),
+                    warned: false,
+                    unchecked: false,
+                }),
+                _ => Err(format!("{e:#}")),
+            },
+        }
+    }
+
+    fn start_detached_inner(
+        &self,
+        cwd: Option<&Path>,
+        remote: Option<&str>,
+    ) -> Result<String, String> {
+        let repo = repo_at(cwd)?.ok_or("not a git repository")?;
+        let verified = crate::verify::wanted(&repo).map_err(|e| format!("{e:#}"))?;
+        let id = new_run_id();
+        let dir = PreciPaths::for_repo(&repo).runs.join(&id);
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(dir.join(PUSHED_FROM), key(&repo.root)))
+            .and_then(|()| std::fs::write(dir.join("started"), ""))
+            .map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = command(exe);
+        cmd.arg(if verified { "verify" } else { "run" })
+            .args(["--agent", "--run-id", &id])
+            .current_dir(&repo.root);
+        if !verified || has_approved(&repo) {
+            cmd.arg("--approved");
+        }
+        if let Some(remote) = remote.filter(|_| verified) {
+            cmd.args(["--remote", remote]);
+        }
+        repo.hand_over(&mut cmd);
+        preci_core::proc::spawn_detached(&mut cmd).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    fn stop_status_inner(&self, cwd: Option<&Path>) -> Result<StopStatus, BackendError> {
+        let Some(repo) = repo_to_check(cwd)? else {
+            return Ok(StopStatus::Nothing);
+        };
+        if repo.head().is_err() {
+            return Ok(StopStatus::Nothing);
+        }
+        let base = repo
+            .default_branch()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "HEAD".into());
+        let changed = repo.changed_files(&base).map_err(|e| e.to_string())?;
+        if changed.is_empty() {
+            return Ok(StopStatus::Nothing);
+        }
+        let config = resolve(&repo)?;
+        if config.checks.is_empty() {
+            return Ok(StopStatus::Nothing);
+        }
+        let runs = PreciPaths::for_repo(&repo).runs;
+        let green = checked_and_green(&runs, &config);
+        // Asking git takes longer than reading the runs.
+        let green = if green.is_empty() {
+            false
+        } else {
+            // No run can count then, so to ask for another one would never end.
+            let now = repo.files_id().map_err(|e| {
+                BackendError::Unchecked(format!(
+                    "git could not tell which files are there now, so preci doesn't know whether a passing run is about them ({e}). Run `git status`."
+                ))
+            })?;
+            green.iter().any(|run| run.is_about(&now))
+        };
+        Ok(if green {
+            StopStatus::Green
+        } else {
+            StopStatus::NeedsRun(config.mode)
+        })
+    }
+}
+
+/// Whether a green run still has to be shown: a guard finding, shared checks that did not run or
+/// are an old copy, a change to the checks that does not count, or a check that runs what another
+/// one, which is off, would run.
+fn worth_a_word(report: &RunReport) -> bool {
+    !report.guard.is_empty()
+        || report.shared_missing.is_some()
+        || report.checks_change.is_some()
+        || !report.checks_notes.is_empty()
+        || report.off.iter().any(|off| !off.again.is_empty())
+}
+
+/// The checks of `config` that `report` says nothing about. A check that the run skipped is in
+/// the report with its reason (paths untouched, another system, hosted only), so it is covered.
+fn missing_checks<'a>(report: &RunReport, config: &'a Config) -> Vec<&'a str> {
+    config
+        .checks
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !report.checks.iter().any(|c| c.name == *name))
+        .collect()
+}
+
+/// The newest run of exactly the files of `commit`, else the newest one, and the config that decides
+/// whether signoff may take it: [`preci_agents::signoff::why_not`].
+pub(crate) fn run_of(repo: &Repo, commit: &str) -> Result<Option<(RunReport, Config)>, String> {
+    let paths = PreciPaths::for_repo(repo);
+    if !paths.index_db.is_file() {
+        return Ok(None);
+    }
+    let files = repo.tree_of(commit).map_err(|e| e.to_string())?;
+    let mut runs = preci_index::Index::open(&paths.index_db)
+        .and_then(|ix| ix.recent_reports(50))
+        .map_err(|e| format!("{e:#}"))?;
+    if runs.is_empty() {
+        return Ok(None);
+    }
+    let same = |run: &RunReport| files.is_some() && run.tree == files;
+    let run = runs.swap_remove(runs.iter().position(same).unwrap_or(0));
+    let config = resolve_for_push(repo).map_err(|e| format!("{e:#}"))?.config;
+    Ok(Some((run, config)))
+}
+
+/// Whether hosted CI must not skip `commit`, although it has a mark with the id of its files: the
+/// newest run of these files found something. One that says nothing changes nothing.
+fn failed_since(repo: &Repo, commit: &str) -> bool {
+    let Ok(Some((run, config))) = run_of(repo, commit) else {
+        return false;
+    };
+    let files = repo.tree_of(commit).ok().flatten();
+    files.is_some()
+        && run.tree == files
+        && !run.only_short()
+        && !matches!(
+            preci_agents::signoff::why_not(repo, &run, &config, commit),
+            Ok(None)
+        )
+}
+
+/// Whether `commit` has a mark that must not go out.
+fn has_old_mark(repo: &Repo, commit: &str) -> bool {
+    use preci_agents::signoff::{Mark, mark_of};
+    match mark_of(repo, commit) {
+        Ok(Mark::None) | Err(_) => false,
+        Ok(Mark::Old) => true,
+        Ok(Mark::Current) => failed_since(repo, commit),
+    }
+}
+
+/// Said when a push is held for a mark. `what` names the commit, `how` ends without a full stop.
+fn held_for_mark(what: &str, how: &str) -> String {
+    format!(
+        "preci: this push was stopped. {what} says `Preci-Verified:`, but no passing run checked exactly its files, and hosted CI skips a commit with that line. {how}.\n"
+    )
+}
+
+/// The passing runs that cover every check of `config`. A run of only some checks
+/// (`preci run --only`) does not count.
+fn checked_and_green(runs: &Path, config: &Config) -> Vec<RunReport> {
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let dir = e.path();
+            let code = std::fs::read_to_string(dir.join("done")).ok()?;
+            if code.trim() != "0" || dir.join("error.txt").exists() {
+                return None;
+            }
+            let report: RunReport =
+                serde_json::from_slice(&std::fs::read(dir.join("report.json")).ok()?).ok()?;
+            missing_checks(&report, config).is_empty().then_some(report)
+        })
+        .collect()
+}
+
+/// For `mode: async`: wait for the run the blocking hook just started, and wake the agent
+/// (exit 2) when it fails. Editing meanwhile is what the mode is for, so a run whose checks passed
+/// on files that have changed since is only mentioned.
+///
+/// `call` is the agent's id of the tool call. Without one, the newest run that a push of this
+/// worktree started counts. The folder of runs is shared by all worktrees.
+fn rewake(
+    cwd: Option<&Path>,
+    trigger: Trigger,
+    since: SystemTime,
+    call: Option<&str>,
+) -> HookResponse {
+    let go = || -> Result<HookResponse, String> {
+        match CliBackend.mode(cwd, trigger) {
+            Ok(Some(Mode::Async)) => {}
+            // The blocking hook reports a config problem.
+            Ok(_) | Err(BackendError::Config(_) | BackendError::Unchecked(_)) => {
+                return Ok(HookResponse::pass());
+            }
+            Err(BackendError::Internal(cause)) => return Err(cause),
+        }
+        let repo = repo_at(cwd)?.ok_or("not a git repository")?;
+        let runs = PreciPaths::for_repo(&repo).runs;
+        let cutoff = since - Duration::from_secs(5);
+        let deadline = Instant::now() + RUN_TIMEOUT;
+        // The blocking hook creates the run; give it time to appear.
+        let find_until = Instant::now() + Duration::from_secs(60);
+        let dir = loop {
+            let found = match call {
+                Some(call) => run_with(&runs, CALL, call, SystemTime::UNIX_EPOCH),
+                None => run_with(&runs, PUSHED_FROM, &key(&repo.root), cutoff),
+            };
+            if let Some(d) = found {
+                break d;
+            }
+            if Instant::now() > find_until {
+                return Ok(HookResponse::pass());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        while !dir.join("done").exists() {
+            if crate::alive::is_gone(&dir) {
+                return Err("the background run was stopped".into());
+            }
+            if Instant::now() > deadline {
+                return Err("timed out waiting for the background run".into());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let code: i32 = std::fs::read_to_string(dir.join("done"))
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(1);
+        if code == 0 || dir.join("error.txt").exists() {
+            return Ok(HookResponse::pass());
+        }
+        let report: RunReport = serde_json::from_slice(
+            &std::fs::read(dir.join("report.json")).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let failed = report
+            .checks
+            .iter()
+            .any(|c| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut));
+        if let Some(what) = report.changed_during_run.summary()
+            && !failed
+            && !report.guard_blocked()
+        {
+            // Claude Code hands this over with the next turn; only exit 2 wakes the agent.
+            return Ok(HookResponse::context(
+                "PreToolUse",
+                &format!(
+                    "preci: {} in the background (run {}), but {what} meanwhile, so the result does not cover the code as it is now. Nothing failed. The next push is checked again, or run `preci run`.",
+                    report.checks_summary(),
+                    report.id.0
+                ),
+            ));
+        }
+        Ok(HookResponse::block(render(
+            &report,
+            OutputMode::Agent,
+            &[],
+            false,
+        )))
+    };
+    go().unwrap_or_else(HookResponse::fail_open)
+}
+
+/// In the folder of a run that a push started: the worktree, as [`key`] names it.
+const PUSHED_FROM: &str = "pushed-from";
+/// In the same folder: the agent's id of the tool call with the push.
+const CALL: &str = "tool-call";
+
+/// The newest run since `cutoff` whose `file` holds `text`.
+fn run_with(runs: &Path, file: &str, text: &str, cutoff: SystemTime) -> Option<PathBuf> {
+    std::fs::read_dir(runs)
+        .ok()?
+        .flatten()
+        .filter(|e| std::fs::read_to_string(e.path().join(file)).is_ok_and(|t| t == text))
+        .filter_map(|e| {
+            let t = std::fs::metadata(e.path().join("started"))
+                .ok()?
+                .modified()
+                .ok()?;
+            (t >= cutoff).then(|| (t, e.path()))
+        })
+        .max()
+        .map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_capped;
+
+    #[test]
+    fn the_error_log_drops_its_oldest_half_at_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hook-errors.log");
+        for i in 0..40 {
+            append_capped(&path, &format!("line {i:03} xxxxxxxxxx\n"), 200);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.len() <= 200 + 40, "{}", text.len());
+        assert!(text.ends_with("line 039 xxxxxxxxxx\n"));
+        assert!(text.lines().all(|l| l.starts_with("line ")), "{text}");
+        assert!(!text.contains("line 000"));
+    }
+}

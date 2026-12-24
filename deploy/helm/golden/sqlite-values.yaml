@@ -1,0 +1,2 @@
+# The defaults: SQLite, no Ingress.
+publicUrl: https://preci.example.com

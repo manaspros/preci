@@ -1,0 +1,91 @@
+//! The `preci` commands suggested to people and agents. Every one must work when it is pasted
+//! into bash or PowerShell as printed, whatever the check or test is called.
+
+/// `word` as one shell argument. `None` when no quoting means the same in every shell: then
+/// suggest a command that does not need it.
+pub fn quote(word: &str) -> Option<String> {
+    let plain = |c: char| c.is_alphanumeric() || "_-./:+›".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return Some(word.to_string());
+    }
+    if word.chars().any(char::is_control) {
+        return None;
+    }
+    if !word.contains('\'') {
+        return Some(format!("'{word}'"));
+    }
+    (!word.contains(['"', '$', '`', '\\', '!'])).then(|| format!("\"{word}\""))
+}
+
+/// `preci log <run> <check> [--lines a-b]`.
+pub fn log(run: &str, check: &str, lines: Option<(u64, u64)>) -> String {
+    let Some(name) = quote(check) else {
+        return digest(run);
+    };
+    let lines = lines.map_or_else(String::new, |(a, b)| format!(" --lines {a}-{b}"));
+    if check.starts_with('-') {
+        return format!("preci log{lines} {run} -- {name}");
+    }
+    format!("preci log {run} {name}{lines}")
+}
+
+/// Runs one check again.
+pub fn rerun(check: &str) -> String {
+    match quote(check) {
+        // `--only` takes a list split at commas.
+        Some(name) if !check.contains(',') => {
+            let sep = if check.starts_with('-') { "=" } else { " " };
+            format!("preci run --only{sep}{name}")
+        }
+        _ => "preci run".to_string(),
+    }
+}
+
+/// Repairs what `check` found.
+pub fn fix(check: &str) -> String {
+    match quote(check) {
+        Some(name) if check.starts_with('-') => format!("preci fix -- {name}"),
+        Some(name) => format!("preci fix {name}"),
+        None => "preci fix".to_string(),
+    }
+}
+
+pub fn explain(run: &str) -> String {
+    format!("preci explain {run}")
+}
+
+pub fn digest(run: &str) -> String {
+    format!("preci digest {run}")
+}
+
+/// Words for `preci search "<words>"`: what a shell would expand becomes a space, and leading
+/// dashes go, which would read as an option. Can be empty.
+pub(crate) fn search_words(text: &str) -> String {
+    let safe = text.replace(['"', '$', '`', '\\', '!'], " ");
+    let words: Vec<&str> = safe.split_whitespace().collect();
+    words.join(" ").trim_start_matches(['-', ' ']).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_names_stay_plain_and_odd_ones_are_quoted() {
+        assert_eq!(quote("test:unit").as_deref(), Some("test:unit"));
+        assert_eq!(quote("a b").as_deref(), Some("'a b'"));
+        assert_eq!(quote("it's").as_deref(), Some("\"it's\""));
+        assert_eq!(quote("").as_deref(), Some("''"));
+        assert_eq!(quote("it's $x"), None);
+        assert_eq!(quote("a\nb"), None);
+    }
+
+    #[test]
+    fn commands() {
+        assert_eq!(log("r_1", "t", Some((1, 2))), "preci log r_1 t --lines 1-2");
+        assert_eq!(log("r_1", "-t", None), "preci log r_1 -- -t");
+        assert_eq!(log("r_1", "it's $x", None), "preci digest r_1");
+        assert_eq!(rerun("a b"), "preci run --only 'a b'");
+        assert_eq!(rerun("a,b"), "preci run");
+    }
+}

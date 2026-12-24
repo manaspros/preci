@@ -1,0 +1,203 @@
+//! pytest's terminal output. The `short test summary info` block names every failing test;
+//! the `FAILURES` section holds the details (assertion text, source line, location).
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::{Cx, Report};
+
+static SUMMARY_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    // The values of a parametrized test are in the brackets, and can hold spaces and ` - `.
+    Regex::new(r"^(FAILED|ERROR) ([^\[]+?(?:\[.*?\])?|\S+?)(?: - (.*))?$").expect("valid regex")
+});
+
+/// `_____ test_slugify _____` or `____ ERROR collecting tests/x.py ____`.
+static SECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^_{3,} (.+?) _{3,}$").expect("valid regex"));
+
+/// Rule lines such as `===== short test summary info =====`.
+static RULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^={3,} (.+?) ={3,}$").expect("valid regex"));
+
+/// `tests\test_text.py:5: AssertionError`
+static LOCATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\S+?\.py):(\d+): ").expect("valid regex"));
+
+static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d+) (failed|passed|errors?|xfailed|xpassed)").expect("valid regex")
+});
+
+struct Section<'a> {
+    header: &'a str,
+    /// 1-based, inclusive.
+    first: u64,
+    last: u64,
+    body: Vec<&'a str>,
+}
+
+impl Section<'_> {
+    /// Whether the traceback goes through the file of this node id.
+    fn is_in(&self, nodeid: &str) -> bool {
+        let file = nodeid.split("::").next().unwrap_or(nodeid);
+        let mut places = self.body.iter().filter_map(|l| LOCATION.captures(l));
+        places.any(|c| c[1].replace('\\', "/") == file)
+    }
+}
+
+pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    let lines: Vec<&str> = log.lines().collect();
+    let sections = sections(&lines);
+    let mut failures = Vec::new();
+
+    let mut summaries = Vec::new();
+    let mut in_summary = false;
+    for l in &lines {
+        if let Some(c) = RULE.captures(l) {
+            in_summary = c[1].starts_with("short test summary");
+            continue;
+        }
+        if in_summary && let Some(c) = SUMMARY_LINE.captures(l) {
+            summaries.push((
+                c[2].replace('\\', "/"),
+                c.get(3).map(|m| m.as_str().to_string()),
+            ));
+        }
+    }
+
+    if summaries.is_empty() {
+        // `-q --tb=short` runs and older pytest may lack the summary block; the section headers
+        // still name the tests.
+        for s in &sections {
+            failures.push(from_section(cx, s.header, None, None, Some(s)));
+        }
+    }
+    for (nodeid, summary_msg) in &summaries {
+        // The header has no file, and two files can have a test of the same name.
+        let named = || sections.iter().filter(|s| matches_header(s.header, nodeid));
+        let section = named().find(|s| s.is_in(nodeid)).or_else(|| named().next());
+        failures.push(from_section(
+            cx,
+            nodeid,
+            Some(nodeid.as_str()),
+            summary_msg.as_deref(),
+            section,
+        ));
+    }
+
+    Report {
+        failures,
+        tests_run: tests_run(&lines),
+    }
+}
+
+fn sections<'a>(lines: &[&'a str]) -> Vec<Section<'a>> {
+    let mut out: Vec<Section<'a>> = Vec::new();
+    let mut open: Option<Section<'a>> = None;
+    let mut in_failures = false;
+    for (i, l) in lines.iter().enumerate() {
+        let n = i as u64 + 1;
+        if let Some(c) = RULE.captures(l) {
+            if let Some(mut s) = open.take() {
+                s.last = n - 1;
+                out.push(s);
+            }
+            in_failures = matches!(&c[1], "FAILURES" | "ERRORS");
+            continue;
+        }
+        if !in_failures {
+            continue;
+        }
+        if let Some(c) = SECTION.captures(l) {
+            if let Some(mut s) = open.take() {
+                s.last = n - 1;
+                out.push(s);
+            }
+            open = Some(Section {
+                header: c.get(1).map_or("", |m| m.as_str()),
+                first: n,
+                last: n,
+                body: Vec::new(),
+            });
+        } else if let Some(s) = open.as_mut() {
+            s.body.push(l);
+            s.last = n;
+        }
+    }
+    if let Some(s) = open.take() {
+        out.push(s);
+    }
+    out
+}
+
+/// Does a section header (`test_slugify`, `TestSlug.test_a`, `ERROR collecting x.py`) belong to
+/// this node id (`tests/test_text.py::TestSlug::test_a`)?
+fn matches_header(header: &str, nodeid: &str) -> bool {
+    let tail = nodeid.split_once("::").map_or(nodeid, |(_, t)| t);
+    header == tail.replace("::", ".")
+        || header == format!("ERROR collecting {nodeid}")
+        || header == format!("ERROR at setup of {tail}")
+        || header == format!("ERROR at teardown of {tail}")
+}
+
+fn from_section(
+    cx: &Cx,
+    test_id: &str,
+    nodeid: Option<&str>,
+    summary_msg: Option<&str>,
+    section: Option<&Section<'_>>,
+) -> preci_core::report::Failure {
+    let node_file = nodeid.map(|n| n.split("::").next().unwrap_or(n).to_string());
+
+    let mut file = node_file;
+    let mut line = None;
+    let mut message = summary_msg.unwrap_or("").to_string();
+    let mut detail = String::new();
+    let mut log_lines = None;
+
+    if let Some(s) = section {
+        log_lines = Some((s.first, s.last));
+        detail = s.body.join("\n");
+        // The `E ` lines carry pytest's own explanation, untruncated (the summary line cuts long
+        // assertion text with `...`).
+        if let Some(e) = s.body.iter().find_map(|l| {
+            l.strip_prefix('E')
+                .filter(|rest| rest.starts_with(' '))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        }) {
+            message = e.to_string();
+        }
+        if let Some(c) = s.body.iter().rev().find_map(|l| LOCATION.captures(l)) {
+            file = Some(cx.path(&c[1]));
+            line = c[2].parse().ok();
+        }
+    }
+    if message.trim().is_empty() {
+        message = "test failed".to_string();
+    }
+    cx.failure(
+        Some(test_id.to_string()),
+        file,
+        line,
+        &message,
+        Some(&detail)
+            .filter(|d| !d.trim().is_empty())
+            .map(String::as_str),
+        log_lines,
+    )
+}
+
+/// Total from the closing `1 failed, 1 passed in 1.77s` line.
+fn tests_run(lines: &[&str]) -> Option<u32> {
+    let last = lines.iter().rev().find(|l| {
+        let t = l.trim_matches(|c: char| c == '=' || c.is_whitespace());
+        t.contains(" in ") && COUNT.is_match(t)
+    })?;
+    Some(
+        COUNT
+            .captures_iter(last)
+            .filter_map(|c| c[1].parse::<u32>().ok())
+            .sum(),
+    )
+}

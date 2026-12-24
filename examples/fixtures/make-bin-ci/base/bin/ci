@@ -1,0 +1,9 @@
+#!/bin/sh
+# CI entry point for this repo. Exits non-zero when any check fails.
+set -e
+echo "ci: running checks"
+if [ -f BROKEN ]; then
+  echo "ci: FAIL check 'widget-test' (BROKEN marker present)" >&2
+  exit 1
+fi
+echo "ci: all checks passed"

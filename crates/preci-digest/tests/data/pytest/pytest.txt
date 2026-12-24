@@ -1,0 +1,28 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.9, pytest-8.4.2, pluggy-1.5.0
+Fugue tests will be initialized with options:
+rootdir: /work/python-pytest
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.11.0, Faker-25.9.2, fugue-0.9.1, langsmith-0.3.45, asyncio-0.23.3
+asyncio: mode=Mode.STRICT
+collected 2 items
+
+tests\test_text.py F.                                                    [100%]
+
+================================== FAILURES ===================================
+________________________________ test_slugify _________________________________
+
+    def test_slugify():
+>       assert slugify("Hello Big World") == "hello-big-world"
+E       AssertionError: assert 'hello_big_world' == 'hello-big-world'
+E         
+E         - hello-big-world
+E         ?      ^   ^
+E         + hello_big_world
+E         ?      ^   ^
+
+tests\test_text.py:5: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_text.py::test_slugify - AssertionError: assert 'hello_big_w...
+========================= 1 failed, 1 passed in 1.77s =========================

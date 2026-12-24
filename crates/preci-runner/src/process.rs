@@ -1,0 +1,296 @@
+//! Spawning a check as a process tree that can be killed as a whole.
+//!
+//! Windows: the child starts suspended, is put in a Job Object with kill-on-close, then resumed
+//! (process-wrap's `JobObject` does all three), so no grandchild can escape the job. Unix: the
+//! child leads its own process group and the group is signalled (`killpg`).
+//!
+//! [`Tree`] owns the child. Dropping it kills the whole tree unless it was already settled, so
+//! a cancelled run leaves nothing behind: `KillOnDrop` alone only signals the leader on Unix.
+//! The outcome of a check is decided by the leader's exit, on every OS (see [`Tree::wait`]).
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use preci_core::config::CheckDef;
+use preci_core::report::NotStarted;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+
+use crate::governor::Share;
+use crate::shell::{self, Start};
+use crate::watch::Meter;
+
+pub(crate) struct Spawned {
+    pub tree: Tree,
+    /// Read end of the pipe both stdout and stderr write to.
+    pub output: os_pipe::PipeReader,
+}
+
+/// How the process ended.
+pub(crate) enum Outcome {
+    /// Exit code; `None` when a signal ended it.
+    Exited {
+        code: Option<i32>,
+        success: bool,
+        signal: Option<i32>,
+    },
+    TimedOut,
+    /// We ended it, because of its memory.
+    Stopped,
+    WaitFailed(String),
+}
+
+pub(crate) fn describe(def: &CheckDef) -> String {
+    def.run.join(" ")
+}
+
+/// Turn a spawn error into what is wrong and what to do. The operating system says "not found"
+/// for a missing program and a missing folder alike, so look at which it is.
+pub(crate) fn why_not_started(def: &CheckDef, repo_root: &Path, e: &io::Error) -> NotStarted {
+    let program = match def.run.first() {
+        Some(p) if !def.shell => p.clone(),
+        _ if cfg!(windows) => "cmd".to_string(),
+        _ => "sh".to_string(),
+    };
+    let cwd = def
+        .cwd
+        .as_ref()
+        .map_or_else(|| repo_root.to_path_buf(), |c| repo_root.join(c));
+    if cwd.is_dir()
+        && let Some(why) = shell::missing(&def.run, def.shell)
+    {
+        return why;
+    }
+    let (reason, fix) = if !cwd.is_dir() {
+        let shown = def.cwd.as_deref().unwrap_or(repo_root).display();
+        (
+            format!("the folder it runs in, `{shown}`, does not exist"),
+            "Create it, or correct the check's `cwd` in .preci.yml".to_string(),
+        )
+    } else if e.kind() != io::ErrorKind::NotFound {
+        (
+            format!("`{program}` could not be run ({e})"),
+            "Check that the file is a program you may run".to_string(),
+        )
+    } else if !program.contains(['/', '\\']) {
+        return NotStarted::not_installed(&program);
+    } else if cwd.join(&program).exists() {
+        (
+            format!("`{program}` needs an interpreter that is not installed"),
+            "Install the program named on its first line".to_string(),
+        )
+    } else {
+        (
+            format!("`{program}` does not exist"),
+            "Add that file, or correct the check's `run` in .preci.yml".to_string(),
+        )
+    };
+    NotStarted {
+        program,
+        reason,
+        fix,
+    }
+}
+
+pub(crate) fn spawn(
+    def: &CheckDef,
+    repo_root: &Path,
+    env: Option<&BTreeMap<OsString, OsString>>,
+    share: &Share,
+) -> io::Result<Spawned> {
+    let start = start_of(def)?;
+    let cwd = match &def.cwd {
+        Some(c) => repo_root.join(c),
+        None => repo_root.to_path_buf(),
+    };
+    let (output, writer) = os_pipe::pipe()?;
+    let writer_err = writer.try_clone()?;
+
+    let mut wrap = CommandWrap::with_new(start.program(), |cmd| {
+        preci_core::proc::clear_repo_env(cmd.as_std_mut());
+        if let Some(env) = env {
+            cmd.env_clear().envs(env);
+        }
+        cmd.current_dir(&cwd);
+        cmd.envs(&def.env);
+        cmd.envs(&share.limits.env);
+        if let Some(id) = &share.inside {
+            cmd.env(crate::budget::INSIDE, id);
+        }
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::from(writer));
+        cmd.stderr(Stdio::from(writer_err));
+        start.apply(cmd);
+        cmd.args(&share.limits.args);
+    });
+    wrap.wrap(KillOnDrop);
+    // What a check starts inherits its priority, so the person's programs go first. `starve` lifts
+    // it when they leave nothing.
+    #[cfg(windows)]
+    if share.inside.is_some() {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        wrap.wrap(process_wrap::tokio::CreationFlags(
+            BELOW_NORMAL_PRIORITY_CLASS,
+        ));
+    }
+    #[cfg(windows)]
+    wrap.wrap(process_wrap::tokio::JobObject);
+    #[cfg(unix)]
+    wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
+    let child = wrap.spawn()?;
+    // `wrap` (and with it our copies of the pipe's write end) is dropped here, so the reader
+    // sees EOF once the whole tree has closed its output.
+    drop(wrap);
+    #[cfg(unix)]
+    let guard = child.id().and_then(|group| {
+        if share.inside.is_some() {
+            lower_priority(group);
+        }
+        OrphanGuard::start(group)
+    });
+    Ok(Spawned {
+        tree: Tree {
+            child,
+            settled: false,
+            #[cfg(unix)]
+            _guard: guard,
+        },
+        output,
+    })
+}
+
+/// Best effort: the group has just started, so what it starts later inherits this.
+#[cfg(unix)]
+fn lower_priority(group: u32) {
+    let group = i32::try_from(group)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    if let Ok(now) = rustix::process::getpriority_pgrp(group)
+        && now < 10
+    {
+        let _ = rustix::process::setpriority_pgrp(group, 10);
+    }
+}
+
+/// Kills the process group of a check when preci is killed and can't do it itself. On Windows the
+/// job object does that.
+///
+/// It is a shell that reads from a pipe which only preci holds: a line means that all is well, and
+/// the end of the pipe that preci is gone.
+#[cfg(unix)]
+struct OrphanGuard {
+    shell: std::process::Child,
+}
+
+#[cfg(unix)]
+impl OrphanGuard {
+    fn start(group: u32) -> Option<OrphanGuard> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = preci_core::proc::command("/bin/sh");
+        // Without `--` before the group: the `kill` of dash takes it for a process.
+        cmd.args(["-c", "read -r line || kill -9 \"-$1\"", "preci-guard"])
+            .arg(group.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Ctrl C in the terminal reaches preci, and must not reach this.
+            .process_group(0);
+        cmd.spawn().ok().map(|shell| OrphanGuard { shell })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OrphanGuard {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(mut pipe) = self.shell.stdin.take() {
+            let _ = pipe.write_all(b"done\n");
+        }
+        let _ = self.shell.wait();
+    }
+}
+
+/// The child and everything it started.
+pub(crate) struct Tree {
+    child: Box<dyn ChildWrapper>,
+    /// Set once the tree has been killed on purpose; then `Drop` has nothing to do.
+    settled: bool,
+    #[cfg(unix)]
+    _guard: Option<OrphanGuard>,
+}
+
+fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+impl Tree {
+    /// What measures the memory of the whole tree.
+    pub fn meter(&self) -> Meter {
+        #[cfg(windows)]
+        {
+            let child: &dyn std::any::Any = self.child.as_ref();
+            child
+                .downcast_ref::<process_wrap::tokio::JobObjectChild>()
+                .map_or(Meter::Nothing, |job| Meter::Job(job.job_handle().clone()))
+        }
+        #[cfg(unix)]
+        self.child.id().map_or(Meter::Nothing, Meter::Group)
+    }
+
+    /// Wait for the leader to exit, killing the tree after `limit`.
+    ///
+    /// Waits on the leader only. The outer wrapper's own `wait` also waits for every other
+    /// process in the job (Windows) or group (Unix), so a tool that exits but leaves a daemon
+    /// behind would be held until the timeout. The wrapper one level in is the plain leader.
+    pub async fn wait(&mut self, limit: Duration) -> Outcome {
+        match tokio::time::timeout(limit, self.child.inner_mut().wait()).await {
+            Ok(Ok(status)) => Outcome::Exited {
+                code: status.code(),
+                success: status.success(),
+                signal: signal_of(status),
+            },
+            Ok(Err(e)) => Outcome::WaitFailed(e.to_string()),
+            Err(_) => {
+                self.kill();
+                let _ = self.child.inner_mut().wait().await;
+                Outcome::TimedOut
+            }
+        }
+    }
+
+    /// Kill whatever is left of the tree (best effort) and mark it settled.
+    pub fn kill(&mut self) {
+        let _ = self.child.start_kill();
+        self.settled = true;
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+fn start_of(def: &CheckDef) -> io::Result<Start> {
+    if def.run.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the check has an empty `run` list",
+        ));
+    }
+    if def.shell {
+        return shell::start(&def.run);
+    }
+    shell::start_list(&def.run[0], &def.run[1..])
+}

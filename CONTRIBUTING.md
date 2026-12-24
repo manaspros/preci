@@ -1,0 +1,87 @@
+# Contributing
+
+## Set up
+
+You need Rust 1.89 or newer and git. The fixture tests also run real test suites, so install Node,
+Python with `pytest`, and Go. CI uses the same.
+
+```sh
+cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+preci supports Linux, macOS and Windows. Keep paths, processes and line endings in mind for all
+three.
+
+## Crate map
+
+| Crate | What is in it |
+|---|---|
+| `preci-cli` | The `preci` binary, the commands, and the run pipeline |
+| `preci-core` | Config model and schema, git calls, report types, hashing |
+| `preci-discover` | Finding checks when there is no `.preci.yml` |
+| `preci-runner` | Running checks, process trees, the pass cache |
+| `preci-digest` | Report and log parsers, and the digest |
+| `preci-index` | The SQLite search index and retention |
+| `preci-guard` | Test-integrity rules |
+| `preci-flaky` | Failure fingerprints and history |
+| `preci-mcp` | The MCP server |
+| `preci-attest` | Signed run statements and policy bundles |
+| `preci-agents` | Agent and git hook adapters, reversible installs |
+| `preci-testkit` | Shared fixtures for tests |
+| `preci-fake-tool` | A stand-in tool used by tests |
+| `preci-e2e` | The end-to-end exit test, in `tests/e2e` |
+| `xtask` | Generates and checks the docs |
+
+Fixture repos are in `examples/fixtures/`.
+
+## Add a parser in 4 steps
+
+1. Save real output from the tool under `crates/preci-digest/tests/data/<tool>/`, and write a
+   failing test in `crates/preci-digest/tests/parse.rs`.
+2. Add a variant to `ReportFormat` (structured report) or `ParserKind` (text log) in
+   `crates/preci-core/src/config.rs`. Update the schema with
+   `PRECI_BLESS=1 cargo test -p preci-core --test config`.
+3. Write `crates/preci-digest/src/parse/<tool>.rs`, and call it from `parse_report` or
+   `parse_text` in `parse/mod.rs`. Follow the conventions at the top of that file.
+4. If preci can ask the tool for that report itself, add it to `inject_reporter`. Then run
+   `cargo run -p xtask -- docs` and `cargo test --workspace`.
+
+## Add an agent adapter in 4 steps
+
+1. Read the agent's current hook and MCP documentation. Write failing tests in
+   `crates/preci-agents/tests/` for the files the install must write, and for removing them.
+2. Implement the `Part` trait in `crates/preci-agents/src/<agent>/`. Plan edits only. The install
+   framework applies them, records them and undoes them.
+3. Add the hook handlers under `preci hook <agent>` in `crates/preci-cli/src/cmd/hook/`. A call
+   that is not a push or PR command must exit at once, and a failure inside preci must never
+   block the agent.
+4. Register the part in `crates/preci-cli/src/parts.rs`, add a page in `docs/agents/`, and run
+   `cargo run -p xtask -- docs`.
+
+## Docs
+
+`docs/reference/` is generated. Do not edit it by hand.
+
+```sh
+cargo run -p xtask -- docs                   # write the reference
+cargo run -p xtask -- docs --check           # fail if it is out of date
+cargo run -p xtask -- docs --check-commands  # run the marked commands in the docs
+```
+
+In a doc, `<!-- run -->` before a `sh` block makes the last command run it in a throwaway copy of a
+fixture repo, with a temporary home folder. The markers are described in `xtask/src/commands.rs`.
+
+## Releases
+
+A pushed `v*` tag publishes through `.github/workflows/release.yml`. Its publishing jobs are in the
+GitHub environment `release`, which asks nobody until you add a reviewer: on GitHub, open
+**Settings > Environments > release**, turn on **Required reviewers** and add one. Keep the
+publishing tokens as secrets of that environment.
+
+## Sign your commits
+
+Contributions are under the Apache-2.0 license, with the
+[Developer Certificate of Origin](https://developercertificate.org/). Add the sign-off line with
+`git commit -s`.

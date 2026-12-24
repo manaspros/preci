@@ -1,0 +1,49 @@
+FFFF                                                                     [100%]
+================================== FAILURES ===================================
+_______________________________ test_words[a b] _______________________________
+
+s = 'a b'
+
+    @pytest.mark.parametrize("s", ["a b", "x - y"])
+    def test_words(s):
+>       assert s == "ab"
+E       AssertionError: assert 'a b' == 'ab'
+E         
+E         - ab
+E         + a b
+E         ?  +
+
+a\test_one.py:4: AssertionError
+______________________________ test_words[x - y] ______________________________
+
+s = 'x - y'
+
+    @pytest.mark.parametrize("s", ["a b", "x - y"])
+    def test_words(s):
+>       assert s == "ab"
+E       AssertionError: assert 'x - y' == 'ab'
+E         
+E         - ab
+E         + x - y
+
+a\test_one.py:4: AssertionError
+__________________________________ test_same __________________________________
+
+    def test_same():
+>       assert 1 == 2
+E       assert 1 == 2
+
+a\test_one.py:7: AssertionError
+__________________________________ test_same __________________________________
+
+    def test_same():
+>       assert 3 == 4
+E       assert 3 == 4
+
+b\test_two.py:5: AssertionError
+=========================== short test summary info ===========================
+FAILED a/test_one.py::test_words[a b] - AssertionError: assert 'a b' == 'ab'
+FAILED a/test_one.py::test_words[x - y] - AssertionError: assert 'x - y' == 'ab'
+FAILED a/test_one.py::test_same - assert 1 == 2
+FAILED b/test_two.py::test_same - assert 3 == 4
+4 failed in 7.11s

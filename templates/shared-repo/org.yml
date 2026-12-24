@@ -1,0 +1,29 @@
+# Checks that several repos share. A repo uses them with this line in its .preci.yml:
+#   shared: your-org/policy
+# A change counts for all of them once it is merged to this repo's default branch.
+# teams/<name>.yml and repos/<name>.yml can add to this file and make it stricter.
+
+# The owner of the repos. A repo that is named without an owner below is theirs.
+name: "your-org"
+
+# Beginnings of the commands that these files may use, compared argument by argument.
+# A check whose command is not covered here can't be used. For example:
+# allow:
+#   - [npm, test]
+allow: []
+
+# The checks, for every repo that uses this one. For example:
+# checks:
+#   test:
+#     run: [npm, test]
+#     kind: test
+#     timeout: 10m
+#     # Repos may change these fields of this check, and no others.
+#     overridable: [timeout]
+
+# Checks that don't run anywhere until the entry is removed, also when a repo adds one of that name:
+# disabled:
+#   - check: e2e
+#     reason: "The test account is locked"
+
+# To try new checks without blocking anyone, add `stage: report`.

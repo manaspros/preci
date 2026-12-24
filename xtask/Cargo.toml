@@ -1,0 +1,31 @@
+[package]
+name = "xtask"
+description = "preci repo tasks: generate and check the docs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+publish = false
+
+# Not part of any release.
+[package.metadata.dist]
+dist = false
+
+[lints]
+workspace = true
+
+[dependencies]
+preci-stubs.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+clap-markdown = "0.1.5"
+preci-cli = { path = "../crates/preci-cli" }
+preci-core.workspace = true
+preci-mcp.workspace = true
+preci-testkit.workspace = true
+serde_norway.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

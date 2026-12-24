@@ -1,0 +1,3 @@
+app\typed.py:2: error: Incompatible return value type (got "str", expected "int")  [return-value]
+app\typed.py:9: error: Argument 1 to "greet" has incompatible type "int"; expected "str"  [arg-type]
+Found 2 errors in 1 file (checked 3 source files)

@@ -1,0 +1,6 @@
+{ "type": "suite", "event": "started", "test_count": 2 }
+{ "type": "test", "event": "started", "name": "tests::adds" }
+{ "type": "test", "event": "started", "name": "tests::clamps" }
+{ "type": "test", "name": "tests::clamps", "event": "ok" }
+{ "type": "test", "name": "tests::adds", "event": "failed", "stdout": "\nthread 'tests::adds' (68696) panicked at src\\lib.rs:15:9:\nassertion `left == right` failed\n  left: -1\n right: 5\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n" }
+{ "type": "suite", "event": "failed", "passed": 1, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.0010071 }

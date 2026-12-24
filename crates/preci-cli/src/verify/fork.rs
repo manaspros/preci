@@ -1,0 +1,86 @@
+//! Where the current commit left the default branch, asked of the remote itself.
+
+use std::time::Duration;
+
+use preci_core::git::Repo;
+
+use crate::cmd::signoff::ask_remote;
+use crate::resolve::no_common_commit;
+
+const ASK_TIMEOUT: Duration = Duration::from_secs(20);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The newest commit of the remote's default branch, asked of the remote. The commit is fetched if
+/// it isn't here yet, and no ref of the user moves. The error says what to do.
+pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
+    let default = repo.default_branch().ok().flatten().unwrap_or_default();
+    let (remote, _) = default
+        .split_once('/')
+        .ok_or("this repo has no default branch from a remote. Get it with `git fetch`.")?;
+    let unreadable = || {
+        format!(
+            "the default branch could not be read from `{remote}`, so the test guard can't tell which changes are yours. Check your network, then run `preci verify`."
+        )
+    };
+    let said = ask_remote(
+        repo,
+        &["ls-remote", "--symref", remote, "HEAD"],
+        ASK_TIMEOUT,
+    )
+    .ok_or_else(unreadable)?;
+    let (mut branch, mut tip) = (None, None);
+    for line in said.lines() {
+        if let Some((left, "HEAD")) = line.split_once('\t') {
+            match left.strip_prefix("ref: ") {
+                Some(name) => branch = Some(name),
+                None => tip = Some(left),
+            }
+        }
+    }
+    let (Some(branch), Some(tip)) = (branch, tip) else {
+        return Err(format!(
+            "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
+        ));
+    };
+    if !has_commit(repo, tip) {
+        let fetch = [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--refmap=",
+            remote,
+            branch,
+        ];
+        ask_remote(repo, &fetch, FETCH_TIMEOUT)
+            .filter(|_| has_commit(repo, tip))
+            .ok_or_else(unreadable)?;
+    }
+    Ok(tip.to_string())
+}
+
+/// The merge base of `HEAD` and `tip`, which is from [`fetch_tip`]. The error says what to do.
+pub(super) fn point(repo: &Repo, tip: &str) -> Result<String, String> {
+    if let Some(base) = repo.merge_base(tip).map_err(|e| e.to_string())? {
+        return Ok(base);
+    }
+    Err(if is_shallow(repo) {
+        "this clone doesn't have enough history to tell where your branch left the default branch, so preci can't tell which changes are yours, or whether the branch has to be updated. Get it with `git fetch --unshallow`, then run `preci verify`.".into()
+    } else {
+        no_common_commit(&repo.default_branch().ok().flatten().unwrap_or_default())
+    })
+}
+
+fn has_commit(repo: &Repo, id: &str) -> bool {
+    let spec = format!("{id}^{{commit}}");
+    let mut ask = repo.command();
+    let out = ask.args(["cat-file", "-e", &spec]).output();
+    out.is_ok_and(|o| o.status.success())
+}
+
+pub(crate) fn is_shallow(repo: &Repo) -> bool {
+    let mut ask = repo.command();
+    let out = ask.args(["rev-parse", "--is-shallow-repository"]).output();
+    out.is_ok_and(|o| o.stdout.starts_with(b"true"))
+}

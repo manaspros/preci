@@ -1,0 +1,315 @@
+name: release
+
+# A pushed v* tag publishes. Branch pushes and pull requests that touch release
+# files, and manual runs, do the same builds and tests and publish nothing.
+on:
+  push:
+    # The path filter applies to branches only; GitHub ignores it for tags.
+    branches: ["**"]
+    tags: ["v*"]
+    paths:
+      - ".github/workflows/release.yml"
+      - "install/**"
+      - "packages/npm/**"
+      - "packaging/**"
+      - "Cargo.toml"
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "install/**"
+      - "packages/npm/**"
+      - "packaging/**"
+      - "Cargo.toml"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: read
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          npm_version=$(node -p 'require("./packages/npm/package.json").version')
+          if [ "$npm_version" != "$version" ]; then
+            echo "::error::packages/npm is $npm_version but Cargo.toml is $version. Next: set both to the same version."
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the version $version. Next: git tag v$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, run: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, run: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, run: false }
+          - { target: aarch64-apple-darwin, os: macos-latest, run: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, run: true, rustflags: "-C target-feature=+crt-static" }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, run: false, rustflags: "-C target-feature=+crt-static" }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # No build cache: a release is built only from the tagged source.
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked -p preci-cli --target "$TARGET"
+      - name: Smoke test
+        if: matrix.run
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          got=$("target/$TARGET/release/preci" --version | tr -d '\r')
+          echo "$got"
+          test "$got" = "preci $VERSION"
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          exe=preci
+          case "$TARGET" in *windows*) exe=preci.exe ;; esac
+          node packaging/scripts/package.mjs --target "$TARGET" --binary "target/$TARGET/release/$exe" --out dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preci-${{ matrix.target }}
+          path: dist/preci-*
+          if-no-files-found: error
+
+  installers:
+    name: installers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Disable git autocrlf
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Check install.sh syntax
+        shell: bash
+        run: sh -n install/install.sh
+      - name: Installer tests
+        run: node --test packaging/test/installers.test.mjs packaging/test/release.test.mjs
+
+  assemble:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          pattern: preci-*
+          merge-multiple: true
+      - name: Verify checksums and fill templates
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check --strict ./*.sha256)
+          test "$(ls dist/*.sha256 | wc -l)" -eq 6
+          node packaging/scripts/render.mjs --version "$VERSION" --repo "$GITHUB_REPOSITORY" --dist dist --out rendered
+          cp rendered/install.sh rendered/install.ps1 dist/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: |
+            dist
+            rendered/preci.rb
+            rendered/preci.json
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [assemble, installers]
+    runs-on: ubuntu-latest
+    environment: release # can ask a reviewer first, see CONTRIBUTING.md
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # sign the provenance
+      attestations: write # store the provenance
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/install.sh
+            dist/install.ps1
+      # Safe to re-run: an existing release is reused only if its assets match.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node packaging/scripts/github-release.mjs --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*
+
+  publish-npm:
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    outputs:
+      package: ${{ steps.publish.outputs.package }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - id: publish
+        working-directory: packages/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: node ../../packaging/scripts/publish-npm.mjs
+
+  publish-homebrew:
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+      - env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP: ${{ vars.HOMEBREW_TAP_REPO }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          case "$VERSION" in *-*) echo "::notice::Homebrew skipped: $VERSION is a pre-release."; exit 0 ;; esac
+          if [ -z "$GH_TOKEN" ] || [ -z "$TAP" ]; then
+            echo "::notice::Homebrew skipped: set the HOMEBREW_TAP_TOKEN secret and the HOMEBREW_TAP_REPO variable. Next: gh secret set HOMEBREW_TAP_TOKEN"
+            exit 0
+          fi
+          gh auth setup-git
+          gh repo clone "$TAP" tap
+          mkdir -p tap/Formula
+          cp rendered/preci.rb tap/Formula/preci.rb
+          cd tap
+          git add Formula/preci.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "preci $VERSION"
+          git push
+
+  publish-scoop:
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+      - env:
+          GH_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          BUCKET: ${{ vars.SCOOP_BUCKET_REPO }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          case "$VERSION" in *-*) echo "::notice::Scoop skipped: $VERSION is a pre-release."; exit 0 ;; esac
+          if [ -z "$GH_TOKEN" ] || [ -z "$BUCKET" ]; then
+            echo "::notice::Scoop skipped: set the SCOOP_BUCKET_TOKEN secret and the SCOOP_BUCKET_REPO variable. Next: gh secret set SCOOP_BUCKET_TOKEN"
+            exit 0
+          fi
+          gh auth setup-git
+          gh repo clone "$BUCKET" bucket-repo
+          mkdir -p bucket-repo/bucket
+          cp rendered/preci.json bucket-repo/bucket/preci.json
+          cd bucket-repo
+          git add bucket/preci.json
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "preci $VERSION"
+          git push
+
+  # Fresh runners install what was just published.
+  verify:
+    name: verify (${{ matrix.os }})
+    needs: [version, release, publish-npm]
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+    steps:
+      - name: curl | sh
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "$BASE/install.sh" | sh
+          test "$("$HOME/.local/bin/preci" --version)" = "preci $VERSION"
+      - name: irm | iex
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Invoke-RestMethod "$env:BASE/install.ps1" | Invoke-Expression
+          $got = & "$env:LOCALAPPDATA\Programs\preci\bin\preci.exe" --version
+          if ($got -ne "preci $env:VERSION") { throw "got '$got'" }
+      - name: npx
+        if: needs.publish-npm.outputs.package != ''
+        shell: bash
+        env:
+          PACKAGE: ${{ needs.publish-npm.outputs.package }}
+        run: test "$(npx --yes "$PACKAGE@$VERSION" --version | tr -d '\r')" = "preci $VERSION"

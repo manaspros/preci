@@ -1,0 +1,2197 @@
+//! `preci verify` and the push hooks of an org repo: the checks run on a clean copy of the commit,
+//! and the signed result is sent once the remote has it.
+//!
+//! The server is the stand-in of `preci-client`, except in the last test, which starts the real
+//! one. The remote is a bare repo on this computer behind a github.com address (`insteadOf`).
+//! Debug builds only: approving, polling and the wait for a push are shortened by test hooks.
+#![cfg(debug_assertions)]
+
+#[path = "../../preci-client/tests/support/mod.rs"]
+mod support;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use preci_attest::dsse::Envelope;
+use preci_attest::keys::{PublicKey, SecretKey};
+use preci_attest::statement::{Outcome, RunResult, RunStatement, open_run};
+use preci_client::{Client, ClientError};
+use preci_core::report::Compliance;
+use preci_testkit::{fake_tool_path, preci_command, preci_exe, sandboxed};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use support::{DEVICE_ID, Fake, NONCE, bundle, bundle_for};
+use tempfile::TempDir;
+
+const AGENT_ENV: [&str; 5] = [
+    "CLAUDECODE",
+    "CODEX_SANDBOX",
+    "CURSOR_AGENT",
+    "COPILOT_AGENT",
+    "PRECI_HUMAN",
+];
+
+const GITHUB: &str = "https://github.com/acme/web.git";
+
+/// Only stops a hung test; nothing is measured against it.
+const HANG: Duration = Duration::from_secs(120);
+
+/// How long a waiting sender keeps asking, where a test needs it to give up. Long enough for a
+/// slow machine to answer once.
+const GIVE_UP_MS: &str = "3000";
+
+fn quoted(path: &Path) -> String {
+    serde_json::to_string(&path.to_string_lossy().replace('\\', "/")).unwrap()
+}
+
+fn tool() -> String {
+    quoted(&fake_tool_path())
+}
+
+/// `[fake-tool, <args>]`, where `args` is the rest of a YAML list.
+fn run(args: &str) -> String {
+    format!("[{}, {args}]", tool())
+}
+
+/// `  <name>: { run: [fake-tool, <args>]<extra> }`
+fn check_with(name: &str, args: &str, extra: &str) -> String {
+    format!("  {name}: {{ run: {}{extra} }}\n", run(args))
+}
+
+fn check(name: &str, exit: i32) -> String {
+    check_with(name, &format!("--exit, \"{exit}\""), "")
+}
+
+/// A check that passes only where `file` exists.
+fn needs(name: &str, file: &str) -> String {
+    check_with(
+        name,
+        &format!("--wait-for-file, \"{file}\", --wait-cap-ms, \"100\""),
+        "",
+    )
+}
+
+fn enforced(checks: &str) -> String {
+    format!("stage: enforce\nmode: block\nguard: warn\nchecks:\n{checks}")
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = sandboxed("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", text(&out));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[track_caller]
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < HANG, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A clone on branch `feature`, one commit ahead of `main`, whose remote is a bare repo.
+struct Clone {
+    dir: TempDir,
+    remote: TempDir,
+}
+
+impl Clone {
+    fn new(preci_yml: &str) -> Clone {
+        let c = Clone {
+            dir: tempfile::tempdir().unwrap(),
+            remote: tempfile::tempdir().unwrap(),
+        };
+        git(c.remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let p = c.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        git(p, &["config", "core.autocrlf", "false"]);
+        git(p, &["remote", "add", "origin", GITHUB]);
+        let bare = c.remote.path().to_string_lossy().replace('\\', "/");
+        git(p, &["config", &format!("url.{bare}.insteadOf"), GITHUB]);
+        c.write("README.md", "hello\n");
+        c.write(".gitignore", "*.ignored\n");
+        c.write(".preci.yml", preci_yml);
+        c.commit();
+        git(p, &["push", "-q", "origin", "main"]);
+        git(p, &["checkout", "-q", "-b", "feature"]);
+        c.write("feature.txt", "one\n");
+        c.commit();
+        c
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn state(&self) -> PathBuf {
+        self.path().join(".git/preci")
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.path().join(name), text).unwrap();
+    }
+
+    fn commit(&self) {
+        git(self.path(), &["add", "-A"]);
+        git(self.path(), &["commit", "-q", "-m", "x"]);
+    }
+
+    fn head(&self) -> String {
+        git(self.path(), &["rev-parse", "HEAD"])
+    }
+
+    fn push(&self) {
+        git(self.path(), &["push", "-q", "--force", "origin", "feature"]);
+    }
+
+    fn preci(&self, args: &[&str]) -> Command {
+        let mut cmd = preci_command();
+        cmd.current_dir(self.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .env("PRECI_TEST_POLL_MS", "50")
+            .env_remove("PRECI_TEST_APPROVE_CODE");
+        for name in AGENT_ENV {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    #[track_caller]
+    fn approved(&self) {
+        let out = self
+            .preci(&["approve", "policy"])
+            .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+
+    /// `preci verify <args>`, which must end with `code`.
+    #[track_caller]
+    fn verify(&self, code: i32, args: &[&str]) -> String {
+        let out = self.preci(&["verify"]).args(args).output().unwrap();
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{said}");
+        said
+    }
+
+    /// The Claude Code hook before `git push`.
+    fn hook_command(&self) -> (Command, String) {
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "git push"},
+            "cwd": self.path(),
+        });
+        let mut cmd = self.preci(&["hook", "claude", "pre-tool-use"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        (cmd, payload.to_string())
+    }
+
+    #[track_caller]
+    fn hook_with(&self, code: i32, set: impl FnOnce(&mut Command)) -> String {
+        let (mut cmd, payload) = self.hook_command();
+        set(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{said}");
+        said
+    }
+
+    #[track_caller]
+    fn hook(&self, code: i32) -> String {
+        self.hook_with(code, |_| {})
+    }
+
+    /// The saved results that were not sent yet.
+    fn outbox(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.state().join("outbox"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect()
+    }
+
+    /// The folders verified runs work in.
+    fn worktrees(&self) -> Vec<PathBuf> {
+        let folders = |dir: PathBuf| {
+            let entries = std::fs::read_dir(dir).into_iter().flatten();
+            entries.map(|e| e.unwrap().path()).filter(|p| p.is_dir())
+        };
+        // The config folder that `preci_command` gives to every command of this test.
+        let cmd = preci_command();
+        let (_, dir) = cmd
+            .get_envs()
+            .find(|(name, _)| *name == "PRECI_CONFIG_DIR")
+            .unwrap();
+        folders(Path::new(dir.unwrap()).join("preci/trees"))
+            .flat_map(folders)
+            .collect()
+    }
+
+    fn status(&self) -> String {
+        text(&self.preci(&["status"]).output().unwrap())
+    }
+}
+
+struct Org {
+    fake: Fake,
+    signer: SecretKey,
+}
+
+impl Org {
+    fn new() -> Org {
+        let org = Org {
+            fake: Fake::start(),
+            signer: SecretKey::generate(),
+        };
+        org.fake.with(|d| d.enroll_token = Some("once".into()));
+        let out = preci_command()
+            .args(["login", &org.fake.url, "--enroll-token", "once"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        org
+    }
+
+    fn block(&self) -> String {
+        format!(
+            "org: {{ server: \"{}\", bundle_keys: [\"{}\"] }}\n",
+            self.fake.url,
+            self.signer.public()
+        )
+    }
+
+    fn release(&self, version: u64, rest: &str) {
+        let yml = format!(
+            "name: acme\nallow: [[{}], [git], [node], [no-such-tool-here]]\n{rest}",
+            tool()
+        );
+        self.fake
+            .publish(bundle(version, &[("org.yml", &yml)], &self.signer));
+    }
+
+    /// An org whose policy is `rest`, and a clone in which its commands are approved.
+    fn with(rest: &str) -> (Org, Clone) {
+        let org = Org::new();
+        org.release(1, rest);
+        let c = Clone::new(&org.block());
+        c.approved();
+        (org, c)
+    }
+
+    /// Everything that was submitted, with its signature checked.
+    fn submitted(&self) -> Vec<RunStatement> {
+        let (sent, key) = self
+            .fake
+            .with(|d| (d.submitted.clone(), d.device_key.clone().unwrap()));
+        let key = PublicKey::parse(&key).unwrap();
+        sent.iter()
+            .map(|body| {
+                let env: Envelope = serde_json::from_value(body["envelope"].clone()).unwrap();
+                open_run(&env, &key).unwrap()
+            })
+            .collect()
+    }
+
+    /// The one result that was submitted.
+    #[track_caller]
+    fn only(&self) -> RunStatement {
+        let mut sent = self.submitted();
+        assert_eq!(sent.len(), 1);
+        sent.remove(0)
+    }
+
+    #[track_caller]
+    fn last(&self) -> RunStatement {
+        self.submitted().pop().expect("a submitted result")
+    }
+}
+
+fn statuses(s: &RunStatement) -> Vec<(&str, Outcome)> {
+    let checks = s.predicate.checks.iter();
+    checks.map(|c| (c.name.as_str(), c.status)).collect()
+}
+
+fn other_os() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+// ---- what runs ------------------------------------------------------------------------------
+
+#[test]
+fn verified_run_uses_committed_files_only() {
+    let (org, c) = Org::with(&enforced(&needs("test", "fix.txt")));
+    c.push();
+    c.write("fix.txt", "never committed\n");
+    let out = c.preci(&["run"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    c.verify(1, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+    c.hook(2);
+
+    c.commit();
+    c.push();
+    c.verify(0, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Passed);
+}
+
+#[test]
+fn attestation_binds_commit_tree_and_nonce() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    let said = c.verify(0, &[]);
+    assert!(said.contains("accepted"), "{said}");
+
+    let s = org.only();
+    let p = &s.predicate;
+    assert_eq!(s.repo, "github.com/acme/web");
+    assert_eq!(s.commit, c.head());
+    assert_eq!(p.tree, git(c.path(), &["rev-parse", "HEAD^{tree}"]));
+    assert_eq!(p.base_commit, git(c.path(), &["rev-parse", "main"]));
+    assert_eq!((p.nonce.as_str(), p.device_id.as_str()), (NONCE, DEVICE_ID));
+    assert_eq!(
+        (p.result, p.compliance),
+        (RunResult::Passed, Compliance::Compliant)
+    );
+    assert_eq!(p.bundle_version, 1);
+    assert_eq!(statuses(&s), [("test", Outcome::Passed)]);
+    assert!(p.checks[0].required);
+    assert!(p.finished_at >= p.started_at);
+    assert_eq!(p.platform.arch, std::env::consts::ARCH);
+    // These tests are built by cargo, so there is a Rust here.
+    let rust = &p.platform.toolchain["rust"];
+    assert!(rust.starts_with(|c: char| c.is_ascii_digit()), "{rust}");
+
+    let out = c.preci(&["run", "--json"]).output().unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["config_hash"], p.config_hash.as_str());
+    // The nonce was asked for before the result was sent.
+    let calls = org.fake.requests();
+    let at = |path: &str| calls.iter().position(|r| r.ends_with(path)).unwrap();
+    assert!(at("/nonces") < at("/attestations"));
+    assert!(c.outbox().is_empty());
+}
+
+#[test]
+fn cached_pass_is_not_reused() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    for _ in 0..2 {
+        assert_eq!(c.preci(&["run"]).status().unwrap().code(), Some(0));
+    }
+    let out = c.preci(&["run", "--json"]).output().unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["checks"][0]["status"], "cached", "{report}");
+    for _ in 0..2 {
+        let said = c.verify(0, &[]);
+        assert!(said.contains("1 check passed"), "{said}");
+        assert_eq!(statuses(&org.last()), [("test", Outcome::Passed)]);
+    }
+    let logs = std::fs::read_dir(c.state().join("runs")).unwrap();
+    let logs = logs.filter(|run| run.as_ref().unwrap().path().join("test.log").exists());
+    assert_eq!(logs.count(), 3, "one real run, and each verified one");
+}
+
+#[test]
+fn path_filter_does_not_skip() {
+    let filtered = check_with("test", "--exit, \"0\"", ", paths: [\"src/**\"]");
+    let (org, c) = Org::with(&enforced(&filtered));
+    c.push();
+    let out = c.preci(&["run"]).output().unwrap();
+    assert!(
+        text(&out).contains("nothing needed to run"),
+        "{}",
+        text(&out)
+    );
+    c.verify(0, &[]);
+    assert_eq!(statuses(&org.only()), [("test", Outcome::Passed)]);
+}
+
+#[test]
+fn local_guard_approval_is_not_used() {
+    let policy = format!(
+        "stage: enforce\nguard: block\nprotected: [LICENSE]\nchecks:\n{}",
+        check("test", 0)
+    );
+    let (org, c) = Org::with(&policy);
+    c.write("LICENSE", "mine\n");
+    c.commit();
+    c.push();
+    let out = c.preci(&["run", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let approve = c
+        .preci(&["approve", report["id"].as_str().unwrap()])
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(approve.status.success(), "{}", text(&approve));
+    assert_eq!(c.preci(&["run"]).status().unwrap().code(), Some(0));
+
+    c.verify(2, &[]);
+    let guard = org.only().predicate.guard;
+    assert_eq!(guard[0].file.as_deref(), Some("LICENSE"));
+    assert_eq!(guard[0].message, "", "it could quote source");
+}
+
+/// Someone who holds an old bundle of another server must not get its policy judged by here.
+#[test]
+fn policy_signed_for_another_server_verifies_nothing() {
+    let org = Org::new();
+    let policy = format!(
+        "name: acme\nallow: [[{}]]\n{}",
+        tool(),
+        enforced(&check("theirs", 0))
+    );
+    let files = [("org.yml", policy.as_str())];
+    let other = bundle_for("https://other.example.com", 1, &files, &org.signer);
+    org.fake.publish(other);
+    let c = Clone::new(&format!("{}checks:\n{}", org.block(), check("ours", 0)));
+    c.approved();
+    c.push();
+    for said in [c.verify(0, &[]), c.verify(0, &["--approved"]), c.hook(0)] {
+        assert!(said.contains("not verified"), "{said}");
+        assert!(said.contains("https://other.example.com"), "{said}");
+    }
+    assert!(org.submitted().is_empty());
+    assert!(c.outbox().is_empty());
+
+    org.fake
+        .publish(bundle_for(&org.fake.url, 1, &files, &org.signer));
+    c.approved();
+    c.verify(0, &[]);
+    let names: Vec<String> = org
+        .only()
+        .predicate
+        .checks
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(names.contains(&"theirs".to_string()), "{names:?}");
+}
+
+#[test]
+fn failing_check_signs_failed_and_exits_1() {
+    let checks = format!("{}{}", check("good", 0), check("bad", 1));
+    let (org, c) = Org::with(&enforced(&checks));
+    c.push();
+    c.verify(1, &[]);
+    let s = org.only();
+    assert_eq!(s.predicate.result, RunResult::Failed);
+    assert_eq!(
+        statuses(&s),
+        [("good", Outcome::Passed), ("bad", Outcome::Failed)]
+    );
+}
+
+#[test]
+fn failing_optional_check_is_no_pass() {
+    let optional = check_with("extra", "--exit, \"1\"", ", required: false");
+    let checks = format!("{}{optional}", check("test", 0));
+    let (org, c) = Org::with(&enforced(&checks));
+    c.push();
+    c.verify(1, &[]);
+    assert_eq!(org.only().predicate.result, RunResult::Failed);
+}
+
+#[test]
+fn check_failing_on_base_too_still_exits_1() {
+    // `fix.txt` is missing on `main` as well.
+    let (org, c) = Org::with(&enforced(&needs("test", "fix.txt")));
+    c.push();
+    c.verify(1, &[]);
+    c.verify(1, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+    c.hook(2);
+}
+
+#[test]
+fn check_that_edits_a_tracked_file_is_no_pass() {
+    let write = |after: &str| {
+        check_with(
+            "format",
+            "--write-file, README.md, --from, feature.txt",
+            after,
+        )
+    };
+    // The second one also tells git to look away.
+    let hide = "  hide: { run: [git, update-index, --skip-worktree, README.md] }\n";
+    for checks in [
+        write(""),
+        format!("{hide}{}", write(", depends_on: [hide]")),
+    ] {
+        let (org, c) = Org::with(&enforced(&checks));
+        c.push();
+        let said = c.verify(1, &[]);
+        assert!(said.contains("README.md"), "{said}");
+        assert_eq!(org.only().predicate.result, RunResult::Failed);
+        assert_eq!(
+            std::fs::read_to_string(c.path().join("README.md")).unwrap(),
+            "hello\n"
+        );
+        // Nor is it when the check does that every time.
+        c.verify(1, &[]);
+        assert_eq!(org.last().predicate.result, RunResult::Failed);
+        // It is not left behind for the next run.
+        org.release(2, &enforced(&check("test", 0)));
+        c.approved();
+        c.verify(0, &[]);
+        assert_eq!(org.last().predicate.result, RunResult::Passed);
+    }
+}
+
+#[test]
+fn check_for_another_os_is_left_to_hosted_ci() {
+    let elsewhere = check_with(
+        "elsewhere",
+        "--exit, \"0\"",
+        &format!(", os: [{}]", other_os()),
+    );
+    let remote = check_with("heavy", "--exit, \"0\"", ", where: remote");
+    let checks = format!("{}{elsewhere}{remote}", check("test", 0));
+    let (org, c) = Org::with(&enforced(&checks));
+    c.push();
+    for said in [c.verify(0, &[]), c.hook(0)] {
+        for word in ["elsewhere", "heavy", "not run here", "hosted CI"] {
+            assert!(said.contains(word), "{word}: {said}");
+        }
+    }
+    let s = &org.submitted()[0];
+    assert_eq!(s.predicate.result, RunResult::Passed);
+    assert_eq!(
+        statuses(s),
+        [
+            ("test", Outcome::Passed),
+            ("elsewhere", Outcome::Skipped),
+            ("heavy", Outcome::Skipped)
+        ]
+    );
+}
+
+/// Each of these would exit 0 if it were started like any other check.
+#[test]
+fn eval_host_and_condition_checks_are_never_signed_as_passed() {
+    use Outcome::{Failed, Skipped};
+    let kinds = [
+        // It is started, and an eval without results proves nothing.
+        (
+            "answers",
+            ", required: false, kind: eval, eval: { tool: cases, output: out.json, budget: { tokens: 5000 } }",
+            (1, true, Failed, RunResult::Failed),
+        ),
+        // This server knows no build hosts.
+        (
+            "heavy",
+            ", where: host",
+            (1, false, Failed, RunResult::Failed),
+        ),
+        (
+            "picky",
+            ", host: { labels: [gpu] }",
+            (0, false, Skipped, RunResult::Failed),
+        ),
+        // The server asks the condition again.
+        (
+            "docs",
+            ", when: \"branch == 'x'\"",
+            (0, false, Skipped, RunResult::Passed),
+        ),
+    ];
+    for (name, extra, (code, started, outcome, result)) in kinds {
+        let org = Org::new();
+        org.release(1, &enforced(&check("test", 0)));
+        let marker = tempfile::tempdir().unwrap();
+        let marker = marker.path().join("started");
+        let args = format!("--touch-file, {}", quoted(&marker));
+        let checks = check_with(name, &args, extra);
+        let c = Clone::new(&format!("{}checks:\n{checks}", org.block()));
+        c.approved();
+        c.push();
+
+        let said = c.verify(code, &[]);
+        assert_eq!(marker.exists(), started, "{name}: {said}");
+        assert_eq!(said.contains("can't verify"), name == "picky", "{said}");
+        let s = org.only();
+        assert_eq!(s.predicate.result, result, "{name}: {said}");
+        assert_eq!(statuses(&s), [("test", Outcome::Passed), (name, outcome)]);
+    }
+}
+
+/// With nothing else to run there is nothing to sign.
+#[test]
+fn only_checks_that_cannot_be_verified_sign_nothing() {
+    let org = Org::new();
+    org.release(1, "stage: enforce\n");
+    let heavy = check_with("heavy", "--exit, \"0\"", ", host: { labels: [gpu] }");
+    let c = Clone::new(&format!("{}checks:\n{heavy}", org.block()));
+    c.approved();
+    c.push();
+    let said = c.verify(1, &[]);
+    assert!(said.contains("can't verify"), "{said}");
+    assert!(said.contains("heavy"), "{said}");
+    assert!(org.submitted().is_empty());
+}
+
+#[test]
+fn missing_tool_signs_failed() {
+    let (org, c) = Org::with(&enforced("  test: { run: [no-such-tool-here] }\n"));
+    c.push();
+    c.verify(1, &[]);
+    let s = org.only();
+    assert_eq!(s.predicate.result, RunResult::Failed);
+    assert_eq!(statuses(&s), [("test", Outcome::Failed)]);
+}
+
+#[test]
+fn nothing_ran_signs_nothing() {
+    let elsewhere = check_with("test", "--exit, \"0\"", &format!(", os: [{}]", other_os()));
+    let (org, c) = Org::with(&enforced(&elsewhere));
+    c.push();
+    for said in [c.verify(0, &[]), c.hook(0)] {
+        assert!(said.contains("not verified"), "{said}");
+        assert!(said.contains("hosted CI will run"), "{said}");
+    }
+    assert!(org.submitted().is_empty());
+    assert!(c.outbox().is_empty());
+}
+
+// ---- the worktree ---------------------------------------------------------------------------
+
+/// A policy whose `setup` creates `marker`, a file outside the repo.
+fn with_setup(marker: &Path) -> String {
+    let touch = run(&format!("--touch-file, {}", quoted(marker)));
+    format!("setup: [{touch}]\n{}", enforced(&check("test", 0)))
+}
+
+/// Whether `marker` was made since the last look.
+fn taken(marker: &Path) -> bool {
+    std::fs::remove_file(marker).is_ok()
+}
+
+#[test]
+fn setup_runs_in_new_worktree() {
+    let out = tempfile::tempdir().unwrap();
+    let marker = out.path().join("setup-ran");
+    // Stands in for `npm ci`.
+    let policy = format!(
+        "setup: [{}, [git, init, -q, node_modules]]\n{}",
+        run(&format!("--touch-file, {}", quoted(&marker))),
+        enforced(&needs("test", "node_modules/.git/HEAD"))
+    );
+    let (_org, c) = Org::with(&policy);
+    c.verify(0, &["--no-submit"]);
+    assert!(taken(&marker));
+    assert!(!c.path().join("node_modules").exists());
+    // What it installed is still there, so it isn't needed again; `--fresh` starts over.
+    c.verify(0, &["--no-submit"]);
+    assert!(!taken(&marker));
+    c.verify(0, &["--no-submit", "--fresh"]);
+    assert!(taken(&marker));
+}
+
+/// Only package folders stay between runs, so a `setup` that makes other files is always needed.
+#[test]
+fn setup_that_makes_other_files_runs_every_time() {
+    let out = tempfile::tempdir().unwrap();
+    let marker = out.path().join("setup-ran");
+    let policy = format!(
+        "setup: [{}, {}]\n{}",
+        run(&format!("--touch-file, {}", quoted(&marker))),
+        run("--touch-file, installed.ignored"),
+        enforced(&needs("test", "installed.ignored"))
+    );
+    let (_org, c) = Org::with(&policy);
+    for _ in 0..2 {
+        c.verify(0, &["--no-submit"]);
+        assert!(taken(&marker));
+    }
+    assert_eq!(c.worktrees().len(), 1);
+}
+
+#[test]
+fn setup_runs_again_for_other_files_only() {
+    let out = tempfile::tempdir().unwrap();
+    let marker = out.path().join("setup-ran");
+    let (_org, c) = Org::with(&with_setup(&marker));
+    c.verify(0, &["--no-submit"]);
+    assert!(taken(&marker));
+    // Another commit with the same files.
+    git(c.path(), &["commit", "-q", "--allow-empty", "-m", "again"]);
+    c.verify(0, &["--no-submit"]);
+    assert!(!taken(&marker));
+    c.write("feature.txt", "two\n");
+    c.commit();
+    c.verify(0, &["--no-submit"]);
+    assert!(taken(&marker));
+    assert_eq!(c.worktrees().len(), 1);
+}
+
+#[test]
+fn setup_inputs_name_the_files_that_setup_depends_on() {
+    let out = tempfile::tempdir().unwrap();
+    let marker = out.path().join("setup-ran");
+    let (_org, c) = Org::with(&format!(
+        "setup_inputs: ['deps/**']\n{}",
+        with_setup(&marker)
+    ));
+    let change = |file: &str, text: &str| {
+        c.write(file, text);
+        c.commit();
+        c.verify(0, &["--no-submit"]);
+        taken(&marker)
+    };
+    // While the glob matches nothing, it is taken for a mistake.
+    assert!(change("feature.txt", "one more\n"));
+    assert!(change("feature.txt", "two\n"));
+    std::fs::create_dir(c.path().join("deps")).unwrap();
+    assert!(change("deps/list", "a\n"));
+    assert!(!change("feature.txt", "three\n"));
+    assert!(change("deps/list", "b\n"));
+    assert_eq!(c.worktrees().len(), 1);
+}
+
+#[test]
+fn lockfile_change_runs_setup_again() {
+    let out = tempfile::tempdir().unwrap();
+    let marker = out.path().join("setup-ran");
+    let (_org, c) = Org::with(&with_setup(&marker));
+    std::fs::create_dir(c.path().join("web")).unwrap();
+    for n in 1..=3 {
+        c.write("web/package-lock.json", &format!("{{\"n\": {n}}}\n"));
+        c.commit();
+        c.verify(0, &["--no-submit"]);
+        assert!(taken(&marker), "lockfile {n}");
+    }
+    assert_eq!(c.worktrees().len(), 2, "the two newest are kept");
+    let known = git(c.path(), &["worktree", "list"]);
+    assert_eq!(known.lines().count(), 3, "{known}");
+}
+
+#[test]
+fn setup_failure_is_a_failed_run() {
+    let out = tempfile::tempdir().unwrap();
+    let gate = out.path().join("registry-is-up");
+    let policy = format!(
+        "setup: [{}]\n{}",
+        run(&format!(
+            "--wait-for-file, {}, --wait-cap-ms, \"100\"",
+            quoted(&gate)
+        )),
+        enforced(&check("test", 0))
+    );
+    let (org, c) = Org::with(&policy);
+    c.push();
+    let said = c.verify(1, &[]);
+    assert!(said.contains("--wait-for-file"), "{said}");
+    assert!(said.contains("setup"), "{said}");
+    assert!(c.worktrees().is_empty());
+    let s = org.only();
+    assert_eq!(s.predicate.result, RunResult::Failed);
+    // Only checks the policy knows.
+    assert_eq!(statuses(&s), [("test", Outcome::Skipped)]);
+    c.hook(2);
+
+    std::fs::write(&gate, "").unwrap();
+    c.verify(0, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Passed);
+}
+
+#[test]
+fn untracked_leftovers_are_removed() {
+    let makes = format!(
+        "{}{}",
+        check_with("a", "--touch-file, left.txt", ""),
+        check_with("b", "--touch-file, left.ignored", "")
+    ) + "  c: { run: [git, init, -q, web/node_modules] }\n";
+    let (org, c) = Org::with(&enforced(&makes));
+    std::fs::create_dir(c.path().join("web")).unwrap();
+    c.write("web/package.json", "{}\n");
+    c.commit();
+    c.verify(0, &["--no-submit"]);
+    let dir = c.worktrees().remove(0);
+    assert!(dir.join("left.txt").exists());
+
+    org.release(
+        2,
+        &enforced(&format!(
+            "{}{}{}",
+            needs("gone", "left.txt"),
+            needs("ignored", "left.ignored"),
+            needs("package", "web/node_modules/.git/HEAD")
+        )),
+    );
+    c.approved();
+    c.push();
+    c.verify(1, &[]);
+    assert_eq!(c.worktrees(), [dir]);
+    assert_eq!(
+        statuses(&org.only()),
+        [
+            ("gone", Outcome::Failed),
+            ("ignored", Outcome::Failed),
+            // No `setup` made it, so a check did.
+            ("package", Outcome::Failed)
+        ]
+    );
+}
+
+/// `setup` runs `install.js`, and the check needs what that puts into `node_modules`.
+fn repo_that_installs(first_line: &str) -> (Org, Clone) {
+    let (org, c) = Org::with(&format!(
+        "{first_line}setup: [[node, install.js]]\n{}",
+        enforced("  test: { run: [node, node_modules/dep.js] }\n")
+    ));
+    c.write(
+        "install.js",
+        "require('fs').mkdirSync('node_modules', { recursive: true });\nrequire('./scripts/post.js');\n",
+    );
+    std::fs::create_dir(c.path().join("scripts")).unwrap();
+    c.write("scripts/post.js", INSTALLS);
+    c.commit();
+    c.push();
+    (org, c)
+}
+
+const INSTALLS: &str = "require('fs').writeFileSync('node_modules/dep.js', '');\n";
+
+/// Also when `setup_inputs` doesn't name the script that `setup` runs in the end.
+#[test]
+fn a_signed_run_uses_no_packages_of_another_commit() {
+    for inputs in ["", "setup_inputs: [install.js]\n"] {
+        let (org, c) = repo_that_installs(inputs);
+        c.verify(0, &[]);
+        assert_eq!(org.last().predicate.result, RunResult::Passed);
+        c.write("scripts/post.js", "// installs nothing\n");
+        c.commit();
+        c.push();
+        c.verify(1, &[]);
+        assert_eq!(org.last().predicate.result, RunResult::Failed, "{inputs}");
+    }
+}
+
+/// Without a signature `setup_inputs` still saves the time.
+#[test]
+fn a_signed_run_uses_no_packages_of_an_unsigned_one() {
+    let (org, c) = repo_that_installs("setup_inputs: [install.js]\n");
+    c.verify(0, &["--no-submit"]);
+    c.write("scripts/post.js", "// installs nothing\n");
+    c.commit();
+    c.push();
+    c.verify(0, &["--no-submit"]);
+    c.verify(1, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+}
+
+#[test]
+fn a_signed_run_uses_no_packages_that_a_check_changed() {
+    let out = tempfile::tempdir().unwrap();
+    let marker = out.path().join("setup-ran");
+    let edit = out.path().join("edit");
+    let setup = format!("require('fs').writeFileSync({}, '');\n", quoted(&marker));
+    let (org, c) = repo_that_installs("");
+    c.write("scripts/post.js", &format!("{INSTALLS}{setup}"));
+    // Stands in for a test that edits a package when `edit` is there.
+    let test = format!(
+        "const fs = require('fs');\nif (fs.existsSync({})) fs.writeFileSync('node_modules/dep.js', '// edited');\n",
+        quoted(&edit)
+    );
+    c.write(
+        "scripts/post.js",
+        &format!(
+            "require('fs').writeFileSync('node_modules/dep.js', {});\n{setup}",
+            serde_json::to_string(&test).unwrap()
+        ),
+    );
+    c.commit();
+    c.push();
+    c.verify(0, &[]);
+    assert!(taken(&marker));
+    // Nothing changed them, so the same commit needs no second `setup`.
+    c.verify(0, &[]);
+    assert!(!taken(&marker));
+    std::fs::write(&edit, "").unwrap();
+    c.verify(0, &[]);
+    assert!(!taken(&marker));
+    std::fs::remove_file(&edit).unwrap();
+    c.verify(0, &[]);
+    assert!(taken(&marker), "the edited package was used again");
+    assert_eq!(org.last().predicate.result, RunResult::Passed);
+    assert_eq!(c.worktrees().len(), 1);
+}
+
+/// A git that was killed leaves its lock files.
+#[test]
+fn locks_of_a_killed_git_do_not_block() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    c.verify(0, &[]);
+    let tree = c.worktrees().remove(0);
+    let name = tree.file_name().unwrap();
+    let own = c.path().join(".git/worktrees").join(name);
+    assert!(own.is_dir());
+    std::fs::write(own.join("index.lock"), "").unwrap();
+    // Where earlier versions kept the index that they compare with.
+    let trees = tree.parent().unwrap().parent().unwrap();
+    let hash = hex::encode(Sha256::digest(tree.to_string_lossy().as_bytes()));
+    std::fs::write(trees.join(format!("{}.index.lock", &hash[..16])), "").unwrap();
+    c.verify(0, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Passed);
+}
+
+#[test]
+fn two_verifies_at_once_do_not_share() {
+    let out = tempfile::tempdir().unwrap();
+    let (running, gate) = (out.path().join("running"), out.path().join("gate"));
+    let slow = check_with(
+        "test",
+        &format!(
+            "--touch-file, {}, --wait-for-file, {}",
+            quoted(&running),
+            quoted(&gate)
+        ),
+        "",
+    );
+    let (_org, c) = Org::with(&enforced(&slow));
+    let start = || {
+        c.preci(&["verify", "--no-submit"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut first = start();
+    wait_until("the first one runs its check", || running.exists());
+    std::fs::remove_file(&running).unwrap();
+    let mut second = start();
+    let mut said = String::new();
+    let mut stderr = BufReader::new(second.stderr.take().unwrap());
+    stderr.read_line(&mut said).unwrap();
+    assert!(said.contains("waiting"), "{said}");
+    assert!(!running.exists(), "the second one is running as well");
+    std::fs::write(&gate, "").unwrap();
+    assert_eq!(first.wait().unwrap().code(), Some(0));
+    assert_eq!(second.wait().unwrap().code(), Some(0));
+    assert!(running.exists(), "the second one ran its check, too");
+    assert_eq!(c.worktrees().len(), 1);
+}
+
+/// Jest finds no tests under a `.git` folder and, with `--passWithNoTests`, calls that a pass.
+#[test]
+fn tools_that_ignore_git_folders_still_run() {
+    let jest = check_with("test", "--like-jest, --exit, \"1\"", "");
+    let (org, c) = Org::with(&enforced(&jest));
+    c.push();
+    c.verify(1, &[]);
+    assert_eq!(statuses(&org.only()), [("test", Outcome::Failed)]);
+    let dir = c.worktrees().remove(0);
+    assert!(!dir.starts_with(c.path()));
+    let ignored = [".git", "node_modules", "target", "dist", "build", "vendor"];
+    for name in dir.strip_prefix(std::env::temp_dir()).unwrap_or(&dir) {
+        assert!(!ignored.iter().any(|i| name == *i), "{}", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let trees = dir.parent().unwrap().parent().unwrap();
+        let mode = std::fs::metadata(trees).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn clean_removes_worktrees_here_and_of_repos_that_are_gone() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    let gone = Clone::new(&org.block());
+    gone.approved();
+    let other = Clone::new(&org.block());
+    other.approved();
+    for repo in [&c, &gone, &other] {
+        repo.verify(0, &["--no-submit"]);
+    }
+    assert_eq!(c.worktrees().len(), 3, "of all repos of this test");
+    drop(gone);
+    let out = c.preci(&["clean"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(c.worktrees().len(), 1, "the repo that was not asked about");
+    let known = git(c.path(), &["worktree", "list"]);
+    assert_eq!(known.lines().count(), 1, "{known}");
+    other.verify(0, &["--no-submit"]);
+}
+
+/// Package managers link folders to a store that all projects share.
+#[test]
+fn removing_a_worktree_keeps_what_its_links_point_to() {
+    let (_org, c) = Org::with(&enforced(&check("test", 0)));
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(store.path().join("keep.txt"), "x").unwrap();
+    c.verify(0, &["--no-submit"]);
+    let link = c.worktrees()[0].join("linked");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(store.path(), &link).unwrap();
+    #[cfg(windows)]
+    {
+        let out = sandboxed("cmd")
+            .args(["/C", "mklink", "/J"])
+            // It takes `/` for the start of an option.
+            .args([&link, store.path()].map(|p| p.components().collect::<PathBuf>()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    let out = c.preci(&["clean"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(c.worktrees().is_empty());
+    assert!(store.path().join("keep.txt").is_file());
+}
+
+// ---- without a server -----------------------------------------------------------------------
+
+#[test]
+fn server_down_push_goes_ahead_unverified() {
+    let (mut org, c) = Org::with(&enforced(&check("test", 0)));
+    org.fake.stop();
+    for said in [c.hook(0), c.verify(0, &[])] {
+        assert!(said.contains("not verified"), "{said}");
+        assert!(said.contains("hosted CI will run"), "{said}");
+    }
+    assert!(c.outbox().is_empty());
+    assert!(!c.worktrees().is_empty(), "the clean copy was used");
+}
+
+#[test]
+fn server_down_failing_check_still_blocks() {
+    let (mut org, c) = Org::with(&enforced(&needs("test", "fix.txt")));
+    c.write("fix.txt", "never committed\n");
+    org.fake.stop();
+    let said = c.hook(2);
+    assert!(said.contains("test"), "{said}");
+    assert!(c.outbox().is_empty());
+}
+
+// ---- sending --------------------------------------------------------------------------------
+
+#[test]
+fn amended_after_run_is_not_submitted() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    c.hook(0);
+    assert_eq!(c.outbox().len(), 1);
+    git(c.path(), &["commit", "-q", "--amend", "-m", "other words"]);
+    c.push();
+    wait_until("the result is dropped", || c.outbox().is_empty());
+    assert!(org.submitted().is_empty());
+}
+
+#[test]
+fn push_rejected_is_not_submitted() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    // The result is dropped a few seconds after it was saved. On a busy computer that can be before
+    // the hook has ended, so look for it all the time.
+    std::thread::scope(|s| {
+        let saved = s.spawn(|| wait_until("the result is saved", || c.outbox().len() == 1));
+        c.hook_with(0, |cmd| {
+            cmd.env("PRECI_TEST_POLL_FOR_MS", GIVE_UP_MS);
+        });
+        saved.join().unwrap();
+    });
+    // The remote never gets the commit.
+    wait_until("the result is dropped", || c.outbox().is_empty());
+    assert!(org.submitted().is_empty());
+}
+
+#[test]
+fn a_push_to_another_remote_does_not_count() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    let sha = c.head();
+    git(c.path(), &["update-ref", "refs/remotes/fork/feature", &sha]);
+    let said = c.verify(0, &["--remote", "origin"]);
+    assert!(said.contains("is not pushed yet"), "{said}");
+    assert!(org.submitted().is_empty());
+    let said = c.verify(0, &["--remote", "fork"]);
+    assert!(said.contains("accepted the result"), "{said}");
+    assert_eq!(org.submitted().len(), 1);
+}
+
+#[test]
+fn a_result_is_kept_when_git_cannot_tell_whether_it_is_needed() {
+    let (_org, c) = Org::with(&enforced(&check("test", 0)));
+    c.verify(0, &[]);
+    let sha = c.head();
+    let saved = c.state().join(format!("outbox/{sha}.json"));
+    assert!(saved.is_file());
+    let mut send = c.preci(&["verify", "--submit", &sha, "--wait-remote"]);
+    let mut send = send.env("PRECI_TEST_POLL_FOR_MS", "60000").spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    // Someone saves a half-done edit of the config while the sender waits, and every git command fails.
+    let config = c.path().join(".git/config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[half\n").unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let waiting = send.try_wait().unwrap().is_none();
+    let _ = send.kill();
+    let _ = send.wait();
+    assert!(waiting, "it gave up");
+    assert!(saved.is_file());
+}
+
+#[test]
+fn submit_retries_then_says_how_to_retry() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    let path = "/api/v1/attestations";
+    org.fake
+        .with(|d| d.refuse = Some((path.into(), 503, "down".into())));
+    c.hook_with(0, |cmd| {
+        cmd.env("PRECI_TEST_POLL_FOR_MS", GIVE_UP_MS);
+    });
+    let sha = c.head();
+    wait_until("it gives up", || {
+        let entry = std::fs::read_to_string(c.state().join(format!("outbox/{sha}.json")));
+        entry.is_ok_and(|text| {
+            serde_json::from_str::<Value>(&text).is_ok_and(|e| e["problem"].is_string())
+        })
+    });
+    let tries = org.fake.requests();
+    let tries = tries.iter().filter(|r| r.ends_with(path)).count();
+    assert!(tries > 1, "{tries}");
+    let status = c.status();
+    assert!(status.contains(&sha[..7]), "{status}");
+    assert!(status.contains("not sent"), "{status}");
+    assert!(status.trim_end().ends_with("`preci verify`"), "{status}");
+
+    org.fake.with(|d| d.refuse = None);
+    c.verify(0, &[]);
+    assert_eq!(org.only().commit, sha);
+    assert!(c.outbox().is_empty());
+    assert!(!c.status().contains("not sent"));
+}
+
+#[test]
+fn refused_result_says_why() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    let why = "The policy changed. Run `preci verify`.";
+    org.fake.with(|d| d.not_accepted = Some(why.into()));
+    let said = c.verify(0, &[]);
+    assert!(said.contains("not accepted"), "{said}");
+    assert!(said.contains(why), "{said}");
+    assert!(c.status().contains("The policy changed"), "{}", c.status());
+    // Its nonce is used up, so it is not sent again.
+    assert_eq!(org.submitted().len(), 1);
+}
+
+/// Run `cmd`, and require that both its pipes close soon after it has exited.
+fn run_and_close_pipes(mut cmd: Command, stdin: &str) {
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let (tx, rx) = mpsc::channel();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let also = tx.clone();
+    std::thread::spawn(move || tx.send(stdout.read_to_end(&mut Vec::new()).is_ok()));
+    std::thread::spawn(move || also.send(stderr.read_to_end(&mut Vec::new()).is_ok()));
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    for _ in 0..2 {
+        // Well below the 2 minutes for which the sender waits.
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the background sender holds a pipe of the hook open");
+    }
+}
+
+#[test]
+fn hook_returns_before_submission_ends() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    let (cmd, payload) = c.hook_command();
+    run_and_close_pipes(cmd, &payload);
+    assert_eq!(c.outbox().len(), 1);
+    assert!(org.submitted().is_empty(), "nothing was pushed yet");
+    c.push();
+    wait_until("the result is sent", || c.outbox().is_empty());
+    let s = org.only();
+    assert_eq!(
+        (s.commit, s.predicate.result),
+        (c.head(), RunResult::Passed)
+    );
+}
+
+/// Install the real pre-push hook.
+fn install_hook(c: &Clone) {
+    let hook = c.path().join(".git/hooks/pre-push");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, preci_agents::githook::script(&preci_exe())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// git sets `GIT_DIR` for the hooks of a linked worktree.
+#[test]
+fn git_push_from_a_linked_worktree_is_verified() {
+    let (org, c) = Org::with(&enforced(&needs("test", "fix.txt")));
+    install_hook(&c);
+    let linked = tempfile::tempdir().unwrap();
+    let linked = linked.path().join("linked");
+    let dir = linked.to_str().unwrap();
+    git(c.path(), &["worktree", "add", "-q", "-b", "side", dir]);
+    let push = || {
+        let mut cmd = sandboxed("git");
+        for name in AGENT_ENV {
+            cmd.env_remove(name);
+        }
+        cmd.arg("-C").arg(&linked).args(["push", "origin", "side"]);
+        cmd.env("PRECI_TEST_POLL_MS", "50").output().unwrap()
+    };
+    std::fs::write(linked.join("fix.txt"), "x\n").unwrap();
+    let out = push();
+    assert!(!out.status.success(), "not committed: {}", text(&out));
+
+    git(&linked, &["add", "-A"]);
+    git(&linked, &["commit", "-q", "-m", "fix"]);
+    let sha = git(&linked, &["rev-parse", "HEAD"]);
+    let out = push();
+    assert!(out.status.success(), "{}", text(&out));
+    wait_until("the result is sent", || {
+        org.submitted().iter().any(|s| s.commit == sha)
+    });
+    // The commit of the first push has a failed result of its own, which a second background
+    // process sends. It can arrive last.
+    let sent = org.submitted();
+    let results: Vec<_> = sent
+        .iter()
+        .map(|s| (&s.commit, s.predicate.result))
+        .collect();
+    assert!(
+        results
+            .iter()
+            .all(|(commit, result)| **commit != sha || *result == RunResult::Passed),
+        "{sha}: {results:?}"
+    );
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(git(&linked, &["status", "--porcelain"]), "");
+}
+
+/// As with `git --git-dir=... --work-tree=... push`: there is no `.git` in the folder.
+#[test]
+fn a_repo_named_by_git_dir_is_verified() {
+    let (org, c) = Org::with(&enforced(&needs("test", "fix.txt")));
+    let away = tempfile::tempdir().unwrap();
+    let git_dir = away.path().join("store");
+    std::fs::rename(c.path().join(".git"), &git_dir).unwrap();
+    let named = |cmd: &mut Command| {
+        cmd.env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", c.path())
+            .env("PRECI_TEST_POLL_MS", "50");
+    };
+    let in_repo = |args: &[&str]| {
+        let mut cmd = sandboxed("git");
+        named(&mut cmd);
+        cmd.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+        let out = cmd.current_dir(c.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    // Approvals are for a repo in one place.
+    let mut approve = c.preci(&["approve", "policy"]);
+    named(&mut approve);
+    approve.env("PRECI_TEST_APPROVE_CODE", "amber-fern");
+    let out = approve.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    std::fs::create_dir_all(c.path().join("tests")).unwrap();
+    c.write(
+        "tests/a.test.js",
+        "it('adds', () => { expect(1).toBe(1); });\n",
+    );
+    in_repo(&["add", "-A"]);
+    in_repo(&["commit", "-q", "-m", "a test"]);
+    in_repo(&["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    c.write("fix.txt", "x\n");
+    in_repo(&["add", "-A"]);
+    let said = c.hook_with(2, named);
+    assert!(said.contains("1 of 1 check failed"), "{said}");
+
+    in_repo(&["commit", "-q", "-m", "fix"]);
+    let sha = in_repo(&["rev-parse", "HEAD"]);
+    // The clean copy has an index of its own: what is staged here is not in the commit.
+    c.write("feature.txt", "staged\n");
+    in_repo(&["add", "-A"]);
+    in_repo(&["rm", "-q", "--cached", "tests/a.test.js"]);
+    let staged = in_repo(&["status", "--porcelain"]);
+    c.hook_with(0, named);
+    in_repo(&["push", "-q", "origin", "HEAD:refs/heads/side"]);
+    wait_until("the result is sent", || {
+        org.submitted().iter().any(|s| s.commit == sha)
+    });
+    let last = org.last();
+    assert_eq!(last.predicate.result, RunResult::Passed);
+    assert!(
+        last.predicate.guard.is_empty(),
+        "{:?}",
+        last.predicate.guard
+    );
+    assert_eq!(in_repo(&["status", "--porcelain"]), staged);
+}
+
+#[test]
+fn async_mode_verifies_in_the_background() {
+    let policy = format!(
+        "stage: enforce\nmode: async\nchecks:\n{}",
+        needs("test", "fix.txt")
+    );
+    let (org, c) = Org::with(&policy);
+    c.push();
+    c.write("fix.txt", "never committed\n");
+    c.hook(0);
+    let out = c.preci(&["wait"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    wait_until("the result is sent", || !org.submitted().is_empty());
+    assert_eq!(org.only().predicate.result, RunResult::Failed);
+}
+
+// ---- edits, approval, and repos without an org ----------------------------------------------
+
+#[test]
+fn approved_flag_ignores_local_edit() {
+    let (org, c) = Org::with(&enforced(&check("test", 1)));
+    c.write(
+        ".preci.yml",
+        &format!("{}checks:\n{}", org.block(), check("test", 0)),
+    );
+    c.commit();
+    c.push();
+
+    let said = c.verify(0, &[]);
+    assert!(said.contains("--approved"), "{said}");
+    let edited = org.last().predicate;
+    assert_eq!(edited.compliance, Compliance::Modified);
+
+    c.verify(1, &["--approved"]);
+    let approved = org.last().predicate;
+    assert_eq!(approved.compliance, Compliance::Compliant);
+    assert_eq!(approved.result, RunResult::Failed);
+    assert_ne!(approved.config_hash, edited.config_hash);
+
+    // The hook runs the approved version: a push can't choose its own checks.
+    c.hook(2);
+    wait_until("the hook's result is sent", || org.submitted().len() == 3);
+    let pushed = org.last().predicate;
+    assert_eq!(pushed.compliance, Compliance::Compliant);
+    assert_eq!(pushed.result, RunResult::Failed);
+}
+
+/// Someone else's commit on the remote's default branch `branch`. This clone hears nothing of it.
+fn merged_elsewhere(c: &Clone, branch: &str, preci_yml: &str) {
+    let other = tempfile::tempdir().unwrap();
+    let from = c.remote.path().to_string_lossy().into_owned();
+    git(other.path(), &["clone", "-q", &from, "."]);
+    git(other.path(), &["checkout", "-q", "-B", branch]);
+    std::fs::write(other.path().join(".preci.yml"), preci_yml).unwrap();
+    git(other.path(), &["commit", "-q", "-am", "y"]);
+    git(other.path(), &["push", "-q", "origin", branch]);
+}
+
+const UPDATE: &str = "`git fetch origin HEAD && git merge FETCH_HEAD`";
+
+#[test]
+fn a_config_changed_on_the_remote_asks_to_update_the_branch() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    let refs = || git(c.path(), &["for-each-ref"]);
+    let before = refs();
+    merged_elsewhere(
+        &c,
+        "main",
+        &format!("{}checks:\n{}", org.block(), check("lint", 0)),
+    );
+    let said = c.verify(0, &[]);
+    assert!(said.contains(UPDATE), "{said}");
+    assert!(!said.contains("hosted CI will run"), "{said}");
+    assert!(org.submitted().is_empty());
+    assert_eq!(refs(), before, "no branch of the user moves");
+
+    // The command helps.
+    git(c.path(), &["fetch", "-q", "origin", "HEAD"]);
+    git(c.path(), &["merge", "-q", "FETCH_HEAD", "-m", "update"]);
+    c.approved();
+    c.push();
+    c.verify(0, &[]);
+    let sent = org.only();
+    assert_eq!(sent.predicate.compliance, Compliance::Compliant);
+    let mut names: Vec<&str> = statuses(&sent).iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["lint", "test"]);
+}
+
+#[test]
+fn a_default_branch_with_a_new_name_is_followed() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    merged_elsewhere(
+        &c,
+        "trunk",
+        &format!("{}checks:\n{}", org.block(), check("lint", 0)),
+    );
+    git(
+        c.remote.path(),
+        &["symbolic-ref", "HEAD", "refs/heads/trunk"],
+    );
+    let said = c.verify(0, &[]);
+    assert!(said.contains(UPDATE), "{said}");
+    assert!(org.submitted().is_empty());
+}
+
+/// Git refuses to merge there, so it can't be told to.
+#[test]
+fn a_shallow_clone_is_not_told_to_merge() {
+    let (org, c) = repo_with(&format!("checks:\n{}", check("unit", 0)));
+    c.write(
+        ".preci.yml",
+        &format!("{}checks:\n{}", org.block(), check("lint", 0)),
+    );
+    c.commit();
+    c.approved();
+    std::fs::write(c.path().join(".git/shallow"), c.head() + "\n").unwrap();
+    let said = c.verify(0, &["--approved"]);
+    assert!(said.contains("`git fetch --unshallow`"), "{said}");
+    assert!(!said.contains("Update this branch"), "{said}");
+    assert!(!said.contains("git merge"), "{said}");
+    assert!(org.submitted().is_empty());
+}
+
+#[test]
+fn a_branch_without_a_common_commit_gets_a_merge_that_works() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    git(c.path(), &["checkout", "-q", "--orphan", "alone"]);
+    c.commit();
+    let said = c.verify(0, &[]);
+    let merge = "`git fetch origin HEAD && git merge --allow-unrelated-histories FETCH_HEAD`";
+    assert!(said.contains("no commit in common"), "{said}");
+    assert!(said.contains(merge), "{said}");
+    assert!(!said.contains("hosted CI will run"), "{said}");
+    assert!(org.submitted().is_empty());
+
+    git(c.path(), &["fetch", "-q", "origin", "HEAD"]);
+    let merge = ["merge", "-q", "--allow-unrelated-histories", "FETCH_HEAD"];
+    git(c.path(), &[&merge[..], &["-m", "update"]].concat());
+    git(c.path(), &["push", "-q", "origin", "alone"]);
+    c.verify(0, &[]);
+    assert_eq!(org.only().predicate.compliance, Compliance::Compliant);
+}
+
+/// The default branch was set back, and only the remote knows.
+#[test]
+fn a_default_branch_that_was_set_back_is_followed() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    let p = c.path();
+    let good = git(p, &["rev-parse", "main"]);
+    git(p, &["checkout", "-q", "main"]);
+    c.write(
+        ".preci.yml",
+        &format!("{}checks:\n{}", org.block(), check("lint", 0)),
+    );
+    c.commit();
+    git(p, &["push", "-q", "origin", "main"]);
+    git(p, &["checkout", "-q", "feature"]);
+    git(c.remote.path(), &["update-ref", "refs/heads/main", &good]);
+    c.push();
+    let said = c.verify(0, &[]);
+    assert!(!said.contains("Update this branch"), "{said}");
+    let sent = org.only().predicate;
+    assert_eq!(sent.compliance, Compliance::Compliant);
+    assert_eq!(sent.base_commit, good);
+}
+
+#[test]
+fn the_remote_is_asked_once_for_its_default_branch() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    // Each git writes a file of its own to a folder.
+    let logs = tempfile::tempdir().unwrap();
+    let out = c
+        .preci(&["verify"])
+        .env("GIT_TRACE2_EVENT", logs.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    org.only();
+    let log: String = std::fs::read_dir(logs.path())
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    let asked = |l: &&str| l.contains(r#""event":"start""#) && l.contains("--symref");
+    assert_eq!(log.lines().filter(asked).count(), 1);
+}
+
+#[test]
+fn a_comment_or_key_on_the_remote_needs_no_update() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    merged_elsewhere(&c, "main", &format!("# keys\n{}", org.block()));
+    c.push();
+    c.verify(0, &[]);
+    assert_eq!(org.only().predicate.compliance, Compliance::Compliant);
+}
+
+#[test]
+fn unapproved_commands_run_nothing() {
+    let org = Org::new();
+    let out = tempfile::tempdir().unwrap();
+    let marker = out.path().join("setup-ran");
+    org.release(1, &with_setup(&marker));
+    let c = Clone::new(&org.block());
+    for args in [&[][..], &["--approved"], &["--fresh"]] {
+        let said = c.verify(2, args);
+        assert!(said.trim_end().ends_with("preci approve policy"), "{said}");
+    }
+    c.hook(2);
+    assert!(!marker.exists());
+    assert!(c.worktrees().is_empty());
+    assert!(!c.state().join("runs").exists());
+    assert!(org.submitted().is_empty());
+}
+
+#[test]
+fn signoff_is_off_in_an_org_repo() {
+    let (org, c) = Org::with(&enforced(&check("test", 0)));
+    let out = c.preci(&["add", "signoff"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let head = c.head();
+    c.hook(0);
+    assert_eq!(
+        c.head(),
+        head,
+        "no trailer: the signed commit must stay as it is"
+    );
+    let status = c.status();
+    assert!(status.contains("signoff: off"), "{status}");
+    c.push();
+    wait_until("the result is sent", || !org.submitted().is_empty());
+    assert_eq!(org.only().commit, head);
+}
+
+#[test]
+fn repo_without_org_keeps_phase1_hook() {
+    let c = Clone::new(&format!(
+        "mode: block\nchecks:\n{}",
+        needs("test", "fix.txt")
+    ));
+    c.hook(2);
+    c.write("fix.txt", "not committed\n");
+    c.hook(0);
+    assert!(c.worktrees().is_empty());
+    assert!(c.outbox().is_empty());
+    assert!(!c.status().contains("signoff: off"));
+
+    // Asked for by hand, the clean run works, and says that it counts for nobody else.
+    let said = c.verify(1, &[]);
+    assert!(said.contains("test"), "{said}");
+    c.commit();
+    let said = c.verify(0, &[]);
+    assert!(said.contains("not verified"), "{said}");
+}
+
+// ---- the real server ------------------------------------------------------------------------
+
+/// `preci-server`, built in a target folder of its own: the shared one may be in use by tests that
+/// run it, and on Windows a running program can't be replaced.
+fn server_exe() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // `<target>/debug/preci`
+    let exe = preci_exe();
+    let target = exe.ancestors().nth(2).unwrap().join("preci-cli-server");
+    let out = Command::new("cargo")
+        .args(["build", "-p", "preci-server", "--bin", "preci-server"])
+        .args(["--message-format=json-render-diagnostics", "--target-dir"])
+        .arg(target)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|m| m["target"]["name"] == "preci-server")
+        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .expect("cargo names the program")
+}
+
+struct Server {
+    child: std::process::Child,
+    url: String,
+    setup_token: String,
+    data: TempDir,
+}
+
+impl Server {
+    /// As an admin on the server's machine gets one.
+    fn enroll_token(&self) -> String {
+        let out = sandboxed(server_exe())
+            .args(["--data"])
+            .arg(self.data.path())
+            .args(["admin", "hosts", "token"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let said = String::from_utf8(out.stdout).unwrap();
+        said.lines().next().expect("a token").to_string()
+    }
+
+    fn start() -> Server {
+        let data = tempfile::tempdir().unwrap();
+        let mut child = sandboxed(server_exe())
+            .args(["--listen", "127.0.0.1:0", "--data"])
+            .arg(data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        stdout.read_line(&mut line).unwrap();
+        let address = line.split_whitespace().nth(1).expect("the setup address");
+        let (url, setup_token) = address.split_once("/setup?token=").unwrap();
+        Server {
+            child,
+            url: url.to_string(),
+            setup_token: setup_token.to_string(),
+            data,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One request, without following redirects. Returns the status, the `Location` or body, and the
+/// cookies as a `Cookie` header.
+fn call(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<String>,
+) -> (u16, String, String) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut request = ureq::http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut response = agent
+        .run(request.body(body.unwrap_or_default()).unwrap())
+        .unwrap();
+    let cookies: Vec<String> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string())
+        .collect();
+    let answer = match response.headers().get("location") {
+        Some(to) => to.to_str().unwrap().to_string(),
+        None => response.body_mut().read_to_string().unwrap(),
+    };
+    (response.status().as_u16(), answer, cookies.join("; "))
+}
+
+#[test]
+fn real_server_accepts_the_result() {
+    let idp = preci_stubs::StubOidc::start();
+    idp.sign_in_as("admin@example.test");
+    let server = Server::start();
+    let at = |path: &str| format!("{}{path}", server.url);
+    let setup = format!("Bearer {}", server.setup_token);
+    let signer = SecretKey::generate();
+    for (path, body) in [
+        (
+            "/api/v1/setup/oidc",
+            serde_json::json!({
+                "issuer": idp.issuer(),
+                "client_id": idp.client_id(),
+                "client_secret": idp.client_secret(),
+                "admin_email": "admin@example.test",
+            }),
+        ),
+        (
+            "/api/v1/bundle-keys",
+            serde_json::json!({"public_key": signer.public().to_string()}),
+        ),
+    ] {
+        let headers = [
+            ("authorization", setup.as_str()),
+            ("content-type", "application/json"),
+        ];
+        let (status, said, _) = call("POST", &at(path), &headers, Some(body.to_string()));
+        assert_eq!(status, 204, "{path}: {said}");
+    }
+
+    // Sign in as a browser would.
+    let (_, to_idp, before) = call("GET", &at("/auth/login"), &[], None);
+    let (_, back, _) = call("GET", &to_idp, &[], None);
+    let (status, said, session) = call("GET", &back, &[("cookie", &before)], None);
+    assert!((200..400).contains(&status), "{status}: {said}");
+    let headers = [
+        ("cookie", session.as_str()),
+        ("origin", server.url.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let token = server.enroll_token();
+
+    let policy = format!(
+        "name: acme\nallow: [[{}]]\n{}",
+        tool(),
+        enforced(&check("test", 0))
+    );
+    let envelope = bundle_for(&server.url, 1, &[("org.yml", &policy)], &signer);
+    let envelope = serde_json::to_string(&envelope).unwrap();
+    let json = [("content-type", "application/json")];
+    let (status, said, _) = call("PUT", &at("/api/v1/bundles"), &json, Some(envelope));
+    assert_eq!(status, 204, "{said}");
+
+    let c = Clone::new(&format!(
+        "org: {{ server: \"{}\", bundle_keys: [\"{}\"] }}\n",
+        server.url,
+        signer.public()
+    ));
+    log_in_as_a_person(&c, &server.url, &headers);
+
+    // An enrollment token makes a build host, here one with its login in another folder.
+    let host = tempfile::tempdir().unwrap();
+    let out = c
+        .preci(&["login", &server.url, "--enroll-token", &token])
+        .env("PRECI_CONFIG_DIR", host.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let host = Client::for_server_in(&host.path().join("preci"), &server.url).unwrap();
+    c.approved();
+    c.push();
+    let said = c.verify(0, &[]);
+    let url = format!("https://github.com/acme/web/commit/{}", c.head());
+    assert!(said.contains("accepted the result"), "{said}");
+    assert!(said.contains(&url), "{said}");
+
+    // Through the hook and the background sender as well.
+    c.write("feature.txt", "two\n");
+    c.commit();
+    c.hook(0);
+    let waiting = c.outbox();
+    assert_eq!(waiting.len(), 1);
+    // The server takes this result, but not from a build host.
+    let saved: Value = serde_json::from_slice(&std::fs::read(&waiting[0]).unwrap()).unwrap();
+    let envelope: Envelope = serde_json::from_value(saved["envelope"].clone()).unwrap();
+    match host.submit(&envelope, "") {
+        Err(ClientError::Refused(m)) => assert_eq!(m.error, "host_not_allowed"),
+        other => panic!("{other:?}"),
+    }
+    c.push();
+    wait_until("the result is sent", || c.outbox().is_empty());
+    assert!(!c.status().contains("result of"), "{}", c.status());
+}
+
+/// `preci login --device-code`, with the code typed in the browser that `session` belongs to.
+fn log_in_as_a_person(c: &Clone, server: &str, session: &[(&str, &str)]) {
+    let mut login = c
+        .preci(&["login", server, "--device-code"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(login.stdout.take().unwrap());
+    let code = loop {
+        let mut line = String::new();
+        assert_ne!(said.read_line(&mut line).unwrap(), 0, "it showed no code");
+        if let Some((_, code)) = line.split_once("type this code: ") {
+            break code.trim().to_string();
+        }
+    };
+    let form = format!("user_code={code}&decision=approve");
+    let page = format!("{server}/login/device");
+    let (status, answer, _) = call("POST", &page, session, Some(form));
+    assert_eq!(status, 200, "{answer}");
+    // Read on, or it could not write its last lines.
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).unwrap();
+    assert!(login.wait().unwrap().success(), "{rest}");
+}
+
+// ---- in a repo with checks of its own ---------------------------------------------------------
+
+/// A clone whose own `.preci.yml` adds `rest`, under a policy with one passing check.
+fn repo_with(rest: &str) -> (Org, Clone) {
+    let org = Org::new();
+    let yml = format!(
+        "name: acme\nallow: [[{}], [git], [node], [python]]\n{}",
+        tool(),
+        enforced(&check("org", 0))
+    );
+    org.fake
+        .publish(bundle(1, &[("org.yml", &yml)], &org.signer));
+    let c = Clone::new(&format!("{}{rest}", org.block()));
+    c.approved();
+    (org, c)
+}
+
+/// A repo with the submodule `lib`, whose `lib.js` exits with 0. `check` is the repo's own check.
+fn repo_with_submodule(check: &str) -> (TempDir, Org, Clone) {
+    let lib = tempfile::tempdir().unwrap();
+    let l = lib.path();
+    git(l, &["init", "-q", "-b", "main"]);
+    std::fs::write(l.join("lib.js"), "process.exit(0)\n").unwrap();
+    git(l, &["add", "-A"]);
+    git(l, &["commit", "-q", "-m", "good"]);
+    let (org, c) = repo_with(&format!(
+        "setup: [[git, -c, protocol.file.allow=always, submodule, update, --init]]\nchecks: {{ sub: {{ run: {check} }} }}\n"
+    ));
+    let url = l.to_string_lossy().replace('\\', "/");
+    git(
+        c.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &url,
+            "lib",
+        ],
+    );
+    c.commit();
+    c.push();
+    (lib, org, c)
+}
+
+#[test]
+fn moved_submodule_is_checked_at_the_commits_version() {
+    let (lib, org, c) = repo_with_submodule("[node, lib/lib.js]");
+    let l = lib.path();
+    c.verify(0, &[]);
+    // The library breaks, and the repo moves to the broken version.
+    std::fs::write(l.join("lib.js"), "process.exit(1)\n").unwrap();
+    git(l, &["commit", "-q", "-am", "bad"]);
+    git(&c.path().join("lib"), &["fetch", "-q"]);
+    git(&c.path().join("lib"), &["checkout", "-q", "origin/main"]);
+    c.commit();
+    c.push();
+    c.verify(1, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+}
+
+#[test]
+fn what_is_left_in_a_submodule_does_not_reach_the_next_run() {
+    let (_lib, _org, c) =
+        repo_with_submodule("[node, -e, \"process.exit(+require('fs').existsSync('lib/left'))\"]");
+    c.verify(0, &["--no-submit"]);
+    let lib = c.worktrees()[0].join("lib");
+    std::fs::write(lib.join("left"), "").unwrap();
+    c.verify(0, &["--no-submit"]);
+    assert!(!lib.join("left").exists());
+
+    std::fs::write(lib.join("lib.js"), "edited\n").unwrap();
+    c.verify(0, &["--no-submit"]);
+    let now = std::fs::read_to_string(lib.join("lib.js")).unwrap();
+    assert_eq!(now.trim_end(), "process.exit(0)");
+
+    std::fs::remove_dir_all(&lib).unwrap();
+    c.verify(0, &["--no-submit"]);
+    assert!(lib.join("lib.js").exists());
+}
+
+#[test]
+fn check_that_edits_a_submodule_is_no_pass() {
+    let (_lib, org, c) =
+        repo_with_submodule("[node, -e, \"require('fs').writeFileSync('lib/lib.js', '')\"]");
+    let said = c.verify(1, &[]);
+    assert!(said.contains("lib/lib.js"), "{said}");
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+}
+
+#[test]
+fn flaky_rerun_does_not_hide_tests_that_never_ran() {
+    let flag = tempfile::tempdir().unwrap();
+    let (org, c) = repo_with(
+        "checks: { unit: { run: [python, -m, pytest, -x, -p, no:cacheprovider], kind: test } }\n",
+    );
+    c.write(
+        "test_a.py",
+        &format!(
+            "import os\ndef test_flaky():\n    p = {}\n    first = not os.path.exists(p)\n    open(p, 'w').close()\n    assert not first\n",
+            quoted(&flag.path().join("seen"))
+        ),
+    );
+    c.write("test_b.py", "def test_broken():\n    assert 1 == 2\n");
+    c.commit();
+    c.push();
+    let out = c.preci(&["verify"]).output().unwrap();
+    println!("SAID: {}", text(&out));
+    let s = org.last();
+    println!(
+        "SIGNED: {:?} {:?} guard {:?}",
+        s.predicate.result,
+        statuses(&s),
+        s.predicate.guard
+    );
+    assert_eq!(s.predicate.result, RunResult::Failed);
+}
+
+/// The tests can all pass on a retry and the check still fail, such as for a coverage limit.
+#[test]
+fn a_second_reason_to_fail_outlasts_a_flaky_test() {
+    let flag = tempfile::tempdir().unwrap();
+    let (org, c) = repo_with(
+        "checks: { unit: { run: [python, -m, pytest, -p, no:cacheprovider], kind: test } }\n",
+    );
+    c.write(
+        "test_a.py",
+        &format!(
+            "import os\ndef test_flaky():\n    p = {}\n    first = not os.path.exists(p)\n    open(p, 'w').close()\n    assert not first\n\ndef test_fine():\n    pass\n",
+            quoted(&flag.path().join("seen"))
+        ),
+    );
+    c.write(
+        "conftest.py",
+        "def pytest_sessionfinish(session):\n    if session.testscollected > 1:\n        print('\\nERROR: coverage of 40% is below the limit of 80%')\n        session.exitstatus = 1\n",
+    );
+    c.commit();
+    c.push();
+    let said = c.verify(1, &[]);
+    assert!(said.contains("coverage of 40%"), "{said}");
+    assert!(said.contains("FLAKY"), "{said}");
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+}
+
+#[test]
+fn setup_runs_again_when_what_it_reads_changes() {
+    // `setup` builds an ignored file out of a tracked one, as `npm run build` does.
+    let (org, c) =
+        repo_with("setup: [[node, build.js]]\nchecks: { unit: { run: [node, out.ignored] } }\n");
+    c.write(
+        "build.js",
+        "require('fs').copyFileSync('src.js', 'out.ignored')\n",
+    );
+    c.write("src.js", "process.exit(0)\n");
+    c.commit();
+    c.push();
+    c.verify(0, &[]);
+    c.write("src.js", "process.exit(1)\n");
+    c.commit();
+    c.push();
+    c.verify(1, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+}
+
+#[test]
+fn files_the_users_own_ignore_lists_hide_are_removed() {
+    let (org, c) = repo_with("checks: { unit: { run: [node, helper.js] } }\n");
+    let list = tempfile::tempdir().unwrap();
+    std::fs::write(list.path().join("ignore"), "helper.js\n").unwrap();
+    git(
+        c.path(),
+        &[
+            "config",
+            "core.excludesFile",
+            &list.path().join("ignore").to_string_lossy(),
+        ],
+    );
+    c.push();
+    c.verify(1, &["--no-submit"]);
+    // A check, an editor or an agent left it in the clean copy.
+    std::fs::write(c.worktrees()[0].join("helper.js"), "").unwrap();
+    c.verify(1, &[]);
+    assert_eq!(org.last().predicate.result, RunResult::Failed);
+
+    git(c.path(), &["config", "--unset", "core.excludesFile"]);
+    let own_list = c.path().join(".git/info/exclude");
+    std::fs::create_dir_all(own_list.parent().unwrap()).unwrap();
+    std::fs::write(own_list, "helper.js\n").unwrap();
+    std::fs::write(c.worktrees()[0].join("helper.js"), "").unwrap();
+    c.verify(1, &["--no-submit"]);
+}
+
+#[test]
+fn other_worktrees_of_the_user_are_kept() {
+    let (_org, c) = repo_with("");
+    let away = tempfile::tempdir().unwrap();
+    let mine = away.path().join("mine");
+    git(
+        c.path(),
+        &["worktree", "add", "-q", "--detach", &mine.to_string_lossy()],
+    );
+    std::fs::write(mine.join("work.txt"), "a day of work\n").unwrap();
+    git(&mine, &["add", "-A"]);
+    git(&mine, &["commit", "-q", "-m", "only here"]);
+    // Its drive is not mounted right now.
+    let unmounted = away.path().join("unmounted");
+    std::fs::rename(&mine, &unmounted).unwrap();
+    c.verify(0, &["--no-submit"]);
+    std::fs::rename(&unmounted, &mine).unwrap();
+    let out = sandboxed("git")
+        .arg("-C")
+        .arg(&mine)
+        .args(["log", "--oneline", "-1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
+fn toolchain_is_the_one_each_check_ran_with() {
+    let bin = tempfile::tempdir().unwrap();
+    // A version manager that chooses by folder and by a variable, as Volta, mise, asdf and pyenv do.
+    #[cfg(windows)]
+    std::fs::write(
+        bin.path().join("node.cmd"),
+        "@echo off\r\nif defined USE16 (echo v16.0.0& exit /b)\r\nif exist .use18 (echo v18.0.0) else (echo v20.0.0)\r\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let node = bin.path().join("node");
+        let script = "#!/bin/sh\nif [ -n \"$USE16\" ]; then echo v16.0.0\nelif [ -e .use18 ]; then echo v18.0.0\nelse echo v20.0.0; fi\n";
+        std::fs::write(&node, script).unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (org, c) = repo_with(
+        "checks: { top: { run: [node, --version] }, web: { run: [node, --version], cwd: web }, old: { run: [node, --version], env: { USE16: \"1\" } }, own: { run: [node, --version], env: { PATH: x } } }\n",
+    );
+    std::fs::create_dir(c.path().join("web")).unwrap();
+    c.write("web/.use18", "");
+    c.commit();
+    c.push();
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = c.preci(&["verify"]).env("PATH", path).output().unwrap();
+    let signed = org.last().predicate;
+    println!("{}", text(&out));
+    let node = |name: &str| {
+        let check = signed.checks.iter().find(|c| c.name == name).unwrap();
+        Some(check.toolchain.as_ref()?["node"].clone())
+    };
+    assert_eq!(node("top").as_deref(), Some("20.0.0"));
+    assert_eq!(node("web").as_deref(), Some("18.0.0"));
+    assert_eq!(node("old").as_deref(), Some("16.0.0"));
+    assert_eq!(node("own"), None, "nobody knows what it finds");
+}
+
+/// The refs in the clone are not trusted for the base: any `git fetch` or `git update-ref` moves
+/// them, and the guard only looks at what comes after the base.
+#[test]
+fn the_base_is_asked_of_the_remote() {
+    let (org, c) = repo_with("");
+    let p = c.path();
+    git(p, &["checkout", "-q", "main"]);
+    c.write("app.test.js", "test('a', () => { expect(1).toBe(1) })\n");
+    c.commit();
+    git(p, &["push", "-q", "origin", "main"]);
+    git(p, &["checkout", "-q", "-B", "feature", "main"]);
+    let fork = git(p, &["rev-parse", "HEAD"]);
+    std::fs::remove_file(p.join("app.test.js")).unwrap();
+    c.commit();
+    c.push();
+    c.preci(&["verify"]).output().unwrap();
+    let before = org.last().predicate;
+    assert_eq!(before.base_commit, fork);
+    assert!(!before.guard.is_empty());
+
+    git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    c.preci(&["verify"]).output().unwrap();
+    let after = org.last().predicate;
+    assert_eq!(after.base_commit, fork);
+    assert_eq!(after.guard, before.guard);
+    // Asking moved nothing of the user's.
+    let main = git(p, &["rev-parse", "refs/remotes/origin/main"]);
+    assert_eq!(main, c.head());
+    assert!(!p.join(".git/FETCH_HEAD").exists());
+}
+
+/// The default branch moved on, and nobody fetched it here.
+#[test]
+fn the_newest_default_branch_is_fetched_for_the_base() {
+    let (org, c) = repo_with("");
+    let p = c.path();
+    let other = tempfile::tempdir().unwrap();
+    let o = other.path();
+    let bare = c.remote.path().to_string_lossy().into_owned();
+    git(o, &["clone", "-q", &bare, "."]);
+    std::fs::write(o.join("new.txt"), "").unwrap();
+    git(o, &["add", "-A"]);
+    git(o, &["commit", "-q", "-m", "elsewhere"]);
+    git(o, &["push", "-q", "origin", "main"]);
+    let known = git(p, &["rev-parse", "refs/remotes/origin/main"]);
+    c.push();
+    c.verify(0, &[]);
+    assert_eq!(org.only().predicate.base_commit, known);
+    assert_eq!(
+        git(p, &["rev-parse", "refs/remotes/origin/main"]),
+        known,
+        "the user's refs stay"
+    );
+}
+
+#[test]
+fn without_a_base_nothing_is_signed() {
+    let (org, c) = repo_with("");
+    c.push();
+    // What `git clone --depth 1` leaves.
+    std::fs::write(c.path().join(".git/shallow"), c.head() + "\n").unwrap();
+    let said = c.verify(0, &[]);
+    assert!(said.contains("`git fetch --unshallow`"), "{said}");
+    std::fs::remove_file(c.path().join(".git/shallow")).unwrap();
+
+    let gone = c.remote.path().join("gone").to_string_lossy().into_owned();
+    git(c.path(), &["remote", "set-url", "origin", &gone]);
+    git(
+        c.path(),
+        &["config", &format!("url.{gone}.insteadOf"), GITHUB],
+    );
+    git(c.path(), &["remote", "set-url", "origin", GITHUB]);
+    let bare = c.remote.path().to_string_lossy().replace('\\', "/");
+    git(
+        c.path(),
+        &["config", "--unset", &format!("url.{bare}.insteadOf")],
+    );
+    let said = c.verify(0, &[]);
+    assert!(said.contains("could not be read from `origin`"), "{said}");
+    assert!(org.submitted().is_empty());
+}

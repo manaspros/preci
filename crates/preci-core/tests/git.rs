@@ -1,0 +1,346 @@
+use std::path::Path;
+use std::process::Command;
+
+use preci_core::git::Repo;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.path().join("a.txt"), "a\n").expect("write");
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "init"]);
+    dir
+}
+
+#[test]
+fn no_origin_default_branch() {
+    let dir = init_repo();
+    let repo = Repo::discover(dir.path())
+        .expect("discover")
+        .expect("is a repo");
+    assert_eq!(
+        repo.default_branch().expect("default_branch"),
+        Some("main".to_string())
+    );
+}
+
+#[test]
+fn merge_base_none_on_orphan() {
+    let dir = init_repo();
+    git(dir.path(), &["checkout", "-q", "--orphan", "island"]);
+    std::fs::write(dir.path().join("b.txt"), "b\n").expect("write");
+    git(dir.path(), &["add", "b.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "island"]);
+    let repo = Repo::discover(dir.path())
+        .expect("discover")
+        .expect("is a repo");
+    assert_eq!(repo.merge_base("main").expect("merge_base"), None);
+}
+
+#[test]
+fn valid_origin_head_is_returned() {
+    let dir = init_repo();
+    git(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/trunk", "HEAD"],
+    );
+    git(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    );
+    let repo = Repo::discover(dir.path())
+        .expect("discover")
+        .expect("is a repo");
+    assert_eq!(
+        repo.default_branch().expect("default_branch"),
+        Some("origin/trunk".to_string())
+    );
+    assert!(
+        repo.merge_base("origin/trunk")
+            .expect("merge_base")
+            .is_some()
+    );
+}
+
+#[test]
+fn dangling_origin_head_falls_back_to_local_main() {
+    let dir = init_repo();
+    // origin/HEAD names origin/gone, which does not exist.
+    git(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/gone",
+        ],
+    );
+    let repo = Repo::discover(dir.path())
+        .expect("discover")
+        .expect("is a repo");
+    assert_eq!(
+        repo.default_branch().expect("default_branch"),
+        Some("main".to_string())
+    );
+}
+
+fn default_branch_of(dir: &Path) -> Option<String> {
+    let repo = Repo::discover(dir).expect("discover").expect("is a repo");
+    repo.default_branch().expect("default_branch")
+}
+
+/// `git push` and `git remote add` leave no origin/HEAD, so the branch itself has to do.
+#[test]
+fn the_remote_branch_wins_over_the_local_one_without_origin_head() {
+    for name in ["main", "master"] {
+        let dir = init_repo();
+        git(dir.path(), &["branch", "-m", name]);
+        let remote = format!("refs/remotes/origin/{name}");
+        git(dir.path(), &["update-ref", &remote, "HEAD"]);
+        assert_eq!(
+            default_branch_of(dir.path()),
+            Some(format!("origin/{name}"))
+        );
+    }
+}
+
+#[test]
+fn a_remote_with_another_name_is_found_through_the_upstream() {
+    let dir = init_repo();
+    let p = dir.path();
+    git(p, &["update-ref", "refs/remotes/company/main", "HEAD"]);
+    git(p, &["config", "remote.company.url", "unused"]);
+    git(
+        p,
+        &[
+            "config",
+            "remote.company.fetch",
+            "+refs/heads/*:refs/remotes/company/*",
+        ],
+    );
+    git(p, &["config", "branch.main.remote", "company"]);
+    git(p, &["config", "branch.main.merge", "refs/heads/main"]);
+    assert_eq!(default_branch_of(p), Some("company/main".to_string()));
+    // An upstream that was never fetched, or was deleted, is no use.
+    git(p, &["update-ref", "-d", "refs/remotes/company/main"]);
+    assert_eq!(default_branch_of(p), Some("main".to_string()));
+}
+
+#[test]
+fn current_branch_is_none_when_detached() {
+    let dir = init_repo();
+    let repo = Repo::discover(dir.path())
+        .expect("discover")
+        .expect("is a repo");
+    assert_eq!(repo.current_branch().unwrap().as_deref(), Some("main"));
+    git(dir.path(), &["checkout", "-q", "--detach"]);
+    assert_eq!(repo.current_branch().unwrap(), None);
+}
+
+/// The id of the files is the one that a commit of all of them gets.
+#[test]
+fn files_id_is_the_tree_of_a_commit_of_everything() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    for name in ["edited", "staged", "deleted", "same"] {
+        write(name, "1\n");
+    }
+    write(".gitignore", "ignored\n");
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", "files"]);
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    let head = || repo.tree_of("HEAD").unwrap().unwrap();
+    assert_eq!(repo.files_id().unwrap(), head());
+    write("ignored", "x\n");
+    assert_eq!(repo.files_id().unwrap(), head());
+
+    write("edited", "2\n");
+    write("staged", "2\n");
+    git(dir, &["add", "staged"]);
+    std::fs::remove_file(dir.join("deleted")).unwrap();
+    write("new", "x\n");
+    let index = || std::fs::read(dir.join(".git/index")).unwrap();
+    let objects = || {
+        let all = std::fs::read_dir(dir.join(".git/objects")).unwrap();
+        all.count()
+    };
+    let before = (index(), objects());
+    let id = repo.files_id().unwrap();
+    assert!(
+        (index(), objects()) == before,
+        "the repo has to stay as it is"
+    );
+    assert_ne!(id, head());
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", "all"]);
+    assert_eq!(id, head());
+}
+
+/// Same length, and as new as the index: only the content tells.
+#[test]
+fn files_id_sees_an_edit_right_after_git_add() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    for round in 0..5 {
+        std::fs::write(dir.join("a"), format!("{round}a\n")).unwrap();
+        git(dir, &["add", "-A"]);
+        std::fs::write(dir.join("a"), format!("{round}b\n")).unwrap();
+        let repo = Repo::discover(dir).unwrap().unwrap();
+        let id = repo.files_id().unwrap();
+        git(dir, &["commit", "-q", "-a", "-m", "b"]);
+        assert_eq!(Some(id), repo.tree_of("HEAD").unwrap(), "round {round}");
+    }
+}
+
+#[test]
+fn files_id_sees_a_file_that_git_was_told_not_to_look_at() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        std::fs::write(dir.join("a"), "1\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-m", "a"]);
+        git(dir, &["update-index", flag, "a", "a.txt"]);
+        let repo = Repo::discover(dir).unwrap().unwrap();
+        let head = repo.tree_of("HEAD").unwrap();
+        assert_eq!(Some(repo.files_id().unwrap()), head, "{flag}");
+        assert_eq!(repo.hidden_changes().unwrap(), []);
+        std::fs::write(dir.join("a"), "22\n").unwrap();
+        let edited = repo.files_id().unwrap();
+        assert_ne!(Some(&edited), head.as_ref(), "{flag}");
+        assert_eq!(repo.changed_files("HEAD").unwrap(), ["a"], "{flag}");
+        std::fs::remove_file(dir.join("a")).unwrap();
+        let gone = repo.files_id().unwrap();
+        assert!(Some(&gone) != head.as_ref() && gone != edited, "{flag}");
+        let hidden = repo.hidden_changes().unwrap();
+        assert_eq!(hidden.len(), 1, "{flag}");
+        assert_eq!(hidden[0].not_here, flag == "--skip-worktree");
+    }
+}
+
+#[test]
+fn not_committed_names_edited_staged_and_new_files() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("a b"), "1\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", "a"]);
+    git(dir, &["config", "status.showUntrackedFiles", "no"]);
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    assert!(repo.not_committed().unwrap().is_empty());
+    std::fs::write(dir.join("a b"), "2\n").unwrap();
+    std::fs::write(dir.join("n\u{fc}"), "x").unwrap();
+    std::fs::write(dir.join("staged"), "x").unwrap();
+    git(dir, &["add", "staged"]);
+    let mut names = repo.not_committed().unwrap();
+    names.sort();
+    assert_eq!(names, ["a b", "n\u{fc}", "staged"]);
+}
+
+/// New files, edits and another commit, also when `.gitmodules` says to ignore the submodule.
+#[test]
+fn the_state_of_a_submodule_has_its_new_files() {
+    let sub = init_repo();
+    std::fs::write(sub.path().join(".gitignore"), "out\n").unwrap();
+    git(sub.path(), &["add", "-A"]);
+    git(sub.path(), &["commit", "-m", "ignore"]);
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let url = sub.path().to_string_lossy().replace('\\', "/");
+    let allow = "protocol.file.allow=always";
+    git(dir, &["-c", allow, "submodule", "add", "-q", &url, "sub"]);
+    git(
+        dir,
+        &["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"],
+    );
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", "sub"]);
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    let head = repo.tree_of("HEAD").unwrap().unwrap();
+    let ask = || {
+        (
+            repo.submodule_state("sub").unwrap().unwrap(),
+            repo.files_id().unwrap(),
+        )
+    };
+    let clean = ask();
+    assert_eq!(clean.1, head);
+    assert!(!clean.0.contains('+'));
+    std::fs::write(dir.join("sub/out"), "x").unwrap();
+    assert_eq!(ask(), clean, "the submodule ignores it");
+    std::fs::write(dir.join("sub/new"), "1").unwrap();
+    let one = ask();
+    std::fs::write(dir.join("sub/new"), "2").unwrap();
+    let two = ask();
+    assert!(one.0.starts_with(&format!("{}+", clean.0)), "{one:?}");
+    assert!(one.0 != two.0 && one.1 != two.1 && one.1 != head);
+    assert_eq!(repo.changed_files("HEAD").unwrap(), ["sub"]);
+    git(&dir.join("sub"), &["add", "-A"]);
+    git(&dir.join("sub"), &["commit", "-m", "new"]);
+    let other = ask();
+    assert!(!other.0.contains('+') && other.0 != clean.0);
+    assert_ne!(other.1, head);
+}
+
+#[test]
+fn a_large_new_file_counts_by_size_and_time_until_it_is_committed() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    let file = std::fs::File::create(dir.join("data.bin")).unwrap();
+    file.set_len(preci_core::git::LARGE_FILE + 1).unwrap();
+    let one = repo.files_id().unwrap();
+    assert!(one.contains('+'), "{one}");
+    assert_eq!(repo.files_id().unwrap(), one);
+    file.set_len(preci_core::git::LARGE_FILE + 2).unwrap();
+    drop(file);
+    assert_ne!(repo.files_id().unwrap(), one);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", "data"]);
+    assert_eq!(
+        Some(repo.files_id().unwrap()),
+        repo.tree_of("HEAD").unwrap()
+    );
+}
+
+/// `git add` refuses such a folder.
+#[test]
+fn a_repo_without_commits_inside_counts() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    std::fs::create_dir(dir.join("in ner")).unwrap();
+    git(&dir.join("in ner"), &["init", "-q"]);
+    std::fs::write(dir.join("in ner/a"), "1").unwrap();
+    let one = repo.files_id().unwrap();
+    assert_eq!(repo.files_id().unwrap(), one);
+    std::fs::write(dir.join("in ner/a"), "2").unwrap();
+    assert_ne!(repo.files_id().unwrap(), one);
+    assert_ne!(Some(one), repo.tree_of("HEAD").unwrap());
+}

@@ -1,0 +1,665 @@
+{
+  "$defs": {
+    "CheckKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "test",
+            "lint",
+            "typecheck",
+            "build",
+            "other"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "eval",
+          "description": "Scores a model-backed feature and compares it with the base branch.",
+          "type": "string"
+        }
+      ]
+    },
+    "Disabled": {
+      "additionalProperties": false,
+      "description": "A check that does not run, and why. It holds for a check of that name that is added later, too.",
+      "properties": {
+        "check": {
+          "description": "The name of the check, compared exactly.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is off, for everyone who misses its result.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "check",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "Dollars": {
+      "description": "An amount in micro-USD. Files write dollars in quotes, because a float can't hold every amount.",
+      "type": "string"
+    },
+    "EvalTool": {
+      "oneOf": [
+        {
+          "enum": [
+            "promptfoo",
+            "deepeval",
+            "inspect",
+            "claude-plugin"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "cases",
+          "description": "Not a tool: a plain JSON file of cases and scores that any script can write.",
+          "type": "string"
+        }
+      ]
+    },
+    "GuardMode": {
+      "description": "What a test-guard flag does: stop the push, or only be shown.",
+      "enum": [
+        "block",
+        "warn"
+      ],
+      "type": "string"
+    },
+    "HostReq": {
+      "additionalProperties": false,
+      "description": "Which build hosts may take a check, and how long it may wait for one.",
+      "properties": {
+        "labels": {
+          "default": [],
+          "description": "The host must have all of these labels.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "queue_timeout": {
+          "description": "How long to wait for a free host, such as `10m`, which is the default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HostedJob": {
+      "additionalProperties": false,
+      "description": "One hosted CI job, or one matrix leg of it.",
+      "properties": {
+        "id": {
+          "description": "Workflow file and job, such as `ci.yml/test`.",
+          "type": "string"
+        },
+        "leg": {
+          "description": "The matrix value of this leg, such as `windows-latest`."
+        },
+        "name": {
+          "description": "The job name as GitHub shows it, such as `test (windows-latest)`.",
+          "type": "string"
+        },
+        "os": {
+          "$ref": "#/$defs/Os",
+          "description": "The operating system the job runs on."
+        },
+        "runner": {
+          "default": "",
+          "description": "The runner's price group: `linux`, `windows`, `macos` or a name of your own. Defaults to `os`.",
+          "type": "string"
+        },
+        "toolchain": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Tool versions the job uses, such as `node: \"22\"`.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "os"
+      ],
+      "type": "object"
+    },
+    "Mode": {
+      "description": "What a failing check does: stop the push, warn, or run in the background.",
+      "enum": [
+        "block",
+        "warn",
+        "async"
+      ],
+      "type": "string"
+    },
+    "OnInconclusive": {
+      "description": "What an eval does that can't tell whether the score dropped.",
+      "enum": [
+        "warn",
+        "fail"
+      ],
+      "type": "string"
+    },
+    "OnNoResources": {
+      "description": "What happens to a push that can't be checked only because this computer lacks memory or disk\nspace. A real failure in another check holds the push either way.",
+      "oneOf": [
+        {
+          "enum": [
+            "block"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "push",
+          "description": "The push goes ahead, marked as not checked, and hosted CI checks it.",
+          "type": "string"
+        }
+      ]
+    },
+    "OrgRef": {
+      "additionalProperties": false,
+      "description": "The org server and the keys its policy bundles must be signed with.",
+      "properties": {
+        "bundle_keys": {
+          "description": "Public keys that may sign policy bundles, each written `ed25519:<base64>`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "server": {
+          "description": "The server's URL, such as `https://preci.example.com`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "server",
+        "bundle_keys"
+      ],
+      "type": "object"
+    },
+    "Os": {
+      "enum": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "type": "string"
+    },
+    "ParserKind": {
+      "description": "Text parsers for tools that cannot write a structured report.",
+      "enum": [
+        "tsc",
+        "pytest",
+        "mypy",
+        "golangci-lint",
+        "generic"
+      ],
+      "type": "string"
+    },
+    "RawBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "tokens": {
+          "default": null,
+          "description": "Input and output tokens together.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "usd": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Dollars"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "US dollars, in quotes, such as `\"2.50\"`. Long prompts, audio and images can cost more than preci counts, and so can a dearer default set in the provider account."
+        }
+      },
+      "type": "object"
+    },
+    "RawCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "default": null,
+          "description": "Working directory, relative to the repo root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Names of checks that must pass first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Extra environment variables.",
+          "type": "object"
+        },
+        "eval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawEval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How to run and judge a `kind: eval` check."
+        },
+        "fix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringOrList"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The command that repairs what this check finds, written like `run`. Only `preci fix` runs it, never a push. For well-known tools preci finds it by itself. Not for `kind: test`."
+        },
+        "host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostReq"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Which build hosts may take a `where: host` check."
+        },
+        "kind": {
+          "$ref": "#/$defs/CheckKind",
+          "default": "other",
+          "description": "What the check does; drives defaults and digest wording."
+        },
+        "memory": {
+          "default": null,
+          "description": "The most memory the check may use together with every process it starts, such as `4GB` or `900MB`. Above it preci stops this check and nothing else. Without it only the computer's own memory counts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "os": {
+          "default": [],
+          "description": "Operating systems the check runs on. Empty means all.",
+          "items": {
+            "$ref": "#/$defs/Os"
+          },
+          "type": "array"
+        },
+        "parser": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParserKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A text parser, for tools without a structured report."
+        },
+        "paths": {
+          "default": [],
+          "description": "Globs; the check is skipped when none of them match a changed file.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "replaces": {
+          "default": [],
+          "description": "Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A structured report the check writes."
+        },
+        "required": {
+          "default": true,
+          "description": "A failing required check fails the run. Defaults to true.",
+          "type": "boolean"
+        },
+        "rerun_failed": {
+          "default": null,
+          "description": "Re-runs of failed tests, used to spot flaky tests. Defaults to 1 for `kind: test`, else 0.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run": {
+          "$ref": "#/$defs/StringOrList",
+          "description": "The command as an argument array. A single string is allowed only with `shell: true`."
+        },
+        "shell": {
+          "default": false,
+          "description": "Run `run` through a shell. Several lines run in bash and stop at the first one that fails.\nOne line runs in `sh`, or on Windows in `cmd` unless it is written for a shell such as bash.",
+          "type": "boolean"
+        },
+        "timeout": {
+          "default": null,
+          "description": "Time limit such as `90s` or `15m`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "when": {
+          "default": null,
+          "description": "A CEL condition over `files`, `branch` and `repo`, such as `files.exists(f, f.startsWith(\"ml/\"))`. `repo` is written as in the policy files: `acme/web` on github.com, `gitlab.com/acme/web` elsewhere. The check is skipped when it is false, and runs when that can't be told.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "where": {
+          "$ref": "#/$defs/Where",
+          "default": "local",
+          "description": "`remote` checks never run locally. `host` checks run on a build host of the org."
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "type": "object"
+    },
+    "RawEval": {
+      "additionalProperties": false,
+      "properties": {
+        "budget": {
+          "$ref": "#/$defs/RawBudget",
+          "description": "What all trials may use together. An eval that reaches it does not pass."
+        },
+        "confidence": {
+          "default": 95,
+          "description": "Confidence of the interval in percent: 80, 90, 95 or 99.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_drop": {
+          "default": 5,
+          "description": "The drop that is still accepted, in points of 100.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_score": {
+          "default": null,
+          "description": "The lowest accepted score, in points of 100, whatever the base scores.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on_inconclusive": {
+          "$ref": "#/$defs/OnInconclusive",
+          "default": "warn",
+          "description": "What to do when there are too few cases, or too much noise, to tell: `warn` or `fail`."
+        },
+        "output": {
+          "default": null,
+          "description": "Where the tool writes its results. Needed when `run` calls it through a wrapper.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prices": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RawPrice"
+          },
+          "description": "What each model costs, by model name. Needed for a budget in dollars.",
+          "type": "object"
+        },
+        "tool": {
+          "$ref": "#/$defs/EvalTool",
+          "description": "The tool that `run` calls. `cases` reads a plain JSON file of cases and scores."
+        },
+        "trials": {
+          "default": 3,
+          "description": "How often to measure the change and the base, 1 to 20.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "type": "object"
+    },
+    "RawPrice": {
+      "additionalProperties": false,
+      "description": "A model's price as files write it: US dollars per million tokens, in quotes.",
+      "properties": {
+        "cache_write": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Dollars"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "US dollars per million input tokens written to the provider's prompt cache. Without it,\nthe provider's highest rate for cache writes is used."
+        },
+        "input": {
+          "$ref": "#/$defs/Dollars",
+          "description": "US dollars per million input tokens, such as `\"3.00\"`."
+        },
+        "output": {
+          "$ref": "#/$defs/Dollars",
+          "description": "US dollars per million output tokens, such as `\"15.00\"`."
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ],
+      "type": "object"
+    },
+    "ReportFormat": {
+      "enum": [
+        "junit",
+        "go-test-json",
+        "jest-json",
+        "vitest-json",
+        "cargo-libtest-json",
+        "eslint-json",
+        "ruff-json",
+        "sarif"
+      ],
+      "type": "string"
+    },
+    "ReportSpec": {
+      "additionalProperties": false,
+      "description": "Where a check writes a structured report, and in which format.",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ReportFormat"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "format",
+        "path"
+      ],
+      "type": "object"
+    },
+    "StringOrList": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "Trigger": {
+      "description": "Agent events that start a run.",
+      "enum": [
+        "push",
+        "pr"
+      ],
+      "type": "string"
+    },
+    "Where": {
+      "description": "`local` checks run on this machine; `remote` ones are left to hosted CI; `host` ones run on a\nbuild host of the org.",
+      "enum": [
+        "local",
+        "remote",
+        "host"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "checks": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RawCheck"
+      },
+      "description": "Checks to run, keyed by name. Order is kept.",
+      "type": "object"
+    },
+    "disabled": {
+      "default": [],
+      "description": "Checks of this file that do not run, each with a reason. A check that the shared checks or the org policy define can only be turned off there.",
+      "items": {
+        "$ref": "#/$defs/Disabled"
+      },
+      "type": "array"
+    },
+    "guard": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GuardMode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "What a test-guard flag does. `block` stops the push, `warn` only shows it. Without it the guard blocks when `mode` is `block` and warns otherwise."
+    },
+    "hosted": {
+      "default": [],
+      "description": "The hosted CI jobs that checks can stand in for with `replaces`.",
+      "items": {
+        "$ref": "#/$defs/HostedJob"
+      },
+      "type": "array"
+    },
+    "mode": {
+      "$ref": "#/$defs/Mode",
+      "default": "block",
+      "description": "What a failing check does. `block` stops the push, `warn` reports it, `async` runs in the background."
+    },
+    "on_no_resources": {
+      "$ref": "#/$defs/OnNoResources",
+      "default": "push",
+      "description": "What a push does when a check can't run because this computer lacks memory or disk space. `push` lets it go ahead, marked as not checked, so that hosted CI checks it. `block` holds it. A real failure holds the push either way."
+    },
+    "org": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OrgRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The org server this repo belongs to, and the keys that may sign its policy."
+    },
+    "setup": {
+      "description": "Commands that prepare a clean checkout, such as `npm ci`. Write one as an argument list if it needs quotes or shell characters.",
+      "items": {
+        "$ref": "#/$defs/StringOrList"
+      },
+      "type": "array"
+    },
+    "shared": {
+      "default": null,
+      "description": "The central git repo whose checks this repo shares, as `owner/name` on github.com or `host/owner/name`. preci reads its default branch with your own git access. The key counts once it is on this repo's default branch.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "triggers": {
+      "default": [
+        "push",
+        "pr"
+      ],
+      "description": "Agent events that start a run. Defaults to `[push, pr]`.",
+      "items": {
+        "$ref": "#/$defs/Trigger"
+      },
+      "type": "array"
+    },
+    "version": {
+      "default": 1,
+      "description": "Config format version. Only `1` exists.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "title": "preci configuration (.preci.yml)",
+  "type": "object"
+}

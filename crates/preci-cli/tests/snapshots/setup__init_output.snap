@@ -1,0 +1,32 @@
+---
+source: crates/preci-cli/tests/setup.rs
+expression: shown
+---
+Checks preci found:
+
+  NAME         COMMAND                                                 SOURCE
+  test/format  cargo fmt --all --check                                 .github/workflows/ci.yml#test
+  test/test    cargo test --workspace --all-features --no-fail-fast …  .github/workflows/ci.yml#test
+
+test/test runs without DATABASE_URL: only GitHub has or needs the value.
+
+Only hosted CI runs these:
+
+  NAME             COMMAND                                    WHY
+  test/python      python -m pip install -r requirements.txt  installs software on the computer
+  test/containers  docker compose up --detach                 not clearly a check
+
+Of these, preci can run a part or another form here. Add the command as a check of its own:
+
+  test/python: python -m pytest -q
+
+If one of them can run here, delete its `where: remote` line in .preci.yml.
+
+The other steps are no checks, so they are not saved:
+
+  1 step changes settings of the computer
+  1 step is an action, which only GitHub can run
+  1 step belongs to a job that deploys or publishes
+  1 step publishes, deploys or sends something
+
+✓ Saved .preci.yml with 2 checks, 2 more only in hosted CI. Commit it so your team and CI share it. Try it now: `preci run`.

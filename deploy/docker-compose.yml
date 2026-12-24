@@ -1,0 +1,109 @@
+# The preci org server, built from this repo. Needs Docker Compose 2.20.2 or newer.
+#
+#   SQLite:    docker compose -f deploy/docker-compose.yml up
+#   Postgres:  docker compose -f deploy/docker-compose.yml --profile postgres up
+#
+# The setup link is in the server's log. The server answers on this machine only: put a TLS proxy in
+# front of it for others, and set PRECI_PUBLIC_URL to the proxy's https address.
+#
+# Choose the database on the first start. Nothing moves data from one to the other, and once
+# Postgres has been used, every start needs --profile postgres.
+
+name: preci
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    # Never fetch an image of this name from a registry.
+    pull_policy: build
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      PRECI_PUBLIC_URL: ${PRECI_PUBLIC_URL:-http://localhost:8787}
+      # For GitHub Enterprise Server. Unset means github.com.
+      PRECI_GITHUB_URL: ${PRECI_GITHUB_URL:-https://github.com}
+      PRECI_GITHUB_API_URL: ${PRECI_GITHUB_API_URL:-https://api.github.com}
+    volumes:
+      - data:/data
+      - db-password:/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [default, database]
+    # The password volume is empty unless the postgres profile has run.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -s /secrets/password ]; then
+          echo "Using Postgres. Start this install with --profile postgres every time."
+          PRECI_DATABASE_URL="postgres://preci:$$(cat /secrets/password)@postgres:5432/preci?sslmode=disable"
+          export PRECI_DATABASE_URL
+        fi
+        exec preci-server
+    depends_on:
+      postgres:
+        condition: service_healthy
+        # Without the postgres profile there is nothing to wait for.
+        required: false
+
+  # Makes the database password on the first start and keeps it in a volume.
+  db-password:
+    image: postgres:17-bookworm
+    profiles: [postgres]
+    network_mode: none
+    volumes:
+      - db-password:/secrets
+    # The image declares a data volume. This step needs none.
+    tmpfs:
+      - /var/lib/postgresql/data
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        test -s /secrets/password && exit 0
+        head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n' > /secrets/password.new
+        # The server's user owns it; Postgres's group reads it.
+        chown 10001:999 /secrets/password.new
+        chmod 440 /secrets/password.new
+        mv /secrets/password.new /secrets/password
+
+  postgres:
+    image: postgres:17-bookworm
+    profiles: [postgres]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: preci
+      POSTGRES_DB: preci
+      POSTGRES_PASSWORD_FILE: /secrets/password
+      # The server refuses a database that isn't UTF-8.
+      POSTGRES_INITDB_ARGS: --encoding=UTF8
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - db-password:/secrets:ro
+    security_opt: ["no-new-privileges:true"]
+    # No published port, and no way out: the server's sslmode=disable relies on this.
+    networks: [database]
+    healthcheck:
+      # Over TCP: the temporary server that sets up a new database listens on a socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "preci", "-d", "preci"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    depends_on:
+      db-password:
+        condition: service_completed_successfully
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  data:
+  postgres-data:
+  db-password:

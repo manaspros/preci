@@ -1,0 +1,22 @@
+---
+source: crates/preci-digest/tests/render.rs
+expression: out
+---
+preci ✗ 2 of 4 checks failed (run r_8f2c, 41s, base main@a1b9)
+
+⚠ Test-integrity guard
+  • test count 212 → 207 vs base
+  • new `.skip` in src/auth/login.test.ts:44
+
+✓ build  passed (1.0s)
+✓ typecheck  passed (1.0s)
+✗ test  failed (1.0s)
+  NEW           auth › rejects expired token  src/auth/login.test.ts:58
+                expected 401, received 200
+  BASE-FAILING  billing › rounds cents  (also fails on main)
+✗ lint  failed (1.0s)
+                no-unused-vars  src/api/user.ts:12
+                no-unused-vars  src/api/user.ts:19
+                no-unused-vars  src/api/user.ts:33
+Next step:
+  preci log r_8f2c test --lines 400-460

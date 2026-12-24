@@ -1,0 +1,44 @@
+{
+  "_source": "Written by hand. Shape: OutputFile, EvaluateSummaryV3 and EvaluateResult in promptfoo src/types/index.ts, ResultFailureReason in src/types/results.ts, token usage in src/contracts/shared.ts (main, read 2026-12-22).",
+  "evalId": "eval-abc-2026-12-22T10:00:00",
+  "results": {
+    "version": 3,
+    "timestamp": "2026-12-22T10:00:00.000Z",
+    "prompts": [{ "raw": "Answer: {{q}}", "label": "prompts/a.txt: Answer: {{q}}", "provider": "anthropic:messages:stub" }],
+    "results": [
+      {
+        "description": "adds small numbers",
+        "promptIdx": 0, "testIdx": 0,
+        "testCase": { "description": "adds small numbers", "vars": { "q": "1+1" }, "assert": [{ "type": "equals", "value": "2" }] },
+        "promptId": "p1", "provider": { "id": "anthropic:messages:stub", "label": "" },
+        "prompt": { "raw": "Answer: 1+1", "label": "prompts/a.txt: Answer: {{q}}" },
+        "vars": { "q": "1+1", "_conversation": [] },
+        "failureReason": 0, "success": true, "score": 1, "latencyMs": 12, "namedScores": {}, "cost": 0.0001,
+        "tokenUsage": { "total": 100, "prompt": 80, "completion": 20, "cached": 0 }
+      },
+      {
+        "promptIdx": 0, "testIdx": 1,
+        "testCase": { "vars": { "q": "2+2", "a": 1 } },
+        "promptId": "p1", "provider": { "id": "anthropic:messages:stub", "label": "small model" },
+        "prompt": { "raw": "Answer: 2+2", "label": "prompts/a.txt: Answer: {{q}}" },
+        "vars": { "q": "2+2", "a": 1 },
+        "error": "Expected output \"5\" to equal \"4\"",
+        "failureReason": 1, "success": false, "score": 0.25, "latencyMs": 11, "namedScores": {}
+      },
+      {
+        "promptIdx": 1, "testIdx": 1,
+        "testCase": { "vars": { "q": "2+2", "a": 1 } },
+        "promptId": "p2", "provider": { "id": "anthropic:messages:stub", "label": "small model" },
+        "prompt": { "raw": "Think. 2+2", "label": "prompts/b.txt: Think. {{q}}" },
+        "vars": { "a": 1, "q": "2+2" },
+        "failureReason": 0, "success": true, "score": 0.75, "latencyMs": 11, "namedScores": {}
+      }
+    ],
+    "stats": {
+      "successes": 2, "failures": 1, "errors": 0,
+      "tokenUsage": { "total": 300, "prompt": 240, "completion": 60, "cached": 0, "assertions": { "total": 50, "prompt": 40, "completion": 10 } }
+    }
+  },
+  "config": {},
+  "shareableUrl": null
+}

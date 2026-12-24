@@ -1,0 +1,18 @@
+{
+  "name": "preci-wizard",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The setup wizard of preci-server. dist/ is committed.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "esbuild src/main.ts src/style.css src/setup.html --bundle --format=esm --target=es2022 --charset=utf8 --loader:.html=copy --outdir=dist --log-level=warning",
+    "pretest": "esbuild test/wizard.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.preci-test/wizard.test.mjs --log-level=warning",
+    "test": "node node_modules/.preci-test/wizard.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.1.2"
+  }
+}

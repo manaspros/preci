@@ -1,0 +1,13 @@
+{"Time":"2026-12-21T19:02:30.8221845+05:30","Action":"start","Package":"example.com/gomod/calc"}
+{"Time":"2026-12-21T19:02:33.8027993+05:30","Action":"run","Package":"example.com/gomod/calc","Test":"TestAdd"}
+{"Time":"2026-12-21T19:02:33.8027993+05:30","Action":"output","Package":"example.com/gomod/calc","Test":"TestAdd","Output":"=== RUN   TestAdd\n"}
+{"Time":"2026-12-21T19:02:33.8027993+05:30","Action":"output","Package":"example.com/gomod/calc","Test":"TestAdd","Output":"    calc_test.go:7: Add(2, 3) = -1, want 5\n"}
+{"Time":"2026-12-21T19:02:33.8027993+05:30","Action":"output","Package":"example.com/gomod/calc","Test":"TestAdd","Output":"--- FAIL: TestAdd (0.00s)\n"}
+{"Time":"2026-12-21T19:02:33.8027993+05:30","Action":"fail","Package":"example.com/gomod/calc","Test":"TestAdd","Elapsed":0}
+{"Time":"2026-12-21T19:02:33.8045833+05:30","Action":"run","Package":"example.com/gomod/calc","Test":"TestDiv"}
+{"Time":"2026-12-21T19:02:33.8045833+05:30","Action":"output","Package":"example.com/gomod/calc","Test":"TestDiv","Output":"=== RUN   TestDiv\n"}
+{"Time":"2026-12-21T19:02:33.8045833+05:30","Action":"output","Package":"example.com/gomod/calc","Test":"TestDiv","Output":"--- PASS: TestDiv (0.00s)\n"}
+{"Time":"2026-12-21T19:02:33.8045833+05:30","Action":"pass","Package":"example.com/gomod/calc","Test":"TestDiv","Elapsed":0}
+{"Time":"2026-12-21T19:02:33.8045833+05:30","Action":"output","Package":"example.com/gomod/calc","Output":"FAIL\n"}
+{"Time":"2026-12-21T19:02:33.8063708+05:30","Action":"output","Package":"example.com/gomod/calc","Output":"FAIL\texample.com/gomod/calc\t2.984s\n"}
+{"Time":"2026-12-21T19:02:33.8078974+05:30","Action":"fail","Package":"example.com/gomod/calc","Elapsed":2.9859999999999998}

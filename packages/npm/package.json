@@ -1,0 +1,23 @@
+{
+  "name": "preci",
+  "version": "0.1.0",
+  "description": "Local CI for coding agents: run your checks before you push.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/manaspros/preci.git"
+  },
+  "bin": {
+    "preci": "bin/preci.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "files": [
+    "bin",
+    "install.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,7 @@
+{ "type": "suite", "event": "started", "test_count": 2 }
+{ "type": "test", "event": "started", "name": "adds" }
+{ "type": "test", "event": "started", "name": "slow_but_fine" }
+{ "type": "test", "name": "adds", "event": "failed", "stdout": "\nthread 'adds' (45388) panicked at t.rs:2:21:\nassertion `left == right` failed\n  left: 1\n right: 2\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n" }
+{ "type": "test", "event": "timeout", "name": "slow_but_fine" }
+{ "type": "test", "name": "slow_but_fine", "event": "ok" }
+{ "type": "suite", "event": "failed", "passed": 1, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 62.0030522 }

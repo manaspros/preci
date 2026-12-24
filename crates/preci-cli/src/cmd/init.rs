@@ -1,0 +1,788 @@
+//! `preci init`: show the checks preci detected and offer to save them as `.preci.yml`.
+
+use clap::Args;
+use dialoguer::{Confirm, Input};
+use preci_core::config::{CheckDef, CheckKind, Config, Trigger, Where, parse_config};
+use preci_discover::{DiscoveredCheck, NotHere, Note, Why};
+use serde::Serialize;
+
+use super::setup::interactive_now;
+use super::store::fail;
+use crate::resolve::{DEFAULT_GUARD, DEFAULT_MODE};
+use crate::shared::shown;
+use crate::ux::{copy, theme};
+use crate::{repo_file, repo_parts};
+
+#[derive(Args, Debug)]
+pub struct InitArgs {
+    /// Save the detected checks as `.preci.yml` without asking.
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Replace an existing `.preci.yml` with the detected checks.
+    #[arg(long)]
+    pub force: bool,
+    /// Also use the shared checks of this repo, given as `owner/name` or `host/owner/name`.
+    #[arg(long, value_name = "REPO")]
+    pub shared: Option<String>,
+}
+
+pub fn init(args: InitArgs) -> i32 {
+    let repo = match super::open_repo() {
+        Ok(Some(r)) => r,
+        Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
+        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+    };
+    let mut shared = match args
+        .shared
+        .as_deref()
+        .map(repo_parts::repo_name)
+        .transpose()
+    {
+        Ok(name) => name,
+        Err(e) => {
+            return fail(format!(
+                "{e:#} With init, write `preci init --shared acme/ci-checks`."
+            ));
+        }
+    };
+    let target = repo.root.join(".preci.yml");
+    if target.exists() && !args.force {
+        return fail(
+            ".preci.yml already exists in this repo, so preci left it alone. Edit it by hand, or replace it with the checks preci detects by running `preci init --force`.",
+        );
+    }
+    let found = match preci_discover::discover_detected(&repo) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    if found.is_empty() && shared.is_none() {
+        return fail(
+            "preci found no checks to run here. It looked for a CI entry point (bin/ci, `make ci`, `npm run ci`), GitHub workflow steps, package.json scripts, Makefile targets, and cargo, go and pytest projects. Add a script such as `npm run test` or a Makefile target, then run `preci init` again.",
+        );
+    }
+
+    if !found.is_empty() {
+        print!("{}", overview(&found, terminal_width()));
+        println!();
+    }
+
+    if !args.yes {
+        if !interactive_now() {
+            println!(
+                "preci did not save anything because there is no terminal to ask in. Run `preci init --yes` to save these as .preci.yml."
+            );
+            return 0;
+        }
+        theme::init();
+        let answer = Confirm::with_theme(&theme::theme())
+            .with_prompt(copy::SAVE_QUESTION)
+            .default(true)
+            .interact_on(&console::Term::stdout());
+        match answer {
+            Ok(true) => {}
+            Ok(false) => {
+                println!("Nothing saved. Run `preci init` again whenever you are ready.");
+                return 0;
+            }
+            Err(e) => return not_answered(e),
+        }
+        if shared.is_none() {
+            let answer: Result<String, _> = Input::with_theme(&theme::theme())
+                .with_prompt(copy::SHARED_QUESTION)
+                .allow_empty(true)
+                .validate_with(|text: &String| match text.trim() {
+                    "" => Ok(()),
+                    name => repo_parts::repo_name(name).map(|_| ()),
+                })
+                .interact_text_on(&console::Term::stdout());
+            match answer {
+                Ok(text) => shared = repo_parts::repo_name(&text).ok(),
+                Err(e) => return not_answered(e),
+            }
+        }
+    }
+
+    let mut yml = match found.is_empty() {
+        true => "version: 1\n".to_string(),
+        false => render_yml(&found),
+    };
+    if let Some(name) = &shared {
+        yml = repo_file::with_shared(&yml, &shown(name));
+    }
+    // What gets written must read back as exactly the checks that were shown.
+    match parse_config(&yml) {
+        Ok(config) if same_checks(&config, &found) && config.shared == shared => {}
+        Ok(_) | Err(_) => {
+            return fail(
+                "preci could not write these checks in a form it reads back exactly, so it saved nothing. This is a preci bug: define the checks by hand in .preci.yml (see schemas/preci.schema.json) and run `preci doctor`.",
+            );
+        }
+    }
+    if let Err(e) = preci_core::atomic::write_users(&target, &yml) {
+        return fail(format!(
+            "could not write {} ({e}). Check that you can write to this folder, then run `preci init --yes` again.",
+            preci_core::paths::shown(&target)
+        ));
+    }
+    println!("{}", saved_line(&found));
+    if let Some(name) = &shared {
+        println!(
+            "It also names the shared checks of {}. They count once .preci.yml is on the default branch: `preci propose`.",
+            shown(name)
+        );
+    }
+    0
+}
+
+fn not_answered(e: dialoguer::Error) -> i32 {
+    match e {
+        dialoguer::Error::IO(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            println!("cancelled — nothing written");
+            0
+        }
+        e => fail(format!(
+            "could not ask the question ({e}). Run `preci init --yes` to save without asking."
+        )),
+    }
+}
+
+fn same_checks(config: &Config, found: &[DiscoveredCheck]) -> bool {
+    let kept = || found.iter().filter(|c| c.is_check());
+    config.checks.len() == kept().count()
+        && kept().all(|c| config.checks.get(&c.name) == Some(&c.def))
+}
+
+/// A command as a person would type it: arguments with spaces or quotes are quoted.
+pub(crate) fn display_command(run: &[String]) -> String {
+    run.iter()
+        .map(|a| {
+            if a.is_empty() || a.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn saved_line(found: &[DiscoveredCheck]) -> String {
+    let here = found.iter().filter(|c| runs_here(c)).count();
+    let hosted = found
+        .iter()
+        .filter(|c| !runs_here(c) && c.is_check())
+        .count();
+    if here == 0 && !found.is_empty() {
+        let or = match hosted {
+            0 => "",
+            _ => ", or delete the `where: remote` line of a check that can run here",
+        };
+        return format!(
+            "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: open it and add your test command{or}. Then try it: `preci run`."
+        );
+    }
+    let others = match hosted {
+        0 => String::new(),
+        n => format!(", {n} more only in hosted CI"),
+    };
+    format!(
+        "✓ Saved .preci.yml with {here} check{}{others}. Commit it so your team and CI share it. Try it now: `preci run`.",
+        if here == 1 { "" } else { "s" }
+    )
+}
+
+fn runs_here(check: &DiscoveredCheck) -> bool {
+    check.def.r#where != Where::Remote
+}
+
+/// The width that the tables may have. Without a terminal it is 100 columns.
+fn terminal_width() -> usize {
+    let term = console::Term::stdout();
+    let size = term.is_term().then(|| term.size_checked()).flatten();
+    size.map_or(100, |(_, columns)| usize::from(columns))
+}
+
+/// What preci found: the checks that run here, then the steps that don't and why.
+fn overview(found: &[DiscoveredCheck], width: usize) -> String {
+    let (here, not_here): (Vec<_>, Vec<_>) = found.iter().partition(|c| runs_here(c));
+    let mut out = String::new();
+    if here.is_empty() {
+        out.push_str(
+            "preci found no check that it can run on this computer. Next: save the file and add your test\ncommand to it.\n",
+        );
+    } else {
+        out.push_str("Checks preci found:\n\n");
+        let rows = here
+            .iter()
+            .map(|c| [c.name.clone(), command_of(c), c.origin.clone()]);
+        out.push_str(&table(["NAME", "COMMAND", "SOURCE"], rows, width));
+        for c in &here {
+            if let Some(Note::Without(names)) = &c.note {
+                let text = format!(
+                    "{} runs without {}: only GitHub has or needs the value.",
+                    c.name,
+                    names.join(", ")
+                );
+                out.push_str(&format!("\n{}\n", cut(&text, width)));
+            }
+        }
+    }
+    let (hosted, steps): (Vec<_>, Vec<_>) = not_here.into_iter().partition(|c| c.is_check());
+    let counts = counted(&steps);
+    let own: Vec<String> = hosted
+        .iter()
+        .filter_map(|c| Some(format!("  {}: {}", c.name, own_check(c)?)))
+        .collect();
+    // What the heads, the empty lines and the counts need is not there for the rows.
+    let taken = [hosted.len(), own.len(), counts.len()].map(|n| if n > 0 { 3 } else { 0 });
+    let room = LINES.saturating_sub(taken.iter().sum::<usize>() + 3 + counts.len());
+    // A table without a row says nothing.
+    let for_own = own.len().min(room / 2).max(2);
+    let for_hosted = room.saturating_sub(own.len().min(for_own)).max(2);
+
+    if !hosted.is_empty() {
+        out.push_str("\nOnly hosted CI runs these:\n\n");
+        let rows = hosted.iter().take(shown_of(hosted.len(), for_hosted));
+        let rows = rows.map(|c| {
+            let (command, why) = match &c.note {
+                Some(Note::NotHere(NotHere { why, line, .. })) => match why {
+                    Why::Condition | Why::ReleaseJob => (command_of(c), why.text()),
+                    _ => (line.clone(), why.text()),
+                },
+                _ => (command_of(c), "hosted CI only"),
+            };
+            [c.name.clone(), command, why.to_string()]
+        });
+        out.push_str(&table(["NAME", "COMMAND", "WHY"], rows, width));
+        out.push_str(&and_more(hosted.len(), for_hosted));
+    }
+    if !own.is_empty() {
+        out.push_str("\nOf these, preci can run a part or another form here. Add the command as a check of its own:\n\n");
+        for line in own.iter().take(shown_of(own.len(), for_own)) {
+            out.push_str(&format!("{}\n", cut_line(line, width)));
+        }
+        out.push_str(&and_more(own.len(), for_own));
+    }
+    let maybe =
+        |c: &&DiscoveredCheck| matches!(&c.note, Some(Note::NotHere(n)) if n.why.may_be_a_check());
+    if hosted.iter().any(maybe) {
+        out.push_str(
+            "\nIf one of them can run here, delete its `where: remote` line in .preci.yml.\n",
+        );
+    }
+    if !counts.is_empty() {
+        out.push_str("\nThe other steps are no checks, so they are not saved:\n\n");
+        for line in &counts {
+            out.push_str(&format!("{}\n", cut_line(line, width)));
+        }
+    }
+    out
+}
+
+/// How many lines may follow the table of the checks that run here.
+const LINES: usize = 25;
+
+/// How many of `all` rows to show in `room` lines, one of which says how many are missing.
+fn shown_of(all: usize, room: usize) -> usize {
+    if all <= room { all } else { room - 1 }
+}
+
+fn and_more(all: usize, room: usize) -> String {
+    match all - shown_of(all, room) {
+        0 => String::new(),
+        n => format!("  and {n} more, all in .preci.yml\n"),
+    }
+}
+
+/// The command in a step that can run here, although the whole step can't.
+fn own_check(check: &DiscoveredCheck) -> Option<&str> {
+    match &check.note {
+        Some(Note::NotHere(n)) if !n.why.may_be_a_check() => n.check.as_deref(),
+        _ => None,
+    }
+}
+
+/// One line for each reason, the most frequent one first. Steps that nobody can tell anything about
+/// have their names there, because one of them could be a check after all.
+fn counted(steps: &[&DiscoveredCheck]) -> Vec<String> {
+    let mut reasons: Vec<(Why, Vec<&str>)> = vec![];
+    for step in steps {
+        let Some(Note::NotHere(n)) = &step.note else {
+            continue;
+        };
+        match reasons.iter_mut().find(|(why, _)| *why == n.why) {
+            Some((_, names)) => names.push(&step.name),
+            None => reasons.push((n.why, vec![&step.name])),
+        }
+    }
+    reasons.sort_by_key(|(_, names)| std::cmp::Reverse(names.len()));
+    let line = |(why, names): (Why, Vec<&str>)| {
+        let named = match why.may_be_a_check() {
+            true => format!(": {}", names.join(", ")),
+            false => String::new(),
+        };
+        format!("  {}{named}", why.count(names.len()))
+    };
+    reasons.into_iter().map(line).collect()
+}
+
+/// [`cut`], but the spaces in front stay.
+fn cut_line(line: &str, width: usize) -> String {
+    format!("  {}", cut(line, width.saturating_sub(2)))
+}
+
+fn command_of(check: &DiscoveredCheck) -> String {
+    // A shell check is one string the shell reads: show it as written.
+    match (check.def.shell, check.def.run.as_slice()) {
+        // The first line only says which shell to use.
+        (true, [one]) => ["set -eo pipefail\n", "set -e\n"]
+            .iter()
+            .find_map(|options| one.strip_prefix(options))
+            .unwrap_or(one)
+            .to_string(),
+        _ => display_command(&check.def.run),
+    }
+}
+
+/// `text` on one line of at most `width` columns. Of a text with several lines it is the first,
+/// with `…` for the others.
+fn cut(text: &str, width: usize) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut line: String = lines
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if lines.next().is_some() {
+        line.push_str(" …");
+    }
+    console::truncate_str(&line, width, "…").into_owned()
+}
+
+/// Rows under a head. No line is wider than `width`: the first two columns give
+/// way before the last one, which says where a check is from or why it does not run.
+fn table(head: [&str; 3], rows: impl Iterator<Item = [String; 3]>, width: usize) -> String {
+    const LEAST: usize = 8;
+    let mut rows: Vec<[String; 3]> = rows.map(|r| r.map(|cell| cut(&cell, usize::MAX))).collect();
+    rows.insert(0, head.map(str::to_string));
+    let mut widths = [0, 1, 2].map(|col| {
+        let cells = rows.iter().map(|r| console::measure_text_width(&r[col]));
+        cells.max().unwrap_or(0)
+    });
+    // Two columns in front of each cell.
+    while widths.iter().sum::<usize>() + 6 > width {
+        let [name, command, last] = &mut widths;
+        let widest = name.max(command);
+        let gives = if *widest > LEAST { widest } else { last };
+        if *gives <= LEAST {
+            break;
+        }
+        *gives -= 1;
+    }
+    let mut out = String::new();
+    for row in &rows {
+        let mut line = String::new();
+        for (cell, width) in row.iter().zip(widths) {
+            let cell = cut(cell, width);
+            let gap = width - console::measure_text_width(&cell);
+            line.push_str(&format!("  {cell}{}", " ".repeat(gap)));
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing the YAML
+
+/// `value` as a YAML flow value. JSON is valid YAML, so strings, lists and maps are written in
+/// their JSON form, which needs no quoting rules of our own.
+fn flow<T: Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).expect("a check value serializes")
+}
+
+fn word<T: Serialize + ?Sized>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+/// A check name as a YAML key: bare when it is plainly a word, quoted otherwise.
+fn key(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
+        );
+    if plain { name.to_string() } else { flow(name) }
+}
+
+fn render_check(out: &mut String, name: &str, def: &CheckDef, note: Option<&Note>) {
+    // A new field stops this from compiling: write it out below, or say why not.
+    let CheckDef {
+        run: _,
+        shell: _,
+        cwd: _,
+        env: _,
+        timeout: _,
+        depends_on: _,
+        paths: _,
+        report: _,
+        parser: _,
+        rerun_failed: _,
+        required: _,
+        r#where: _,
+        os: _,
+        kind: _,
+        // Detection sets none of these. The first names hosted jobs, which it doesn't list. The
+        // others need a budget, an org with build hosts, or a rule or limit that only a person
+        // knows.
+        replaces: _,
+        eval: _,
+        host: _,
+        when: _,
+        fix: _,
+        memory: _,
+    } = def;
+    out.push_str(&format!("  {}:\n", key(name)));
+    if let Some(Note::Without(names)) = note {
+        let text = format!(
+            "GitHub also sets {}. Only GitHub knows the value.",
+            names.join(", ")
+        );
+        out.push_str(&format!("    # {}\n", cut(&text, usize::MAX)));
+    }
+    if let Some(Note::NotHere(n)) = note
+        && let Some(own) = n.check.as_ref().filter(|_| !n.why.may_be_a_check())
+    {
+        let text = format!("This can run here, as a check of its own: {own}");
+        out.push_str(&format!("    # {}\n", cut(&text, usize::MAX)));
+    }
+    let mut field = |k: &str, v: String| out.push_str(&format!("    {k}: {v}\n"));
+    field("run", flow(&def.run));
+    if def.shell {
+        field("shell", "true".into());
+    }
+    if let Some(cwd) = &def.cwd {
+        field("cwd", flow(cwd));
+    }
+    if !def.env.is_empty() {
+        field("env", flow(&def.env));
+    }
+    if let Some(t) = def.timeout {
+        field("timeout", flow(&humantime::format_duration(t).to_string()));
+    }
+    if !def.depends_on.is_empty() {
+        field("depends_on", flow(&def.depends_on));
+    }
+    if !def.paths.is_empty() {
+        field("paths", flow(&def.paths));
+    }
+    if let Some(report) = &def.report {
+        field("report", flow(report));
+    }
+    if let Some(parser) = &def.parser {
+        field("parser", flow(&word(parser)));
+    }
+    let default_reruns = u32::from(def.kind == CheckKind::Test);
+    if def.rerun_failed != default_reruns {
+        field("rerun_failed", def.rerun_failed.to_string());
+    }
+    if !def.required {
+        field("required", "false".into());
+    }
+    if def.r#where != Where::Local {
+        let why = match note {
+            Some(Note::NotHere(n)) => format!("   # {}", n.why.text()),
+            _ => String::new(),
+        };
+        field("where", word(&def.r#where) + &why);
+    }
+    if !def.os.is_empty() {
+        let os: Vec<String> = def.os.iter().map(word).collect();
+        field("os", flow(&os));
+    }
+    if def.kind != CheckKind::Other {
+        field("kind", word(&def.kind));
+    }
+}
+
+/// The text of a `.preci.yml` for these checks. It has the settings preci uses for detected
+/// checks, so saving the file changes nothing about what blocks.
+pub(crate) fn render_yml(found: &[DiscoveredCheck]) -> String {
+    let mut out = String::new();
+    out.push_str("# Checks preci runs when an agent pushes or opens a PR. Edit freely.\n");
+    let checks = found.iter().filter(|c| c.is_check());
+    out.push_str(match checks.clone().next() {
+        Some(_) => "version: 1\nchecks:\n",
+        None => "version: 1\nchecks: {}\n",
+    });
+    for c in checks {
+        render_check(&mut out, &c.name, &c.def, c.note.as_ref());
+    }
+    let triggers: Vec<String> = [Trigger::Push, Trigger::Pr].iter().map(word).collect();
+    out.push_str(&format!("triggers: {}\n", flow(&triggers)));
+    out.push_str(&format!(
+        "mode: {}   # a failing check: block stops the push, warn reports it, async runs in the background\n",
+        word(&DEFAULT_MODE)
+    ));
+    out.push_str(&format!(
+        "guard: {}   # a weakened test: warn shows it, block stops the push until a person approves\n",
+        word(&DEFAULT_GUARD)
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use preci_core::config::{GuardMode, Mode, Os, ParserKind, ReportFormat, ReportSpec};
+    use preci_discover::Source;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    fn def(run: &[&str]) -> CheckDef {
+        CheckDef {
+            run: run.iter().map(|s| s.to_string()).collect(),
+            shell: false,
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout: None,
+            depends_on: vec![],
+            paths: vec![],
+            report: None,
+            parser: None,
+            rerun_failed: 0,
+            required: true,
+            r#where: Where::Local,
+            os: vec![],
+            kind: CheckKind::Other,
+            replaces: vec![],
+            eval: None,
+            host: None,
+            when: None,
+            fix: None,
+            memory: None,
+        }
+    }
+
+    fn found(name: &str, def: CheckDef) -> DiscoveredCheck {
+        DiscoveredCheck {
+            name: name.into(),
+            def,
+            source: Source::Scripts,
+            note: None,
+            origin: format!("package.json#scripts.{name}"),
+        }
+    }
+
+    #[test]
+    fn every_field_round_trips() {
+        let mut full = def(&["cargo", "test", "--", "a b", "q\"uote", "ünï"]);
+        full.shell = true;
+        full.cwd = Some("sub\\dir".into());
+        full.env = BTreeMap::from([("A".to_string(), "x: y # z".to_string())]);
+        full.timeout = Some(Duration::from_secs(90));
+        full.depends_on = vec!["lint".into()];
+        full.paths = vec!["src/**".into()];
+        full.report = Some(ReportSpec {
+            format: ReportFormat::Junit,
+            path: "out/junit.xml".into(),
+        });
+        full.parser = Some(ParserKind::Tsc);
+        full.rerun_failed = 3;
+        full.required = false;
+        full.r#where = Where::Remote;
+        full.os = vec![Os::Linux, Os::Windows];
+        full.kind = CheckKind::Test;
+        let checks = vec![
+            found("lint", def(&["npm", "run", "lint"])),
+            found("on", def(&["true"])),
+            found("odd name!", def(&["x"])),
+            found("full", full),
+        ];
+        let yml = render_yml(&checks);
+        let config = parse_config(&yml).unwrap_or_else(|e| panic!("{e}\n{yml}"));
+        assert!(same_checks(&config, &checks), "{yml}");
+        assert_eq!(config.mode, Mode::Block);
+        assert_eq!(config.guard, GuardMode::Warn);
+        assert_eq!(config.triggers, [Trigger::Push, Trigger::Pr]);
+    }
+
+    #[test]
+    fn defaults_are_left_out() {
+        let mut test = def(&["npm", "test"]);
+        test.kind = CheckKind::Test;
+        test.rerun_failed = 1;
+        let yml = render_yml(&[found("test", test)]);
+        assert!(
+            yml.contains("kind: test") && !yml.contains("rerun_failed"),
+            "{yml}"
+        );
+        assert!(!yml.contains("required") && !yml.contains("shell") && !yml.contains("where"));
+    }
+
+    fn not_here(name: &str, run: &str, why: Why) -> DiscoveredCheck {
+        let mut check = found(name, def(&[run]));
+        check.def.r#where = Where::Remote;
+        check.def.shell = true;
+        check.note = Some(Note::NotHere(NotHere {
+            why,
+            line: run.lines().last().unwrap().into(),
+            check: None,
+            is_check: why != Why::Publishes,
+        }));
+        check
+    }
+
+    #[test]
+    fn what_does_not_run_here_is_listed_apart() {
+        let text = overview(
+            &[
+                found("lint", def(&["npm", "run", "lint it"])),
+                not_here("ship", "npm ci\nnpm publish", Why::Publishes),
+                not_here("odd", "odd-tool", Why::Unclear),
+            ],
+            100,
+        );
+        let (here, rest) = text.split_once("Only hosted CI runs these:").unwrap();
+        assert!(here.contains("NAME") && here.contains("SOURCE"), "{text}");
+        assert!(here.contains("npm run \"lint it\"  package.json#scripts.lint"));
+        assert!(!here.contains("odd"), "{text}");
+        let (hosted, others) = rest.split_once("The other steps are no checks").unwrap();
+        assert!(
+            hosted.contains("odd   odd-tool  not clearly a check"),
+            "{text}"
+        );
+        assert!(hosted.contains("delete its `where: remote` line"), "{text}");
+        assert!(!hosted.contains("ship"), "{text}");
+        assert!(others.contains("  1 step publishes, deploys or sends something\n"));
+
+        let only_harm = [
+            found("lint", def(&["x"])),
+            not_here("ship", "npm publish", Why::Publishes),
+        ];
+        // The reason is what the reader needs most.
+        let narrow = overview(&[not_here(&"n".repeat(60), "x", Why::JobWrites)], 80);
+        assert!(narrow.contains(Why::JobWrites.text()), "{narrow}");
+        // Nobody is told how to publish from here.
+        assert!(!overview(&only_harm, 100).contains("where: remote"));
+    }
+
+    /// A check in a step that can't run here is named with its command, on the screen and in the file.
+    #[test]
+    fn a_part_that_can_run_here_is_named() {
+        let mut step = not_here("t", "pip install x\npytest -q", Why::Installs);
+        if let Some(Note::NotHere(n)) = &mut step.note {
+            n.check = Some("pytest -q".into());
+        }
+        let step = [step];
+        assert!(overview(&step, 100).contains("\n  t: pytest -q\n"));
+        let yml = render_yml(&step);
+        assert!(
+            yml.contains("    # This can run here, as a check of its own: pytest -q\n"),
+            "{yml}"
+        );
+        assert!(same_checks(&parse_config(&yml).unwrap(), &step));
+    }
+
+    /// However many there are, about 25 lines follow the first table.
+    #[test]
+    fn the_rest_is_never_long() {
+        let reasons = [
+            Why::Publishes,
+            Why::Installs,
+            Why::Settings,
+            Why::Action,
+            Why::OnlyOnGitHub,
+            Why::Unclear,
+            Why::Outside,
+            Why::Repo,
+            Why::ReleaseJob,
+            Why::JobWrites,
+            Why::Condition,
+            Why::Shell,
+        ];
+        for (kinds, most) in [(6, 26), (12, 36)] {
+            let mut all = vec![];
+            for (i, why) in reasons[..kinds].iter().cycle().take(120).enumerate() {
+                let mut step = not_here(&format!("s{i}"), "npm test", *why);
+                if let Some(Note::NotHere(n)) = &mut step.note {
+                    n.is_check = i % 5 < 3;
+                    n.check = (i % 5 == 0).then(|| "npm test".into());
+                }
+                all.push(step);
+            }
+            let text = overview(&all, 100);
+            let (_, rest) = text.split_once("Only hosted CI runs these").unwrap();
+            assert!(rest.lines().count() <= most, "{text}");
+            // No table is empty.
+            assert!(rest.contains("  s0    npm test"), "{text}");
+            assert!(rest.contains("  s0: npm test"), "{text}");
+            assert!(rest.matches(" more, all in .preci.yml").count() == 2);
+        }
+    }
+
+    #[test]
+    fn no_line_of_a_table_is_wider_than_the_terminal() {
+        let long = "x".repeat(32_000);
+        let script = format!("\n  echo \u{1b}[31m{long}\n  npm test\n");
+        let checks = [
+            found(&"n".repeat(90), def(&["npm", "test"])),
+            found("wide", def(&["日本語".repeat(80).as_str()])),
+            found("long", def(&[&script])),
+            not_here("ship", &script, Why::Publishes),
+            not_here("ship2", &long, Why::ReleaseJob),
+        ];
+        for width in [40, 80, 100, 200] {
+            let text = overview(&checks, width);
+            for line in text.lines().filter(|l| l.starts_with("  ")) {
+                assert!(
+                    console::measure_text_width(line) <= width,
+                    "{width}: {line}"
+                );
+                assert!(!line.contains('\u{1b}'));
+            }
+        }
+        assert_eq!(cut("\n a\n b\n", 10), "a …");
+        assert_eq!(cut("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn without_a_check_for_here_that_comes_first() {
+        let ship = [not_here("ship", "npm publish", Why::Publishes)];
+        assert!(overview(&ship, 100).starts_with("preci found no check that it can run on this"));
+        assert!(saved_line(&ship).contains("Nothing in it runs on this computer yet. Next:"));
+        assert!(!saved_line(&ship).contains("0 checks"));
+        let both = [found("a", def(&["x"])), ship[0].clone()];
+        assert!(saved_line(&both).contains("with 1 check. Commit it"));
+        let odd = [both[0].clone(), not_here("odd", "odd-tool", Why::Unclear)];
+        assert!(saved_line(&odd).contains("with 1 check, 1 more only in hosted CI."));
+    }
+
+    #[test]
+    fn notes_are_comments_that_change_nothing() {
+        let mut test = found("test", def(&["cargo", "test"]));
+        test.note = Some(Note::Without(vec!["A".into(), "B\nmode: warn".into()]));
+        let checks = [
+            test,
+            not_here("odd", "odd-tool", Why::Unclear),
+            not_here("ship", "npm publish", Why::Publishes),
+        ];
+        let yml = render_yml(&checks);
+        assert!(yml.contains("where: remote   # not clearly a check\n"));
+        assert!(!yml.contains("npm publish"), "{yml}");
+        assert!(yml.contains("    # GitHub also sets A, B"), "{yml}");
+        assert!(same_checks(&parse_config(&yml).unwrap(), &checks), "{yml}");
+    }
+}

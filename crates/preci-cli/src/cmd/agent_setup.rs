@@ -1,0 +1,387 @@
+//! `preci setup --agent` and `preci remove --agent`: the setup for a coding agent, which has no
+//! terminal to answer questions in.
+//!
+//! Everything is one JSON object on stdout with the same keys each time. Nothing waits for input.
+//! `next` holds the one command to run now, or null. `then` holds the one after it, when `next` is
+//! a command of another program that only clears the way. What only a person may do is listed under
+//! `person_must`; no option here does it for them.
+
+use serde_json::{Value, json};
+
+use super::setup::{self, Detection, SCREEN_PARTS};
+use super::store::print_json;
+use crate::install_state::{Installed, look};
+use crate::parts::{self, AddOpts, PartDef, PartOutcome, Status};
+
+/// Raised when a key changes its meaning or goes away.
+const FORMAT: u32 = 1;
+
+/// Which files or settings a part touches, in one line.
+fn changes(part: &str) -> &'static str {
+    match part {
+        "claude" => {
+            "hooks and a skill in ~/.claude, and the MCP server through the `claude` command"
+        }
+        "mcp" => "registers preci's MCP server in the agents that are installed",
+        "guard" => "a setting of preci itself; no file of yours",
+        "codex" => "hooks.json and the MCP server in config.toml, both in ~/.codex",
+        "git-hook" => "the pre-push hook of this repo",
+        "signoff" => {
+            "a setting of preci itself; passing commits then get a trailer and a GitHub status"
+        }
+        "flaky" => "a setting of preci itself; no file of yours",
+        "copilot" => "hooks for the Copilot CLI in ~/.copilot",
+        "cursor" => "hooks for Cursor in ~/.cursor",
+        "ci" => "a setting of preci itself; `preci ci` then reads failed runs through your `gh`",
+        "stats" => "a setting of preci itself; it then keeps counts in its own config folder",
+        "fix" => {
+            "a setting of preci itself; `preci fix` then saves your files in the git folder first"
+        }
+        "shared" => "one line in .preci.yml, which counts for everyone once it is merged",
+        "evals" => "nothing by itself: a person describes the evals in .preci.yml",
+        "hosts" => "nothing by itself: a person joins this computer to a server",
+        "server" => "nothing by itself: a person sets up the server and names it in .preci.yml",
+        _ => "see `preci add <part> --dry-run`",
+    }
+}
+
+fn why(part: &str, d: &Detection, recommended: bool) -> String {
+    let yes = |text: &str| text.to_string();
+    match part {
+        "claude" if d.claude => yes("Claude Code is installed here"),
+        "claude" => yes("the `claude` command was not found"),
+        "mcp" if d.claude || d.codex => yes("an agent that can use the search tools is installed"),
+        "mcp" => yes("no agent that can use it was found"),
+        "guard" | "flaky" => yes("on by default"),
+        "codex" if d.codex && recommended => yes("Codex is installed here"),
+        "codex" if d.codex => {
+            yes("Codex is installed here too; add it if this person works with Codex")
+        }
+        "codex" => yes("Codex was not found"),
+        "git-hook" => yes("only when people push from this repo without an agent, too"),
+        "signoff" => yes("only when the person wants hosted CI to skip commits that passed here"),
+        "copilot" if d.copilot => yes("the Copilot CLI is installed; this part is a beta"),
+        "copilot" => yes("the Copilot CLI was not found"),
+        "cursor" if d.cursor => yes("Cursor is installed; this part is a beta"),
+        "cursor" => yes("Cursor was not found"),
+        "ci" => yes("only when this repo uses GitHub Actions and `gh` is logged in"),
+        "stats" => yes("only when the person wants to see what preci saved"),
+        "fix" => {
+            yes("only when the person wants `preci fix` to change files; `--undo` puts them back")
+        }
+        "shared" => {
+            yes("only when a central repo has checks for this one: `preci add shared owner/name`")
+        }
+        "evals" => yes("only when this repo has prompts or agents to measure"),
+        "hosts" => yes("only when the org has a preci server"),
+        "server" => yes("only for orgs that need signed results; preci works without one"),
+        _ => String::new(),
+    }
+}
+
+fn recommended(d: &Detection) -> Vec<&'static str> {
+    let ticked = setup::screen_defaults(d, &[]);
+    SCREEN_PARTS
+        .iter()
+        .zip(ticked)
+        .filter_map(|(name, on)| on.then_some(*name))
+        .collect()
+}
+
+/// One error with one next command.
+fn error(message: &str, next: &str) -> i32 {
+    print_json(&json!({
+        "format": FORMAT,
+        "ok": false,
+        "error": message,
+        "next": next,
+    }));
+    1
+}
+
+fn installed() -> Result<Installed, i32> {
+    super::add::install_ctx()
+        .and_then(|ctx| Ok(look(&ctx)?))
+        .map_err(|e| error(&format!("{e:#}"), "preci doctor --agent"))
+}
+
+fn named(names: &[String], again: &str) -> Result<Vec<&'static PartDef>, i32> {
+    let mut found: Vec<&'static PartDef> = Vec::new();
+    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        match parts::by_name(name) {
+            Some(part) if found.iter().any(|p| p.name == part.name) => {}
+            Some(part) => found.push(part),
+            None => {
+                return Err(error(
+                    &format!("`{name}` is not a part. The parts are: {}", parts::names()),
+                    again,
+                ));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Err(error("`--parts` names no part", again));
+    }
+    Ok(found)
+}
+
+fn list(names: &[&str]) -> String {
+    names.join(",")
+}
+
+/// What only a person may do before everything works.
+fn person_must() -> Vec<String> {
+    let mut steps = Vec::new();
+    let Ok(Some(repo)) = super::open_repo() else {
+        return steps;
+    };
+    if let Ok(resolved) = crate::resolve::resolve(&repo)
+        && let Ok(Some(pending)) = crate::trust::pending(&repo, &resolved)
+    {
+        steps.push(format!(
+            "Approve the shared commands of this repo ({} wait): run `preci approve policy` in a terminal. preci runs nothing before that.",
+            pending.count()
+        ));
+    }
+    steps
+}
+
+/// The command that comes after a finished setup.
+fn after_setup(d: &Detection) -> &'static str {
+    let saved = super::open_repo()
+        .ok()
+        .flatten()
+        .is_some_and(|repo| repo.root.join(".preci.yml").exists());
+    let nothing = d.checks.is_empty() && d.hosted_only.is_empty();
+    match (d.in_repo && !saved, nothing) {
+        // Without a file preci finds the checks anew each time, which works, too.
+        (true, false) => "preci init --yes",
+        _ => "preci doctor --agent",
+    }
+}
+
+pub(super) fn setup(chosen: &[String], yes: bool) -> i32 {
+    let now = match installed() {
+        Ok(now) => now,
+        Err(code) => return code,
+    };
+    let d = setup::detect();
+    if chosen.is_empty() {
+        if yes {
+            return error(
+                "`--yes` needs `--parts` with the parts to install",
+                "preci setup --agent",
+            );
+        }
+        return overview(&now, &d);
+    }
+    let picked = match named(chosen, "preci setup --agent") {
+        Ok(picked) => picked,
+        Err(code) => return code,
+    };
+    let opts = AddOpts {
+        dry_run: !yes,
+        keep_changed: true,
+        ..AddOpts::default()
+    };
+    let mut results = Vec::new();
+    for part in &picked {
+        let state = now.part(part.name);
+        let mut done = if state.on && state.problems.is_empty() {
+            PartOutcome::new(Status::AlreadyInstalled)
+        } else {
+            part.add(opts)
+        };
+        // It needs a name that preci can't know.
+        if part.name == "shared" && matches!(done.status, Status::Failed { .. }) {
+            done.fix = Some("preci add shared owner/name".into());
+        }
+        results.push((*part, done));
+    }
+    let names: Vec<&str> = picked.iter().map(|p| p.name).collect();
+    if !yes {
+        let next = format!("preci setup --agent --parts {} --yes", list(&names));
+        return finish(&results, true, "setup", &next);
+    }
+    // As in the guided setup, each part has to work now, whatever its add said.
+    let after = match installed() {
+        Ok(after) => after,
+        Err(code) => return code,
+    };
+    for (part, done) in &mut results {
+        let state = after.part(part.name);
+        if matches!(done.status, Status::Installed | Status::AlreadyInstalled) && !state.works {
+            let (reason, fix) = setup::why_not_working(state);
+            done.status = Status::NotInstalled { reason, fix };
+        }
+    }
+    finish(&results, false, "setup", after_setup(&d))
+}
+
+fn overview(now: &Installed, d: &Detection) -> i32 {
+    let recommended = recommended(d);
+    let parts: Vec<Value> = parts::ALL
+        .iter()
+        .map(|part| {
+            let state = now.part(part.name);
+            let pick = recommended.contains(&part.name);
+            json!({
+                "part": part.name,
+                "title": part.title,
+                "does": part.description,
+                "changes": changes(part.name),
+                "installed": state.on,
+                "works": state.works,
+                "recommended": pick,
+                "why": why(part.name, d, pick),
+            })
+        })
+        .collect();
+    let missing: Vec<&str> = recommended
+        .iter()
+        .copied()
+        .filter(|name| !now.part(name).on || !now.part(name).problems.is_empty())
+        .collect();
+    let next = if missing.is_empty() {
+        after_setup(d).to_string()
+    } else {
+        format!("preci setup --agent --parts {} --yes", list(&missing))
+    };
+    let agents: Vec<&str> = [
+        (d.claude, "claude"),
+        (d.codex, "codex"),
+        (d.copilot, "copilot"),
+        (d.cursor, "cursor"),
+    ]
+    .into_iter()
+    .filter_map(|(there, name)| there.then_some(name))
+    .collect();
+    print_json(&json!({
+        "format": FORMAT,
+        "ok": true,
+        "found": {
+            "in_repo": d.in_repo,
+            "project": d.project,
+            "checks": d.checks,
+            "only_in_hosted_ci": d.hosted_only,
+            "agents": agents,
+        },
+        "parts": parts,
+        "recommended": recommended,
+        "person_must": person_must(),
+        "next": next,
+    }))
+}
+
+/// Report what each part of `preci <verb> --agent` did. `next` is for when all went well.
+fn finish(
+    results: &[(&'static PartDef, PartOutcome)],
+    dry_run: bool,
+    verb: &str,
+    next: &str,
+) -> i32 {
+    let mut person = Vec::new();
+    let mut fix: Option<String> = None;
+    let mut list = Vec::new();
+    for (part, out) in results {
+        let (result, reason) = match &out.status {
+            Status::Installed if dry_run => ("would_install", None),
+            Status::Removed if dry_run => ("would_remove", None),
+            Status::Installed => ("installed", None),
+            Status::AlreadyInstalled => ("already_installed", None),
+            Status::Removed => ("removed", None),
+            Status::NotInstalled { reason, fix: then } => {
+                fix.get_or_insert_with(|| then.clone());
+                ("not_installed", Some(setup::one_line(reason)))
+            }
+            Status::Failed { reason } => {
+                let then = out.fix.clone();
+                fix.get_or_insert_with(|| then.unwrap_or_else(|| "preci doctor --agent".into()));
+                ("failed", Some(setup::one_line(reason)))
+            }
+        };
+        if !dry_run {
+            person.extend(out.next_steps.iter().cloned());
+        }
+        list.push(json!({
+            "part": part.name,
+            "result": result,
+            "reason": reason,
+            "changed": out.diffs,
+            "notes": out.notes,
+            "detail": out.detail,
+        }));
+    }
+    person.extend(person_must());
+    let ok = fix.is_none();
+    // A command of another program only clears the way. The parts still have to be done after it.
+    let then = fix.as_ref().filter(|f| !f.starts_with("preci ")).map(|_| {
+        let failed = results.iter().filter(|(_, out)| {
+            matches!(
+                out.status,
+                Status::NotInstalled { .. } | Status::Failed { .. }
+            )
+        });
+        let failed: Vec<&str> = failed.map(|(part, _)| part.name).collect();
+        let yes = if dry_run { "" } else { " --yes" };
+        format!("preci {verb} --agent --parts {}{yes}", self::list(&failed))
+    });
+    print_json(&json!({
+        "format": FORMAT,
+        "ok": ok,
+        "dry_run": dry_run,
+        "parts": list,
+        "person_must": person,
+        "next": fix.as_deref().unwrap_or(next),
+        "then": then,
+    }));
+    i32::from(!ok)
+}
+
+pub(super) fn remove(chosen: &[String], yes: bool) -> i32 {
+    let now = match installed() {
+        Ok(now) => now,
+        Err(code) => return code,
+    };
+    let there: Vec<&str> = now
+        .parts
+        .iter()
+        .filter(|p| p.on)
+        .map(|p| p.def.name)
+        .collect();
+    if chosen.is_empty() {
+        let list: Vec<Value> = there
+            .iter()
+            .map(|name| json!({"part": name, "changes": changes(name)}))
+            .collect();
+        print_json(&json!({
+            "format": FORMAT,
+            "ok": !yes,
+            "error": yes.then_some("`--yes` needs `--parts` with the parts to remove"),
+            "parts": list,
+            // Which one to take out is not for preci to guess.
+            "next": (!there.is_empty())
+                .then(|| format!("preci remove --agent --parts {}", there[0])),
+        }));
+        return i32::from(yes);
+    }
+    let picked = match named(chosen, "preci remove --agent") {
+        Ok(picked) => picked,
+        Err(code) => return code,
+    };
+    let results: Vec<_> = picked
+        .iter()
+        .map(|part| (*part, part.remove(!yes)))
+        .collect();
+    let names: Vec<&str> = picked.iter().map(|p| p.name).collect();
+    if yes {
+        finish(&results, false, "remove", "preci doctor --agent")
+    } else {
+        finish(
+            &results,
+            true,
+            "remove",
+            &format!("preci remove --agent --parts {} --yes", list(&names)),
+        )
+    }
+}

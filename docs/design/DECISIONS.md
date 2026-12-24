@@ -1,0 +1,1048 @@
+# preci design decisions
+
+## MSRV raised from 1.85 to 1.89
+
+- Date: 2026-12-21
+- Decision: the workspace `rust-version` is 1.89 (was 1.85).
+- Reason: rusqlite 0.44 needs Rust 1.89 and rmcp 3.x needs 1.88, so 1.85 cannot build the planned dependencies.
+- Affects: design spec and phase 1 plan, wherever they say "MSRV 1.85" (global constraints, Task 1 workspace manifest).
+- Kept honest since 2026-12-22 by the CI job `msrv`, which runs `cargo check --workspace --locked` with 1.89 on Linux. `notify` is held at 8.2 and `notify-types` at 2.0.0 in `Cargo.lock` for it: `notify` 9.0.1 and `notify-types` 2.3.1 declare Rust 1.91.
+
+## MCP server: hand-rolled stdio JSON-RPC, not rmcp
+
+- Date: 2026-12-21
+- Decision: `preci-mcp` implements the MCP stdio protocol itself (`initialize` with version negotiation, `ping`, `tools/list`, `tools/call`, `notifications/cancelled`) instead of depending on `rmcp`. The unused `rmcp` entry is removed from `[workspace.dependencies]`.
+- Reason: spec sections 5 and 12 allow "pin rmcp or hand-roll the small stdio JSON-RPC layer". rmcp's API has broken compatibility often, we need four methods and seven tools (about 250 lines with tests), and the hand-rolled layer needs no macros, async runtime or `schemars` version to keep in step. It reads input on its own thread, so `ping` and cancellation work during a long `preci_wait`, and `serve` takes plain `BufRead`/`Write`, so protocol tests run in memory.
+- Revisit if we need resources, prompts, streaming or progress notifications. Details: `crates/preci-mcp/README.md`.
+- Affects: design spec sections 5 and 12 (no change to their wording; this picks the hand-rolled option).
+
+## Pass line uses singular "check" for one check
+
+- Date: 2026-12-21
+- Decision: the agent digest's pass line reads `preci ✓ 1 check passed (run r_…, …s)` for one check and `N checks` otherwise.
+- Reason: plain-copy rule, correct grammar wins.
+- Affects: phase 1 plan Task 11 (`fake_pass_single_line`), whose text says "1 checks passed".
+
+## Discovered checks run in warn mode
+
+- Date: 2026-12-21
+- Decision: when no `.preci.yml` exists, the checks preci detected run with `mode: warn`. A failing check still exits 1 (so the push hook still blocks), but guard flags only warn and do not exit 2.
+- Reason: preci guessed those checks. Blocking a push over guard findings on guessed checks would punish the user for a config they never wrote. Human output says so once: "checks were detected automatically — guard warnings won't block; run preci init to save them".
+- Affects: `resolve_config`, `RunReport::exit_code` callers, phase 1 plan Task 11.
+- **Amended 2026-12-22: wrong in practice, and replaced by the next entry.** The decision assumed that exit code 1 makes the hook block. It does not: every hook (Claude, Codex, git pre-push) blocks only in `mode: block`, and `preci init` wrote `mode: warn` too. So nobody who kept the defaults ever had a push blocked. The end-to-end test missed it because it wrote `mode: block` itself.
+
+## Failing checks block by default, the guard only warns: the `guard` field
+
+- Date: 2026-12-22
+- Decision: `.preci.yml` has an optional top-level field `guard: block | warn`. `mode` governs failing checks and `guard` governs guard flags. Without `guard`, the guard follows `mode` (it blocks in `block`, warns in `warn` and `async`), so an existing file behaves as before, including exit code 2 for a guard flag under `mode: block`. Detected checks and the file `preci init` writes use `mode: block` with `guard: warn`. `mode: warn` is the way to opt out.
+- Reason: the promise of Phase 1 is a blocked push. A failing check is a fact about the code, so it blocks even when preci guessed the check. A guard finding is a guess from text patterns, so it needs an explicit choice before it holds up a push.
+- A check that could not start (a missing program or folder) still exits 1 and blocks: it has not passed. It is reported as "could not start" with the program's name, never as a failure of the user's code.
+- The report stores the guard setting it ran with (`guard_mode`); `preci approve` is suggested only for a run that the guard blocks.
+- Affects: `Config`, `RunReport::exit_code`, the hooks, digest, `explain`, `status`, `doctor`, MCP, `preci init`; `crates/preci-cli/tests/default_blocking.rs` and `tests/e2e/phase1.rs` pin it.
+
+## A commit on `main` is never compared with itself
+
+- Date: 2026-12-22
+- Decision: the base branch is `origin/HEAD`, else `origin/main` or `origin/master`, else the remote upstream of the local `main` or `master`, else that local branch. When only the local branch is left and it is the one checked out, the run reports no base, and nothing is labelled `BASE-FAILING`. The guard still compares uncommitted changes with `HEAD`.
+- Reason: many clones have no `origin/HEAD`. The base was then the user's own `main`, so a commit that broke a test there was reported as "also fails on main".
+- Affects: `Repo::default_branch`, `resolve::label_base`, `docs/concepts.md`.
+
+## `preci approve` is a terminal barrier, not tamper-proof
+
+- Date: 2026-12-21
+- Decision: `preci approve` requires stdin and stdout to be terminals, shows a random five-word code on the controlling terminal (`/dev/tty`, `CONOUT$`) and reads the answer from it (`CONIN$`). The approval file `<state>/approvals/<input_hash>.json` is plain JSON, keyed by a hash of the check inputs plus the content of every changed file, and is not tamper-proof against a local user. Approved flags stay in the stored report as `approved` (audit trail) and do not count toward the exit code.
+- Reason: design spec §7.3 says the override "isn't tamper-proof against a determined local user, and doesn't need to be". The goal is to stop an agent working through a tool channel. Org setups rely on a server-side approval instead.
+- Affects: phase 1 plan Task 19, `preci explain` copy.
+
+## Codex: hooks in hooks.json, MCP in config.toml, git pre-push as the push gate
+
+- Date: 2026-12-21
+- Decision: `preci add codex` writes `PreToolUse` (matcher `Bash`) and `Stop` command hooks into `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) and an MCP entry `[mcp_servers.preci]` (`command`, `args = ["mcp"]`) into `config.toml` in the same directory. Both call `preci hook codex <event>`, which shares the decision code with the Claude hooks. Codex has no `asyncRewake`, so `mode: async` only starts the run and tells the agent its id. `preci add git-hook` is the push gate that does not depend on the agent.
+- Reason: Codex does have PreToolUse-style command hooks (exit 2 blocks, stderr is the reason), but they are "a useful guardrail, not a complete enforcement boundary", and Codex only runs a non-managed hook after the user has reviewed and trusted its hash (`/hooks` in the CLI). preci cannot do that review, so it tells the user to, and any change to a hook definition (for example a moved `preci` binary) needs a new review. Codex has no `args` exec form, so `command` is one quoted string that Codex runs through a shell.
+- Affects: phase 1 plan Task 16 (the plan assumed a hook config shape to be confirmed in Step 0), `preci doctor` (should report untrusted Codex hooks if Codex exposes that).
+
+## Git pre-push hook never blocks on preci's own failures
+
+- Date: 2026-12-21
+- Decision: the installed `pre-push` script checks that the preci binary exists (otherwise it prints `preci: internal error, not blocking (see preci doctor)` and exits 0) and then `exec`s `<preci> hook git pre-push "$@"`. The hook exits 1 only in `mode: block` when the checks fail; in `warn` mode it prints the human digest and exits 0. It reads the ref list git sends on stdin (bounded to 1 MiB, never from a terminal; a read error fails open) and checks only what is pushed: all-delete or tag-only pushes exit 0 at once, a push of exactly HEAD runs the checks, and a push of any other commit is skipped with `preci: pushing a commit other than HEAD — not checked (run preci run on it first)`. Checking another commit would need the pipeline to run in a temporary worktree of that sha; the base-probe worktree helper is not enough for that (a full run is rooted at the repo it is given), so it is left out of Phase 1. A dirty tree with HEAD pushed is checked as it is, like `preci run`. When lefthook, husky, `core.hooksPath` or a pre-push hook preci did not write is present, preci writes nothing and prints the exact line to add.
+- Reason: a missing or broken tool must not make `git push` impossible, and overwriting another tool's hook is destructive.
+- Affects: phase 1 plan Task 16.
+
+## Codex hook command on Windows
+
+- Date: 2026-12-21
+- Decision: on Windows `preci add codex` writes `commandWindows` as the bare forward-slash absolute path plus arguments with no quotes (`C:/tools/preci/preci.exe hook codex pre-tool-use`), valid unchanged in cmd, PowerShell and sh. If the preci path has whitespace or a shell metacharacter (anything but letters, digits and `/ : _ - . + @`), it refuses with a message naming the path and saying to install preci to a path without spaces, ending with `preci add codex`. `command` stays POSIX-quoted for Unix.
+- Reason: Codex does not document which shell runs hook commands on either OS, nor the tool name a Windows shell reports. Codex 0.178.0 is installed here and logged in, but a hook only fires during a model turn, `codex debug` cannot run hooks, and an isolated `CODEX_HOME` has no login (copying credentials to test was not done). So no shell was observed; the chosen shape is the one that does not depend on the answer.
+- Affects: `preci add codex`, `preci doctor` (should flag a spaced install path).
+
+## Notes on the agent hooks and the git hook together
+
+- Date: 2026-12-21
+- `preci add ... --dry-run`: the hook cannot tell it was started by a dry run, so a hook never behaves differently under it; dry runs only affect the installer.
+- Double runs: with an agent hook and the git hook both installed, one push can run checks twice (agent hook, then git hook). preci does not dedupe in code: the pass cache keys on the check's inputs, so the second run replays cached passes and is close to free. A failing check is re-run, but then the agent hook has already blocked the push, so git never starts.
+- Codex `Stop` never gets `additionalContext` (not valid for that event): the message to the agent is `{"decision":"block","reason":...}` and a quiet or failed-open Stop prints `{}`.
+
+## guard and flaky are off-switches in the manifest
+
+- Date: 2026-12-21
+- Decision: the test guard and the flaky-test history are on by default (spec §6.2), so `preci remove guard` / `preci remove flaky` write `guard.enabled = false` / `flaky.enabled = false` to `<config_dir>/preci/settings.toml` through the install manifest (parts `guard-off`, `flaky-off`), and `preci add guard` / `preci add flaky` remove that entry. Remove then add restores the settings file byte for byte; add while already on says so and changes nothing. `signoff` writes `signoff.enabled = true` the same way. A settings file preci cannot parse gives the defaults, and says so (stderr on runs, `preci status`).
+- Reason: there is nothing to "install" for a default-on feature, but turning it off has to be reversible exactly like every other part.
+- Affects: `preci add`/`remove`, the run pipeline, signoff hooks, Task 18 setup and doctor.
+
+## Shared MCP registration
+
+- Date: 2026-12-21
+- Decision: `preci add mcp`, `preci add claude` and `preci add codex` plan the identical MCP registration edit. The install framework treats an edit that several parts planned as shared: the first installer makes it, later ones only record that they need it, and it is undone only when the last of them is removed. `mcp` counts as installed when any of the three registered it.
+- Reason: `claude mcp add preci` fails when the server already exists, and removing one part must not break another.
+- Affects: `preci add`/`remove`, `preci status`, Task 18.
+
+## unsafe is allowed in one module: Windows handle inheritance for detached children
+
+- Date: 2026-12-21
+- Decision: the workspace lint `unsafe_code` is `deny` (was `forbid`), and `crates/preci-core/src/proc.rs` has the only `#[allow(unsafe_code)]` module, with SAFETY comments. `preci_core::proc::spawn_detached` is the one way preci starts a background child (`preci run --detach`, async-mode hooks, the signoff status poster). On Windows it first clears `HANDLE_FLAG_INHERIT` on this process's stdin/stdout/stderr handles (`GetStdHandle` + `SetHandleInformation`, via `windows-sys`), then spawns with `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` and null stdio. Unix is unchanged.
+- Reason: Rust's `Command` always passes `bInheritHandles = TRUE`, so a child inherits the hook's stdout/stderr pipe handles even with `Stdio::null()`. A host that reads a hook's output to EOF (Node's `close`) then waits for the child, which holds a held `git push` for as long as the child runs. Safe Rust has no way to clear the flag. The caller is a short-lived hook or CLI process, and clearing the flag only stops children inheriting those handles.
+- Affects: every detached spawn; `tests/detach.rs` and `tests/signoff_wiring.rs` read the hook's pipes to EOF while the child is still running.
+
+## Releases: hand-written workflow and installers, not dist
+
+- Date: 2026-12-22
+- Decision: `.github/workflows/release.yml`, `install/install.sh`, `install/install.ps1` and `packages/npm` are written by hand. `dist` (axodotdev/cargo-dist) is not used.
+- Evidence (primary sources, read 2026-12-22): `dist` is maintained (v0.34.0 published 2026-11-02, repo not archived, pushed 2026-12-21, https://github.com/axodotdev/cargo-dist/releases). Its config reference (https://axodotdev.github.io/cargo-dist/book/reference/config.html) lists all six of our targets, shell, PowerShell, npm and Homebrew installers, `.sha256` files and GitHub attestations (marked experimental), but no Scoop. The installer templates miss the checksum requirement: `templates/installer/installer.ps1.j2` contains no checksum check at all, and `installer.sh.j2` continues with "no checksums to verify" when none is configured (and, per a summary of the part not read verbatim, also when `sha256sum` is missing, as on stock macOS). `templates/installer/npm/install.js` delegates to a `binary` module that was not checked.
+- Reason: our installers must refuse a mismatched or missing checksum. With the installers hand-written, dist would only replace a short build matrix.
+- Also: build provenance comes from `actions/attest-build-provenance`; a release tag must equal the Cargo version (`v0.1.0-rc.1` needs version `0.1.0-rc.1` in `Cargo.toml` and `packages/npm/package.json`); the npm name is `preci`, or `@preci/cli` if someone else owns `preci`.
+- Affects: phase 1 plan Task 20.
+
+## A failure that already exists on base still blocks: labelled BASE-FAILING, not waived
+
+- Date: 2026-12-22
+- Decision: a check that fails only with failures the base branch also has still fails. `preci run` exits 1 and a `mode: block` hook blocks the push; the digest tags those failures `BASE-FAILING`.
+- Reason: the exit codes are fixed ("1 checks failed", one failed check gives 1), and a green result also drives signoff and later the verified attestation, so a run with a failing check must never report as passing: hosted CI would still be red.
+- Trade-off: a red `main` blocks every push until it is fixed, or until the check is removed on the base branch.
+- Affects: `RunReport::exit_code`; `tests/e2e/phase1.rs` pins this behaviour.
+
+## What is installed is read from disk; the install record only explains it
+
+- Date: 2026-12-22
+- Decision: `install_state::look` in `preci-cli` is the one place that says what is installed. Setup, `add`, `remove`, `doctor` and `status` use it. It checks the record against the agents' files, the git hook, the settings file and the programs they call, for the current user and repo. preci's own hooks and MCP servers are recognised by command and arguments, not by exact value.
+- MCP: the registration is read from Claude Code's config file (`~/.claude.json`, or `.mcp.json` for project scope), never with `claude mcp get`, which reports the connection status and so may start the server. The two files are documented (https://code.claude.com/docs/en/mcp); that `CLAUDE_CONFIG_DIR` moves `.claude.json` was observed, not documented. A file that is missing or unreadable gives "recorded, not checked".
+- User edits: a whole file the user changed is never repaired automatically. `preci add <part>` replaces it after copying it to `<config>/preci/replaced/`, which preci never cleans up.
+- Scope: `doctor --fix` and `remove` act on the user and the current repo. Other repos are named with the command to run there; records of deleted repos are dropped with a line saying so.
+- Affects: `preci-agents` (`owned.rs`, `verify.rs`, `claude/registration.rs`), `crates/preci-cli/tests/install_state.rs`.
+
+## Code that changes during a run: the run is not green
+
+- Date: 2026-12-22
+- Decision: preci compares the working tree before and after a run, by content. If `HEAD` moved, or a file of the commit was edited, deleted or restored, the run exits 1 even when every check passed. The report names the files and says to run again. Such a run is not evidence for the hooks, the Stop hook, signoff, the flaky history or the base test count. A pass is cached only if the check's input hash is the same after the run as before it.
+- Files that are not in the commit (new, or already there and edited) are named in the report and keep the pass out of the cache if the check watches them, but do not make the run red. Many checks write a report such as `coverage.xml` that nobody ignores, often with a timestamp in it, and those repos could otherwise never push.
+- Reason: a push sends commits, so only `HEAD` and tracked content can make the verdict untrue.
+- A file of the commit that a check rewrites with new bytes each time, such as a tracked `coverage.xml` with a timestamp, would make every run red. So when all the changed files of the commit also changed during the last run of the same checks, preci takes them for the checks' own output: the run counts, one note names the files, and a pass whose inputs include them is not cached. The first push after such a file appears is refused and says to run again, and the next one goes through. One other changed file makes the run red again, and so does a moved `HEAD`. "The last run of the same checks" is the newest kept run with the same config in which every check that runs now ran too. The message says how to stop it for good: have the check write the file only when its content changes, or take it out of git.
+- In `mode: async` the agent is expected to edit while the checks run. A run whose checks all passed never wakes it; the changed files are handed over as information with the next turn. The run still exits 1 and is no evidence for the Stop hook, because it did not see the final files.
+- A submodule counts as one file of the commit: its content is the commit that is checked out in it, plus the edits to its files. New files in it do not count.
+- Remaining gap: a file of the commit that is edited by hand during two runs in a row looks the same as one a check writes, so the second run is accepted although it may not have seen the last edit.
+- Remaining gap: a source file that is not in the commit yet and is created or edited during a run does not make that run red, so the Stop hook can accept a run that never saw the final version. It is checked once it is committed. A file that is changed and put back within one run is not noticed either.
+- Affects: `RunReport::exit_code`, `RunReport::changed_during_run`, the pass cache, the flaky history, `preci signoff`.
+
+## A push that includes HEAD is checked, whatever else goes along
+
+- Date: 2026-12-22
+- Decision: this amends "Git pre-push hook never blocks on preci's own failures", which ran the checks only for a push of exactly HEAD. The git hook now runs them whenever a pushed branch is at HEAD (`git push origin main other`, `--all`, a delete plus an update), and HEAD's result decides the whole push. Other branches and tags in the same push are named in a note as not checked; a tag that points at HEAD is not. A push without HEAD is still let through with `preci: pushing a commit other than HEAD — not checked (run preci run on it first)`, and a push of only deletes or tags still exits at once.
+- The agent hooks always check HEAD. When the command names a branch or tag at another commit they print the same notes.
+- Reason: `git push origin main other` moved the remote `main` to a commit whose checks fail, because the second ref turned the check off. A pre-push hook can only stop the whole push, so a failing HEAD has to hold the other refs too.
+- Affects: `plan_push` and `pre_push` in `crates/preci-cli/src/cmd/hook/agents.rs`, `docs/agents/git-hook.md`.
+
+## A `.preci.yml` that preci cannot use blocks the push
+
+- Date: 2026-12-22
+- Decision: a `.preci.yml` that cannot be read or is invalid is the user's config, not an internal error. A `paths` entry that is not a glob, and checks that wait for each other through `depends_on`, are invalid too. With an `org` block the loop check runs on the file and again on the merged config. The hooks that can block (Claude and Codex PreToolUse, git pre-push) block, with a message that names the file, the line when it is known, and `preci doctor`. The Stop hook only warns. Nothing is written to `hook-errors.log`. Every other failure inside preci still fails open.
+- A git push that would not have been checked anyway (only deletes, only tags, or no branch at HEAD) is not held.
+- Reason: a typo such as `mode: blok` turned the gate off and blamed "internal error", so a person who had asked for blocking checks had none and was not told why. The fix is one edit away, and `git push --no-verify` still works.
+- Affects: `BackendError` in `crates/preci-agents/src/claude/hook.rs`, `crates/preci-cli/src/cmd/hook.rs`, `preci doctor` wording, `docs/agents/`.
+
+## git's environment: settings are passed on, the repo location is used once
+
+- Date: 2026-12-22
+- Decision: preci's own git calls and every check run without the variables that name a repo (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the rest of `git rev-parse --local-env-vars`). They keep `GIT_CONFIG_PARAMETERS` (`git -c`) and `GIT_CONFIG_COUNT` with its keys and values: those hold settings.
+- Before the variables are dropped, `Repo::discover` asks git which repo they name. If git would not find that repo from its working tree (`git --git-dir=X --work-tree=Y push`), the `Repo` remembers the git folder and names it in each of preci's own git calls. Checks are not told.
+- A git hook that finds no repo with files says that nothing was checked, and exits 0: preci cannot know what the repo wants. This includes a push from a bare repo.
+- A repo that git refuses because another user owns it (`safe.directory`) is for the user to fix, like an invalid config: the hooks show git's own fix command and block, unless its `.preci.yml` says `mode: warn` or `async`. That file is read without git. A file with an `org` block blocks, because the policy may be stricter.
+- Reason: containers pass `safe.directory` and tokens through `GIT_CONFIG_COUNT`. Without them preci's git refused the repo, the hook failed open, and good checks failed. With an explicit `GIT_DIR` the hook found no repo and let the push through without a word.
+- Affects: `preci_core::proc`, `Repo::discover`, `Repo::command`, `Repo::hand_over`, `BackendError::Unchecked`.
+
+# Phase 2 decisions
+
+"Open" means the user may still change it.
+
+## P2-1: The server uses rusqlite and postgres, not sqlx
+
+- Date: 2026-12-22
+- Decision: The server uses rusqlite and postgres, not sqlx.
+- Reason: sqlx 0.9.1 needs Rust 1.94, above our 1.89 MSRV, and its SQLite driver can't be linked next to rusqlite 0.44. `$1` parameters and `ON CONFLICT DO NOTHING` let both databases share one SQL text. Calls run in `spawn_blocking`.
+- Affects: §8 Server.
+
+## P2-2: TLS uses rustls with ring
+
+- Date: 2026-12-22
+- Decision: TLS uses rustls with ring.
+- Reason: ureq's default pulls in aws-lc, which needs a C build on every OS.
+- Affects: preci-client, preci-server, preci-cli dependencies.
+
+## P2-3: `preci/verified` is never `neutral` or `skipped`
+
+- Date: 2026-12-22
+- Decision: `preci/verified` is never `neutral` or `skipped`.
+- Reason: GitHub counts both as passing ([F2]). Waiting is `in_progress`; everything unproven is `failure` or `action_required`.
+- Affects: §7, `preci/verified`.
+
+## P2-4: The App asks for `statuses: write` as well as `checks: write`
+
+- Date: 2026-12-22
+- Decision: The App asks for `statuses: write` as well as `checks: write`.
+- Reason: GitHub requires it to pin an App as the expected source ([F3]). It doesn't get `contents: write`.
+- Affects: GitHub App manifest.
+
+## P2-5: Hosted jobs are listed, not inferred
+
+- Date: 2026-12-22
+- Decision: Hosted jobs are listed, not inferred.
+- Reason: A `hosted:` list names each job and matrix leg with its OS and toolchain. Reading them out of workflow files would mean emulating Actions. A checker (T19) compares the list with the files.
+- Affects: §7.2.
+
+## P2-6: A PR can't weaken its own fallback
+
+- Date: 2026-12-22
+- Decision: A PR can't weaken its own fallback.
+- Reason: `workflow_dispatch` runs the PR branch's copy of the workflow ([F5]). If that file, a reusable workflow it calls or an action under `.github/actions` differs from the tip of the default branch, its result needs a CODEOWNER's approval.
+- Affects: §7.1.
+
+## P2-7: Fork PRs are never dispatched
+
+- Date: 2026-12-22
+- Decision: Fork PRs are never dispatched.
+- Reason: The fork's branch isn't a ref in the base repo. The check becomes `action_required` and tells a maintainer to check out the PR and run `preci verify`. A fork that is picked for a spot check needs a CODEOWNER's approval instead of the hosted run.
+- Affects: §7.1.
+
+## P2-8: Default-branch CI keeps its `push` trigger
+
+- Date: 2026-12-22
+- Decision: Default-branch CI keeps its `push` trigger.
+- Reason: §7.1 has the server dispatch it; GitHub already does that without us, and it still works when the server is down.
+- Affects: §7.1.
+
+## P2-9: Repo config and trust keys come from the tip of the default branch
+
+- Date: 2026-12-22
+- Decision: Repo config and trust keys come from the tip of the default branch. If `.preci.yml` at the merge-base asks for something else than the tip's, and the PR's own copy does too, the answer is `action_required`: update this branch. The client applies the same rule before it signs.
+- Reason: A removed key stops working at once, even for old branches. The config first came from the merge-base, as in Phase 1. Review C showed that a PR can choose its merge-base: any old commit, even one in the middle of a merged PR, with weaker checks. A commit that passed is still judged by the tip it passed against, so a later change on the default branch doesn't turn it red.
+- Affects: §8.
+
+## P2-10: With `org:` set, auto-detection is off
+
+- Date: 2026-12-22
+- Decision: With `org:` set, auto-detection is off.
+- Reason: The server can't reproduce what a laptop detects, so it couldn't compute the expected hash.
+- Affects: §8.
+
+## P2-11: A verified run uses no cached passes and no path skipping
+
+- Date: 2026-12-22
+- Decision: A verified run uses no cached passes and no path skipping.
+- Reason: "Covered" then always means "ran on this commit". It costs local time.
+- Affects: §7.2, `preci verify`.
+- Status: open.
+
+## P2-12: A failed or `modified` submission holds the check at `failure`
+
+- Date: 2026-12-22
+- Decision: A failed or `modified` submission holds the check at `failure` until a newer acceptable submission for that commit.
+- Reason: Hosted fallback starts only when nothing was submitted.
+- Affects: §7.1, server decisions.
+- Status: open.
+
+## P2-13: Spot-checked PRs wait for the hosted result
+
+- Date: 2026-12-22
+- Decision: Spot-checked PRs wait for the hosted result. A pick stays with the PR until one check has finished, and closing the PR doesn't end it. A suspension holds for every device of the person, enrolled before or after, until an admin restores one.
+- Reason: Otherwise a PR could merge green and turn red afterwards, and a new commit, a closed PR or a new device would be a way out.
+- Affects: §7, spot checks.
+- Status: open.
+
+## P2-14: Bundle version = the release workflow's `github.run_number`
+
+- Date: 2026-12-22
+- Decision: Bundle version = the release workflow's `github.run_number` (plus an optional base).
+- Reason: It rises with each run and stays the same on a re-run ([F6]), so re-running an old release can't publish old policy as new.
+- Affects: §8, policy release.
+
+## P2-15: The CLI creates the policy repo and signing key; the wizard shows the command
+
+- Date: 2026-12-22
+- Decision: The CLI creates the policy repo and signing key; the wizard shows the command.
+- Reason: If the server did it, the server would hold the signing key.
+- Affects: §10.2.
+
+## P2-16: `preci propose` always uses the user's `gh`
+
+- Date: 2026-12-22
+- Decision: `preci propose` always uses the user's `gh`.
+- Reason: That avoids giving the App `contents: write`.
+- Affects: §8.
+
+## P2-17: First run uses a one-time setup token printed in the server log
+
+- Date: 2026-12-22
+- Decision: First run uses a one-time setup token printed in the server log.
+- Reason: OIDC can't protect the page that configures OIDC.
+- Affects: §10.2.
+
+## P2-18: The CLI proves its device key to get a 1-hour token
+
+- Date: 2026-12-22
+- Decision: The CLI proves its device key to get a 1-hour token.
+- Reason: There is no refresh token to steal. Devices must log in again after 30 days, so someone removed from SSO loses access.
+- Affects: §8 Auth.
+
+## P2-19: A CODEOWNER can't label their own PR
+
+- Date: 2026-12-22
+- Decision: A CODEOWNER can't label their own PR.
+- Reason: GitHub blocks approving your own PR but not labelling it.
+- Affects: §7.3, org overrides.
+- Status: open.
+
+## P2-20: The hash covers the resolved guard level
+
+- Date: 2026-12-22
+- Decision: The hash covers the resolved guard level.
+- Reason: `guard` may be absent, meaning it follows `mode`. The effective config always writes the resolved value, so "absent" and "the same value written out" hash alike. The `warn` that stage `report` applies locally isn't part of the hash.
+- Affects: §8, config hash.
+
+## P2-21: A guard flag needs a CODEOWNER for `verified` even when `guard: warn`
+
+- Date: 2026-12-22
+- Decision: A guard flag needs a CODEOWNER for `verified` even when `guard: warn`.
+- Reason: §7 requires that the guard passed. `warn` only means the developer's push isn't blocked.
+- Affects: §7, server decisions.
+- Status: open.
+
+## P2-22: Command approval starts from a baseline
+
+- Date: 2026-12-22
+- Decision: Command approval starts from a baseline.
+- Reason: Org bundle commands are asked about the first time. In a repo without an org, the first base `.preci.yml` seen on a machine is recorded without asking, and only later changes ask, so the 2-minute first run stays prompt-free.
+- When the default branch's `.preci.yml` cannot be used and the working copy can, the working copy's commands need the approval. It is likely a repair of a file that came with a pull, and its commands came with it.
+- Affects: §7.3; Phase 1 has no such approval.
+
+## P2-23: `preci verify --approved` runs the approved checks and ignores the working copy's `.preci.yml`
+
+- Date: 2026-12-22
+- Decision: `preci verify --approved` runs the approved checks and ignores the working copy's `.preci.yml`.
+- Reason: A PR that edits `.preci.yml` would otherwise always be `modified` and could never pass. Its result is `compliant` because the approved checks are what ran; the edit takes effect only after review and merge.
+- Affects: §8.
+
+## P2-24: Left out of Phase 2
+
+- Date: 2026-12-22
+- Decision: Not in Phase 2: uploading failed logs (§8 opt-in), private Sigstore, SCIM, GHES testing.
+- Reason: None is in the §10 scope or exit test. The GitHub base URL is configurable from day one.
+- Affects: phase 2 scope.
+
+## A hosted job can be claimed only from the layer that owns it, or above
+
+- Date: 2026-12-22
+- Decision: the owner of a hosted job is the highest layer that lists it or names it in `replaces`. A lower layer's check cannot claim it. If several allowed checks claim one job, it is covered only when all of them passed.
+- Reason: a repo could otherwise add a check that always passes and keep a job the org requires from running.
+- Affects: design §7.2 and §8, `preci_core::policy`, phase 2 plan T3 and T13.
+
+## With an `org:` block, check names are resolved after the layers are merged
+
+- Date: 2026-12-22
+- Decision: names in `depends_on` and `replaces` are checked on the merged config when `.preci.yml` has an `org:` block. An unknown name is still an error. Without `org:` they are checked when the file is read, as before.
+- Reason: a repo's check may depend on a check that only the policy defines.
+- Affects: design §8, `preci_core::config`, `preci_core::policy::check_names`.
+
+## P3-1: An eval's verdict is a field on the check result, not a new check status
+
+- Date: 2026-12-22
+- Decision: `partial` and `regressed` are stored as `Failed` plus `eval.verdict`, like `not_started`.
+- Reason: Every place that asks "did it fail" stays right without a change, which a new status couldn't promise.
+- Affects: §9, `preci_core::report`.
+
+## P3-2: preci runs the eval tool once per trial
+
+- Date: 2026-12-22
+- Decision: Three separate runs instead of the tool's own `--repeat`.
+- Reason: The budget can stop between trials, and all four tools behave alike.
+- Affects: §9, eval runner.
+
+## P3-3: The unit of an eval is the case
+
+- Date: 2026-12-22
+- Decision: Scores are averaged over trials per case, then head minus base per case, then a t interval over cases.
+- Reason: Trials of one case aren't independent samples, so counting them as such would make the interval too narrow. Based on paired differences as in [G11].
+- Affects: §9, `preci-evals`.
+
+## P3-4: An eval has three outcomes, with a margin
+
+- Date: 2026-12-22
+- Decision: `regressed` when the whole interval is below 0 and the mean drop is larger than `max_drop`; `passed` when the interval's lower end is no worse than `-max_drop`; anything else is `inconclusive`. Defaults: 3 trials, 95% confidence, `max_drop` 5 points, and at least 5 paired cases.
+- Reason: A small or noisy suite must be able to say "can't tell" instead of claiming a pass or a drop it can't support.
+- Affects: §9, `EvalSpec`.
+
+## P3-5: `inconclusive` warns and passes by default
+
+- Date: 2026-12-22
+- Decision: `on_inconclusive: fail` makes it fail.
+- Reason: The recommended answer in the phase 3 plan §6. An org can choose the strict setting.
+- Affects: §9.
+- Status: open.
+
+## P3-6: Model calls go through a loopback proxy on the laptop
+
+- Date: 2026-12-22
+- Decision: It forwards to the provider or to the org proxy.
+- Reason: The tool gets a random local address, so its own key passes through unchanged and an org key never reaches the laptop.
+- Affects: §9, `preci-llm`.
+
+## P3-7: preci has no built-in price list
+
+- Date: 2026-12-22
+- Decision: A dollar cap needs `prices:` in the config; a token cap needs nothing.
+- Reason: A price list in the binary would be wrong within months and nobody would notice.
+- Affects: §9, `eval.budget`.
+- Status: open.
+
+## P3-8: The response cache key includes the trial number
+
+- Date: 2026-12-22
+- Decision: Each trial gets its own cached answers.
+- Reason: Otherwise three trials would get one answer three times and the interval would shrink to nothing.
+- Affects: §9, org model proxy.
+
+## P3-9: Quarantined failures pass, visibly
+
+- Date: 2026-12-22
+- Decision: A failure passes only for a test listed in the policy repo, by name, with an end date at most 30 days away, and only if every failure of that check is listed.
+- Reason: This amends "a failing check never reports green". It is reviewed, ends by itself and is always shown.
+- Affects: §10 Phase 3, `verified`.
+- Status: open.
+
+## P3-10: Build hosts take names, not commands
+
+- Date: 2026-12-22
+- Decision: The queue holds repo, commit and check names. The host resolves the approved config itself.
+- Reason: A hacked server can't run code on hosts.
+- Affects: §3 anti-goal, §10 Phase 3.
+
+## P3-11: A commit reaches a host through `refs/preci/host/<sha>` on the repo's own remote
+
+- Date: 2026-12-22
+- Decision: The ref is deleted afterwards, and uncommitted work is never sent.
+- Reason: At the push gate the commit isn't on any branch yet, and source must not go through the server.
+- Affects: §10 Phase 3, build hosts.
+- Status: open.
+
+## P3-12: A host operator approves policy commands once, at a terminal
+
+- Date: 2026-12-22
+- Decision: `preci host trust` means "this machine runs whatever the signed org policy says".
+- Reason: Asking again for each policy change would stop the queue until someone logs in.
+- Affects: §7.3, build hosts.
+- Status: open.
+
+## P3-13: Host results travel inside the laptop's attestation
+
+- Date: 2026-12-22
+- Decision: They are separately signed envelopes in `host_runs`.
+- Reason: The server still judges one submission per commit.
+- Affects: §7, `preci_attest::statement`.
+
+## P3-14: GitLab uses commit statuses with "Pipelines must succeed", not external status checks
+
+- Date: 2026-12-22
+- Decision: `preci/verified` is a commit status there.
+- Reason: External checks need Ultimate, and one that stays pending for more than two minutes counts as failed ([G2]), which a 10-minute check would hit every time.
+- Affects: §4, GitLab.
+- Status: open.
+
+## P3-15: Conditions fail closed
+
+- Date: 2026-12-22
+- Decision: `when:` is CEL over the changed files, the branch and the repo. An expression that fails or runs too long, or a change of more than 300 files, means the check runs.
+- Reason: GitHub's compare lists at most 300 files ([G8]), so both sides use that limit. `cel` is 0.16.1, not the 0.15 of the plan, because 0.15 has no limit on iterations.
+- Memory and work: before a condition runs, `preci-when` works out from its text and the change how large its values and how much its work can get. Above 16 MiB for a value, 256 MiB of work or 256 KiB for all regexes together, the check runs. A regex has to be written out in the condition. It is built once, when the condition is parsed; `cel` itself builds it again in every step of a loop, which took 29 s for one condition. A thread of its own evaluates, for 5 seconds at most. The server evaluates conditions as well, over file names that anyone who opens a PR chooses, and `cel` itself limits only iterations and nesting.
+- Affects: §5, `preci-when`.
+
+## P3-16: Left out of Phase 3
+
+- Date: 2026-12-22
+- Decision: SCIM groups, promptfoo red-team runs, the OpenAI Batch and Realtime APIs in the proxy, GitLab external status checks, Bitbucket Data Center, publishing the extension or chart, private Sigstore and log upload.
+- Reason: None is in the §10 scope or exit test. The last two are still open from P2-24.
+- Affects: phase 3 scope.
+
+## Revoking a bundle key takes its bundles out of use
+
+- Date: 2026-12-22
+- Decision: the server uses a bundle only while a registered key that wasn't revoked signed it. That covers the newest bundle, a bundle by version, the version comparison at publishing, new nonces and intake. An admin revokes a key with `POST /api/v1/bundle-keys/revoke`; the setup token can't. It is final, and it queues a sweep. A bundle that several keys signed stays while one of them does.
+- Decision: `bundles::latest` and `bundles::version` return the signers with the payload, in the text form of `org.bundle_keys`. Whoever judges a result has to compare them with the repo's default branch.
+- Decision: a new version may be at most 1,000,000 above the highest one ever published, counting bundles of revoked keys. Versions are workflow run numbers: one run a minute with nothing published would take almost two years to get there.
+- Reason: a leaked key could publish a policy without checks that the server kept judging by after the key was removed, and one bundle with the highest possible version blocked every later release. Bundles of revoked keys count for the upper limit because laptops may have seen them and refuse lower versions.
+- Trade-off: revoking the only key leaves the server without a policy until the next release. A release may replace a revoked bundle of the same version, whose envelope is then gone.
+- Affects: design §8, `preci-server` (`bundles.rs`, `intake.rs`), phase 2 plan T11, T13 and T17, the policy repo's README.
+
+## The setup link stops working for the sign-in provider once an admin has signed in
+
+- Date: 2026-12-22
+- Decision: until an admin has signed in, the setup link can save the provider again. After that only an admin's browser session can, also when setup is finished. A change of issuer or admin address ends all web sessions, unused enrollment tokens, waiting logins and admin rights in the same transaction. Enrolled devices stay. `preci-server --reset-setup` does the same and prints a new setup link.
+- Reason: the link is printed in the server's log. Whoever reads that log must not be able to swap a working provider for their own. The reset needs access to the database, which is already full control.
+- Affects: `POST /api/v1/setup/oidc`, plan T17.
+
+## The first admin can be confirmed by hand when the provider doesn't vouch for the address
+
+- Date: 2026-12-22
+- Decision: the first admin still needs `email_verified: true` with the address given at setup. If the provider leaves the claim out, the server logs a warning, and the holder of the setup link can confirm the person by issuer and subject after they have signed in (`/api/v1/setup/admin`). Only someone who signed in with the admin's address can be confirmed, and only while there is no admin.
+- Reason: some providers never send the claim. Trusting an unverified address would make anyone who can type it an admin.
+- Affects: design §8, setup page.
+
+## The provider's document is read every 10 minutes, and 8 sign-ins run at once
+
+- Date: 2026-12-22
+- Decision: the provider's addresses and keys are kept for 10 minutes and read again at once when a token's signature doesn't match them. At most 8 requests may use the provider at a time. Others wait 3 seconds, then get `503 sign_in_busy`. At most 10000 device-code logins may wait. Only a provider on the server's own computer may name addresses on that computer.
+- Reason: sign-in needs no login, and a slow provider could otherwise hold every thread that other requests need.
+- Affects: `identity::oidc`, `identity::cli_login`.
+
+## The session cookie is `__Host-preci_session` on https
+
+- Date: 2026-12-22
+- Decision: with an https public address the cookie has the `__Host-` prefix. On plain http it is `preci_session`, because browsers refuse the prefix there. Both consent pages say who is signed in.
+- Reason: a sibling site could otherwise plant a session, and someone would connect their computer to another person's account.
+- Affects: `auth`, `schemas/api.openapi.yaml`. Everyone signs in once more after the upgrade.
+
+## Enrollment doesn't prove that the client holds the key
+
+- Date: 2026-12-22
+- Decision: accepted as it is. Someone who knows a public key can enroll it for their own account, but can't sign with it.
+- Reason: the client makes a new key at each login and sends it only then, so a key that others know is one that is already enrolled. A proof would change every enrollment call of the client.
+- Affects: phase 2 plan T5 and T9.
+
+## One server per database, held by a lock
+
+- Date: 2026-12-22
+- Decision: a server holds an advisory lock on Postgres, or a lock on `preci.lock` in the data folder with SQLite. A second one waits 30 seconds, then exits. If the connection with the Postgres lock breaks, no new job starts until the lock is held again.
+- Reason: a starting server queues again what was running, and identical jobs are kept apart inside one process. With two servers both would run a job twice. A pooler in transaction mode breaks such a lock, so `PRECI_DATABASE_URL` must point at Postgres itself or at a pooler in session mode.
+- Affects: `store::lock`, `jobs`, deployment docs.
+
+## How a job ended is kept until the database has it
+
+- Date: 2026-12-22
+- Decision: an outcome that can't be saved is saved again before the next job is taken. Rows marked `running` that no worker holds are queued again after a failed claim or a lost lock. A push of a waiting job no longer resets its failed tries.
+- Reason: after a short database outage such a job stayed `running`, and kept identical jobs from running until a restart. A job pushed every few minutes could fail forever without being listed as failed.
+- Affects: `jobs`. A job may still run twice, as before.
+
+## A stop waits 5 seconds for clients, and for running jobs
+
+- Date: 2026-12-22
+- Decision: on a stop signal no new job starts, open requests get 5 seconds, and running jobs finish. A second signal ends the process at once with exit code 130. A request must send its body within 30 seconds.
+- Reason: `docker stop` kills after 10 seconds. One slow client used to hold the server until then.
+- Affects: `serve`, `http`.
+
+## Clean checkouts live in the user's cache folder, not in `.git/preci`
+
+- Date: 2026-12-22
+- Decision: the worktrees of `preci verify` are in `<cache folder>/preci/trees/<repo>/<key>`, or under `PRECI_CONFIG_DIR` when that is set. `<repo>` is a short hash of the repo's common git folder. On Unix only the user can open `trees`. No name in the path is one that tools skip (`.git`, `node_modules`, `target`, ...). The two newest per repo are kept. `preci clean` removes those of the repo, and each run removes those of repos that are gone.
+- Reason: Jest skips every path with `/.git/` in it. Measured with the current version: a failing test exits 1 in a normal folder, and 0 under `.git/preci/verify/k` with `--passWithNoTests`, because no test is found. That would be signed as a pass. A folder below the repo also lets Node, ESLint and Cargo find files of the working copy by walking up.
+- The temporary checkout of the base commit (`base-<run>`) is in the same place. In `.git/preci/tmp` a Jest failure that is also on base was labelled NEW.
+- Affects: phase 2 plan T12, `preci_cli::verify::worktree`, `preci_cli::probe`.
+
+## A check that can't run on this computer does not make a verified run fail
+
+- Date: 2026-12-22
+- Decision: a verified run is signed `PASSED` when nothing failed, timed out or could not start, and every required check either passed or was left out because of its `os` or `where: remote`. Those are listed as skipped, and the server demands hosted proof for them. Any other reason for not passing makes it `FAILED`. When no check ran, nothing is signed.
+- Reason: a repo with one required Linux-only check could otherwise never go green from a Mac or Windows laptop.
+- Affects: design §8, phase 2 plan T12 and T13.
+
+## Reported files are relative to the repo root
+
+- Date: 2026-12-22
+- Decision: every file in a failure is relative to the repo root, with `/`, also when the check has a `cwd`. A relative path is looked up in the check's folder first and then in the repo root. An absolute path counts when it is in the checkout the check ran in, or for a base run in the checkout that one was made from. A file outside the repo, or a relative one that is in neither folder, stays as the tool printed it. `preci_core::paths::CheckDir` does this, and turns a file back into the tool's form when failed tests are run again.
+- Decision: fingerprints keep using the path relative to the check's folder. They did not change for checks with a `cwd`, nor for relative paths, nor for absolute paths that start with the check's folder as git spells it. They don't depend on which files exist, so a base run and a head run agree.
+- Changed fingerprints: absolute paths that preci used to leave absolute, because they had a `\\?\` prefix, went through a link, or were in the repo but outside the check's folder. Those contained the checkout's own path, so a base run could never match them. Their history starts again.
+- Trade-off: two checks in different folders with the same test name, message and relative path still share one fingerprint, as before. Using the repo path would separate them, but would drop the history of every check with a `cwd`.
+- Affects: agent digest, `--json`, MCP answers, the VS Code extension, `preci-core` (`paths.rs`), `preci-cli` (`pipeline.rs`), `preci-digest`.
+
+## P3-17: A forge without tree hashes relies on the commit id
+
+- Date: 2026-12-22
+- Decision: `Forge::commit_tree` returns `Result<Option<String>>`. `None` is a fixed property of the forge, and only Bitbucket Cloud has it. There, `evaluate` still requires the attested commit to equal the head exactly, leaves out the tree comparison, and says so in the check text. A failed or empty answer is an error and proves nothing.
+- Reason: the Bitbucket Cloud REST API returns no tree hash for a commit (https://api.bitbucket.org/swagger.json). The commit id fixes the tree.
+- Affects: §7, `Forge`, T8, T9, T16.
+
+## The allow-list covers what a command runs with, and what an open field changes
+
+- Date: 2026-12-22
+- Decision: with `allow` set, a check in a policy file may set only the environment variables that `allow_env` in `org.yml` lists, compared exactly. Its `cwd` has to stay inside the repo; `/`, `\` and drive letters are read the same way on every system.
+- Decision: the same rules hold when `.preci.yml` changes a field that a policy check lists under `overridable`. The policy's value stays and a note says so. Checks that `.preci.yml` adds itself aren't affected.
+- Reason: `env: {PATH: ./tools}` or `NODE_OPTIONS` turns an allowed `npm test` into another program, and an open `run` let a repo turn a required test into `true`. A list of forbidden names would always miss some.
+- Limits: a folder in the repo can be a link that leads out of it, and an allowed command still runs what the repo tells it to.
+- Affects: design §8, `preci_core::policy` (`OrgPolicy::allow_env`), `schemas/policy.schema.json`.
+
+## Policy that would silently do nothing is an error
+
+- Date: 2026-12-22
+- Decision: these are errors in a policy file: a glob under `protected` or `paths` that can't be read, a name written twice in one mapping (`checks`, `env`, `runner_rates`), and a YAML file whose ending isn't exactly `.yml`. The first two are errors in `.preci.yml` too, for `checks`, `env` and `paths`.
+- Decision: the guard flags a `protected` pattern that it can't read as a protected-file edit without a file, on every run, because nobody can say what the pattern should have covered.
+- Decision: a policy check that replaces a hosted job which no policy file lists is allowed. `preci policy check` prints a note, because each repo then says which system the job needs.
+- Decision: `required` changes an upper layer's value only when the file writes it. `Config::required_set` remembers that, outside the JSON and the hash.
+- Reason: each of these looked fine in review and then protected nothing, dropped a check, or applied a setting nobody wrote.
+- Affects: `preci_core::{config, policy}`, `preci-guard`, `preci policy check`.
+
+## The signing key is stored only where the branch `main` alone can use it
+
+- Date: 2026-12-22
+- Decision: `preci policy key` accepts a `release` environment with a custom list that holds the branch `main` and nothing else. An empty list gets `main`. Any other entry, a tag called `main` included, stops it before a key is made, and the message names the entries. preci removes nothing itself.
+- Decision: an environment for protected branches is accepted only when `main` has a branch protection rule. GitHub: "If no branch protection rules are defined for any branch in the repository, then all branches can deploy" (https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments, read 2026-12-22).
+- Limits: with the second kind, other protected branches can use the key too. Rulesets don't count as protection rules here.
+- Affects: `preci policy init`, `preci policy key`.
+
+## A release is built from the commit, not from the folder
+
+- Date: 2026-12-22
+- Decision: `preci policy release` reads the policy files from the commit with `git ls-tree` and `git cat-file`, and refuses if the folder holds other policy, apart from line ends. A link or submodule in a policy place is an error.
+- Reason: `git status` names neither the files of a repo inside the repo nor files marked `skip-worktree`, so unreviewed policy could be signed.
+- Affects: `preci policy release`.
+
+## The policy repo checks preci's build provenance before it runs preci
+
+- Date: 2026-12-22
+- Decision: both workflows of the template download the release archive and run `gh attestation verify` on it with `--repo`, `--signer-workflow`, `--source-ref refs/tags/v<version>` and `--deny-self-hosted-runners`. Only then is it unpacked. They no longer run `install.sh`.
+- Reason: a release's files, its checksums included, can be replaced by whoever can edit the release, and the signing key goes to the installed program. A pinned SHA-256 would do as well, but the template is built into preci, and a binary can't hold the checksum of its own archive.
+- Source: https://cli.github.com/manual/gh_attestation_verify, read 2026-12-22.
+- Open: preci has no release yet, so the step hasn't run. GitHub's docs don't say whether the token of another repo's workflow can read the attestations of a public repo. Try both before the first org uses the template. Immutable releases should also be turned on for the preci repo.
+- Affects: `templates/policy-repo`, plan T11.
+
+## What the server checks in a bundle, and for a nonce
+
+- Date: 2026-12-22
+- Decision: a bundle names the server it is for (`server`, optional so that older bundles stay readable). The server refuses a bundle for another address, one whose `org` differs from `name` in its org.yml or from the policy it already has, one that lasts more than 90 days, and one issued more than 5 minutes in the future.
+- Decision: the client refuses a bundle, fresh or saved, that names another server than `org.server` of the repo. The addresses are compared parsed: the case of the host, the default port and a slash at the end don't matter.
+- Decision: a bundle may have 3 signatures at most. The server checks 60 bundles without a registered signature a minute. Then it answers 429 to everyone until the minute is over, because it can't tell a release from a forgery without checking. The count is per process and not per sender: behind a proxy all senders look the same.
+- Decision: a nonce is refused when the repo isn't on the server's own GitHub host, when the newest policy has expired, and after 200 runs of one device within an hour. Rows are deleted a day after they expire.
+- Decision: a result with text in a guard message is refused, and its nonce is used up.
+- Trade-off: to rename an org, revoke the keys of the old policy first. Someone who floods the publish address can delay a release; a policy lasts 30 days and is renewed weekly.
+- Affects: design §8, `preci_attest::bundle`, `preci-server` (`bundles.rs`, `intake.rs`).
+
+## P3-18: Resetting setup turns SCIM off, but lets nobody back in
+
+- Date: 2026-12-22
+- Decision: `preci-server --reset-setup` also removes the SCIM token, which turns SCIM off, and prints that. People whom SCIM made inactive or removed stay refused. People it doesn't know can sign in again. An admin turns SCIM on again with a new token.
+- Decision: SCIM is on once there is a token and the identity provider has sent the first person. A token alone locks nobody out.
+- Decision: a person removed through SCIM answers 404 and frees the user name, as RFC 7644 section 3.6 asks. Their row stays, so that preci still knows whom to refuse.
+- Reason: SCIM refuses everyone it doesn't list. If the old identity provider is gone, nobody could sign in through a new one, and the reset is the only way back in.
+- Limit: someone who was removed or made inactive and later returns under a new provider needs to be added through SCIM again.
+- Affects: `scim`, `settings::reset_setup`, `identity::enroll`, admin docs.
+
+## P3-19: Lower layers can't loosen an eval, a build host or a condition
+
+- Date: 2026-12-22
+- Decision: `eval`, `host` and `when` follow the rule of every other field: a team file, a repo file or `.preci.yml` changes them only where the check lists them under `overridable`. A refused change is a problem in the policy repo and a note on the laptop. Both name the field and the next step.
+- Decision: two changes of an eval are always allowed, because they are stricter: a lower or additional cap in `budget`, and `on_inconclusive: fail`. A cap that the lower file doesn't name stays. Every other difference is refused by its own name, such as `eval.max_drop`. A setting that is left out of an `eval` block counts as its default there, so it can be refused too; the message says so. With `eval` open, the lower block replaces the whole upper one.
+- Decision: a change of `kind` to or from `eval` needs both `kind` and `eval` open.
+- Decision: with `allow` set, `eval.output` in a policy check has to stay in its folder, like `cwd`.
+- Decision: the prices in `model_proxy` win over `eval.prices` in every file, `org.yml` included. A price that is too low would make a budget in dollars last longer.
+- Limits: `where: local` is the default, so a lower file that writes it over `where: host` changes nothing and isn't told. The same goes for other fields written at their default.
+- Affects: design §8, `preci_core::policy`, `preci policy check`, `preci propose`, `PUT /api/v1/bundles`.
+
+## P3-20: Only `quarantine.yml` can excuse a test
+
+- Date: 2026-12-22
+- Decision: entries are read from `quarantine.yml` at the top of the policy repo and nowhere else. In a team or repo file, or in `.preci.yml`, `quarantine` is an error that says where it belongs.
+- Decision: an entry names one repo, check and test. Names are compared exactly, and one that starts or ends with `*` is an error. The check has to be defined by a policy file for that repo.
+- Decision: `until` is the last day that counts, in UTC, at most 30 days ahead. `preci policy check`, `preci policy release` and the server refuse a later one. `Effective::quarantined` also ignores it, in case a policy was signed some other way.
+- Decision: an entry that has ended is never a problem, so an old file doesn't block a release.
+- Affects: design §8, `preci_core::policy` (`Quarantined`, `PolicySet::problems_at`), `preci quarantine add`.
+
+## P3-21: Policy files name a repo with its host
+
+- Date: 2026-12-22
+- Decision: team lists, repo files and quarantine entries match the full name of a repo. Before, `acme/app` on GitLab got the rules that were written for `acme/app` on GitHub.
+- Decision: a name without a host is on github.com, as everywhere else. `repos/<name>.yml` stands for the org's repo of that name on github.com. For any other host the file is `repos/<host>/<owner>/<name>.yml`, such as `repos/gitlab.com/acme/platform/app.yml`. The owner is written out, because on another host it can differ from the org's name, and GitLab has groups in groups. Folders work on every system, while `:` isn't allowed in file names on Windows.
+- Decision: a file under `repos/github.com/` is an error, so that a repo has one place for its file.
+- Decision: `preci policy check` and `preci policy release` print the full names. When the policy repo is on another host than the repos it names, `preci policy check` prints what to write instead. A repo whose path is listed only for another host gets a note, in `preci status` and in each run.
+- Consequence: an org that has only GitHub Enterprise Server has to add its host to these names. `org.yml` still applies to every repo.
+- Affects: design §8, `preci_core::policy`, `preci-server` (`views.rs`).
+
+## P3-22: What a person agrees to with `preci host trust`
+
+- Date: 2026-12-22
+- Decision: a build host keeps, for each server, the fingerprints of the keys that may sign the policy and the owners or repos it runs checks for. `preci host trust <server>` shows both before it asks for the code. `--repo <owner>` or `--repo <owner>/<name>` names what to serve and can be repeated. Without it, it is the org's own name as an owner on github.com.
+- Decision: the host refuses a job for any other repo before it fetches anything, and a policy that no confirmed key signed before it runs anything. The refusal ends with the `preci host trust` command that would allow it. The policy itself may change without a new question.
+- Reason: a job names a repo, and the repo's default branch names the policy keys. Whoever controls the server could offer a repo of their own with their own key and commands. The signature alone doesn't stop that.
+- Decision: on a host nobody approves single commands. Host trust stands for that, and it holds only because commands come from the signed policy and from `.preci.yml` on the default branch, never from the server or the commit.
+- Decision: a check on a host gets a fixed list of variables (`crates/preci-cli/src/host/env.rs`) and what its own `env` sets. Proxy settings and `SSH_AUTH_SOCK` are not on the list. git finds no user or system config there.
+- Decision: a host answers a job it won't do with a signed result that isn't passed, in which every check is skipped and the config hash is empty. The laptop shows that as "the build host refused, and nothing was run", never as failed checks.
+- Limits: this is no sandbox. A check runs as the operator's user and can read that user's files, the host's key and git logins included. Ignored files that a check leaves in a worktree can still be there for the next commit that uses it. Git LFS files stay pointers on a host.
+- Affects: design §8, `preci_cli::host`, `preci host`.
+
+## P3-23: What the org model proxy keeps, reaches and counts
+
+- Date: 2026-12-22
+- Decision: the provider key is in the `settings` table as it is, like the server's other credentials. Whoever reads the database or a backup of it has the key. Use a separate key for preci, with its own spending limit at the provider.
+- Decision: the server sends model calls only to public addresses, over https. The lookup that the connection uses refuses private, link-local, metadata and other reserved addresses, also when they are written as IPv6, so a second DNS answer can't lead elsewhere. Debug builds also reach this computer, for tests.
+- Consequence: an internal model gateway can't be used. Neither can an HTTP proxy, because it would do its own lookup, so a server that reaches the internet only through one can't offer the model proxy.
+- Decision: a call writes its receipt with an estimate in the transaction that checks the caps, and corrects it afterwards. A call that breaks off, or a server that stops, leaves the estimate counted. A call that the provider refused costs nothing.
+- Decision: under a cap in dollars the proxy refuses fast and priority tiers, regional pricing and paid tools, and models without a price.
+- Limits: long prompts, audio and images can cost more than is counted. So can a default in the provider account, such as a priority tier for the project or a US region for the workspace, because the request doesn't show it.
+- Decision: answers are kept only with `cache_hours`, and never shared between repos or trials. The device names the repo of a run, so a device that sends the very same request for another repo's name can get that repo's kept answer.
+- Decision: a build host may start a run only while it holds a running job for the same repo, commit and check. The run ends with the job.
+- Affects: `llm_proxy`, `preci_llm::forward`, `model_proxy` in `org.yml`, admin docs.
+
+## P3-24: No log level shows secrets
+
+- Date: 2026-12-22
+- Decision: `preci-server` builds the `log` crate with `max_level_debug`. At `trace`, ureq logged whole requests, with the tokens of forges, the sign-in client secret and the model provider key.
+- Decision: the limit is in the build, not in a log filter, because `RUST_LOG` could undo a filter. `log::STATIC_MAX_LEVEL` holds in every profile unless a `release_max_level_*` feature is set, and `preci-server` doesn't compile when it allows more than `debug`.
+- At `debug`, tokio-postgres logs each statement with its parameters. The server's `Param` type prints none of their values, and a test on Postgres checks it for the model provider key.
+- Consequence: `RUST_LOG=trace` shows no trace messages of libraries that use `log`. The server's own messages use `tracing` and are not affected.
+- Limit: the command line tools install no logger, so nothing is logged there. If one of them ever does, it needs the same limit.
+- Affects: `Cargo.toml`, `preci-server`.
+
+## Hosted runs are stored like runs, and never count as runs
+
+- Date: 2026-12-23
+- Decision: `preci ci` saves a failed hosted run as `gh_<run id>` in the run index, so `digest`, `log`, `search` and the MCP tools work on it. `latest`, `latest_for_commit` and `recent_reports` leave these out, so a hosted run is never evidence for a hook, signoff, the flaky history or `preci wait`.
+- Decision: only `gh api` is used. Log text is cleaned before it is stored, the digest says it is data, and the only command suggested is one of this repo's own checks.
+- Decision: a failure is `BASE-FAILING` only when the newest finished run of the same workflow on the default branch has the same job with the same test and message.
+
+## `preci stats` counts events, and estimates only minutes
+
+- Date: 2026-12-23
+- Decision: `preci stats` is a part. While it is on, each run and each held push adds one line to `<config>/preci/stats/<repo>.jsonl`. Nothing is derived from the saved runs, which are pruned.
+- Decision: minutes not spent are blocked commits (not attempts) times the known job lengths, labelled as an estimate, and left out when no length is known. Money needs a price the person gave and a repo that is not public; preci has no price list (P3-7).
+- Open: an org's `runner_rates` are not read.
+
+## P3-26: The rules for judging a commit are the same on every forge
+
+- Date: 2026-12-22
+- Decision: `evaluate` and `decide` hold the rules, and the `Forge` trait only answers questions. What a forge can't answer, or cuts off, needs a CODEOWNER of the whole repo. It never counts as "nothing changed".
+- Decision: the workflow files are the ones that decide what hosted CI runs. On GitHub: the workflow, the reusable workflows it calls and `.github/actions`. On GitLab: the file of `ci_config_path` and its local includes. On Bitbucket: `bitbucket-pipelines.yml`.
+- Decision: a team owns code only with write access of its own. GitLab answers this for groups that the project is in or was shared with. Bitbucket doesn't tell who is in a group, so groups own nothing there.
+- Decision: a person is every account with the same email address, in any case of letters. A suspension holds for all their devices, build hosts and model proxy runs. A new sign-in provider or an entry that SCIM removed and added again doesn't end it.
+- Limit: a GitLab group that was shared only with a parent group may not be in GitLab's answer. Then it owns nothing, and a person has to be named.
+- Affects: `forge`, `evaluate`, `decide`, `overrides`, `identity`, `hosts`, `llm_proxy`, `scim`.
+
+## The server is optional
+
+- Date: 2026-12-22
+- Decision: the main way to use preci needs no server, no login and no dashboard. The developer's computer, git and `gh` do everything. A company and a single person are the same case.
+- Decision: checks for many repos come from a git repo ("Shared checks"). A change counts when it is merged there. The review of that pull request is the control.
+- Decision: a server stays possible for an org that wants signed results on its pull requests. Its signed policy wins over `shared`, and the user is told.
+- Decision: every feature is a part that a user adds or leaves out. `preci add` lists them all. The guard and the flaky history are on by default, because they are part of a plain `preci run` and change nothing outside it. `preci remove` turns them off.
+- Limit: without a server, nothing proves that a person ran the checks. Signoff is an honor system.
+- Affects: design §3, §4 and §8, `preci add`, docs/getting-started/team.md.
+
+## Shared checks come from a repo that `.preci.yml` names
+
+- Date: 2026-12-22
+- Decision: the key is `shared: owner/name` or `host/owner/name`. It says what a reader needs to know, that these checks are shared, and doesn't suggest a server or rules from above as `policy` or `org` would. A URL is refused, because it could hold a password, an option for git or a transport that runs a command. The message doesn't repeat it.
+- Decision: the key counts only on the default branch. The files, the merge rules and the code are those of the policy repo. `stage` may be left out and then means `enforce`, because merging is the release.
+- Decision: preci keeps the policy files of the version in use in the user's config folder. It looks for a newer one at a run, at most every 5 minutes, for at most 10 seconds and 50 MB. The repo is fetched into a bare repo without tags, submodules, hooks or templates, and nothing is checked out. A link or a submodule in place of a policy file is refused.
+- Decision: a new version is used if it has no mistakes and its history continues the one in use. If not, the version before it stays in use and the user is told. A history that doesn't continue waits for a person: the owner may have given up the name, and a stranger's first step would be to turn checks off.
+- Decision: a person agrees to the commands once per central repo, not once per repo that uses it. The question shows the repo and the commands.
+- Decision: without any copy, the repo's own checks run. The result says that the shared ones did not, and is never green for signoff.
+- Rejected: a second engine for merging, because two would disagree. Also rejected: a signing key for the central repo, because access to it is what git already controls.
+- Affects: `preci_cli::shared`, `preci_cli::resolve`, `preci_cli::trust`, `preci_core::policy`.
+
+## A check that is off above stays off below
+
+- Date: 2026-12-22
+- Decision: `disabled` is a list of `check` and `reason` in `org.yml`, team files, repo files and `.preci.yml`. It is about the name, so it also holds for a check that is added later.
+- Decision: only the file that defines a check, one at the same height or one above it can turn it off. A lower file that tries is refused with a note.
+- Decision: a check that is off is in the report with who turned it off and why. It isn't passed, and a hosted job that it replaces isn't covered. Checks that wait for it run without it.
+- Decision: the same command under another name runs, with a clear warning. Refusing it would need a comparison of what commands do, which preci can't make.
+- Limit: the warning needs the check that is off to be written down in some file. Once a repo has merged a rename and no file defines the old check, preci can't recognize the command.
+- Decision: turning a check on again brings a command that never ran on that computer. It is asked about like any other new command.
+- Decision: `disabled` is part of the config hash, and only when it isn't empty. So hashes from before stay valid.
+- Affects: `preci_core::policy`, `preci_core::report`, the digest.
+
+## A push that changes only CI files is not checked
+
+- Date: 2026-12-22
+- Decision: such a push goes ahead with one line, because the change counts only after its pull request is merged. The guard still names what it weakens. That holds in `guard: block`, too.
+- Decision: the CI files are `.preci.yml`, `.gitlab-ci.yml`, `.github/workflows/*.yml` and `*.yaml`, and in a central repo its policy files. Scripts and composite actions are not on the list, because checks can call them. A repo is central when `org.yml` on its base can be read as one.
+- Decision: the answer comes from comparing the trees of the merge-base and `HEAD`, without rename detection. Links, submodules and names that aren't UTF-8 count as something else. When git can't tell, when `.preci.yml` has a mistake, or when the command could change or send more than `HEAD`, the checks run.
+- Decision: a push with other changes is checked with the version on the base branch, not with the working copy's. Before, a push could bring its own checks. `preci run` still uses the working copy, so an edit can be tried. The first `.preci.yml` of a repo is used as written.
+- Limit: with an org server, a push that isn't checked has no signed result, so its pull request waits for hosted CI.
+- Affects: `preci_cli::ci_change`, the hooks, `preci propose`.
+
+## P3-27: A signed result rests on nothing that an earlier run or the author chose
+
+- Date: 2026-12-23
+- Decision: a signed run uses only package folders that `setup` made in an empty copy for exactly this tree. preci compares the content of these folders with what `setup` left. If anything differs or can't be read, it starts over. `setup_inputs` skips `setup` only in runs that sign nothing, because no list says for certain what `setup` reads.
+- Cost: `npm ci` with a warm download cache for a project with 177 packages (62 MB, 2,065 files) took 19, 24 and 32 seconds on a busy Windows laptop. This is what each new commit pays. Reading and hashing the same files took about 1 second, measured with a script and not in preci itself.
+- Decision: a tool that doesn't say its version within 10 seconds is asked once more, for up to 60 seconds. Then the run stops. A slow tool is never taken for a missing one, because the versions are signed and choose the clean copy. A build host tells the server that it is alive from a task of its own, so that such a wait doesn't cost it the job.
+- Decision: the score of an eval's base that was measured with the `node_modules` of the user's folder is never used by a run that doesn't have that folder.
+- Decision: the server compares test files, protected files and CI files with the tip of the default branch too, because the author picks the commit where a branch starts. An old version needs an update of the branch, and an owner's approval doesn't replace it. When a forge can't list all changes, an owner has to approve.
+- Decision: a branch that is behind only on other files needs nothing.
+- Decision: a push to the default branch queues the open commits that wait for a person, at most 50 at once and once in 10 minutes for each repo.
+- Limit: an eval compares with the commit where the branch starts, so a branch from an older commit is compared with that older score.
+- Affects: `verify::worktree`, `verify::platform`, `host::serve`, `evals::store`, `evaluate`, `decide`, `setup_inputs`, admin docs.
+
+## Removing a part deletes what it kept
+
+- Date: 2026-12-23
+- Decision: `preci remove flaky` also deletes the test history of the repo it runs in, as `ci` and `stats` delete what they saved. The saved runs stay, because they belong to `preci run`.
+- Decision: the copy of shared checks stays while the default branch still names them. Afterwards nothing says which copy is meant, so `preci clean` deletes the ones that no repo on the computer has used for 30 days. A copy that waits for a person stays.
+- Limit: with the copy goes the knowledge of its history. If the central repo is named again later, preci takes the version it finds then, and asks about commands that nobody agreed to yet.
+- Affects: `preci remove flaky`, `preci clean`, `preci_cli::shared`.
+
+## `preci fix` saves everything before it starts
+
+- Date: 2026-12-23
+- Decision: `fix` is a part. While it is off, no digest names it and nothing is saved. A push, a hook or a run never starts a fix.
+- Decision: a check can name its `fix`. Otherwise preci makes one from `run` for tools it knows. A command that is more than one call of a tool gets none, because preci can't tell what the rest does.
+- Decision: before a fix, preci copies the bytes of all files that git doesn't ignore, and the index, to `<git folder>/preci/fix/`. It doesn't use `git stash`: that is shared between worktrees, normalizes line ends and leaves the index in another state after a conflict.
+- Decision: an undo is a swap, so a second one brings the fix back. It stops when `HEAD` moved, and when a file may hold somebody's work: it was edited after the fix, it is outside the check's `paths`, or the fix was cut short. It names the files, and `--force` goes on.
+- Decision: after an undo with `--force` no other fix starts, and the part can't be removed, until what it took out is back or was given up with `preci fix --keep`. The same holds while a fix or an undo is unfinished.
+- Decision: before an undo replaces anything, it copies the files that it takes out to `<git folder>/preci/fix/<worktree>/taken-<n>/`, and names them and the folder. The next fix doesn't delete them; the last five folders per worktree stay. When a second undo has put the files back, their folder goes. `preci remove fix` deletes everything else that was saved, keeps these folders and names them, because they can be the only copy.
+- Decision: an undo looks for a lock on git's index and for links in the way before it replaces anything. It never writes through a link, also with `--force`.
+- Decision: a push is held while the commit has another version of a file than the one that a fix repaired, because the checks ran on the files and not on the commit. preci keeps the ids of the repaired files, also over later fixes, edits, a fix that was cut short and `--keep`. It forgets a file when a commit had the repaired version, when the commit has what is in the folder, or when an undo takes the repair back. Other uncommitted changes get one line and hold nothing. The hook of an agent says both only when no command comes before the push that may commit; the git hook says them always.
+- Decision: without a name, `preci fix` repairs what failed when the checks last ran in this worktree. When nothing failed it does nothing. Runs between a fix and its undo were about files that are gone, so they don't count after the undo.
+- Decision: a fix that changes a test, a CI file or a protected file is named, whatever it changed there but formatting. A test is compared word by word, with its texts as they are; in doubt it is named. In `guard: block` the command exits with 2.
+- Decision: the command in `fix` needs an approval as a fix. One for the same command as a check doesn't count, nor the other way round, because a check runs on every push. Approvals from before are for checks. The command has to be on the org's `allow` list.
+- Decision: a check without a result (memory or disk space ran out, or its tool could not start) offers no fix. A fix command keeps to the `memory` limit of its check.
+- Limit: files that git ignores and files outside the repo are not saved. The copy can be large in a large repo; the last fix is the only one kept.
+- Limit: when you edit a repaired file, commit it, and edit it again before the next push, preci can't tell that the commit has the repair. It holds the push until the second edit is committed.
+- Limit: for a check without `paths`, work that somebody else does in the folder during the fix counts as the fix's own. An undo takes it out without asking, a second one brings it back until the next fix, and the copy in the folder that the undo names stays until five later undos. What was only staged, and differs from the file, is not in these copies.
+- Limit: fixes that preci makes itself are not compared with the org's `allow` list. Tests inside a source file, such as `#[cfg(test)]`, are not test files for the guard.
+- Affects: `preci_cli::fix`, `preci_guard::edited`, `preci_core::config`.
+
+## The signoff workflow runs on `push` only
+
+- Date: 2026-12-24
+- Decision: the workflow that `preci signoff` prints has one job on `push`, skipped as a whole by a job-level `if:`, as section 7.1 says. Before, a second job on `pull_request` started a runner to look for the trailer, which GitHub bills as a full minute, and the push job was reported again as skipped, which counts as a success next to a push that failed.
+- Limit: a push to a fork doesn't start it. The printed text says what to add for pull requests from forks.
+- Limit: CI runs once on the main branch after a merge, because a merge commit and a squash commit have no trailer.
+- Affects: `preci signoff`, `preci add signoff`, `docs/getting-started/team.md`.
+
+## A push behind an unknown program counts as a push
+
+- Date: 2026-12-24
+- Decision: in `rtk git push` or `timeout 60 git push` the first `git` or `gh` behind the unknown program decides. Another hook can put such a program in front of the agent's command, and with a list of known programs that push went out unchecked without a word.
+- Decision: behind a program that only prints or searches its words, such as `echo` and `grep`, it is no push.
+- Limit: a program that only mentions a push in plain words, and isn't on that list, costs a run of the checks.
+- Affects: `preci_agents::claude::command_match`, used for Claude Code, Codex, Copilot CLI and Cursor.
+
+## P4-D1: Every run fits the machine, and all runs share one budget
+
+- Date: 2026-12-22
+- Decision: this is no part that can be added. It only prevents crashes, so every run has it. `memory` and `on_no_resources` are the optional settings.
+- Decision: the budget is a folder in preci's config folder, with one file of claims for each preci process. Each process holds a lock on a file of its own. The system frees that lock however the process ends, so a killed owner needs no timeout and no process id is trusted.
+- Decision: when nothing runs, the first in line starts, whatever it needs. Waiting would not make more room. That rule is also why nothing can deadlock.
+- Decision: the line is first come, first served. A check that fits may pass one that doesn't fit yet, but each waiter is passed at most three times. Our own build slots showed why: with waiters that poll at random, one waited for an hour. A waiter that hasn't asked for 10 seconds, such as a suspended process, keeps no place.
+- Decision: a preci inside a check of another preci (`PRECI_INSIDE` names a living owner) stays out of the shared line. Its memory is part of the outer check's.
+- Decision: two runs share a result only for a clean working copy of the same commit, with the same checks, base and declared variables. A signed run never takes the result of another.
+- Decision: `MAKEFLAGS` is not set. Plain `make` runs one job at a time, so `-j` would start more, and could break a makefile that depends on the order.
+- Decision: injected limits are not part of the check's definition. The cache key and what is signed stay the same. The report lists them.
+- Decision: the highest peak of the last 14 days is planned with, not the latest. A build that found most of its work done uses little, and the next one may start from nothing. How much of the peak grows with the workers comes from the guess for the kind of tool.
+- Decision: on Windows, plans count on a page file that can still grow. Windows enlarges one that it manages by itself once nine tenths of the commit limit are in use. On a laptop with 10 GB of free memory the limit left 6 GB, so four builds that would all have fitted ran one after the other. What counts as a real shortage is still judged by the limit as it is.
+- Decision: a twentieth of the memory stays free (1 to 4 GB), counted as if all checks needed their most at the same moment. Four measured builds together used 6.1 to 6.6 GB, though their single peaks add up to about 8.
+- Decision: checks run with a low priority, so that the computer keeps answering while agents build. Limit: beside other heavy work they take longer. Measured beside other builds: 24 to 26 seconds, and 16 with normal priority.
+- Decision: on Windows, a check that in 10 seconds got less than a quarter of a processor for each of its processes that ran at all gets normal priority, once and to its end. No more processes count than the computer has processors. A low priority is no smaller share there: while other programs want every processor, it gets nothing but a short boost every few seconds. Measured on battery, where Windows used 8 of 22 processors, beside other builds: `npm ci` got 2.25 seconds of a processor in 9 minutes, and the step took 807 seconds, not 46. An agent whose check stands still until its time limit can't push.
+- Why this rule: one number for the whole check would miss eight test workers that share one processor. Processes that only wait for another one, such as a shell, don't count, or most checks would seem slow. The job object gets the priority, so what the check starts later has it, and a preci inside the check with its checks. The `setup` commands, fixes and evals start the same way as checks.
+- Limit: a check that waits for the network or sleeps for 10 seconds gets normal priority as well. That does no harm while it waits, and it keeps it when it works again. A single process with many threads counts as one, so it is lifted only below a quarter of a processor.
+- Decision: macOS and Linux stay as they are. `nice` is a smaller share there, not none.
+- Decision: the guess for a first `cargo` run is on the high side, so not all large builds start at once on it. The first run of small builds can take longer for that. From the second run on, the measured peak counts.
+- Limit: a check keeps the number of workers it started with. The tools read it once, at the start.
+- Affects: `preci_runner::{machine, budget, history, tame, governor, watch, starve}`, `preci_cli::{machine, pipeline::shared}`.
+
+## P4-D2: A check that ran out of memory has no result
+
+- Date: 2026-12-22
+- Decision: its status stays `failed` in the report and the exit code stays 1, so nothing that reads either can take it for a pass. `resources.shortage` says that it is none. Every view shows `NOT CHECKED`.
+- Decision: it needs a measurement by preci itself: free memory or disk space was low, preci stopped the check, the check reached its own `memory` limit, or preci could not write the log because the disk was full. Words in the output, exit codes such as 137 and the kernel's count of kills are none. Any test can print `MemoryError`, and a hung one ends with 137. They only add a hint to the failure.
+- Decision: a check that looks as if memory had run out still runs once more, alone and with fewer workers. Without a measurement a pass then excuses nothing: the first failure stands, with its log and its report. From there it goes the way of every failure, so only `rerun_failed` may call it flaky. The lower number of workers, or the larger heap for Node.js, is kept for the next run.
+- Limit: preci looks several times a second. A shortage shorter than that is missed, and so is one large allocation that fails far below the check's own limit. Both are failures with a hint then.
+- Decision: a first try that shows a real failure is a failure. It doesn't run again for memory, and only `rerun_failed` may call it flaky. Otherwise a test that prints `MemoryError` would get a free second try.
+- Decision: in doubt it is a failure. The words about the shortage must be near the end of the output, and no other line may tell of an error that they don't explain. A line that only follows from another, such as `could not compile`, is known by a short list.
+- Decision: when the disk is too full for the log, the rest of the output is kept in memory and searched like the log. A log that can't be written for that reason is proof as well.
+- Decision: the kernel's count of kills covers the whole system, so a kill counts for the computer only when preci also measured that memory was low. A failed allocation in a check with a `memory` limit never does.
+- Limit: when the disk is so full that not even the report can be saved, a run in the background ends without a result, and the push is held.
+- Decision: a push goes ahead only when preci itself measured that the computer was short. A limit in the repo, in a cgroup of the user, or inside Node.js doesn't count. Neither does a check that suddenly needs more than twice as much as before and over 1 GB more. Otherwise a change could make itself unchecked.
+- Decision: in a container, the limit on the root of the cgroup mount counts as the computer's, also for root, who may write that file. It was set from outside, and an agent in a small container must be able to deliver. Only a limit on a folder below that root counts as the user's own, and only when this user could have set it.
+- Limit: an agent that may start containers can pick a small one and gets the same. The cgroup rules are tested with temporary folders on Windows only. No real container and no Linux has run them yet.
+- Limit: a user who fills the computer with another program on purpose gets an unchecked push. `git push --no-verify` does the same with less work.
+- Affects: `preci_runner::trouble`, `preci_core::report`, `preci_digest::shortage`.
+
+## P4-D3: A run hands over before the agent's tool stops waiting
+
+- Date: 2026-12-22
+- Decision: under an agent, `preci run` starts the checks in a background process and waits for it. The background process stops when the lock of the waiting command is freed without a hand-over, so a killed agent leaves nothing behind.
+- Decision: the limits are those in the documentation of Claude Code (2 minutes, `BASH_DEFAULT_TIMEOUT_MS`) and in the source of Codex (10 seconds). For Copilot CLI and Cursor no fixed limit was found, so they get the same 2 minutes. `PRECI_AGENT_TIMEOUT` changes it for any agent.
+- Decision: the git hook holds the push at the hand-over. A push that went ahead would be unchecked for no lack of the computer.
+- Decision: the next push of the same commit, files, checks and refs takes the result of that run, whatever it is, once and for an hour. After a `preci approve` it starts a new one, since what the guard held may pass now. Without this an agent could never deliver when its checks take longer than its tool waits and end without a result.
+- Decision: a run holds a lock on a file in its folder until it is done. When the lock is free and there is no result, the run was killed, and `preci wait` says so.
+
+## P4-D4: Windows memory calls need `unsafe`
+
+- Date: 2026-12-22
+- Decision: `preci_runner::win32` calls `K32GetPerformanceInfo`, `GetDiskFreeSpaceExW`, `RegGetValueW` (for the setting of the page file) and the job object, process memory and processor time functions directly. The one thing it changes is the limits of a job that preci made. No crate in use offers the commit limit or the peak of a job. The module has only these calls, each with safe arguments.
+- Affects: the rule that `preci_core::proc` holds the only `unsafe` code.
+
+## What preci can't prove it wrote stays
+
+- Date: 2026-12-24
+- Decision: a hook line is preci's only when its command is one program, `preci`, followed by preci's own arguments. A line that does something else first is the user's. `preci add` and `preci remove` leave it and name it. For Codex both `command` and `commandWindows` have to be preci's.
+- Decision: a skill file that the user wrote is replaced only after a copy to `replaced/`, also without a record. A changed file that stays after a removal keeps what was there before preci in `replaced/`, too.
+- Decision: lines of the user's in the git hook stay, and `preci add git-hook` changes only the path of preci in it. This replaces "`preci add <part>` replaces it after copying it" for a git hook that still calls preci.
+- Decision: a variable on preci's MCP server stays while any part needs the server. The entry goes as a whole with the last part, since a server without a command breaks the agent's config, and a copy goes to `replaced/`. Messages name the keys and never the values.
+- Decision: when preci moved and its server in Claude Code has settings of the user's, preci doesn't register it again, because that would drop them. It names the file and the value to change.
+- Limit: the user's own keys on one of preci's hooks, such as a timeout, go with the hook.
+- Affects: `preci-agents` (`owned.rs`, `lib.rs`, `githook`, `claude/registration.rs`), `preci remove shared`, which keeps a `.preci.yml` that has a comment.
+
+## A build host clears the locks that a killed git left
+
+- Date: 2026-12-24
+- Decision: before a job fetches, and under preci's own lock on the mirror, the host removes git's `*.lock` files there that stay the same for a second, and finishes a mirror that was only half made. A job that is cancelled ends its git at any moment, and every later job failed on what it left.
+- Limit: only in the host's own mirror, never in a user's repo. The seats of other jobs are left alone.
+- Affects: `crates/preci-cli/src/host/mirror.rs`.
+
+## A workflow step runs on a laptop only if every command in it is known
+
+- Date: 2026-12-24
+- Decision: a `run:` step becomes a local check only if each of its commands is on a list of checks, or on a list of commands that do no harm. Before, every plain step did, so `preci init --yes` turned `git config --global`, `npm publish` and `terraform apply` into something that ran before each push.
+- Decision: everything else is kept with `where: remote` and a reason. The lists of harmful commands only pick the reason. A command that is missing there still doesn't run, because it isn't on the list of checks either. Text that preci can't split into commands, such as a here document, doesn't run.
+- Decision: scripts and tasks count as checks by their name: `make ci`, `./scripts/ci.sh`, `npm run test:unit`. Every word of the name has to be known, so `build:s3` is no check. A script's arguments have to be check words too.
+- Decision: a known command is not enough. In its arguments, in option values and in the names and values of variables (also from `env:` of the step, job or workflow), a path outside the repo, a variable without a known value, or a word about publishing, releasing, deploying, pushing, uploading, installing or applying makes the step remote. A review found 59 harmful steps that a list of commands alone let through, such as `mvn compile jib:build` and `make build PUSH=1`.
+- Decision: a program that starts another one (`npx`, `c8`, `coverage run`, `cargo hack`, `cargo run`) is judged by what it starts.
+- Decision: a "no" from the rule of a program is final. Only a word that no rule knows can be a script of the project (`uv run lint`, `yarn lint`). Before, `uv run coverage run manage.py migrate` passed as a script named `coverage`.
+- Decision: options and variables are judged by what is known to be harmless, too. An option that is not on the list, a variable that programs read as code or options (`BASH_ENV`, `NODE_OPTIONS`, `RUSTC_WRAPPER`, `GIT_*`), an address on another computer, an environment other than test or development, a watch mode or a server makes the step remote. `-D warnings`, `-Xmx2g` and `--max-old-space-size` pass.
+- Decision: `.preci.yml` leaves out a workflow step only if every command in it is known to check nothing: installs, settings, git, caches, artifacts, publishing, deploying, notifications, and a list of such actions. `preci init` counts these. Everything else stays in the file with `where: remote`, also a step that preci doesn't understand, an unknown action and every reusable workflow. Signoff knows only the checks in the file, so with one missing it would mark a commit that hosted CI then skips. A first version kept only steps with a word of a check, and lost `tox -e ${{ matrix.toxenv }}`.
+- Decision: after the table of the checks that run here, `preci init` prints at most about 25 lines, and "and N more" after that. `preci setup` and a repo without a `.preci.yml` count the same checks.
+- Decision: a check that changes the user's files is no check. `prettier --write`, `eslint --fix`, `ruff format`, `cargo fmt` without `--check`, `rubocop -A` and `jest -u` are remote with the reason "changes your files", and `preci init` names the form that only checks, such as `prettier --check .`. Before, such options were allowed. `preci fix` is the place for them.
+- Decision: in a job with `services:` or `container:`, only steps that read the source run here: formatters in their checking form, linters and type checks, by the program and not by the name of a script. The rest stays remote. On GitHub the database of such a job is empty. The same address here is the user's own, and tests often empty their tables. The steps that run here don't get the variables that name the service.
+- Decision: the same holds after a step that starts a database (`docker compose up`, `docker run -d`, `systemctl start`, an action with the name of a database), and for a step that gets the address of a database on `localhost`, however it was started. This holds back some tests that would be fine. Tests that empty the user's own database are worse.
+- Decision: a script in `package.json` is read, with `pre` and `post` scripts and the scripts that it runs, but only for commands that change files or publish. To ask that every command is known would hold back most projects. The same holds for the scripts that preci finds without a workflow. An `npm run ci` with such a command is no entry point, so the steps and scripts are looked at one by one.
+- Decision: the values of options and variables may not name production or staging, or another computer than this one. `NODE_ENV=production` for a build and the options of a build are the exception, because they only choose how it is built. For tests `NODE_ENV=production` can choose the database.
+- Decision: only `bash` and `sh` as `shell:`. preci starts a step with `cmd` on Windows, so a step in which `cmd` would see other commands than a shell does, as in `echo 'a & b'`, is remote on every system.
+- Decision: writing a file is not harmless inside the repo either, because `cp .env.example .env` would replace the user's own file. Dependencies are the exception: `npm ci` and the like stay local checks, as before. `pip install` and `bundle install` don't, because they can install outside the project.
+- Decision: in a job with an `environment:`, or with a name about a release and not about a check, nothing runs here. In a job with write `permissions:`, or in a workflow named after a release, only known tools and package scripts do. A workflow whose `push` names tags and no branches is no CI.
+- Decision: `if:` is read for a run in which nothing failed. `always()`, `success()` and `!cancelled()` hold, `failure()` and `cancelled()` don't, and such a step is dropped. Any other condition makes it remote.
+- Decision: a variable whose value is a GitHub expression is left out if the step doesn't mention it and it holds no secret and no result of another step or job. `preci init` names it. Otherwise this repo's `cargo test --workspace` would not run, because of a database address that is set on Linux only.
+- Decision: `depends_on` names only checks that run here.
+- Limit: a Makefile target or a script outside `package.json` is judged by its name, not by what it does. A `make test` that publishes something runs. So is a script of another package in a workspace.
+- Limit: harmless steps are held back as well, for example `sh -n install/install.sh` because of the word. That costs a line in the output of `preci init`, the opposite costs a release.
+- Limit: a check that needs an earlier step which doesn't run here, such as a database in a container, can fail here.
+- Limit: a step that installs and tests in one, such as `pip install pytest` followed by `pytest`, doesn't run. `preci init` names the check in it and says how to add it on its own.
+- Affects: `preci_discover::verdict`, `preci_discover::workflows`, `preci init`, `docs/concepts.md`. A `.preci.yml` that exists stays as it is.
+
+## A text with several lines runs in bash and stops at the first line that fails
+
+- Date: 2026-12-24
+- Problem: `shell: true` ran `cmd /C` on Windows, which runs only the first line of a text, and `sh -c` elsewhere, which reports how the last line went. A workflow step with `npm ci` and then `npm test` was green on Windows without a test. With `sh -c`, a failure before the last line was green.
+- Decision: a text with more than one line runs with `bash -e -o pipefail`, or with `sh -e` on macOS and Linux if there is no bash. GitHub sets `-e` for every step, and `pipefail` only if the step says `shell: bash` ([source](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#exit-codes-and-error-action-preference)). preci always sets it, so a step can fail here that passes there, but not the other way round.
+- Decision: on Windows it is the bash of the installed git, found with `git --exec-path`. The one in `System32` is WSL, another computer with other files. Without git's bash the check doesn't start, and the message has the command that installs it.
+- Decision: one line keeps the system's shell, so nothing changes for a line written for `cmd`. A line with something that `cmd` doesn't know (`$NAME`, `'...'`, `[ ]`, `export`, `./x`, `; `) runs in bash. `%NAME%`, `^&` and a program with `\` in its path keep `cmd`.
+- Decision: `bash` and `sh` as a program also mean git's bash on Windows, in one line and in an argument list (`run: [bash, x.sh]`). The first `bash` in the PATH is often WSL's. A path such as `C:/x/bash.exe` stays as it is. That holds however the check names it: `BASH`, `"bash"`, `bash.exe`, `env bash`, `timeout 60 bash`. A line that stays with `cmd`, such as `call bash x.sh`, gets the folder of git's bash first in its PATH. A line that starts bash and has a `%NAME%` doesn't start, and the message says why.
+- Decision: a workflow step of one line that says `shell: bash` gets `set -eo pipefail` as its first line in `.preci.yml`, and one with a `;` gets `set -e`, because GitHub ends `npm test; echo done` at the first failure. That makes it a text with several lines, so the file needs no new field.
+- Decision: the text gets to bash on Windows in a variable that its programs don't see. As an argument, `\\` arrived as something else.
+- Affects: `preci_runner::shell`, the only place that starts a text, for checks, evals, verified runs and build hosts. `setup:` has argument lists only.
+- Change for existing files: a check with several lines can now fail where it was green before. It was not tested then.
+
+## A run counts only for the files it checked, and signoff marks only what hosted CI may skip
+
+- Date: 2026-12-24
+- Problem: signoff marked commits that nothing had checked: with a required check that only hosted CI runs, with a file that was never added, and with an old trailer after an amend or a rebase. `preci signoff --post` did it for a run with uncommitted edits. The Stop hook took a run from before a file was deleted, or one of another worktree. Hosted CI skips a marked commit, so nobody would have noticed.
+- Decision: a run saves the tree id that its files would have in a commit: edited, staged, deleted and new ones, without those that git ignores (`Repo::files_id`). It is made with a copy of the index and a temporary object folder, so nothing in the repo changes. Edits inside a submodule add a hash, because no commit of the repo can hold them. Runs without the id, from before this change, count for nothing.
+- Decision: one function decides about the trailer, the status and the git hook (`signoff::why_not`). Each required check has to have passed, come from the cache, or not be needed for the change. The reasons for a skipped check are matched by name, so a new one doesn't compile until somebody decides about it. `required: false` takes a check out, but one that fails still means no mark.
+- Decision: the trailer is `Preci-Verified: <run id> <tree id>`. The condition of the workflow asks for the `tree_id` of `head_commit` as well, so GitHub itself doesn't skip a message that moved to other files. GitHub's `contains` ignores the case, and so does preci. A line that is exactly a trailer counts wherever it stands, also when a squash indented it. Other text about a trailer doesn't.
+- Decision: before every push preci takes an old trailer off HEAD, under the same conditions as adding one, also where signoff is off. If it can't, it stops the push. `preci signoff --clear` is the command for that, and works with uncommitted files. The git hook can't amend, so it stops the push.
+- Decision: a commit with an old trailer that is on a remote already holds nothing. GitHub can leave one there with a squash or rebase merge, and holding every new branch from it would help nobody.
+- Decision: a trailer with the right tree id goes when the newest run of these files failed. When the computer lacked memory or disk space, that run says nothing, and the trailer stays.
+- Decision: no amend when the push names the commit by its id, when a tag names it, or when it is signed and git would not sign it again. The status is still posted.
+- Decision: no trailer when something comes before the push that can change the commit, such as `git commit --amend --no-edit && git push`.
+- Decision: files that git was told not to look at (`--skip-worktree`, `--assume-unchanged`, a sparse checkout) count as they are on the disk, for the id, the changed files and the pass cache. New files in a submodule count as well, unless it ignores them. One that appears there during a run doesn't make the run invalid, because a build can leave it.
+- Decision: new and edited files over 50 MB count by size and modification time, because git would copy each of them for every run. A repo without commits inside the folder counts with its files. No commit can have such an id, so there is no mark until the file is committed or the folder is gone.
+- Decision: when git can't make the id, the run says so, and the Stop hook says it once and lets the agent stop. Asking for another run would never end.
+- Decision: a push of all branches (`--all`, `--mirror`, `:`, a pattern) is held for an old trailer on any of them. A push that sends no branch (a delete, only tags, a dry run) leaves HEAD as it is.
+- Decision: a check that was skipped because the change since the base doesn't need it counts for a mark only when a remote had the base at the start of the run (`RunReport::base_pushed`). The run still skips it: running every check would slow down each run in a repo without a remote.
+- Limit: a trailer that a person writes by hand with the right tree id can't be told from a real one.
+- Limit: files that git ignores are not part of the id.
+- Affects: `RunReport::tree`, `preci_agents::signoff`, the push hooks, the Stop hook, `preci signoff`.
+
+## What preci reads from git and from an agent's command doesn't depend on settings or quotes
+
+- Date: 2026-12-24
+- Problem: with `diff.noprefix`, `diff.mnemonicPrefix` or `diff.external` the test guard saw nothing, and neither did it with `-diff` in `.gitattributes`. The agent hook missed a `git push` behind a here-document or a comment with an apostrophe, and `cd ../other && git push` was checked in the wrong repo.
+- Decision: `Repo::command` turns off the settings that change what git prints (`PLAIN_OUTPUT`). A diff that is read line by line also gets `--text`, `--no-ext-diff` and `--no-textconv`.
+- Decision: the hook leaves out comments and here-documents, and looks into those that a shell reads. If a text can't be read to its end, every line that starts with a push counts as one.
+- Decision: the hook follows `cd`, `pushd`, `popd`, `Set-Location` and `git -C` with a plain path. For a folder that can't be known it checks the current one and says that the other was not checked. Stopping would lock out an agent whose command is fine, and the git hook sees the push anyway.
+- Decision: the hook looks into what a shell gets from `echo`, a here-string, `$(cat <<EOF)`, `cmd /c` and `iex`. A `cd` that may not happen or may have no effect (after `||`, in a pipe, before `&`, in an `if` or a loop) makes the folder unknown, and so does a `GIT_DIR` that is set before.
+- Decision: the guard compares files with `skip-worktree` or `assume-unchanged` too, with a copy of the index that has no such marks. It costs one `git ls-files`, and two or three more calls when there are such files.
+- Limit: the hook doesn't see a push in a script, a `trap`, an alias or a variable. The git hook does.
+- Limit: the guard doesn't see what a `clean` filter takes out, because no commit has it.
+- Limit: only the first of several pushes from different folders is checked. The hook says so.
+- Affects: `preci_core::git`, `preci_guard`, `preci_agents::claude::command_match`.
+
+## A check that runs gets its dependencies run too
+
+- Date: 2026-12-24
+- Problem: the pass cache says that a check passed with these inputs. It says nothing about the files the check left behind. After `git clean`, or after a build of other sources, a check that uses them failed for no reason, or passed with the output of another commit.
+- Decision: when a check has to run, the cached checks in its `depends_on` run as well, and theirs. Checks that nothing needs stay cached.
+- Decision: evals stay cached because they cost money, and so do checks of a build host, whose files are not here.
+- Limit: a dependency that is skipped because none of its `paths` changed is still skipped, and what it left behind can be old. A verified run doesn't skip.
+- Affects: `Ctx::run_what_is_needed` in `crates/preci-cli/src/pipeline.rs`.
+
+## The hook that waits for a background run knows which one is its own
+
+- Date: 2026-12-24
+- Problem: all worktrees share the folder of runs, and the waiting hook took the newest run. A failure in one worktree was not told when another one had just started a run that passed.
+- Decision: a run that a push starts notes the worktree and Claude Code's `tool_use_id`, which both hooks of a call get. The waiting hook takes the run with its id. Without an id it takes the newest run that a push of this worktree started.
+- Affects: `preci hook claude rewake`, the files `pushed-from` and `tool-call` in the folder of a run.
+
+## `preci ci` answers for the commit that is checked out
+
+- Date: 2026-12-24
+- Problem: right after a push GitHub needs seconds to make the new runs. `preci ci --wait` took the newest run of the branch, which was that of the commit before, and said that hosted CI passed.
+- Decision: for a branch preci asks for the runs of `HEAD`. None yet means wait, and at the timeout there is no result: exit code 3.
+- Decision: a commit that no branch of `origin` has and that GitHub doesn't know will never get a run. preci says that at once, with the command that shows the newest run of the branch.
+- Decision: GitHub makes a check suite for each workflow run. One without a listed run keeps the answer from being a pass, and so does a run younger than 30 seconds, because the runs of one push come one after the other. If the login may not read checks, a pass says that preci could not look.
+- Decision: runs that were skipped because of a signoff mark are a pass only when the run that the mark names is on this computer and signoff would mark the commit for it (`signoff::why_not`). Anyone can write a mark, so without the run it is a claim and ends with 3.
+- Decision: this also holds when only some jobs were skipped. Signoff skips jobs, and GitHub calls a run with a skipped job and a passed one a success. So for a commit with a mark, preci asks for the jobs of its runs. A job that another run of the same workflow ran counts as checked.
+- Decision: a mark for other files, beside skipped jobs, is no pass either. Workflows from before the condition had the tree id skip for any mark.
+- Limit: a job of a matrix that was skipped has another name than when it runs, so it never counts as checked by another run. The answer is then 3, not a pass.
+- Decision: a check suite that ended as failed, timed out or with a startup failure and has no listed run counts as a failure, not as something to wait for. Every other end without a pass (cancelled, stale) is no result: 3.
+- Decision: `--wait` asks again after an answer that says nothing about the login or the repo, such as a 502 or a lost connection, and ends with 3 and the reason at the timeout. An agent that sees 1 goes and looks for a failure in the code. Errors that stay end it at once with 1, the code that all commands have for errors, and say that this is nothing about hosted CI.
+- Decision: when GitHub's rate limit is used up, preci waits until it ends if that is within the timeout, and otherwise says at once when it ends.
+- Decision: two minutes without any run end the wait with 3, unless GitHub has begun a check suite for a workflow. GitHub makes runs within seconds, and a commit that only a `paths` filter or `[skip ci]` keeps from running would cost 30 minutes. The message names `preci run` and is never a pass.
+- Limit: a suite has no name of a workflow, so preci says how many runs are missing and not which.
+- Limit: for a pull request number the commit is the one GitHub names. For a moment after a push that can be the one before.
+- Affects: `preci ci`, `preci ci --wait`, the MCP tool `preci_ci`.
+
+## What the key of a saved pass covers
+
+- Date: 2026-12-24
+- Problem: a commit that only took the right to run from a script kept the pass from before, and got a signoff mark with it. The key had the contents of the files and not their modes.
+- Decision: the key also has the mode of each file, where a link leads, files that git was told not to look at (`skip-worktree`, sparse checkouts, `assume-unchanged`), new files in a submodule, whether a submodule is checked out, and the version of preci with the system it runs on.
+- Decision: a changed submodule matches each of the `paths` that can match a file in it, and so do a link, before or after the change, and a repo in a folder that git doesn't track. git names only the one path. A `when` that asks about `files` runs its check then. preci compares what stands before the first special character of the glob, so a check can run without need, but it isn't skipped by mistake.
+- Decision: submodules and `.gitattributes` count for every check, also when its `paths` don't match them. git names a submodule and not the files in it, and the attributes decide which bytes a checkout writes.
+- Decision: saved passes from before this change don't count, so each check runs once more.
+- Limit: files that git ignores, installed tools, refs and everything outside of the repo are not in the key.
+- Affects: `preci_runner::cache::Snapshot`.
+
+## `preci run --fresh` takes no saved pass
+
+- Date: 2026-12-24
+- Problem: a changed `.env`, another ignored file or a new version of a tool is not in the key of a saved pass. There was no way to run a check all the same.
+- Decision: `--fresh` (the name that `preci verify` has) runs every selected check and saves the new passes. It doesn't join a run that is going on, because that one may have used a saved pass.
+- Decision: the old pass is deleted before the check starts, for every check that runs. A failure, a crash or Ctrl-C then leaves none, and the next `preci run` can't be green from it.
+- Decision: preci doesn't ask tools for their versions. That would start a program for each check in every run, and the files that pin versions are in the key already.
+- Limit: `--fresh` still skips a check whose `paths` no changed file matches.
+- Affects: `preci run`, the MCP tool `preci_rerun`, `PassCache::forget`.
+
+## Files of the user are replaced in one step
+
+- Date: 2026-12-24
+- Decision: preci writes a new file next to the old one and renames it, so a full disk or a crash leaves the old text. It follows links, and keeps permissions and owner.
+- Decision: it writes into the old file when a new one could not take its place: with a second hard link, another owner, or a program that holds the file open. It never writes to a read-only file.
+- Decision: the exclude file of git is only added to, in bytes, because it can hold text that is not UTF-8.
+- Limit: on Windows a file with a second hard link loses it, and permissions set on the file alone are replaced by those of the folder.
+- Affects: `preci_core::atomic::write_users` and everything that `preci add`, `preci remove`, `preci setup`, `preci init` and `preci quarantine` write.

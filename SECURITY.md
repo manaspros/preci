@@ -1,0 +1,101 @@
+# Security
+
+## What preci runs
+
+- **Your repo's checks**, with your permissions and your environment variables. They come from
+  `.preci.yml`, or a CI script, workflow `run:` steps or package scripts. **preci does not ask
+  before running them.** A `.preci.yml` in your working copy runs even if it differs from the base
+  branch. Do not run preci, or let an agent push, in a repo you would not run tests in.
+- Some failing tests again on the base branch, in a temporary git worktree.
+- `git`, always. `gh`, only for signoff, `preci propose` and the `preci policy` commands. `claude mcp add` and `claude mcp remove`, when you add or
+  remove the Claude Code part or the search tools.
+
+## What preci writes
+
+| Where | What |
+|---|---|
+| `preci/` in the repo's git folder | Run logs, reports, the search index, the pass cache, flaky history, approvals, the hook error log, temporary worktrees |
+| `.preci/out/` in the repo | Test reports preci asks tools to write |
+| `.git/info/exclude` | One line, `.preci/` |
+| `.preci.yml` | Only with `preci init` |
+| `.git/hooks/pre-push` | Only with `preci add git-hook` |
+| Claude Code and Codex settings | Only with `preci add` |
+| `preci/installed.json`, `preci/settings.toml` and backups, in your config folder | What preci installed, and your on/off switches |
+| Your last commit | With signoff on, preci amends it to add a `Preci-Verified:` trailer |
+
+Logs can hold whatever your checks print, including secrets. They are not encrypted.
+
+## What leaves your machine
+
+preci has no telemetry. It talks to a server only if you set one up: your org's `preci-server`,
+when `.preci.yml` has an `org:` block, or when you run `preci login` or `preci policy release`.
+The server gets hashes, outcomes, durations, tool versions and fingerprints. Whole logs and source
+files are not uploaded.
+
+With each result of `preci verify` it also gets the **digest**: the summary that preci prints, at
+most 1600 characters. For a failure that holds the test's name and the start of its message, and a
+message can quote values from your code or test data:
+
+```text
+unit  ✗ test_pay.py::test_price  AssertionError: assert {'card': '4711'} == {'card': '4712'}
+```
+
+Whoever has the server's database or a backup can read it. The server keeps it with the result and never deletes it by itself.
+A result that is not sent yet waits in the repo's git folder, at most a day. To send nothing, use
+`preci verify --no-submit`.
+
+A [build host](docs/build-hosts.md#what-the-host-sends-and-keeps) sends its own digest, up to 20
+failures, each with its file, line and first message, and the id of its run. The server deletes these
+30 days after the job finished.
+
+If your org turns on the model proxy, the prompts of your evals and the answers to them pass through
+the server, and with `cache_hours` it keeps the answers that long.
+
+These can use the network:
+
+- Your checks do whatever your commands do.
+- With signoff on: the commit trailer goes with your push, and `gh` posts a commit status to
+  GitHub with the commit id and the number of checks that passed. `git ls-remote` is used to wait
+  for the push.
+- The install scripts and the npm package download the release from GitHub.
+
+An agent that reads a digest or a log sends that text to its model provider. That is between you
+and your agent.
+
+## With an org server
+
+The docs and check text use this description of the two ways a local pass reaches a
+pull request:
+
+| Level | How a local pass reaches the PR | What it proves |
+|---|---|---|
+| `signoff` (solo/team, no server) | `gh` posts a commit status as the user | Honor system: "this person says it passed" (like basecamp/gh-signoff) |
+| `verified` (org server) | The CLI signs an attestation, the server verifies it, and the server's GitHub App posts the `preci/verified` check run. That check is required, with the App pinned as its expected source. | Who claimed which result, for which commit and tree, under which approved config. **It doesn't prove** the run was honest on a machine the developer controls, and it isn't SLSA Build L2. The docs say this plainly. |
+
+- The device key is a plain file protected by file permissions. The server stores the GitHub App
+  key, your sign-in provider's client secret, the tokens of other forges and the keys of model
+  providers in its database, in clear. Whoever reads the database or a backup has them. Use a
+  separate model provider key for preci, with its own spending limit.
+- No log level of the server shows these secrets. The `trace` messages of the library that
+  sends requests are left out of the build.
+- The signing key for policy bundles is a secret of the policy repo. The server never has it.
+  Anyone who can merge to the policy repo or run its release workflow can change the policy.
+- The login endpoints have no rate limit. Set one at your reverse proxy.
+- Merge queue commits are not covered. A ruleset that does not pin the App, or an admin who
+  bypasses it, means the check does not protect the branch.
+
+The [self-hosting guide](docs/getting-started/org-self-host.md) has the setup and the limits.
+
+## What the protections do not cover
+
+- Signoff is an honor system. Anyone can write the trailer or post the status.
+- Approvals stop an agent that has no terminal. The approval file is not tamper-proof against a
+  local user.
+- The test guard matches text patterns. It can be bypassed.
+- Hooks fail open, so a crash in preci never blocks. It also means a crash lets a push through.
+- A local user can remove any hook or push with `--no-verify`.
+
+## Reporting a problem
+
+Report a vulnerability privately with **Report a vulnerability** on this repository's Security tab.
+If that button is not there, open an issue asking for a private contact, with no details in it.

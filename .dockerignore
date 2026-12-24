@@ -1,0 +1,12 @@
+# Only what `cargo build -p preci-server` needs. Everything else stays out, so no .git, local
+# secret or build output can reach the image.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!tests
+!xtask
+!wizard/dist
+**/target
+**/node_modules
+**/.env*

@@ -1,0 +1,73 @@
+# The address people and GitHub use to reach this server. Required, for example
+# https://preci.example.com
+publicUrl: ""
+
+# 1, or 0 to stop the server. The server's background jobs assume there is only one.
+replicas: 1
+
+image:
+  # No image is published yet. Build it from the repo root and push it where your cluster can pull it:
+  #   docker build -f deploy/Dockerfile -t preci-server:0.1.0 .
+  repository: preci-server
+  # Empty means the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Without existingSecret the server keeps SQLite on a persistent volume. Choose on the first install:
+# nothing moves data from one to the other.
+database:
+  # A Secret you made, holding the Postgres address postgres://user:password@host:5432/database
+  existingSecret: ""
+  # The key in that Secret.
+  secretKey: url
+  # The certificate (PEM) of the authority that signed the database's certificate, if it is your own.
+  # Add ?sslrootcert=/etc/preci/database-ca/ca.crt to the address in the Secret.
+  caCertificate: ""
+
+# The SQLite volume. Not used with Postgres. Can't be changed after the install.
+persistence:
+  size: 1Gi
+  # Empty means the cluster's default.
+  storageClass: ""
+
+# Change these for GitHub Enterprise Server.
+github:
+  url: https://github.com
+  apiUrl: https://api.github.com
+
+service:
+  type: ClusterIP
+  port: 8787
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # A TLS Secret for publicUrl's host name.
+  tlsSecret: ""
+
+networkPolicy:
+  enabled: true
+  # Who may reach the server, as NetworkPolicy peers. Empty means anyone.
+  ingressFrom: []
+  # TCP ports the server may connect to: GitHub and SSO over TLS, and Postgres.
+  egressPorts:
+    - 443
+    - 5432
+  # More NetworkPolicy egress rules.
+  extraEgress: []
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,0 +1,29 @@
+[package]
+name = "preci-stubs"
+description = "preci test doubles: GitHub API, OIDC provider and gh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["net"] }
+ureq.workspace = true
+jsonwebtoken.workspace = true
+rsa.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

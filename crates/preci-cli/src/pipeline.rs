@@ -1,0 +1,1873 @@
+//! The run pipeline: resolve, discover, skip, inject reporters, execute, rerun, parse,
+//! fingerprint and classify, guard, save, prune. Rendering is left to the caller.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use indexmap::IndexMap;
+use preci_attest::dsse::Envelope;
+use preci_core::config::{
+    CheckDef, CheckKind, GuardMode, Mode, OnNoResources, Os, ReportSpec, Trigger, Where,
+};
+use preci_core::git::Repo;
+use preci_core::paths::{CheckDir, PreciPaths};
+use preci_core::policy::Effective;
+use preci_core::repo_name::RepoName;
+use preci_core::report::{
+    CheckResult, CheckStatus, EvalResult, Failure, GuardFlag, InputChanges, NotStarted, Novelty,
+    OffCheck, ResourceUse, RunId, RunReport, SkipReason,
+};
+use preci_digest::{ParseInput, fallback_failures, missing_program, parse_in, real_failures};
+use preci_flaky::{History, fingerprint};
+use preci_index::Index;
+use preci_runner::cache::{PassCache, Snapshot, affected};
+use preci_runner::{CheckExecution, ExecPlan, Findings, RunEvent, RunOptions, execute};
+
+use crate::hint::{WRITABLE, hinted};
+use crate::prep::{self, Prepared};
+use crate::probe::BaseWorktree;
+use crate::resolve::{OrgContext, Remarks, Resolved, label_base, resolve, resolve_for_push};
+
+mod condition;
+mod evals;
+mod hosts;
+mod org_proxy;
+pub(crate) mod progress;
+mod quarantine;
+pub(crate) mod shared;
+
+use condition::{Answer, Facts};
+
+/// Retention applied after every run (spec §6.6).
+const KEEP_RUNS: usize = 50;
+const KEEP_BYTES: u64 = 500 * 1024 * 1024;
+/// Most failures a base probe is attempted for, and how long it may take in total.
+const PROBE_MAX_FAILURES: usize = 5;
+const PROBE_BUDGET: Duration = Duration::from_secs(120);
+
+/// Called for every run event (a check starts, prints a line, finishes).
+pub type EventSink = Arc<dyn Fn(RunEvent) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct PipelineOpts {
+    /// Run only these checks. Empty means all of them.
+    pub only: Vec<String>,
+    /// The agent event that started the run. A trigger the config does not list runs nothing.
+    pub trigger: Option<Trigger>,
+    /// The caller will show agent output. Kept in the run's metadata.
+    pub agent: bool,
+    /// Use this run id (a detached run gets its id before the child starts).
+    pub run_id: Option<String>,
+    /// Progress events, for a spinner.
+    pub on_event: Option<EventSink>,
+    /// Check this clean checkout instead of the working copy. Set by [`crate::verify`]. Every
+    /// check then runs: no cached pass, no `paths` filter, and no approval given on this computer.
+    pub at: Option<VerifiedAt>,
+    /// Run the checks of the base branch, whatever the working copy's `.preci.yml` says. See
+    /// [`crate::resolve::resolve_for_push`].
+    pub approved: bool,
+    /// Take no saved pass. The passes of this run are saved.
+    pub fresh: bool,
+}
+
+/// A clean checkout of one commit.
+#[derive(Debug, Clone)]
+pub struct VerifiedAt {
+    pub root: PathBuf,
+    pub commit: String,
+    /// Files that git calls changed right after it wrote them, by the hash of what it wrote. A
+    /// file that `.gitattributes` calls `text` but that was committed with CRLF is one.
+    pub odd: BTreeMap<String, String>,
+    /// See [`RunOptions::env`]. Holds for reruns and for the base commit, too.
+    pub env: Option<BTreeMap<OsString, OsString>>,
+}
+
+/// Everything a caller needs to show and act on a finished run.
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub report: RunReport,
+    pub mode: Mode,
+    /// Remarks for the human view (modified config, no base, guard note, probe problems).
+    pub notes: Vec<String>,
+    /// 0 pass, 1 checks failed, 2 guard block, 3 timeout.
+    pub exit_code: i32,
+    /// What build hosts signed about checks of this run.
+    pub host_runs: Vec<Envelope>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    #[error(
+        "this repo has no commits yet, so there is nothing to check. Make a first commit, then run `preci run`."
+    )]
+    NoCommits,
+    #[error(
+        "no checks to run here: there is no .preci.yml, CI entry point, workflow or test script. Run `preci init` to set some up."
+    )]
+    NoChecks,
+    #[error(
+        "`--only` named `{unknown}`, but this repo's checks are: {available}. Run `{rerun}` with one of those."
+    )]
+    UnknownCheck {
+        unknown: String,
+        available: String,
+        rerun: String,
+    },
+    #[error(
+        "`--only` named `{name}`, which does not run, because {by} turned it off: {reason}. To run the other checks, run `preci run`."
+    )]
+    CheckOff {
+        name: String,
+        by: String,
+        reason: String,
+    },
+    #[error("every check of this repo is off: {0}. To see them, run `preci status`.")]
+    AllOff(String),
+    /// Commands from the org policy, the shared checks or a changed base `.preci.yml` wait for a person. Exit code 2.
+    #[error("{0}")]
+    NotApproved(String),
+}
+
+/// Run the pipeline and return the report.
+pub async fn run_pipeline(repo: &Repo, opts: PipelineOpts) -> Result<RunReport> {
+    Ok(run_pipeline_full(repo, opts).await?.report)
+}
+
+/// Run the pipeline and return the report with its exit code and notes.
+pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<RunOutcome> {
+    repo.head().map_err(|_| PipelineError::NoCommits)?;
+    let resolved = match opts.approved {
+        true => resolve_for_push(repo)?,
+        false => resolve(repo)?,
+    };
+    // Before anything can run, whatever `--only` and the trigger select below.
+    if let Some(waiting) = crate::trust::gate(repo, &resolved)? {
+        return Err(PipelineError::NotApproved(waiting.message()).into());
+    }
+    // Held until the report is saved.
+    let _lead = match shared::join(repo, &resolved, &mut opts).await {
+        shared::Shared::Took(outcome) => return Ok(*outcome),
+        shared::Shared::Run(lead) => lead,
+    };
+    run_resolved(repo, resolved, opts).await
+}
+
+/// Run the checks of `resolved`, whose commands a person has approved.
+pub(crate) async fn run_resolved(
+    repo: &Repo,
+    resolved: Resolved,
+    opts: PipelineOpts,
+) -> Result<RunOutcome> {
+    let head = match &opts.at {
+        Some(at) => at.commit.clone(),
+        None => repo.head().map_err(|_| PipelineError::NoCommits)?,
+    };
+    let paths = PreciPaths::for_repo(repo);
+    exclude_scratch_dir(repo);
+    let approved = resolved.approved().cloned();
+    let off = resolved.off_checks();
+    let remarks = resolved.remarks();
+    let Resolved {
+        config,
+        compliance,
+        base: base_sha,
+        org,
+        shared: _,
+        shared_missing,
+        off: _,
+        origins: _,
+        mut notes,
+        hash: config_hash,
+        sources: _,
+    } = resolved;
+    // Otherwise there is something to say about the checks that did not run.
+    if config.checks.is_empty() && off.is_empty() && shared_missing.is_none() {
+        return Err(PipelineError::NoChecks.into());
+    }
+    if compliance == preci_core::report::Compliance::Unknown
+        && !repo.root.join(".preci.yml").exists()
+    {
+        notes.push(crate::output::DETECTED_NOTE.to_string());
+    }
+    let on_no_resources = crate::machine::on_no_resources(repo, &config, compliance);
+    let mut selected: IndexMap<String, CheckDef> = config.checks.clone();
+    if !opts.only.is_empty() {
+        for name in &opts.only {
+            if let Some(off) = off.iter().find(|off| off.name == *name) {
+                return Err(PipelineError::CheckOff {
+                    name: name.clone(),
+                    by: off.by.clone(),
+                    reason: off.reason.clone(),
+                }
+                .into());
+            }
+            if !config.checks.contains_key(name) {
+                let available: Vec<&str> = config.checks.keys().map(String::as_str).collect();
+                return Err(PipelineError::UnknownCheck {
+                    unknown: name.clone(),
+                    available: available.join(", "),
+                    rerun: available.first().map_or_else(
+                        || "preci run".to_string(),
+                        |name| preci_digest::command::rerun(name),
+                    ),
+                }
+                .into());
+            }
+        }
+        selected.retain(|name, _| opts.only.contains(name));
+    }
+    let partial = selected.len() < config.checks.len();
+    if let Some(t) = opts.trigger
+        && !config.triggers.contains(&t)
+    {
+        notes.push(format!(
+            "the {t:?} trigger is not enabled in this config, so no checks ran"
+        ));
+        selected.clear();
+    }
+
+    if org.is_some() {
+        notes.extend(alias_note(repo));
+    }
+    // From the repo itself: a clean checkout is on no branch.
+    let facts = Facts::of(
+        repo,
+        org.as_ref().map(|o| &o.repo),
+        base_sha.as_deref(),
+        &head,
+        opts.at.is_some(),
+        &selected,
+    );
+
+    let id = opts.run_id.clone().unwrap_or_else(new_run_id);
+    let run_dir = paths.runs.join(&id);
+    start_run(&run_dir)?;
+
+    let label_base = label_base(repo, &head, base_sha.as_deref());
+    // The checkout shares the repo's commits, state and runs. Only its files are its own.
+    let files = match &opts.at {
+        Some(at) => repo.linked_worktree(at.root.clone()),
+        None => repo.clone(),
+    };
+    let checks_change = change_remark(repo, &opts);
+    let ctx = Ctx {
+        checks_change,
+        partial,
+        remarks,
+        repo: &files,
+        paths: &paths,
+        label_base,
+        head,
+        base_sha,
+        compliance,
+        config_hash,
+        org,
+        approved,
+        off,
+        shared_missing,
+        mode: config.mode,
+        guard_mode: config.guard,
+        on_no_resources,
+        selected,
+        facts,
+        setup: config.setup,
+        all_checks: config.checks,
+        id: id.clone(),
+        run_dir: run_dir.clone(),
+        opts,
+        whole_reruns: std::sync::Mutex::default(),
+    };
+    match ctx.run(notes).await {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            mark_failed(&run_dir, &format!("{e:#}"));
+            Err(e)
+        }
+    }
+}
+
+/// What a push has to say about its own change to the checks.
+pub(crate) fn change_remark(repo: &Repo, opts: &PipelineOpts) -> Option<String> {
+    opts.approved
+        .then(|| crate::ci_change::of_head(repo)?.remark(repo))
+        .flatten()
+}
+
+struct Ctx<'a> {
+    repo: &'a Repo,
+    paths: &'a PreciPaths,
+    head: String,
+    /// What the change is measured against: which files changed, what the guard compares.
+    base_sha: Option<String>,
+    /// What NEW and BASE-FAILING are relative to; see [`label_base`].
+    label_base: Option<String>,
+    compliance: preci_core::report::Compliance,
+    config_hash: String,
+    org: Option<OrgContext>,
+    /// What the org policy or the shared checks say.
+    approved: Option<Effective>,
+    off: Vec<OffCheck>,
+    shared_missing: Option<String>,
+    /// See [`RunReport::checks_change`].
+    checks_change: Option<String>,
+    partial: bool,
+    remarks: Remarks,
+    mode: Mode,
+    guard_mode: GuardMode,
+    on_no_resources: OnNoResources,
+    selected: IndexMap<String, CheckDef>,
+    /// What a check's `when` is asked about.
+    facts: Facts,
+    /// The config's `setup` commands.
+    setup: Vec<Vec<String>>,
+    /// Those that `--only` left out, too.
+    all_checks: IndexMap<String, CheckDef>,
+    id: String,
+    run_dir: PathBuf,
+    opts: PipelineOpts,
+    /// Checks that had to be re-run whole because single tests could not be selected.
+    whole_reruns: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+/// What an attempt at a check is evidence for, and where to record it.
+struct Evidence<'a> {
+    before: &'a Snapshot,
+    /// The check's input hash in `before`.
+    hash: &'a str,
+    commit: &'a str,
+    history: Option<&'a History>,
+    /// See [`Ctx::known_writes`].
+    known_writes: &'a BTreeSet<String>,
+}
+
+/// One check that went through execution, with what we learned from it.
+struct Ran {
+    name: String,
+    exec: CheckExecution,
+    status: CheckStatus,
+    failures: Vec<Failure>,
+    tests_run: Option<u32>,
+    not_started: Option<NotStarted>,
+    structured: bool,
+    /// Passed on the first try, so its result may be cached.
+    clean_pass: bool,
+    eval: Option<EvalResult>,
+    /// Failed tests that the org excuses, each with its last day.
+    quarantined: BTreeMap<String, String>,
+    ran_on: Option<String>,
+    resources: Option<ResourceUse>,
+}
+
+impl Ran {
+    fn new(exec: CheckExecution) -> Ran {
+        Ran {
+            name: exec.name.clone(),
+            status: exec.status,
+            resources: exec.resources.as_deref().cloned(),
+            exec,
+            failures: Vec::new(),
+            tests_run: None,
+            not_started: None,
+            structured: false,
+            clean_pass: false,
+            eval: None,
+            quarantined: BTreeMap::new(),
+            ran_on: None,
+        }
+    }
+}
+
+impl Ran {
+    /// Every failure of this check passed on a retry, and then the whole check ran again: that run
+    /// counts. The failures from before stay in the report, as flaky ones.
+    fn take_whole_rerun(&mut self, exec: CheckExecution, mut parsed: CheckOutput) {
+        self.clean_pass = false;
+        if exec.status == CheckStatus::Passed {
+            self.tests_run = parsed.tests_run.or(self.tests_run);
+            self.status = CheckStatus::Passed;
+            return;
+        }
+        // The failures from before must not pass for the reason of this one: a quarantine that
+        // lists them would excuse a crash.
+        self.structured = parsed.structured && !parsed.failures.is_empty();
+        self.tests_run = parsed.tests_run;
+        self.status = exec.status;
+        self.exec.exit_code = exec.exit_code;
+        self.resources = exec.resources.as_deref().cloned();
+        if self
+            .resources
+            .as_ref()
+            .is_some_and(|r| r.shortage.is_some())
+        {
+            parsed.failures = crate::machine::found_before(parsed.failures);
+            self.structured = parsed.structured && !parsed.failures.is_empty();
+            if parsed.failures.is_empty() {
+                // This run says nothing, and what failed before has passed on a retry. So the check
+                // has no result. The history keeps the flaky ones.
+                self.failures.clear();
+            }
+        }
+        // The log is searched and shown by the check's name, so the one that says why the check
+        // failed has to be there.
+        if std::fs::copy(&exec.log_path, &self.exec.log_path).is_ok() {
+            for failure in &mut self.failures {
+                failure.log_lines = None;
+            }
+        }
+        let again: HashSet<&str> = parsed
+            .failures
+            .iter()
+            .map(|f| f.fingerprint.as_str())
+            .collect();
+        self.failures
+            .retain(|f| !again.contains(f.fingerprint.as_str()));
+        self.failures.extend(parsed.failures);
+    }
+}
+
+/// See [`Repo::files_id`].
+const NO_FILES_ID: &str = "git could not tell which files this run is about, so signoff and the Stop hook don't count it. To see why, run `git status`";
+
+impl Ctx<'_> {
+    fn run_options(&self) -> RunOptions {
+        RunOptions {
+            env: self.opts.at.as_ref().and_then(|at| at.env.clone()),
+            governed: Some(crate::machine::governed(self.repo, &self.id)),
+            ..RunOptions::default()
+        }
+    }
+
+    fn runs_on_host(&self, def: &CheckDef) -> bool {
+        def.r#where == Where::Host && !self.is_host()
+    }
+
+    /// Take those checks out of `cached` that a check needs which runs now. A pass says nothing about
+    /// the files that the check left behind: they can be gone, or come from a run with other inputs,
+    /// and then the check that uses them would fail or pass for the wrong reason.
+    fn run_what_is_needed(&self, skip: &HashMap<String, SkipReason>, cached: &mut HashSet<String>) {
+        // A host makes what it needs by itself.
+        let mut next: Vec<&String> = self
+            .selected
+            .iter()
+            .filter(|(name, def)| {
+                !skip.contains_key(*name) && !cached.contains(*name) && !self.runs_on_host(def)
+            })
+            .map(|(name, _)| name)
+            .collect();
+        let mut seen: HashSet<&String> = HashSet::new();
+        while let Some(name) = next.pop() {
+            let Some(def) = self.selected.get(name).filter(|_| seen.insert(name)) else {
+                continue;
+            };
+            next.extend(&def.depends_on);
+            // What ran on a host is not here, and an eval costs money and leaves no files.
+            if !self.runs_on_host(def) && def.kind != CheckKind::Eval {
+                cached.remove(name);
+            }
+        }
+    }
+
+    async fn run(&self, mut notes: Vec<String>) -> Result<RunOutcome> {
+        let started = Instant::now();
+        let started_at = now_rfc3339();
+        let root = self.repo.root.as_path();
+
+        // Steps 1-3: what runs, what is skipped, what is cached.
+        // A base that is `HEAD` itself says nothing about what is new: its commits may never have
+        // been checked. Then, as without a base, every check runs; the pass cache keeps that cheap.
+        let changed = self
+            .base_sha
+            .as_deref()
+            .filter(|b| *b != self.head && self.opts.at.is_none())
+            .and_then(|b| self.repo.changed(b).ok());
+        let base_pushed = self.base_sha.as_deref().is_some_and(|base| {
+            let from = self.repo.merge_base(base).ok().flatten();
+            let from = from.as_deref().unwrap_or(base);
+            preci_agents::signoff::is_pushed(self.repo, from).unwrap_or(false)
+        });
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let before = Snapshot::take(self.repo).map_err(hinted(
+            "could not read the files of this repo",
+            "Run `git status` to see what is wrong",
+        ))?;
+        // After `before`: an edit between the two shows up as a change during the run.
+        let tree = match &self.opts.at {
+            Some(at) => self.repo.tree_of(&at.commit).ok().flatten(),
+            None => self.files_id(&mut notes),
+        };
+        let cache = PassCache::open(self.paths);
+        let mut skip: HashMap<String, SkipReason> = HashMap::new();
+        let mut cached: HashSet<String> = HashSet::new();
+        let mut hashes: HashMap<String, String> = HashMap::new();
+        let mut prepared: HashMap<String, Prepared> = HashMap::new();
+        let mut rooms: HashMap<String, (PathBuf, Option<ReportSpec>)> = HashMap::new();
+        let mut plan_checks: IndexMap<String, CheckDef> = IndexMap::new();
+        // These don't go through the runner.
+        let mut on_hosts: Vec<String> = Vec::new();
+        let mut evals: Vec<String> = Vec::new();
+        for (name, def) in &self.selected {
+            // Its `os` is that of the host then.
+            let on_host = self.runs_on_host(def);
+            let reason = if def.r#where == Where::Remote {
+                Some(SkipReason::RemoteOnly)
+            } else if !on_host && !def.os.is_empty() && !def.os.contains(&current_os()) {
+                Some(SkipReason::OsMismatch)
+            } else if changed.as_ref().is_some_and(|c| !affected(def, c)) {
+                Some(SkipReason::PathsUnaffected)
+            } else {
+                match def
+                    .when
+                    .as_deref()
+                    .map(|w| condition::ask(name, w, &self.facts))
+                {
+                    Some(Answer::Skip) => Some(SkipReason::Condition),
+                    Some(Answer::RunAnyway(why)) => {
+                        notes.push(why);
+                        None
+                    }
+                    Some(Answer::Run) | None => None,
+                }
+            };
+            if let Some(reason) = reason {
+                skip.insert(name.clone(), reason);
+                plan_checks.insert(name.clone(), def.clone());
+                continue;
+            }
+            let hash = before.input_hash(def, &env).map_err(hinted(
+                format!("could not hash the inputs of check `{name}`"),
+                "Fix its `paths` globs in .preci.yml, then run `preci doctor`",
+            ))?;
+            if self.opts.at.is_none() && !self.opts.fresh && cache.hit(name, &hash) {
+                cached.insert(name.clone());
+            }
+            hashes.insert(name.clone(), hash);
+        }
+        self.run_what_is_needed(&skip, &mut cached);
+        for (name, def) in &self.selected {
+            if skip.contains_key(name) {
+                continue;
+            }
+            if cached.contains(name) {
+                skip.insert(name.clone(), SkipReason::PathsUnaffected);
+                plan_checks.insert(name.clone(), def.clone());
+                continue;
+            }
+            if self.opts.at.is_none()
+                && let Some(hash) = hashes.get(name)
+            {
+                cache.forget(name, hash);
+            }
+            if self.runs_on_host(def) {
+                on_hosts.push(name.clone());
+                continue;
+            }
+            if def.kind == CheckKind::Eval {
+                evals.push(name.clone());
+                continue;
+            }
+            // Step 4: reporters.
+            let p = prep::prepare(root, def);
+            rooms.insert(name.clone(), (prep::cwd_of(root, def), p.report.clone()));
+            plan_checks.insert(name.clone(), p.def.clone());
+            prepared.insert(name.clone(), p);
+        }
+
+        // Step 5: execute.
+        let plan = ExecPlan {
+            checks: plan_checks,
+            repo_root: root.to_path_buf(),
+            run_dir: self.run_dir.clone(),
+            skip: skip.clone(),
+        };
+        let sink = self.opts.on_event.clone();
+        let progress = progress::Progress::new(&self.run_dir, prepared.len());
+        let readers: HashMap<String, (CheckDef, Option<ReportSpec>)> = prepared
+            .iter()
+            .map(|(name, p)| (name.clone(), (p.def.clone(), p.report.clone())))
+            .collect();
+        let at = root.to_path_buf();
+        // What the first try of a check said. A second one writes the report file again.
+        let first_reads: Arc<Mutex<HashMap<String, CheckOutput>>> = Arc::default();
+        let reads = Arc::clone(&first_reads);
+        let options = RunOptions {
+            findings: Some(Arc::new(move |exec| {
+                readers
+                    .get(&exec.name)
+                    .map_or_else(Findings::default, |(def, report)| {
+                        let read = read_check(&at, &at, &exec.name, def, report.as_ref(), exec);
+                        let found = crate::machine::findings(&read.failures);
+                        if let Ok(mut reads) = reads.lock() {
+                            reads.entry(exec.name.clone()).or_insert(read);
+                        }
+                        found
+                    })
+            })),
+            ..self.run_options()
+        };
+        let local = execute(&plan, &options, move |e| {
+            // Only now: a check may run in a folder that an earlier check creates.
+            if let RunEvent::Started(name) = &e
+                && let Some((cwd, report)) = rooms.get(name)
+            {
+                make_room(cwd, report.as_ref());
+            }
+            progress.hear(&e);
+            if let Some(f) = &sink {
+                f(e);
+            }
+        });
+        let (executions, from_hosts) = tokio::join!(local, self.run_on_hosts(&on_hosts));
+        // The results below are evidence for `before` only if those files are still there. An
+        // agent often keeps editing while a background run is going.
+        let after = if prepared.is_empty() && on_hosts.is_empty() {
+            Some(before.clone())
+        } else {
+            self.look_again(&mut notes)
+        };
+        let mut changes = after
+            .as_ref()
+            .map(|a| before.changes_to(a))
+            .unwrap_or_default();
+        // The commit name results are filed under in the flaky history. A dirty working tree is
+        // not the commit it started from, so its results must not count as that commit's (for
+        // the base itself, "fails on base" has to mean the base's own files).
+        let history_commit = if before.is_clean() {
+            self.head.clone()
+        } else {
+            format!("{}+dirty", self.head)
+        };
+
+        // Storage opened once; history is best effort.
+        // `preci remove flaky` turns the flaky-test history off: nothing is read from or written
+        // to it, so no failure is ever labelled flaky, new or known-failing.
+        let settings = preci_agents::settings::load_default();
+        let index = Index::open(&self.paths.index_db);
+        // A signed result is about the files of the commit: a check may change none of them, however
+        // often it does.
+        let known_writes = match &self.opts.at {
+            Some(_) => BTreeSet::new(),
+            None => self.known_writes(&index, &prepared),
+        };
+        changes.settle(&known_writes);
+        let valid = after.is_some() && !changes.invalidates();
+        let history = match &index {
+            Ok(_) if !settings.flaky => None,
+            Ok(_) => History::open(&self.paths.index_db)
+                .map_err(|e| notes.push(format!("flaky history unavailable: {e:#}")))
+                .ok(),
+            Err(_) => None,
+        };
+
+        // Step 7 (and the fingerprints of step 8): read what each check produced.
+        let mut ran: Vec<Ran> = Vec::new();
+        for exec in executions {
+            let name = exec.name.clone();
+            let planned = skip.get(&name).copied();
+            let status = match planned {
+                Some(_) if cached.contains(&name) => CheckStatus::Cached,
+                Some(reason) => CheckStatus::Skipped(reason),
+                None => exec.status,
+            };
+            let mut entry = Ran {
+                status,
+                ..Ran::new(exec)
+            };
+            if let Some(p) = prepared.get(&name)
+                && matches!(
+                    status,
+                    CheckStatus::Passed | CheckStatus::Failed | CheckStatus::TimedOut
+                )
+            {
+                let first = first_reads
+                    .lock()
+                    .ok()
+                    .and_then(|mut reads| reads.remove(&name))
+                    .filter(|_| {
+                        status == CheckStatus::Failed
+                            && !entry.resources.as_ref().is_some_and(|r| r.retried)
+                    });
+                let mut parsed = first.unwrap_or_else(|| {
+                    read_check(root, root, &name, &p.def, p.report.as_ref(), &entry.exec)
+                });
+                let short = entry
+                    .resources
+                    .as_ref()
+                    .is_some_and(|r| r.shortage.is_some());
+                if short {
+                    parsed.failures = crate::machine::found_before(parsed.failures);
+                }
+                // Found in the log only: the check did start, so it may have found real problems.
+                let mut missing = None;
+                entry.not_started = (status == CheckStatus::Failed && !parsed.structured && !short)
+                    .then(|| {
+                        // The runner's reason first: in a folder that does not exist, every
+                        // program looks missing.
+                        entry
+                            .exec
+                            .not_started
+                            .clone()
+                            .or_else(|| p.not_started.clone())
+                            .or_else(|| {
+                                missing_program(&entry.exec.log_path, entry.exec.exit_code).map(
+                                    |program| {
+                                        let why = NotStarted::not_installed(&program);
+                                        missing = Some(program);
+                                        why
+                                    },
+                                )
+                            })
+                    })
+                    .flatten();
+                // A check that never ran has no failures: they would blame the user's change.
+                entry.failures = match (&entry.not_started, &missing) {
+                    (Some(_), Some(program)) => real_failures(parsed.failures, program),
+                    (Some(_), None) => Vec::new(),
+                    (None, _) => parsed.failures,
+                };
+                entry.tests_run = parsed.tests_run;
+                entry.structured = parsed.structured;
+                entry.clean_pass = status == CheckStatus::Passed;
+                if let Some(h) = history.as_ref().filter(|_| valid) {
+                    for f in &entry.failures {
+                        let _ = h.record(&f.fingerprint, &hashes[&name], &history_commit, false);
+                    }
+                }
+            }
+            ran.push(entry);
+        }
+
+        // Step 6: rerun failing checks, to tell flaky tests from real failures. Once the code has
+        // changed, another attempt says nothing about the first one.
+        for entry in &mut ran {
+            let Some(p) = prepared.get(&entry.name) else {
+                continue;
+            };
+            let attempts = self.selected[&entry.name].rerun_failed;
+            if entry.status != CheckStatus::Failed
+                || !valid
+                || attempts == 0
+                || !entry.structured
+                || entry.failures.is_empty()
+            {
+                continue;
+            }
+            let evidence = Evidence {
+                before: &before,
+                hash: &hashes[&entry.name],
+                commit: &history_commit,
+                history: history.as_ref(),
+                known_writes: &known_writes,
+            };
+            changes.merge(self.rerun(entry, p, attempts, &evidence).await);
+        }
+        for entry in ran.iter_mut().filter(|_| valid) {
+            let Some(p) = prepared.get(&entry.name) else {
+                continue;
+            };
+            let evidence = Evidence {
+                before: &before,
+                hash: &hashes[&entry.name],
+                commit: &history_commit,
+                history: history.as_ref(),
+                known_writes: &known_writes,
+            };
+            changes.merge(self.excuse(entry, p, &evidence, &mut notes).await);
+        }
+        ran.extend(from_hosts.ran);
+        // Nothing is spent on a run that is red anyway.
+        let failed = ran.iter().any(|r| {
+            matches!(
+                r.status,
+                CheckStatus::Failed
+                    | CheckStatus::TimedOut
+                    | CheckStatus::Skipped(SkipReason::DependencyFailed)
+            )
+        });
+        let blocked = failed || !valid || changes.invalidates();
+        ran.extend(self.run_evals(&evals, blocked, &hashes, &env).await);
+        ran.sort_by_key(|r| self.selected.get_index_of(&r.name));
+        for entry in &ran {
+            if entry.clean_pass
+                && self.opts.at.is_none()
+                && let Some(hash) = hashes.get(&entry.name)
+                && let Some(now) = &after
+                && now
+                    .input_hash(&self.selected[&entry.name], &env)
+                    .is_ok_and(|h| h == *hash)
+            {
+                cache.record_pass(&entry.name, hash);
+            }
+        }
+
+        // Step 8: classify, and probe the base for failures we know nothing about.
+        if let Some(h) = &history {
+            for entry in &mut ran {
+                let hash = hashes.get(&entry.name).cloned().unwrap_or_default();
+                for f in &mut entry.failures {
+                    f.novelty = h
+                        .classify(&f.fingerprint, &hash, self.label_base.as_deref())
+                        .unwrap_or(Novelty::Unknown);
+                }
+            }
+        }
+        if history.is_some() {
+            self.new_if_passed_on_base(&mut ran, &cache, &env);
+        }
+        let mut tests_run_base: Option<u32> = None;
+        if let (Some(h), Some(base)) = (&history, self.label_base.as_deref()) {
+            tests_run_base = self
+                .probe_base(&mut ran, &prepared, h, base, &mut notes)
+                .await;
+        }
+        // A saved run of the base commit is a better count than a probe's.
+        let saved_base_count = self.base_sha.as_deref().and_then(|b| {
+            let report = index.as_ref().ok()?.latest_for_commit(b).ok()??;
+            if report.changed_during_run.invalidates() {
+                return None;
+            }
+            let names = ran_test_checks(&ran, &self.selected);
+            saved_test_count(&report, &names)
+        });
+        let tests_run_base = saved_base_count.or(tests_run_base);
+        if let Ok(set) = self.whole_reruns.lock()
+            && !set.is_empty()
+        {
+            let names: Vec<&str> = set.iter().map(String::as_str).collect();
+            notes.push(format!(
+                "re-ran the whole of {} instead of only the failing tests: single tests can only be picked when the check runs the test tool directly (vitest, jest, pytest, go test, cargo test), not through `npm test` or `make`",
+                names.join(", ")
+            ));
+        }
+
+        if let Some(org) = &self.org {
+            share_fingerprints(org, &self.head, before.is_clean() && valid, &mut ran);
+        }
+
+        // Step 9: guard.
+        let dropped_cases = evals::dropped_cases(&ran);
+        let tests_now = total_tests(&ran, &self.selected);
+        // `preci remove guard` turns the guard off: no rule is evaluated. A signed result always
+        // says what the guard found.
+        let (mut guard, guard_note): (Vec<GuardFlag>, Option<String>) =
+            if settings.guard || self.opts.at.is_some() {
+                preci_guard::evaluate_with_note(
+                    self.repo,
+                    self.base_sha.as_deref(),
+                    &guard_config(self.approved.as_ref()),
+                    tests_now,
+                    tests_run_base,
+                )
+            } else {
+                (Vec::new(), None)
+            };
+        notes.extend(guard_note);
+        if settings.guard || self.opts.at.is_some() {
+            guard.extend(dropped_cases);
+        }
+        // Flags a person approved for exactly these inputs no longer block. They stay in the
+        // report (`approved`) as the audit trail.
+        let check_hashes: BTreeMap<String, String> =
+            hashes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let input_hash = match crate::approvals::run_input_hash(
+            self.repo,
+            self.base_sha.as_deref(),
+            &check_hashes,
+        ) {
+            _ if self.opts.at.is_some() => None,
+            Ok(h) => Some(h),
+            Err(e) => {
+                notes.push(format!(
+                    "approvals are off for this run: {e:#}. Run `preci doctor`"
+                ));
+                None
+            }
+        };
+        let (guard, approved) = match &input_hash {
+            Some(h) => crate::approvals::split(self.paths, h, guard),
+            None => (guard, Vec::new()),
+        };
+
+        // Reruns and base probes take time too, and the run vouches for the code at its end.
+        if let Some(end) = self.look_again(&mut notes) {
+            changes.merge(before.changes_to(&end));
+        }
+        // A signed result needs more than that: these are the files of the commit, by content.
+        if let Some(at) = &self.opts.at {
+            changes.merge(crate::verify::worktree::changes(
+                &at.root, &at.commit, &at.odd,
+            )?);
+        }
+        changes.settle(&known_writes);
+        let wrote = !changes.invalidates() && !changes.is_empty();
+        let tree_after = (wrote && self.opts.at.is_none())
+            .then(|| self.files_id(&mut notes))
+            .flatten();
+
+        // Step 10: report, index, prune.
+        let checks: Vec<CheckResult> = ran
+            .into_iter()
+            .map(|r| CheckResult {
+                status: r.status,
+                duration_ms: if matches!(r.status, CheckStatus::Cached | CheckStatus::Skipped(_)) {
+                    0
+                } else {
+                    r.exec.duration_ms
+                },
+                exit_code: r.exec.exit_code,
+                log_path: r.exec.log_path,
+                failures: r.failures,
+                tests_run: r.tests_run,
+                not_started: r.not_started,
+                eval: r.eval,
+                quarantined: r.quarantined.keys().cloned().collect(),
+                quarantine_ends: r.quarantined,
+                fixable: false,
+                name: r.name,
+                ran_on: r.ran_on,
+                resources: r.resources,
+            })
+            .map(|mut c| {
+                c.fixable = settings.fix
+                    && crate::fix::has_findings(&c)
+                    && crate::fix::fixable(&self.repo.root, &self.all_checks[&c.name]);
+                c
+            })
+            .collect();
+        let report = RunReport {
+            id: RunId(self.id.clone()),
+            commit: self.head.clone(),
+            base: self.base_display(),
+            base_pushed,
+            started_at,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            checks_notes: {
+                let mut lines = self.remarks.lines(&checks);
+                if tree.is_none() {
+                    lines.insert(0, NO_FILES_ID.to_string());
+                }
+                lines
+            },
+            worktree: (self.opts.at.is_none()).then(|| crate::fix::state::key(&self.repo.root)),
+            tree,
+            tree_after,
+            checks,
+            guard,
+            compliance: self.compliance,
+            approved,
+            changed_during_run: changes,
+            guard_mode: self.guard_mode,
+            mode: Some(self.mode),
+            config_hash: self.config_hash.clone(),
+            on_no_resources: self.on_no_resources,
+            off: self.off.clone(),
+            shared_missing: self.shared_missing.clone(),
+            checks_change: self.checks_change.clone(),
+            partial: self.partial,
+        };
+        for n in crate::output::report_notes(&report) {
+            if !notes.contains(&n) {
+                notes.push(n);
+            }
+        }
+        notes.extend(self.remarks.ran_anyway(&report.checks));
+        let exit_code = report.exit_code();
+        save_report(
+            &self.run_dir,
+            self.opts.agent,
+            &report,
+            index,
+            input_hash.as_deref(),
+            &mut notes,
+        );
+        Ok(RunOutcome {
+            report,
+            mode: self.mode,
+            notes,
+            exit_code,
+            host_runs: from_hosts.statements,
+        })
+    }
+
+    /// Failures nobody asked the base about are new after all when their whole check is known to
+    /// have passed with exactly the base's files.
+    fn new_if_passed_on_base(
+        &self,
+        ran: &mut [Ran],
+        cache: &PassCache,
+        env: &BTreeMap<String, String>,
+    ) {
+        let unknown = |r: &Ran| r.failures.iter().any(|f| f.novelty == Novelty::Unknown);
+        let Some(base) = self.label_base.as_deref() else {
+            return;
+        };
+        // A saved pass of the base can be as old as the ones that `--fresh` doesn't take.
+        if self.opts.fresh || !ran.iter().any(unknown) {
+            return;
+        }
+        let Ok(files) = Snapshot::of_commit(self.repo, base) else {
+            return;
+        };
+        for r in ran.iter_mut().filter(|r| unknown(r)) {
+            let passed = files
+                .input_hash(&self.selected[&r.name], env)
+                .is_ok_and(|h| cache.hit(&r.name, &h));
+            if passed {
+                for f in &mut r.failures {
+                    if f.novelty == Novelty::Unknown {
+                        f.novelty = Novelty::New;
+                    }
+                }
+            }
+        }
+    }
+
+    /// See [`Repo::files_id`]. `None`, with a note, when git cannot say.
+    fn files_id(&self, notes: &mut Vec<String>) -> Option<String> {
+        self.repo
+            .files_id()
+            .map_err(|e| {
+                notes.push(format!("{NO_FILES_ID} ({e})"));
+            })
+            .ok()
+    }
+
+    /// The working tree as it is now. `None`, with a note, when git cannot say.
+    fn look_again(&self, notes: &mut Vec<String>) -> Option<Snapshot> {
+        Snapshot::take(self.repo)
+            .map_err(|e| {
+                let note = format!(
+                    "could not tell whether files changed during the run ({e:#}). Run `git status`"
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            })
+            .ok()
+    }
+
+    /// The files of the commit that changed during the last run of the same checks: the newest run
+    /// with this config in which every check that runs now ran too. One that was cached or skipped
+    /// then wrote nothing. A run during which `HEAD` moved did not compare files.
+    fn known_writes(
+        &self,
+        index: &Result<Index>,
+        running: &HashMap<String, Prepared>,
+    ) -> BTreeSet<String> {
+        let ran_all = |r: &RunReport| {
+            running.keys().all(|name| {
+                r.checks.iter().any(|c| {
+                    c.name == *name
+                        && !c.could_not_start()
+                        && c.not_checked().is_none()
+                        && matches!(
+                            c.status,
+                            CheckStatus::Passed | CheckStatus::Failed | CheckStatus::TimedOut
+                        )
+                })
+            })
+        };
+        let Ok(index) = index else {
+            return BTreeSet::new();
+        };
+        index
+            .recent_reports(KEEP_RUNS)
+            .unwrap_or_default()
+            .iter()
+            .find(|r| {
+                r.config_hash == self.config_hash
+                    && r.changed_during_run.head.is_none()
+                    && ran_all(r)
+            })
+            .map(|r| r.changed_during_run.of_commit().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// `main@a1b9c8d`, as the digest header shows it.
+    fn base_display(&self) -> Option<String> {
+        let sha = self.label_base.as_deref()?;
+        let short = &sha[..sha.len().min(7)];
+        let branch = self.repo.default_branch().ok().flatten()?;
+        Some(format!("{branch}@{short}"))
+    }
+
+    /// `def` limited to the tests in `failures` when the tool allows it. The flag says whether it
+    /// was; if not, the whole check will run and that is reported once.
+    fn narrowed(
+        &self,
+        name: &str,
+        def: &CheckDef,
+        failures: &[Failure],
+        cwd: &Path,
+    ) -> (CheckDef, bool) {
+        let dir = CheckDir::new(&self.repo.root, def.cwd.as_deref().map(Path::new));
+        let mut failures = failures.to_vec();
+        for file in failures.iter_mut().filter_map(|f| f.file.as_mut()) {
+            *file = dir.for_tool(file);
+        }
+        match crate::select::select_tests(&def.run, &failures, cwd) {
+            Some(argv) => {
+                let mut d = def.clone();
+                d.run = argv;
+                (d, true)
+            }
+            None => {
+                if let Ok(mut set) = self.whole_reruns.lock() {
+                    set.insert(name.to_string());
+                }
+                (def.clone(), false)
+            }
+        }
+    }
+
+    /// Run a failed check again, up to `attempts` times, and record which failures went away.
+    /// Returns what changed in the working tree meanwhile; an attempt during which the code
+    /// changed proves nothing and is ignored.
+    ///
+    /// Once every failure has passed on a retry, a run of the whole check decides. The failed tests
+    /// passing by themselves is not enough: the first run may have stopped before the other tests
+    /// (`pytest -x`, `jest --bail`), or failed for another reason too, such as a coverage limit.
+    async fn rerun(
+        &self,
+        entry: &mut Ran,
+        p: &Prepared,
+        attempts: u32,
+        evidence: &Evidence<'_>,
+    ) -> InputChanges {
+        let mut changes = InputChanges::default();
+        let root = self.repo.root.as_path();
+        let cwd = prep::cwd_of(root, &p.def);
+        let mut remaining: HashSet<String> = entry
+            .failures
+            .iter()
+            .map(|f| f.fingerprint.clone())
+            .collect();
+        let mut whole = None;
+        for attempt in 1..=attempts {
+            if let Some(spec) = &p.report {
+                prep::clear_report(&cwd, spec);
+            }
+            let dir = self.run_dir.join(format!("rerun-{attempt}"));
+            let failing: Vec<Failure> = entry
+                .failures
+                .iter()
+                .filter(|f| remaining.contains(&f.fingerprint))
+                .cloned()
+                .collect();
+            let (def, narrowed) = self.narrowed(&entry.name, &p.def, &failing, &cwd);
+            let exec = run_single(&entry.name, &def, root, dir, None, &self.run_options()).await;
+            let parsed = read_check(root, root, &entry.name, &def, p.report.as_ref(), &exec);
+            let Ok(now) = Snapshot::take(self.repo) else {
+                break;
+            };
+            changes.merge(evidence.before.changes_to(&now));
+            changes.settle(evidence.known_writes);
+            if changes.invalidates() {
+                break;
+            }
+            let still: HashSet<String> = parsed
+                .failures
+                .iter()
+                .map(|f| f.fingerprint.clone())
+                .collect();
+            if narrowed && parsed.tests_run.is_none_or(|n| n == 0) {
+                // The selection matched nothing: that says nothing about the failures.
+                break;
+            }
+            if let Some(h) = evidence.history {
+                for fp in remaining.iter().filter(|fp| !still.contains(*fp)) {
+                    let _ = h.record(fp, evidence.hash, evidence.commit, true);
+                }
+                for f in parsed
+                    .failures
+                    .iter()
+                    .filter(|f| remaining.contains(&f.fingerprint))
+                {
+                    let _ = h.record(&f.fingerprint, evidence.hash, evidence.commit, false);
+                }
+            }
+            remaining.retain(|fp| still.contains(fp));
+            if remaining.is_empty() {
+                if !narrowed {
+                    whole = Some((exec, parsed));
+                }
+                break;
+            }
+        }
+        if !remaining.is_empty() {
+            return changes;
+        }
+        if whole.is_none() {
+            if let Some(spec) = &p.report {
+                prep::clear_report(&cwd, spec);
+            }
+            let dir = self.run_dir.join("rerun-whole");
+            let exec = run_single(&entry.name, &p.def, root, dir, None, &self.run_options()).await;
+            let parsed = read_check(root, root, &entry.name, &p.def, p.report.as_ref(), &exec);
+            let Ok(now) = Snapshot::take(self.repo) else {
+                return changes;
+            };
+            changes.merge(evidence.before.changes_to(&now));
+            changes.settle(evidence.known_writes);
+            if changes.invalidates() {
+                return changes;
+            }
+            if let Some(h) = evidence.history {
+                for f in &parsed.failures {
+                    let _ = h.record(&f.fingerprint, evidence.hash, evidence.commit, false);
+                }
+            }
+            whole = Some((exec, parsed));
+        }
+        if let Some((exec, parsed)) = whole {
+            entry.take_whole_rerun(exec, parsed);
+        }
+        changes
+    }
+
+    /// Re-run checks with unexplained failures at the base commit, in a temporary worktree, and
+    /// record how each fingerprint fared there. Returns the base's test count when it knows it.
+    async fn probe_base(
+        &self,
+        ran: &mut [Ran],
+        prepared: &HashMap<String, Prepared>,
+        history: &History,
+        base: &str,
+        notes: &mut Vec<String>,
+    ) -> Option<u32> {
+        // Failures that the base has never been asked about.
+        let mut candidates: Vec<(String, String)> = Vec::new(); // (check, fingerprint)
+        for r in ran.iter() {
+            if !r.structured || self.selected[&r.name].kind != CheckKind::Test {
+                continue;
+            }
+            for f in &r.failures {
+                if f.novelty == Novelty::Unknown
+                    && !history.has_result_at(&f.fingerprint, base).unwrap_or(true)
+                {
+                    candidates.push((r.name.clone(), f.fingerprint.clone()));
+                }
+            }
+        }
+        if candidates.is_empty() || candidates.len() > PROBE_MAX_FAILURES {
+            return None;
+        }
+
+        let base_files = crate::verify::worktree::folder_of(self.repo).and_then(|home| {
+            crate::probe::sweep_stale(self.repo, &home, Duration::from_secs(60 * 60));
+            BaseWorktree::create(self.repo, &home, &format!("base-{}", self.id), base)
+        });
+        let worktree = match base_files {
+            Ok(w) => w,
+            Err(e) => {
+                notes.push(format!("base probe skipped: {e:#}"));
+                return None;
+            }
+        };
+        let deadline = Instant::now() + PROBE_BUDGET;
+        let mut failing_on_base: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut counts: HashMap<String, Option<u32>> = HashMap::new();
+        let names: Vec<String> = {
+            let mut seen = HashSet::new();
+            candidates
+                .iter()
+                .filter(|(n, _)| seen.insert(n.clone()))
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        let probe_root = worktree.root();
+        for name in &names {
+            let p = &prepared[name];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let limit = p.def.timeout.map_or(remaining, |t| t.min(remaining));
+            let cwd = prep::cwd_of(probe_root, &p.def);
+            make_room(&cwd, p.report.as_ref());
+            let dir = self.run_dir.join("base").join(name);
+            let wanted: Vec<Failure> = ran
+                .iter()
+                .filter(|r| &r.name == name)
+                .flat_map(|r| r.failures.iter())
+                .filter(|f| {
+                    candidates
+                        .iter()
+                        .any(|(c, fp)| c == name && *fp == f.fingerprint)
+                })
+                .cloned()
+                .collect();
+            let (def, narrowed) = self.narrowed(name, &p.def, &wanted, &cwd);
+            let exec = run_single(
+                name,
+                &def,
+                probe_root,
+                dir,
+                Some(limit),
+                &self.run_options(),
+            )
+            .await;
+            let parsed = read_check(
+                probe_root,
+                &self.repo.root,
+                name,
+                &def,
+                p.report.as_ref(),
+                &exec,
+            );
+            // A base that cannot even run the check tells us nothing, nor does a selection
+            // that matched no test.
+            let usable = (exec.status == CheckStatus::Passed
+                || (exec.status == CheckStatus::Failed
+                    && parsed.structured
+                    && !parsed.failures.is_empty()))
+                && (!narrowed || parsed.tests_run.is_some_and(|n| n > 0));
+            if usable {
+                failing_on_base.insert(
+                    name.clone(),
+                    parsed
+                        .failures
+                        .iter()
+                        .map(|f| f.fingerprint.clone())
+                        .collect(),
+                );
+                // Only a whole-check run counts the base's tests.
+                counts.insert(name.clone(), if narrowed { None } else { parsed.tests_run });
+            }
+        }
+        drop(worktree);
+
+        for (check, fp) in &candidates {
+            let Some(failing) = failing_on_base.get(check) else {
+                continue;
+            };
+            let _ = history.record(fp, &format!("base:{base}"), base, !failing.contains(fp));
+            for r in ran.iter_mut().filter(|r| &r.name == check) {
+                for f in r.failures.iter_mut().filter(|f| &f.fingerprint == fp) {
+                    f.novelty = if failing.contains(fp) {
+                        Novelty::BaseFailing
+                    } else {
+                        Novelty::New
+                    };
+                }
+            }
+        }
+
+        // The base's test count, when every test check was measured there.
+        let test_checks: Vec<&Ran> = ran
+            .iter()
+            .filter(|r| {
+                self.selected[&r.name].kind == CheckKind::Test
+                    && matches!(r.status, CheckStatus::Passed | CheckStatus::Failed)
+            })
+            .collect();
+        let mut total = 0u32;
+        for r in &test_checks {
+            total += counts.get(&r.name).copied().flatten()?;
+        }
+        (!test_checks.is_empty()).then_some(total)
+    }
+}
+
+/// Write the run down. The verdict is known by now and must reach the caller whatever happens
+/// here, so a file that cannot be written only becomes a note.
+pub(crate) fn save_report(
+    run_dir: &Path,
+    agent: bool,
+    report: &RunReport,
+    index: Result<Index>,
+    input_hash: Option<&str>,
+    notes: &mut Vec<String>,
+) {
+    let exit_code = report.exit_code();
+    if let Err(e) = serde_json::to_vec_pretty(report)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| write_file(&run_dir.join("report.json"), &json))
+    {
+        notes.push(not_saved(&e));
+    }
+    let meta = serde_json::json!({
+        "mode": report.mode,
+        "guard": report.guard_mode,
+        "exit_code": exit_code,
+        "input_hash": input_hash,
+        "notes": notes,
+        "agent": agent,
+    });
+    if let Err(e) = write_file(&run_dir.join("meta.json"), format!("{meta:#}").as_bytes()) {
+        notes.push(not_saved(&e));
+    }
+    crate::cmd::stats::record_run(run_dir, report);
+    if let Err(e) = index.and_then(|ix| {
+        ix.ingest(report, false)?;
+        ix.prune(KEEP_RUNS, KEEP_BYTES)
+    }) {
+        notes.push(format!(
+            "could not update the log index ({e:#}); run `preci doctor`"
+        ));
+    }
+    // Last, so a waiting `preci wait` only wakes up once everything above is on disk.
+    if let Err(e) = write_done(run_dir, exit_code) {
+        notes.push(not_saved(&e));
+    }
+}
+
+/// `git@github-work:acme/web` says nothing about where the repo is. The policy that applies is the
+/// one for github.com then, see `resolve::without_alias`.
+pub(crate) fn alias_note(repo: &Repo) -> Option<String> {
+    let branch = repo.default_branch().ok().flatten()?;
+    let (remote, _) = branch.split_once('/')?;
+    let name = RepoName::of_remote(repo, remote)?;
+    (!name.host().contains('.')).then(|| {
+        format!(
+            "the remote `{remote}` uses the SSH alias `{}`, which preci takes for github.com, so the org policy for {} applies. If the repo is on another forge, change it with `git remote set-url {remote} <address>`",
+            name.host(),
+            name.slug()
+        )
+    })
+}
+
+/// The guard's own protected files and the ones that the org or the shared checks add.
+pub(crate) fn guard_config(approved: Option<&Effective>) -> preci_guard::GuardConfig {
+    let mut config = preci_guard::GuardConfig::default();
+    for glob in approved.into_iter().flat_map(|a| &a.protected) {
+        if !config.protected.contains(glob) {
+            config.protected.push(glob.clone());
+        }
+    }
+    config
+}
+
+/// Label failures that the org knows to be flaky, and pass on what failed here. A label never
+/// turns a failing check into a passing one. Results are sent only for a commit as it is.
+fn share_fingerprints(org: &OrgContext, head: &str, exact: bool, ran: &mut [Ran]) {
+    use preci_client::fingerprints::{Seen, known_flaky, queue};
+    let failures = || ran.iter().flat_map(|r| &r.failures);
+    let all: Vec<String> = failures().map(|f| f.fingerprint.clone()).collect();
+    if all.is_empty() {
+        return;
+    }
+    if exact {
+        let seen = |r: &Ran, passed: bool| -> Vec<Seen> {
+            r.failures
+                .iter()
+                // An excused failure never passed. It would make the test look flaky.
+                .filter(|f| {
+                    !passed
+                        || !f
+                            .test_id
+                            .as_ref()
+                            .is_some_and(|t| r.quarantined.contains_key(t))
+                })
+                .map(|f| Seen {
+                    fingerprint: f.fingerprint.clone(),
+                    commit: head.to_string(),
+                    passed,
+                })
+                .collect()
+        };
+        // A check that passes and still lists failures passed on a retry: each of them both
+        // failed and passed at this commit.
+        let seen: Vec<Seen> = ran
+            .iter()
+            .flat_map(|r| {
+                let mut all = seen(r, false);
+                if r.status == CheckStatus::Passed {
+                    all.extend(seen(r, true));
+                }
+                all
+            })
+            .collect();
+        queue(&org.server, &org.repo, &seen);
+    }
+    // After `queue`, so that this call also sends what this run saw.
+    let flaky = known_flaky(&org.server, &org.repo, &all);
+    for f in ran.iter_mut().flat_map(|r| &mut r.failures) {
+        // A failure this computer has explained keeps its own label.
+        if f.novelty == Novelty::Unknown && flaky.contains(&f.fingerprint) {
+            f.novelty = Novelty::Flaky;
+        }
+    }
+}
+
+/// Make the folder reports go to and remove an old report. A working folder that does not exist
+/// is left missing: the check then cannot start, which is how a wrong `cwd` gets reported.
+fn make_room(cwd: &Path, report: Option<&ReportSpec>) {
+    if !cwd.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(cwd.join(".preci").join("out"));
+    if let Some(spec) = report {
+        prep::clear_report(cwd, spec);
+    }
+}
+
+/// Run one check on its own, with its dependencies ignored.
+async fn run_single(
+    name: &str,
+    def: &CheckDef,
+    root: &Path,
+    run_dir: PathBuf,
+    timeout: Option<Duration>,
+    opts: &RunOptions,
+) -> CheckExecution {
+    let mut def = def.clone();
+    def.depends_on.clear();
+    if let Some(t) = timeout {
+        def.timeout = Some(t);
+    }
+    let plan = ExecPlan {
+        checks: IndexMap::from([(name.to_string(), def)]),
+        repo_root: root.to_path_buf(),
+        run_dir,
+        skip: HashMap::new(),
+    };
+    let mut done = execute(&plan, opts, |_| {}).await;
+    done.remove(0)
+}
+
+struct CheckOutput {
+    failures: Vec<Failure>,
+    tests_run: Option<u32>,
+    structured: bool,
+}
+
+/// Step 7: structured report first, then the text parser, then the fallback. Fingerprints are
+/// filled in here; novelty is decided later. `home` is the checkout that `root` was made from.
+fn read_check(
+    root: &Path,
+    home: &Path,
+    name: &str,
+    def: &CheckDef,
+    report: Option<&ReportSpec>,
+    exec: &CheckExecution,
+) -> CheckOutput {
+    let cwd = prep::cwd_of(root, def);
+    if let Some(spec) = report
+        && prep::writes_stdout_json(spec)
+        && cwd.is_dir()
+    {
+        let _ = prep::save_stdout_json(&exec.log_path, &prep::report_path(&cwd, spec));
+    }
+    let body = report.and_then(|s| std::fs::read(prep::report_path(&cwd, s)).ok());
+    let input = ParseInput {
+        check: name,
+        kind: def.kind,
+        report: report
+            .zip(body.as_deref())
+            .map(|(spec, bytes)| (&spec.format, bytes)),
+        parser: def.parser.as_ref(),
+        log: &exec.log_path,
+    };
+    let mut parsed = parse_in(&input, Some(&cwd));
+    let failed = matches!(exec.status, CheckStatus::Failed | CheckStatus::TimedOut);
+    if !failed {
+        // A passing check has no failures to show, whatever its report says.
+        parsed.failures.clear();
+    } else if parsed.failures.is_empty() {
+        parsed.failures = fallback_failures(name, def.kind, &exec.log_path);
+        parsed.structured = false;
+    }
+    let dir = CheckDir::new(root, def.cwd.as_deref().map(Path::new));
+    for f in &mut parsed.failures {
+        let found = f.file.take().map(|file| dir.locate(&file, home));
+        f.file = found.as_ref().map(|l| l.stable.clone());
+        f.fingerprint = fingerprint(f);
+        f.file = found.map(|l| l.shown);
+    }
+    CheckOutput {
+        failures: parsed.failures,
+        tests_run: parsed.tests_run,
+        structured: parsed.structured,
+    }
+}
+
+/// Names of the test checks that actually ran in this run (not cached, not skipped).
+fn ran_test_checks<'a>(ran: &'a [Ran], selected: &IndexMap<String, CheckDef>) -> Vec<&'a str> {
+    ran.iter()
+        .filter(|r| {
+            selected[&r.name].kind == CheckKind::Test
+                && matches!(r.status, CheckStatus::Passed | CheckStatus::Failed)
+        })
+        .map(|r| r.name.as_str())
+        .collect()
+}
+
+/// The saved report's test count over exactly `names`, so it is compared with this run's count
+/// like with like. `None` when no names are given or the report lacks a count for one of them.
+fn saved_test_count(report: &RunReport, names: &[&str]) -> Option<u32> {
+    let mut total = 0u32;
+    for name in names {
+        let c = report.checks.iter().find(|c| c.name == *name)?;
+        total += c.tests_run?;
+    }
+    (!names.is_empty()).then_some(total)
+}
+
+/// Tests that ran in this run, when every test check that ran reported a count.
+fn total_tests(ran: &[Ran], selected: &IndexMap<String, CheckDef>) -> Option<u32> {
+    let mut total = 0u32;
+    let mut any = false;
+    for r in ran {
+        if selected[&r.name].kind != CheckKind::Test
+            || !matches!(r.status, CheckStatus::Passed | CheckStatus::Failed)
+        {
+            continue;
+        }
+        total += r.tests_run?;
+        any = true;
+    }
+    any.then_some(total)
+}
+
+pub(crate) fn current_os() -> Os {
+    if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Macos
+    } else {
+        Os::Linux
+    }
+}
+
+/// `r_` and 8 lowercase hex digits, from the clock, the process id and a counter.
+pub fn new_run_id() -> String {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seed = format!(
+        "{nanos}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let digest = Sha256::digest(seed.as_bytes());
+    format!("r_{}", &hex::encode(digest)[..8])
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    use time::format_description::well_known::Rfc3339;
+    let now = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    now.format(&Rfc3339).unwrap_or_default()
+}
+
+/// Keep `.preci/` (reports we ask tools to write) out of `git status`, and so out of input
+/// hashes and the guard, without touching any tracked file: use the repo's local exclude file.
+pub(crate) fn exclude_scratch_dir(repo: &Repo) {
+    let file = repo.common_dir.join("info").join("exclude");
+    // In bytes, because git takes any. The lines there are the user's, so preci only adds its own.
+    let current = match std::fs::read(&file) {
+        Ok(current) => current,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return,
+    };
+    let mut lines = current.split(|b| *b == b'\n');
+    if lines.any(|l| l.trim_ascii() == b".preci/") {
+        return;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let line: &[u8] = match current.last() {
+        None | Some(b'\n') => b".preci/\n",
+        Some(_) => b"\n.preci/\n",
+    };
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(file);
+    let _ = file.and_then(|mut f| f.write_all(line));
+}
+
+/// Create the folder of a run, and mark the run as started.
+pub(crate) fn start_run(run_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(run_dir).map_err(hinted(
+        format!("could not create {}", run_dir.display()),
+        WRITABLE,
+    ))?;
+    let _ = std::fs::write(run_dir.join("started"), "");
+    crate::alive::hold(run_dir);
+    Ok(())
+}
+
+/// The run is over. Nobody has to know from now on whether this process lives.
+fn write_done(run_dir: &Path, code: i32) -> Result<()> {
+    write_file(&run_dir.join("done"), code.to_string().as_bytes())?;
+    crate::alive::release(run_dir);
+    Ok(())
+}
+
+fn write_file(dest: &Path, bytes: &[u8]) -> Result<()> {
+    preci_core::atomic::write(dest, bytes)
+        .map_err(|e| anyhow::anyhow!("could not write {}: {e}", dest.display()))
+}
+
+fn not_saved(e: &anyhow::Error) -> String {
+    format!(
+        "{e:#}. The result of this run stands, but it may be missing from later commands; run `preci doctor`"
+    )
+}
+
+/// Record that a run died, so `preci wait` stops waiting and says why.
+pub fn mark_failed(run_dir: &Path, message: &str) {
+    let _ = std::fs::create_dir_all(run_dir);
+    let _ = std::fs::write(run_dir.join("error.txt"), message);
+    let _ = write_done(run_dir, 1);
+}
+
+/// [`mark_failed`] for commands that wait for a person: `preci wait` then exits 2.
+pub fn mark_blocked(run_dir: &Path, message: &str) {
+    let _ = std::fs::create_dir_all(run_dir);
+    let _ = std::fs::write(run_dir.join("error.txt"), message);
+    // `preci wait` prints this one as it is. It ends with the command that helps.
+    let _ = std::fs::write(run_dir.join("message.txt"), format!("preci: {message}"));
+    let _ = write_done(run_dir, 2);
+}
+
+/// Record that a run ended with something to tell the user but no failure (no checks, no
+/// commits), so `preci wait` prints it and exits 0 like a foreground run.
+pub fn mark_info(run_dir: &Path, message: &str) {
+    let _ = std::fs::create_dir_all(run_dir);
+    let _ = std::fs::write(run_dir.join("message.txt"), message);
+    let _ = write_done(run_dir, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use preci_core::report::Compliance;
+
+    fn check(name: &str, tests: u32) -> CheckResult {
+        CheckResult {
+            name: name.into(),
+            status: CheckStatus::Passed,
+            duration_ms: 1,
+            exit_code: Some(0),
+            log_path: "x.log".into(),
+            failures: vec![],
+            tests_run: Some(tests),
+            not_started: None,
+            eval: None,
+            quarantined: vec![],
+            quarantine_ends: Default::default(),
+            ran_on: None,
+            fixable: false,
+            resources: None,
+        }
+    }
+
+    fn report(checks: Vec<CheckResult>) -> RunReport {
+        RunReport {
+            id: RunId("r_00000001".into()),
+            commit: "c".into(),
+            base: None,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            duration_ms: 1,
+            checks,
+            guard: vec![],
+            compliance: Compliance::Compliant,
+            approved: vec![],
+            changed_during_run: InputChanges::default(),
+            guard_mode: GuardMode::Block,
+            mode: None,
+            config_hash: String::new(),
+            on_no_resources: Default::default(),
+            off: vec![],
+            shared_missing: None,
+            checks_change: None,
+            partial: false,
+            checks_notes: Vec::new(),
+            worktree: None,
+            tree: None,
+            tree_after: None,
+            base_pushed: false,
+        }
+    }
+
+    /// A flaky failure has passed on its own, and then the whole check runs once more and ends
+    /// with this `shortage`.
+    fn after_the_last_run(shortage: Option<preci_core::report::Shortage>) -> Ran {
+        let exec = |resources| CheckExecution {
+            name: "unit".into(),
+            status: CheckStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 1,
+            log_path: "no-such.log".into(),
+            not_started: None,
+            resources,
+        };
+        let flaky = Failure {
+            check: "unit".into(),
+            kind: preci_core::config::CheckKind::Test,
+            test_id: Some("t".into()),
+            file: Some("t.py".into()),
+            line: None,
+            message: "assert 1 == 2".into(),
+            detail: None,
+            log_lines: None,
+            novelty: Novelty::Flaky,
+            fingerprint: "f".into(),
+        };
+        let mut ran = Ran::new(exec(None));
+        ran.failures.push(flaky);
+        let nothing = CheckOutput {
+            failures: vec![],
+            tests_run: None,
+            structured: false,
+        };
+        let used = ResourceUse {
+            shortage,
+            ..Default::default()
+        };
+        ran.take_whole_rerun(exec(Some(Box::new(used))), nothing);
+        ran
+    }
+
+    #[test]
+    fn a_last_run_without_memory_leaves_no_result() {
+        let short = preci_core::report::Shortage {
+            of: preci_core::report::Resource::Memory,
+            proven: true,
+            computer: true,
+            why: "x".into(),
+            running: vec![],
+        };
+        let ran = after_the_last_run(Some(short));
+        let result = CheckResult {
+            status: ran.status,
+            failures: ran.failures,
+            resources: ran.resources,
+            ..check("unit", 1)
+        };
+        assert!(result.not_checked().is_some(), "{result:?}");
+    }
+
+    #[test]
+    fn a_last_run_that_fails_keeps_what_failed_before() {
+        let ran = after_the_last_run(None);
+        assert_eq!((ran.status, ran.failures.len()), (CheckStatus::Failed, 1));
+    }
+
+    #[test]
+    fn base_count_covers_only_the_checks_that_ran_now() {
+        // Base: unit 100 + integration 112. Now: unit was cached, integration ran 112.
+        let base = report(vec![check("unit", 100), check("integration", 112)]);
+        assert_eq!(saved_test_count(&base, &["integration"]), Some(112));
+        assert_eq!(saved_test_count(&base, &["unit", "integration"]), Some(212));
+    }
+
+    #[test]
+    fn a_check_missing_from_the_base_report_gives_no_count() {
+        let base = report(vec![check("unit", 100)]);
+        assert_eq!(saved_test_count(&base, &["unit", "e2e"]), None);
+        assert_eq!(saved_test_count(&base, &[]), None);
+    }
+}

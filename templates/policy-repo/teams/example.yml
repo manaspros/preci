@@ -1,0 +1,9 @@
+# Applies to the repos listed here, on top of org.yml. Rename this file to your team's name.
+repos:
+  - example
+
+checks:
+  lint:
+    run: [npm, run, lint]
+    kind: lint
+    timeout: 5m

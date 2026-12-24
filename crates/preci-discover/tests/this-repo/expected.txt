@@ -1,0 +1,77 @@
+msrv/check
+    local
+check/disable-git-autocrlf
+    Settings: git config --global core.autocrlf false
+check/install-pytest
+    Installs: python -m pip install pytest
+check/setup-wizard
+    Repo: git add --intent-to-add wizard/dist
+check/format
+    local
+check/clippy
+    local
+    after check/format
+check/test
+    Services: services: postgres
+    after check/clippy
+check/docs
+    Services: services: postgres
+    after check/clippy
+local/disable-git-autocrlf
+    Settings: git config --global core.autocrlf false
+local/exit-test-without-a-server
+    local
+phase1/disable-git-autocrlf
+    Settings: git config --global core.autocrlf false
+phase1/phase-1-exit-test
+    local
+phase2/disable-git-autocrlf
+    Settings: git config --global core.autocrlf false
+phase2/phase-2-exit-test
+    local
+phase2-compose/disable-git-autocrlf
+    Settings: git config --global core.autocrlf false
+phase2-compose/start-the-server
+    OnlyOnGitHub: echo "PRECI_E2E_SERVER=$link" >> "$GITHUB_ENV"
+phase2-compose/phase-2-exit-test
+    Publishes: COMPOSE_FILE: deploy/docker-compose.yml:tests/e2e/compose.override.yml
+phase2-compose/stop
+    Publishes: COMPOSE_FILE: deploy/docker-compose.yml:tests/e2e/compose.override.yml
+phase3/disable-git-autocrlf
+    Settings: git config --global core.autocrlf false
+phase3/phase-3-exit-test
+    local
+version/version-sed-n-s-version-1-p-cargo-toml-h
+    OnlyOnGitHub: if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+build/sudo-apt-get-update-sudo-apt-get-install
+    Installs: sudo apt-get update
+build/build
+    Installs: rustup target add $TARGET
+build/smoke-test
+    Publishes: target/$TARGET/release/preci --version
+build/package
+    Publishes: node packaging/scripts/package.mjs --target "$TARGET" --binary "target/$TARGET/release/$exe" --out dist
+installers/disable-git-autocrlf
+    Settings: git config --global core.autocrlf false
+installers/check-install-sh-syntax
+    Installs: sh -n install/install.sh
+installers/installer-tests
+    Installs: node --test packaging/test/installers.test.mjs packaging/test/release.test.mjs
+assemble/verify-checksums-and-fill-templates
+    OnlyOnGitHub: node packaging/scripts/render.mjs --version "$VERSION" --repo "$GITHUB_REPOSITORY" --dist dist --out rendered
+release/attest-build-provenance
+    Action: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+release/create-the-release
+    Publishes: node packaging/scripts/github-release.mjs --tag $GITHUB_REF_NAME --repo $GITHUB_REPOSITORY dist/*
+publish-npm/node-packaging-scripts-publish-npm-mjs
+    Publishes: node ../../packaging/scripts/publish-npm.mjs
+publish-homebrew/case-version-in-echo-notice-homebrew-ski
+    Repo: git add Formula/preci.rb
+publish-scoop/case-version-in-echo-notice-scoop-skippe
+    Repo: git add bucket/preci.json
+verify/curl-sh
+    Installs: sh
+verify/irm-iex
+    Installs: Invoke-RestMethod "$env:BASE/install.ps1" | Invoke-Expression
+verify/npx
+    OnlyOnGitHub: BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}

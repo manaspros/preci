@@ -1,0 +1,11 @@
+apiVersion: v2
+name: preci
+description: The preci org server.
+type: application
+version: 0.1.0
+# The preci-server version, and the default image tag.
+appVersion: "0.1.0"
+home: https://github.com/manaspros/preci
+sources:
+  - https://github.com/manaspros/preci
+kubeVersion: ">=1.25.0-0"

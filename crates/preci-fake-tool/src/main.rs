@@ -1,0 +1,312 @@
+//! A scriptable stand-in for real tools, so runner and digest tests behave the same on every OS
+//! without toolchains installed. Options run in this order: write file, stdout file, stdout
+//! lines, echo args, stderr lines, noise bytes, spawn child, touch file, wait for file, sleep,
+//! exit.
+//!
+//! ```text
+//! --exit N                  exit with code N (default 0)
+//! --stdout-file F           copy file F to stdout
+//! --stdout-lines N          print N lines `stdout line i`
+//! --stderr-lines N          print N lines `stderr line i` to stderr
+//! --sleep-ms N              sleep N milliseconds before exiting
+//! --spawn-child-sleep-ms N  spawn a grandchild (this same binary) that sleeps N ms
+//! --pid-file PATH           with --spawn-child-sleep-ms: write the grandchild's PID to PATH
+//! --write-file PATH --from F  copy file F to PATH
+//! --bytes N                 emit N bytes of noise (includes invalid UTF-8) on stdout
+//! --echo-args               print each argument on its own line (`arg: ...`) to stdout
+//! --touch-file PATH         create PATH (empty) once started: a "I am running" signal
+//! --wait-for-file PATH      block until PATH exists. Lets a test hold a check open, or make
+//!                           two checks wait for each other, without guessing durations
+//! --allocate-mb N           take N MB of memory and write to all of it, then go on
+//! --allocate-mb-per-worker N  the same for each worker that GOMAXPROCS allows (or each core)
+//! --child-allocate-mb N     start a grandchild that takes N MB and holds them for 1.2 seconds
+//! --print-env NAME          print `NAME=value`. NAME may be in lower case, because preci sees a
+//!                           name in the command as a choice of the user
+//! --say TEXT                print TEXT to stderr
+//! --append-to PATH          add a line to PATH once started
+//! --count-in DIR            while running, count the tools that do the same in DIR, and keep the
+//!                           highest number in DIR/most
+//! --beat PATH               with --sleep-ms: add a byte to PATH every 50 ms
+//! --spin                    with --wait-for-file: keep a processor busy meanwhile
+//! --work N                  N million steps of arithmetic: time on a processor, not on the clock
+//! --workers N               with --work: start N copies of this tool that each do all of it
+//! --like-jest               under a folder called `.git`: say that no tests were found and exit 0
+//! --wait-cap-ms N           give up waiting after N ms and exit 97 (default 60000)
+//! ```
+
+use std::fs;
+use std::io::Write;
+use std::process::{Command, exit};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Opts {
+    exit: i32,
+    stdout_file: Option<String>,
+    stdout_lines: usize,
+    stderr_lines: usize,
+    sleep_ms: u64,
+    child_sleep_ms: Option<u64>,
+    pid_file: Option<String>,
+    write_file: Option<String>,
+    from: Option<String>,
+    bytes: usize,
+    echo_args: bool,
+    touch_file: Option<String>,
+    wait_for_file: Option<String>,
+    wait_cap_ms: u64,
+    like_jest: bool,
+    allocate_mb: usize,
+    allocate_mb_per_worker: usize,
+    child_allocate_mb: Option<usize>,
+    print_env: Option<String>,
+    say: Option<String>,
+    append_to: Option<String>,
+    count_in: Option<String>,
+    beat: Option<String>,
+    spin: bool,
+    work: u64,
+    workers: usize,
+}
+
+fn append(path: &str, text: &str) {
+    let file = fs::OpenOptions::new().create(true).append(true).open(path);
+    file.and_then(|mut f| f.write_all(text.as_bytes()))
+        .unwrap_or_else(|e| die(&format!("write {path}: {e}")));
+}
+
+/// A file for as long as this tool runs.
+struct Counted(std::path::PathBuf);
+
+impl Counted {
+    fn new(dir: &str) -> Counted {
+        let dir = std::path::Path::new(dir);
+        let me = dir.join(format!("{}.now", std::process::id()));
+        fs::write(&me, "").unwrap_or_else(|e| die(&format!("write {}: {e}", me.display())));
+        let now = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "now"))
+            .count();
+        let most = dir.join("most");
+        let before = fs::read_to_string(&most)
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        if now > before {
+            let _ = fs::write(&most, now.to_string());
+        }
+        Counted(me)
+    }
+}
+
+/// Memory that is really used: every page is written. Fails as any Rust program does.
+fn allocate(mb: usize) -> Vec<Vec<u8>> {
+    // In steps, as tools grow, so that a watcher can see it coming.
+    (0..mb.div_ceil(8))
+        .map(|i| {
+            sleep(Duration::from_millis(2));
+            vec![(i % 251) as u8 + 1; 8 << 20]
+        })
+        .collect()
+}
+
+fn work(million_steps: u64) {
+    let mut n = 1u64;
+    for i in 0..million_steps * 1_000_000 {
+        n = std::hint::black_box(n ^ i);
+    }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("preci-fake-tool: {msg}");
+    exit(64);
+}
+
+fn parse(args: &[String]) -> Opts {
+    let mut o = Opts {
+        wait_cap_ms: 60_000,
+        ..Opts::default()
+    };
+    let mut it = args.iter();
+    fn num<T: std::str::FromStr>(flag: &str, v: Option<&String>) -> T {
+        v.and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| die(&format!("{flag} needs a number")))
+    }
+    fn text(flag: &str, v: Option<&String>) -> String {
+        v.cloned()
+            .unwrap_or_else(|| die(&format!("{flag} needs a value")))
+    }
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--exit" => o.exit = num("--exit", it.next()),
+            "--stdout-file" => o.stdout_file = Some(text(a, it.next())),
+            "--stdout-lines" => o.stdout_lines = num(a, it.next()),
+            "--stderr-lines" => o.stderr_lines = num(a, it.next()),
+            "--sleep-ms" => o.sleep_ms = num(a, it.next()),
+            "--spawn-child-sleep-ms" => o.child_sleep_ms = Some(num(a, it.next())),
+            "--pid-file" => o.pid_file = Some(text(a, it.next())),
+            "--write-file" => o.write_file = Some(text(a, it.next())),
+            "--from" => o.from = Some(text(a, it.next())),
+            "--bytes" => o.bytes = num(a, it.next()),
+            "--echo-args" => o.echo_args = true,
+            "--spin" => o.spin = true,
+            "--work" => o.work = num(a, it.next()),
+            "--workers" => o.workers = num(a, it.next()),
+            "--like-jest" => o.like_jest = true,
+            "--touch-file" => o.touch_file = Some(text(a, it.next())),
+            "--wait-for-file" => o.wait_for_file = Some(text(a, it.next())),
+            "--allocate-mb" => o.allocate_mb = num(a, it.next()),
+            "--allocate-mb-per-worker" => o.allocate_mb_per_worker = num(a, it.next()),
+            "--child-allocate-mb" => o.child_allocate_mb = Some(num(a, it.next())),
+            "--print-env" => o.print_env = Some(text(a, it.next())),
+            "--say" => o.say = Some(text(a, it.next())),
+            "--append-to" => o.append_to = Some(text(a, it.next())),
+            "--count-in" => o.count_in = Some(text(a, it.next())),
+            "--beat" => o.beat = Some(text(a, it.next())),
+            "--wait-cap-ms" => o.wait_cap_ms = num(a, it.next()),
+            // Internal: the grandchild only sleeps.
+            "--child-sleep" => {
+                sleep(Duration::from_millis(num(a, it.next())));
+                exit(0);
+            }
+            other => die(&format!("unknown argument `{other}`")),
+        }
+    }
+    o
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let o = parse(&raw);
+    // Jest skips every file whose path has such a folder in it, wherever its own root is.
+    if o.like_jest
+        && std::env::current_dir().is_ok_and(|d| d.components().any(|c| c.as_os_str() == ".git"))
+    {
+        println!("No tests found, exiting with code 0");
+        exit(0);
+    }
+    let mut stdout = std::io::stdout().lock();
+
+    if let Some(path) = &o.write_file {
+        let from = o
+            .from
+            .as_deref()
+            .unwrap_or_else(|| die("--write-file needs --from"));
+        let data = fs::read(from).unwrap_or_else(|e| die(&format!("read {from}: {e}")));
+        fs::write(path, data).unwrap_or_else(|e| die(&format!("write {path}: {e}")));
+    }
+    if let Some(f) = &o.stdout_file {
+        let data = fs::read(f).unwrap_or_else(|e| die(&format!("read {f}: {e}")));
+        let _ = stdout.write_all(&data);
+    }
+    for i in 0..o.stdout_lines {
+        let _ = writeln!(stdout, "stdout line {i}");
+    }
+    if o.echo_args {
+        for a in &raw {
+            let _ = writeln!(stdout, "arg: {a}");
+        }
+    }
+    if let Some(name) = o.print_env.as_ref().map(|n| n.to_uppercase()) {
+        let _ = writeln!(
+            stdout,
+            "{name}={}",
+            std::env::var(&name).unwrap_or_default()
+        );
+    }
+    if let Some(words) = &o.say {
+        eprintln!("{words}");
+    }
+    if let Some(path) = &o.append_to {
+        append(path, "started\n");
+    }
+    let counted = o.count_in.as_deref().map(Counted::new);
+    for i in 0..o.stderr_lines {
+        eprintln!("stderr line {i}");
+    }
+    if o.bytes > 0 {
+        // Deterministic noise: byte values counting up from 0x80, so invalid UTF-8 (a lone
+        // continuation byte) comes first even for N = 1, and NUL appears once N > 128.
+        let noise: Vec<u8> = (0..o.bytes).map(|i| ((i + 0x80) % 256) as u8).collect();
+        let _ = stdout.write_all(&noise);
+    }
+    let _ = stdout.flush();
+    drop(stdout);
+
+    if let Some(ms) = o.child_sleep_ms {
+        let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("current_exe: {e}")));
+        // Deliberately not waited on: the grandchild outlives us unless the whole tree is killed.
+        #[allow(clippy::zombie_processes)]
+        let child = Command::new(exe)
+            .args(["--child-sleep", &ms.to_string()])
+            .spawn()
+            .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
+        if let Some(p) = &o.pid_file {
+            fs::write(p, child.id().to_string())
+                .unwrap_or_else(|e| die(&format!("write {p}: {e}")));
+        }
+    }
+    let workers = std::env::var("GOMAXPROCS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let held = allocate(o.allocate_mb + o.allocate_mb_per_worker * workers);
+    if let Some(mb) = o.child_allocate_mb {
+        let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("current_exe: {e}")));
+        let mb = mb.to_string();
+        let done = Command::new(exe)
+            .args(["--allocate-mb", &mb, "--sleep-ms", "1200"])
+            .status()
+            .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
+        if !done.success() {
+            exit(1);
+        }
+    }
+    if let Some(p) = &o.touch_file {
+        fs::write(p, "").unwrap_or_else(|e| die(&format!("write {p}: {e}")));
+    }
+    if let Some(p) = &o.wait_for_file {
+        let give_up = Instant::now() + Duration::from_millis(o.wait_cap_ms);
+        while !std::path::Path::new(p).exists() {
+            if Instant::now() >= give_up {
+                eprintln!("preci-fake-tool: gave up waiting for {p}");
+                exit(97);
+            }
+            if !o.spin {
+                sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    if o.workers > 0 {
+        let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("current_exe: {e}")));
+        let start = |_| {
+            Command::new(&exe)
+                .args(["--work", &o.work.to_string()])
+                .spawn()
+        };
+        let all: Vec<_> = (0..o.workers).map(start).collect();
+        for child in all {
+            if !child.and_then(|mut c| c.wait()).is_ok_and(|s| s.success()) {
+                exit(1);
+            }
+        }
+    } else {
+        work(o.work);
+    }
+    if o.sleep_ms > 0 {
+        let end = Instant::now() + Duration::from_millis(o.sleep_ms);
+        while let Some(path) = o.beat.as_deref().filter(|_| Instant::now() < end) {
+            append(path, ".");
+            sleep(Duration::from_millis(50));
+        }
+        sleep(end.saturating_duration_since(Instant::now()));
+    }
+    if let Some(Counted(file)) = counted {
+        let _ = fs::remove_file(file);
+    }
+    std::hint::black_box(&held);
+    exit(o.exit);
+}

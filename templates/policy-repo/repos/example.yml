@@ -1,0 +1,7 @@
+# Applies to the repo your-org/example, on top of org.yml and its teams.
+# Name the file after the repo. This one gives the shared test check more time.
+checks:
+  test:
+    run: [npm, test]
+    kind: test
+    timeout: 20m

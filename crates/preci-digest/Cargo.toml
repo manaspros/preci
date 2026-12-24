@@ -1,0 +1,21 @@
+[package]
+name = "preci-digest"
+description = "preci structured parsers and agent digest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+preci-core.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+quick-xml = "0.43"
+
+[dev-dependencies]
+insta.workspace = true
+tempfile.workspace = true

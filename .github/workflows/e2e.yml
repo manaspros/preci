@@ -1,0 +1,155 @@
+name: e2e
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Two projects, one central repo with shared checks, no server. No secrets, and no network beyond
+  # this runner: the remotes are folders, and the test fails if anything asks for more.
+  local:
+    name: exit test without a server (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      # Keep line endings as committed so the fixtures behave the same everywhere.
+      - name: Disable git autocrlf
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # --nocapture so the time of each step is in the log.
+      - name: Exit test without a server
+        run: cargo test -p preci-e2e --test local -- --include-ignored --nocapture
+
+  phase1:
+    name: phase 1 exit test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      # Keep line endings as committed so the fixtures behave the same everywhere.
+      - name: Disable git autocrlf
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # --nocapture so the digest and the timing line are in the log.
+      - name: Phase 1 exit test
+        run: cargo test -p preci-e2e --test phase1 -- --include-ignored --nocapture
+
+  # The programs as they are built here, with the server as a process on the runner.
+  phase2:
+    name: phase 2 exit test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      # Keep line endings as committed so the fixtures behave the same everywhere.
+      - name: Disable git autocrlf
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # --nocapture so the time of each step is in the log.
+      - name: Phase 2 exit test
+        run: cargo test -p preci-e2e --test phase2 -- --include-ignored --nocapture
+
+  # The same test against the shipped compose file. Docker containers, job containers and service
+  # containers need a Linux runner, so this never runs on macOS or Windows.
+  #
+  # The image is a release build, whose clock no test can move. So step 3 doesn't wait for the
+  # window to pass here, and step 6 is left out.
+  phase2-compose:
+    name: phase 2 exit test (compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE_FILE: deploy/docker-compose.yml:tests/e2e/compose.override.yml
+      # Where the test's GitHub stub listens. The server is told before the test starts.
+      PRECI_E2E_GITHUB: 127.0.0.1:8790
+      PRECI_GITHUB_API_URL: http://127.0.0.1:8790
+    steps:
+      # Keep line endings as committed so the fixtures behave the same everywhere.
+      - name: Disable git autocrlf
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Start the server
+        shell: bash
+        run: |
+          docker compose up --detach --build
+          curl -fsS --retry 60 --retry-delay 2 --retry-all-errors --retry-max-time 120 http://localhost:8787/healthz
+          link=$(docker compose logs --no-log-prefix server | sed -n 's/^Open \(http[^ ]*\) to finish setup$/\1/p')
+          test -n "$link"
+          echo "PRECI_E2E_SERVER=$link" >> "$GITHUB_ENV"
+      - name: Phase 2 exit test
+        run: cargo test -p preci-e2e --test phase2 -- --include-ignored --nocapture
+      - name: Logs
+        if: failure()
+        run: docker compose logs
+      - name: Stop
+        if: always()
+        run: docker compose down --volumes
+
+  # Evals and build hosts. No secrets, no Docker, and no network beyond this runner: the test sets
+  # every provider's address to a stub, and fails if one was asked for something it doesn't know.
+  phase3:
+    name: phase 3 exit test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      # Keep line endings as committed so the fixtures behave the same everywhere.
+      - name: Disable git autocrlf
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # --nocapture so the time of each step and the tokens are in the log.
+      - name: Phase 3 exit test
+        run: cargo test -p preci-e2e --test phase3 -- --include-ignored --nocapture

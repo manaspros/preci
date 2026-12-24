@@ -1,0 +1,7 @@
+# Who must approve a change to each file. The last matching line wins.
+# Replace the teams with yours, and require code owner review on main (see README.md):
+# without that rule, this file has no effect.
+# A team file can name any repo, also those of other teams, and add checks and setup commands to
+# them. Keep policy-admins on every line, and let them look at `repos:` in each review.
+* @your-org/policy-admins
+/teams/example.yml @your-org/example-team @your-org/policy-admins

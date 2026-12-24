@@ -1,0 +1,180 @@
+//! One file per subcommand. A new command adds a variant to [`Commands`], an arm to
+//! [`dispatch`], and its own module here.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use preci_core::git::Repo;
+
+pub mod add;
+mod agent_setup;
+pub mod approve;
+pub mod ci;
+pub mod clean;
+pub mod digest;
+pub mod doctor;
+pub mod explain;
+pub mod fix;
+pub mod history;
+pub mod hook;
+pub mod host;
+pub mod init;
+pub mod log;
+pub mod login;
+pub mod mcp;
+pub mod optional;
+pub mod policy;
+pub mod policy_workflows;
+pub mod propose;
+pub mod quarantine;
+pub mod run;
+pub mod search;
+pub mod setup;
+pub mod signoff;
+pub mod stats;
+pub mod status;
+mod store;
+pub mod verify;
+pub mod wait;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "preci",
+    version,
+    about = "Local CI for coding agents: run your checks before you push."
+)]
+pub struct Cli {
+    /// With no command, preci opens a guided setup.
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Run the checks for this repo.
+    Run(run::RunArgs),
+    /// Wait for a run to finish and print its digest.
+    Wait(wait::WaitArgs),
+    /// Serve preci to coding agents over MCP (stdio). Started by the agent, not by hand.
+    Mcp,
+    /// Show why a hosted GitHub Actions run failed (the part `ci`).
+    Ci(ci::CiArgs),
+    /// Show what preci stopped and skipped (the part `stats`).
+    Stats(stats::StatsArgs),
+    /// Repair what a formatter or linter found, and run the check again (the part `fix`).
+    Fix(fix::FixArgs),
+    /// Show the digest of a finished run.
+    Digest(digest::DigestArgs),
+    /// Find text in the logs of past runs.
+    Search(search::SearchArgs),
+    /// Show a bounded slice of one check's log.
+    Log(log::LogArgs),
+    /// Show how one test has done across runs.
+    History(history::HistoryArgs),
+    /// Show what is wired where and how the last run went.
+    Status(status::StatusArgs),
+    /// Explain a run, a check or a guard rule in plain language.
+    Explain(explain::ExplainArgs),
+    /// Let a person approve a run's guard flags (needs a terminal).
+    Approve(approve::ApproveArgs),
+    /// Detect this repo's checks and save them as `.preci.yml`.
+    Init(init::InitArgs),
+    /// Choose what preci sets up (the same as running `preci` with no command).
+    Setup(setup::SetupArgs),
+    /// Check the install and fix what is wrong.
+    Doctor(doctor::DoctorArgs),
+    /// Add a part of preci: a coding agent, a git hook, shared checks and more.
+    Add(add::AddArgs),
+    /// Undo `preci add`.
+    Remove(add::RemoveArgs),
+    /// Entry points that coding agents call.
+    #[command(hide = true)]
+    Hook(hook::HookArgs),
+    /// Print the workflow snippet that skips CI for commits preci verified.
+    Signoff(signoff::SignoffArgs),
+    /// Connect this computer to your org's preci server.
+    Login(login::LoginArgs),
+    /// Disconnect this computer from your org's preci server.
+    Logout,
+    /// Run the approved checks on a clean copy of a commit and send the signed result.
+    Verify(verify::VerifyArgs),
+    /// Remove the clean checkouts that `preci verify` keeps for this repo, and copies of shared
+    /// checks that no repo here used for 30 days.
+    Clean,
+    /// Turn your local edit of the checks into a pull request.
+    Propose(propose::ProposeArgs),
+    /// Work on an org's policy repo.
+    Policy(policy::PolicyArgs),
+    /// Run checks for other computers of your org.
+    Host(host::HostArgs),
+    /// Excuse a flaky test in the org's policy, for at most 30 days.
+    Quarantine(quarantine::QuarantineArgs),
+    /// Fail with a message. preci starts this in place of a check it could not set up.
+    #[command(hide = true)]
+    InternalFail { message: String },
+}
+
+/// Run what the command line asked for and return the process exit code. No command means the
+/// guided setup.
+pub fn run_cli(cli: Cli) -> i32 {
+    #[cfg(debug_assertions)]
+    crate::test_root::check();
+    crate::machine::enable();
+    match cli.command {
+        Some(command) => dispatch(command),
+        None => setup::setup(),
+    }
+}
+
+/// Run a command and return the process exit code.
+pub fn dispatch(command: Commands) -> i32 {
+    match command {
+        Commands::Run(args) => run::run(args),
+        Commands::Wait(args) => wait::wait(args),
+        Commands::Mcp => mcp::run(),
+        Commands::Ci(args) => ci::ci(args),
+        Commands::Stats(args) => stats::stats(args),
+        Commands::Fix(args) => fix::fix(args),
+        Commands::Digest(args) => digest::digest(args),
+        Commands::Search(args) => search::search(args),
+        Commands::Log(args) => log::log(args),
+        Commands::History(args) => history::history(args),
+        Commands::Status(args) => status::status(args),
+        Commands::Explain(args) => explain::explain(args),
+        Commands::Approve(args) => approve::approve(args),
+        Commands::Init(args) => init::init(args),
+        Commands::Setup(args) => setup::setup_cmd(args),
+        Commands::Doctor(args) => doctor::doctor(args),
+        Commands::Add(args) => add::add(args),
+        Commands::Remove(args) => add::remove_cmd(args),
+        Commands::Hook(args) => hook::hook(args),
+        Commands::Signoff(args) => signoff::signoff(args),
+        Commands::Login(args) => login::login(args),
+        Commands::Logout => login::logout(),
+        Commands::Verify(args) => verify::verify(args),
+        Commands::Clean => clean::clean(),
+        Commands::Propose(args) => propose::propose(args),
+        Commands::Policy(args) => policy::policy(args),
+        Commands::Host(args) => host::host(args),
+        Commands::Quarantine(args) => quarantine::quarantine(args),
+        Commands::InternalFail { message } => {
+            eprintln!("{message}");
+            1
+        }
+    }
+}
+
+pub(crate) const NOT_A_REPO: &str = "preci: this folder is not a git repository, so there is nothing to run. Run `git init`, then `preci init`.";
+
+/// The repo around the current directory. `Ok(None)` when there is none.
+pub(crate) fn open_repo() -> anyhow::Result<Option<Repo>> {
+    let cwd: PathBuf = std::env::current_dir()?;
+    Ok(Repo::discover(&cwd)?)
+}
+
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the tokio runtime starts")
+}
