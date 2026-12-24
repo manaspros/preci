@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use preci_testkit::{fake_tool_path, fixture, preci_command, preci_exe, sandboxed};
+use preci_testkit::{
+    fake_tool_path, fixture, install_program, preci_command, preci_exe, sandboxed, write_program,
+};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -83,7 +85,7 @@ impl Desk {
         let bin = self.path("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let name = format!("pytest{}", std::env::consts::EXE_SUFFIX);
-        std::fs::copy(fake_tool_path(), bin.join(name)).unwrap();
+        install_program(fake_tool_path(), bin.join(name));
         let mut path = vec![bin];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
         let mut cmd = self.run(&["pytest", "-q"]);
@@ -392,17 +394,11 @@ fn a_program_that_is_not_there_is_no_failed_test() {
 fn scripts_start_as_they_do_in_a_shell() {
     let desk = Desk::new();
     let script = desk.path("a").join("tool.sh");
-    std::fs::write(
+    write_program(
         &script,
         "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\nexit 7\n",
-    )
-    .unwrap();
+    );
     std::fs::write(desk.path("a").join("x1.txt"), "").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let args = [
         "./tool.sh",
         "a b",
@@ -889,7 +885,7 @@ fn a_dev_server_holds_nobody_up() {
     let bin = desk.path("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let name = format!("nodemon{}", std::env::consts::EXE_SUFFIX);
-    std::fs::copy(fake_tool_path(), bin.join(name)).unwrap();
+    install_program(fake_tool_path(), bin.join(name));
     let up = desk.text("up");
     let mut server = desk.run(&["nodemon", "server.js"]);
     let args = ["--touch-file", &up, "--sleep-ms", "60000"].join("\n");
