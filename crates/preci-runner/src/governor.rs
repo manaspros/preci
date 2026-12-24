@@ -446,7 +446,7 @@ mod tests {
             memory: None,
             fix: None,
         };
-        let mut turn = Turn::join(&by, "t", &def, dir.path(), |_| None);
+        let mut turn = Turn::join(&by, "t", &def, dir.path(), None, |_| None);
         // Without a second try there is nothing to keep.
         turn.learn(true, 0, 50, 4);
         assert_eq!(history::recall(dir.path(), &turn.key), None);
