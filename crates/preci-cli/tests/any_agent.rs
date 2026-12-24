@@ -283,3 +283,136 @@ fn a_windows_path_in_a_command_leads_to_the_right_repo() {
         assert_eq!(copilot["permissionDecision"], "deny", "{command}");
     }
 }
+
+// ---- the agents with hooks like Claude Code's -------------------------------------------
+
+/// Each name with the file that preci writes, below the home folder.
+fn files() -> [(&'static str, &'static str); 4] {
+    let devin = if cfg!(windows) {
+        "AppData/Roaming/devin/config.json"
+    } else {
+        ".config/devin/config.json"
+    };
+    [
+        ("grok", ".grok/hooks/preci.json"),
+        ("droid", ".factory/hooks.json"),
+        ("devin", devin),
+        ("qwen", ".qwen/settings.json"),
+    ]
+}
+
+#[test]
+fn each_is_a_part_that_comes_and_goes() {
+    let w = World::new();
+    for (name, file) in files() {
+        let said = w.ok(&["add", name]);
+        assert!(said.contains("beta: not yet tried"), "{said}");
+        assert!(w.home(file).is_file(), "{name}");
+        let status = w.ok(&["status"]);
+        assert!(status.contains(&format!("{name} (beta): ")), "{status}");
+        assert!(!status.contains(&format!("problem: {name}")), "{status}");
+        fs::remove_file(w.home(file)).unwrap();
+        assert!(w.ok(&["status"]).contains(&format!("problem: {name}")));
+        w.ok(&["add", name]);
+        w.ok(&["remove", name]);
+        assert!(!w.home(file).exists(), "{name}");
+    }
+}
+
+#[test]
+fn setup_names_them_when_found_and_never_picks_them() {
+    let w = World::new();
+    for (name, file) in files() {
+        let folder = w.home(file);
+        let folder = folder.parent().unwrap();
+        fs::create_dir_all(folder).unwrap();
+        let v = json_of(&w.preci(&["setup", "--agent"]));
+        let agents = v["found"]["agents"].as_array().unwrap();
+        assert!(agents.contains(&name.into()), "{name}: {agents:?}");
+        assert!(!v["recommended"].as_array().unwrap().contains(&name.into()));
+        let parts = v["parts"].as_array().unwrap();
+        let part = parts.iter().find(|p| p["part"] == name).unwrap();
+        assert!(part["why"].as_str().unwrap().contains("beta"), "{part}");
+    }
+}
+
+#[test]
+fn each_agent_is_stopped_and_told_why() {
+    let w = World::new().failing();
+    let dir = w.dir().to_string_lossy().into_owned();
+    let input = json!({"command": "git push"});
+    for (name, stdin) in [
+        (
+            "grok",
+            json!({"hookEventName": "PreToolUse", "toolName": "bash", "toolInput": input,
+                   "cwd": dir}),
+        ),
+        (
+            "droid",
+            json!({"tool_name": "Execute", "tool_input": input, "cwd": dir}),
+        ),
+        ("devin", json!({"tool_name": "exec", "tool_input": input})),
+        (
+            "qwen",
+            json!({"tool_name": "run_shell_command", "tool_input": input, "cwd": dir}),
+        ),
+    ] {
+        let env = [("DEVIN_PROJECT_DIR", dir.as_str())];
+        let out = w.hook_with(&[name, "pre-tool-use"], &stdin, &env);
+        let why = if name == "grok" {
+            assert_eq!(out.status.code(), Some(0));
+            let v = json_of(&out);
+            assert_eq!(v["decision"], "deny");
+            v["reason"].to_string()
+        } else {
+            assert_eq!(out.status.code(), Some(2), "{name}: {}", all(&out));
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        assert!(why.contains("fake"), "{name}: {why}");
+
+        // A crash of preci stops nobody, and neither does another command.
+        let crash = [env[0], ("PRECI_FORCE_PANIC", "1")];
+        let out = w.hook_with(&[name, "pre-tool-use"], &stdin, &crash);
+        assert_eq!(out.status.code(), Some(0), "{name}");
+        assert!(out.stdout.is_empty(), "{name}: {}", all(&out));
+        let ls = json!({"tool_input": {"command": "ls"}, "toolInput": {"command": "ls"}});
+        let out = w.hook_with(&[name, "pre-tool-use"], &ls, &env);
+        assert_eq!((out.status.code(), all(&out)), (Some(0), String::new()));
+    }
+}
+
+#[test]
+fn a_blocked_stop_never_becomes_a_loop() {
+    let w = World::new().failing();
+    w.fx.write("new.txt", "a change");
+    let dir = w.dir().to_string_lossy().into_owned();
+    let env = [("DEVIN_PROJECT_DIR", dir.as_str())];
+    let code = |name: &str, stdin: Value| w.hook_with(&[name, "stop"], &stdin, &env).status.code();
+    for name in ["droid", "qwen"] {
+        let stop = |active: bool| json!({"cwd": dir, "stop_hook_active": active});
+        assert_eq!(code(name, stop(false)), Some(2), "{name}");
+        assert_eq!(code(name, stop(true)), Some(0), "{name}");
+    }
+    // Devin's field is not explained well enough, so preci counts itself: once in each turn.
+    let turn = |prompt: &str| json!({"session_id": "s", "prompt_id": prompt});
+    assert_eq!(code("devin", turn("a")), Some(2));
+    assert_eq!(code("devin", turn("b")), Some(2));
+    assert_eq!(code("devin", turn("a")), Some(0));
+    assert_eq!(code("devin", turn("b")), Some(0));
+    assert_eq!(code("devin", json!({"session_id": "s"})), Some(0));
+}
+
+/// Devin loads Claude Code's hooks, too.
+#[test]
+fn in_devin_the_claude_hook_leaves_the_end_of_the_turn_to_the_one_of_devin() {
+    let w = World::new().failing();
+    w.fx.write("new.txt", "a change");
+    let stop = json!({"session_id": "s", "prompt_id": "p", "stop_hook_active": false});
+    let claude = ["claude", "stop"];
+    assert_eq!(w.hook(&claude, &stop).status.code(), Some(2));
+    w.ok(&["add", "devin"]);
+    assert_eq!(w.hook(&claude, &stop).status.code(), Some(0));
+    let mut own = stop.clone();
+    own["cwd"] = w.dir().to_string_lossy().into_owned().into();
+    assert_eq!(w.hook(&claude, &own).status.code(), Some(2), "Claude Code");
+}

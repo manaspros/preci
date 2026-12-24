@@ -10,6 +10,7 @@ use clap::Args;
 use dialoguer::MultiSelect;
 use preci_agents::Part as _;
 use preci_agents::claude::ClaudePart;
+use preci_agents::claude_like;
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
 use preci_agents::cursor::CursorPart;
@@ -48,7 +49,7 @@ pub struct Detection {
     pub copilot: bool,
     /// Whether Cursor is installed.
     pub cursor: bool,
-    /// The agents that only the skill and the git hook reach, as (name, title).
+    /// The other agents that preci knows, as (name, title).
     pub others: Vec<(&'static str, &'static str)>,
 }
 
@@ -98,7 +99,11 @@ pub fn detect() -> Detection {
         codex: CodexPart::new().detect(),
         copilot: CopilotPart::new().detect(),
         cursor: CursorPart::new().detect(),
-        others: preci_agents::skill::readers(),
+        others: {
+            let like = claude_like::ALL.iter().filter(|like| like.found());
+            let like = like.map(|like| (like.name, like.title));
+            like.chain(preci_agents::skill::readers()).collect()
+        },
     }
 }
 

@@ -115,7 +115,7 @@ impl PartDef {
 }
 
 /// Every part, in the order the guided setup shows them.
-pub static ALL: [PartDef; 17] = [
+pub static ALL: [PartDef; 21] = [
     PartDef {
         name: "claude",
         title: "Claude Code",
@@ -187,6 +187,38 @@ pub static ALL: [PartDef; 17] = [
         on_by_default: false,
         add: crate::cmd::add::add_cursor,
         remove: crate::cmd::add::remove_cursor,
+    },
+    PartDef {
+        name: "grok",
+        title: "Grok terminal",
+        description: "same, for Grok Build in the terminal (beta)",
+        on_by_default: false,
+        add: |opts| crate::cmd::add::add_like("grok", opts),
+        remove: |dry_run| crate::cmd::add::remove_like("grok", dry_run),
+    },
+    PartDef {
+        name: "droid",
+        title: "Factory Droid",
+        description: "same, for Factory Droid (beta)",
+        on_by_default: false,
+        add: |opts| crate::cmd::add::add_like("droid", opts),
+        remove: |dry_run| crate::cmd::add::remove_like("droid", dry_run),
+    },
+    PartDef {
+        name: "devin",
+        title: "Devin",
+        description: "same, for Devin, formerly Windsurf (beta)",
+        on_by_default: false,
+        add: |opts| crate::cmd::add::add_like("devin", opts),
+        remove: |dry_run| crate::cmd::add::remove_like("devin", dry_run),
+    },
+    PartDef {
+        name: "qwen",
+        title: "Qwen Code",
+        description: "same, for Qwen Code (beta)",
+        on_by_default: false,
+        add: |opts| crate::cmd::add::add_like("qwen", opts),
+        remove: |dry_run| crate::cmd::add::remove_like("qwen", dry_run),
     },
     PartDef {
         name: "skill",
@@ -307,7 +339,7 @@ mod tests {
         );
         assert!(by_name("flaky").is_some());
         assert!(by_name("nope").is_none());
-        assert_eq!(ALL.len(), 17);
+        assert_eq!(ALL.len(), 21);
         let mut seen = std::collections::HashSet::new();
         assert!(ALL.iter().all(|p| seen.insert(p.name)), "names are unique");
     }

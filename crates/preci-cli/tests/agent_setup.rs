@@ -133,7 +133,7 @@ fn the_parts_of_the_repo_say_what_they_need() {
     let fx = fixture("empty");
     let dir = fx.dir.path();
     let (_, v) = preci(dir, &["setup", "--agent"]);
-    assert_eq!(v["parts"].as_array().unwrap().len(), 17);
+    assert_eq!(v["parts"].as_array().unwrap().len(), 21);
     for name in ["shared", "evals", "hosts", "server"] {
         assert_eq!(part(&v, name)["recommended"], false);
         assert_ne!(part(&v, name)["why"], "");

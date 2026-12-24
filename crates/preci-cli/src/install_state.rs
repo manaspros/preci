@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use preci_agents::claude::registration::config_dir_var;
 use preci_agents::claude::{ClaudePart, SKILL};
+use preci_agents::claude_like::{self, LikePart};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
 use preci_agents::cursor::CursorPart;
@@ -206,6 +207,10 @@ pub(crate) fn place_of(entry: &ManifestEntry, ctx: &InstallCtx) -> Place {
         (up(levels), CopilotPart::new().copilot_home(ctx))
     } else if id.starts_with("cursor.") {
         (up(1), CursorPart::new().cursor_home(ctx))
+    } else if let Some(like) = id.split('.').next().and_then(claude_like::by_name) {
+        // Only the file of `grok` is one level down.
+        let levels = if like.name == "grok" { 2 } else { 1 };
+        (up(levels), like.folder(&ctx.home))
     } else {
         return Place::User;
     };
@@ -241,7 +246,10 @@ pub(crate) fn planned(name: &str, project: bool, ctx: &InstallCtx) -> Vec<Edit> 
         "skill" => Box::new(SkillPart),
         "git-hook" => Box::new(GitHookPart::new()),
         "mcp" => Box::new(McpPart::detected().claude_config_dir(config_dir_var())),
-        _ => return vec![],
+        name => match claude_like::by_name(name) {
+            Some(like) => Box::new(LikePart::new(like)),
+            None => return vec![],
+        },
     };
     // A part that cannot be installed here has nothing here.
     part.plan(ctx).unwrap_or_default()
@@ -483,7 +491,10 @@ fn look_at_part(state: &mut PartState, all: &mut Installed, ctx: &InstallCtx) {
                     "codex" => ("Codex", CodexPart::new().codex_home(ctx)),
                     "copilot" => ("Copilot CLI", CopilotPart::new().copilot_home(ctx)),
                     "cursor" => ("Cursor", CursorPart::new().cursor_home(ctx)),
-                    _ => ("Claude Code", claude_dir(ctx)),
+                    name => match claude_like::by_name(name) {
+                        Some(like) => (like.title, like.folder(&ctx.home)),
+                        None => ("Claude Code", claude_dir(ctx)),
+                    },
                 };
                 let (what, effect) = if name == "mcp" {
                     ("search tools", "it does not see them")

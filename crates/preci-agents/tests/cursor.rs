@@ -7,9 +7,7 @@ use std::time::Duration;
 use preci_agents::claude::hook::{
     BackendError, HookBackend, HookResponse, RunSummary, StopStatus, guarded, pre_tool_use, stop,
 };
-use preci_agents::cursor::{
-    CursorPart, claude_payload, claude_stop_payload, finish, finish_stop,
-};
+use preci_agents::cursor::{CursorPart, claude_payload, claude_stop_payload, finish, finish_stop};
 use preci_agents::{InstallCtx, Part, apply, remove};
 use preci_core::config::{Mode, Trigger};
 use serde_json::{Value, json};

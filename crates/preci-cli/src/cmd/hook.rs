@@ -43,6 +43,14 @@ pub enum HookAgent {
     Copilot(agents::CopilotHookArgs),
     /// Hook entry points for Cursor. Cursor runs these; you do not.
     Cursor(agents::CursorHookArgs),
+    /// Hook entry points for Grok Build in the terminal. It runs these; you do not.
+    Grok(agents::LikeHookArgs),
+    /// Hook entry points for Factory Droid. Droid runs these; you do not.
+    Droid(agents::LikeHookArgs),
+    /// Hook entry points for Devin. Devin runs these; you do not.
+    Devin(agents::LikeHookArgs),
+    /// Hook entry points for Qwen Code. Qwen Code runs these; you do not.
+    Qwen(agents::LikeHookArgs),
 }
 
 #[derive(Args, Debug)]
@@ -68,6 +76,10 @@ pub fn hook(args: HookArgs) -> i32 {
         HookAgent::Git(git) => agents::git_hook(git),
         HookAgent::Copilot(copilot) => agents::copilot_hook(copilot),
         HookAgent::Cursor(cursor) => agents::cursor_hook(cursor),
+        HookAgent::Grok(args) => agents::like_hook("grok", args),
+        HookAgent::Droid(args) => agents::like_hook("droid", args),
+        HookAgent::Devin(args) => agents::like_hook("devin", args),
+        HookAgent::Qwen(args) => agents::like_hook("qwen", args),
     }
 }
 

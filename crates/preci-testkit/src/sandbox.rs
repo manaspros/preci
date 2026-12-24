@@ -53,6 +53,10 @@ fn point_at(cmd: &mut Command, home: &Path) {
     for name in preci_core::agent::variables() {
         cmd.env_remove(name);
     }
+    // Without them, these agents have their folders in the home folder.
+    for name in ["GROK_HOME", "QWEN_HOME"] {
+        cmd.env_remove(name);
+    }
     cmd.env("PRECI_TEST_ROOT", std::env::temp_dir())
         .env("PRECI_HOME", home)
         .env("HOME", home)

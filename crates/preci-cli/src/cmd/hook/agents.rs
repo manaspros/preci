@@ -9,6 +9,7 @@ use preci_agents::claude::hook::{
     BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, config_block_message,
     guarded, match_pre_tool_use, pre_tool_use, stop, unchecked_message,
 };
+use preci_agents::claude_like::{self, Like};
 use preci_agents::{codex, copilot, cursor};
 use preci_core::config::{Mode, Trigger};
 
@@ -151,13 +152,20 @@ pub(super) fn has_its_own_hook(stdin: &str) -> bool {
         // It can't read the answers of the Claude hook, with or without a hook of its own.
         return true;
     }
-    if !stdin.contains("\"cursor_version\"") {
+    if !stdin.contains("\"cursor_version\"") && !stdin.contains("\"prompt_id\"") {
         return false;
     }
     let v: serde_json::Value = serde_json::from_str(stdin).unwrap_or_default();
     let home = preci_agents::home_dir();
-    v.get("cursor_version").is_some()
-        && is_there(home.map(|h| h.join(".cursor/hooks.json")), " hook cursor ")
+    if v.get("cursor_version").is_some() {
+        return is_there(home.map(|h| h.join(".cursor/hooks.json")), " hook cursor ");
+    }
+    // Claude Code always names the folder, Devin never does.
+    let devin = claude_like::by_name("devin").filter(|_| v.get("cwd").is_none());
+    let file = devin
+        .zip(home)
+        .map(|(d, home)| d.folder(&home).join("config.json"));
+    is_there(file, " hook devin ")
 }
 
 /// Whether Grok Build in the terminal sent this. It loads the hooks of Claude Code and of the app,
@@ -201,6 +209,84 @@ pub fn cursor_hook(args: CursorHookArgs) -> i32 {
         log_error("cursor", m.cwd.as_deref(), &event, cause);
     }
     emit(&response)
+}
+
+#[derive(Args, Debug)]
+pub struct LikeHookArgs {
+    #[arg(value_enum)]
+    pub event: CodexEvent,
+}
+
+/// The agents of [`claude_like::ALL`].
+pub fn like_hook(name: &str, args: LikeHookArgs) -> i32 {
+    let like = claude_like::by_name(name).expect("every one of these commands is in the table");
+    let raw = read_stdin();
+    let stdin = like.claude_payload(&raw, &|name| std::env::var(name).ok());
+    let event = format!("{:?}", args.event);
+    let (response, cwd) = match args.event {
+        CodexEvent::PreToolUse => {
+            let Some(m) = match_pre_tool_use(&stdin) else {
+                return 0;
+            };
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                pre_tool_use(&stdin, &CliBackend)
+            });
+            (like.finish(response), m.cwd)
+        }
+        CodexEvent::Stop => {
+            let cwd = payload_cwd(&stdin);
+            let folder = cwd.clone();
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                let response = stop(&stdin, &CliBackend);
+                let speaks = response.exit_code != 0 || !response.stdout.is_empty();
+                if speaks && !may_speak(like, &raw, folder.as_deref()) {
+                    return HookResponse::pass();
+                }
+                response
+            });
+            (stop_json(response), cwd)
+        }
+    };
+    if let Some(cause) = &response.cause {
+        log_error(like.name, cwd.as_deref(), &event, cause);
+    }
+    emit(&response)
+}
+
+/// Where the agent gives no sure end to a chain of blocked stops, preci speaks once in a turn. It
+/// remembers the turn as an empty file, and in doubt it stays quiet.
+fn may_speak(like: &Like, stdin: &str, cwd: Option<&std::path::Path>) -> bool {
+    let Some(turn) = like.turn(stdin) else {
+        return true;
+    };
+    let Ok(Some(repo)) = super::repo_at(cwd) else {
+        return false;
+    };
+    let dir = preci_core::paths::PreciPaths::for_repo(&repo)
+        .state
+        .join("stops");
+    if turn.is_empty() || std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let age = old.metadata().and_then(|m| m.modified()).ok();
+        if age
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|a| a > day)
+        {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let name: String = preci_core::hash::canonical_hash(&turn)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    std::fs::File::create_new(dir.join(name)).is_ok()
 }
 
 #[derive(Args, Debug)]
