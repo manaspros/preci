@@ -2,6 +2,9 @@
 
 # Claude Code
 
+When Claude pushes or opens a pull request, preci runs your checks first. If one fails, the push stops and Claude gets a
+few lines that say what to fix, instead of a whole log.
+
 ```sh
 preci add claude
 ```
@@ -60,13 +63,6 @@ A [test guard](../concepts.md#test-guard) finding alone depends on your setup. W
 `.preci.yml`, or with the file `preci init` writes, a finding is only shown. In a file without a
 `guard` line, `mode: block` also blocks on findings. In `async` mode nothing is stopped.
 
-## In an org repo
-
-With an `org:` block at stage `report` or `enforce`, a push runs `preci verify`: the checks run on a
-clean copy of the commit and the signed result goes to your server, which posts `preci/verified`.
-If the server can't be reached, the push goes ahead unverified and hosted CI runs. See the
-[self-hosting guide](../getting-started/org-self-host.md).
-
 ## Try the hook without Claude
 
 This feeds preci the same JSON Claude Code sends. First save the checks and break a test, as in
@@ -110,3 +106,9 @@ own command to trust the folder. With `mode: warn` or `async` that case only war
 
 If preci itself fails, it prints `preci: internal error, not blocking (see preci doctor)` and lets
 Claude continue. The cause is written to `preci/hook-errors.log` in the repo's git folder.
+
+## Next
+
+- The run takes longer than Claude waits: [When an agent is cut off](../guides/long-runs.md)
+- Check every push, also your own: [Git hook](git-hook.md)
+- Read hosted failures the same way: [Use it with GitHub Actions](../guides/github-actions.md#read-a-hosted-failure)

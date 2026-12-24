@@ -2,6 +2,9 @@
 
 # Codex
 
+When Codex pushes or opens a pull request, preci runs your checks first. If one fails, the push stops and Codex gets a few
+lines that say what to fix.
+
 Preview first with `--dry-run`, which changes nothing:
 
 <!-- run contains="hooks.json" contains="nothing was changed" -->
@@ -47,15 +50,14 @@ in `async` mode preci only starts the checks and tells Codex the run id. Codex i
 Codex's own documentation calls hooks a guardrail, not a complete boundary. Add the
 [git hook](git-hook.md) if a push must be checked whatever the agent does.
 
-## In an org repo
-
-With an `org:` block at stage `report` or `enforce`, a push runs `preci verify`: the checks run on a
-clean copy of the commit and the signed result goes to your server, which posts `preci/verified`.
-If the server can't be reached, the push goes ahead unverified and hosted CI runs. See the
-[self-hosting guide](../getting-started/org-self-host.md).
-
 ## Windows
 
 `preci add codex` refuses to install if the path to `preci.exe` has spaces or shell characters
 such as `&` or `~`. Install preci in a folder without them. With the install script, set
 `PRECI_INSTALL_DIR` first.
+
+## Next
+
+- Codex gives a command only 10 seconds unless the model asks for more:
+  [When an agent is cut off](../guides/long-runs.md)
+- [Git hook](git-hook.md)

@@ -1,0 +1,14 @@
+{
+  "name": "preci-docs-site",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test",
+    "prestart": "npm ci --no-audit --no-fund",
+    "start": "node build.mjs --serve"
+  },
+  "dependencies": { "marked": "18.4.4" }
+}

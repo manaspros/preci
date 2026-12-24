@@ -19,8 +19,8 @@ Then install it with `preci add copilot`. Remove it with `preci remove copilot`.
 In `~/.copilot`, or `$COPILOT_HOME`:
 
 - A hooks file under `hooks/`: a `PreToolUse` hook and a `Stop` hook.
-- The [MCP server](../reference/mcp.md) in `mcp-config.json`. An existing server named `preci` in
-  that file is overwritten. `preci remove copilot` restores it if the file did not change since.
+- The [MCP server](../reference/mcp.md) in `mcp-config.json`. If the file already has a server named
+  `preci` that runs something else, preci changes nothing and says so.
 
 ## What happens
 
@@ -33,3 +33,8 @@ always exits 0 from the hook, because Copilot denies the command on any other ex
 
 preci recognises its entries by their exact content. If you edit one, `preci status` says it is
 missing and `preci add copilot` adds a second.
+
+## Next
+
+- [What each agent gets](compare.md)
+- [Git hook](git-hook.md): also checks a push that the agent's own hook misses

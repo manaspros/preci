@@ -105,12 +105,12 @@ const CLI_TAIL: &str = "
 |---|---|
 | 0 | The checks passed, or there was nothing to run. |
 | 1 | A check failed, or the code changed while the checks ran. Also used when preci could not do what was asked. |
-| 2 | The test guard blocked the run. Only when `guard` is `block`, or is not set in `mode: block`. |
-| 3 | A check hit its time limit and nothing else failed, or `preci wait` gave up waiting. |
+| 2 | The test guard blocked the run. Only when `guard` is `block`, or is not set in `mode: block`. Also when a person has to approve commands first. |
+| 3 | There is no result: a check hit its time limit and nothing else failed, the run went on in the background, or `preci wait` gave up waiting. |
 
 A guard block wins over a failed check, and a failed check wins over a time limit.
 
-Other commands exit 0 when they worked and 1 when they did not.
+Other commands exit 0 when they worked and 1 when they did not. `preci ci` also exits 3 when there is no result yet.
 
 The hooks preci installs have their own codes. The Claude Code and Codex hooks exit 2 to block
 the agent. The git `pre-push` hook exits 1 to block the push. All of them exit 0 when preci itself
@@ -120,7 +120,12 @@ breaks, and print `preci: internal error, not blocking (see preci doctor)`.
 
 | Variable | What it does |
 |---|---|
-| `PRECI_CONFIG_DIR` | Replaces your user config folder. preci keeps `preci/installed.json` and `preci/settings.toml` under it. |
+| `PRECI_AGENT_TIMEOUT` | How long your coding agent waits for a command, such as `5m`. Shortly before that, preci lets the run go on in the background. |
+| `BASH_DEFAULT_TIMEOUT_MS` | The same in milliseconds, for Claude Code only. |
+| `PRECI_HUMAN` | Print the report for people also when the output is not a terminal. |
+| `NO_COLOR` | Print without colours. |
+| `PRECI_CONFIG_DIR` | Replaces your user config folder and your cache folder. preci keeps its files in `preci/` under it. |
+| `COPILOT_HOME` | Where `preci add copilot` writes. The default is `~/.copilot`. |
 | `CODEX_HOME` | Where `preci add codex` writes. The default is `~/.codex`. |
 | `CLAUDE_CONFIG_DIR` | Where `preci add claude` writes, and where `preci doctor` and `preci status` look. The default is `~/.claude`. |
 ";
@@ -143,8 +148,8 @@ finding is only shown. `preci init` writes the detected checks to the file with 
 settings. Set `mode: warn` if a failure should not stop a push.
 
 preci compares the file with the one on the base branch (the merge-base with your default branch).
-If your working copy differs, your copy runs and the run is marked `modified`. The test guard also flags
-the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
+If your working copy differs, `preci run` uses your copy and marks the run `modified`. A push is checked with the
+file on the base branch. The test guard also flags the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
 approves it with `preci approve`.
 
 ```yaml

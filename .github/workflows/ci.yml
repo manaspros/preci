@@ -106,3 +106,10 @@ jobs:
       - name: Docs
         if: ${{ !cancelled() }}
         run: cargo run -p xtask -- docs --check --check-commands
+      # Fails on a dead link, a page that the menu lacks, or a quoted message that preci no longer prints.
+      - name: Docs website
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          npm ci --ignore-scripts --prefix site/docs
+          npm test --prefix site/docs
+          npm run build --prefix site/docs
