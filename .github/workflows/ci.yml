@@ -94,13 +94,14 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Run even when a lint fails, so a lint on one OS never hides test failures there.
+      # Run even when a lint fails, so a lint on one OS never hides test failures there. For the same
+      # reason a failed test doesn't keep the tests of the next crates from running.
       - name: Test
         if: ${{ !cancelled() }}
         env:
           # Empty except on Linux, and then the server's store tests cover SQLite only.
           PRECI_TEST_POSTGRES_URL: ${{ matrix.os == 'ubuntu-latest' && 'postgres://preci:preci@127.0.0.1:5432/preci' || '' }}
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       # Generated reference is current, and the commands in the docs still work.
       - name: Docs
         if: ${{ !cancelled() }}
