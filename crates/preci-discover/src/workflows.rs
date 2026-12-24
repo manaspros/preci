@@ -238,7 +238,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
                 .as_ref()
                 .and_then(Value::as_str)
                 .is_some_and(verdict::names_a_release);
-        let paths = crate::path_filter::of(workflow.on.as_ref());
+        let when = crate::path_filter::of(workflow.on.as_ref());
         let start = out.len();
         let mut infos: IndexMap<String, JobInfo> = IndexMap::new();
         for (job_id, job) in workflow.jobs {
@@ -257,7 +257,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
         }
         link_needs(&infos, &mut out);
         for check in &mut out[start..] {
-            check.def.paths.clone_from(&paths);
+            check.def.when.clone_from(&when);
         }
     }
     Ok(out)
