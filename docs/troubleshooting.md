@@ -24,8 +24,8 @@ hooks of Claude Code and Codex have no such switch: push from your own terminal.
 A required check failed. The last line of the report names the next command. Fix what it shows, commit,
 push again.
 
-- `NEW` is yours. `BASE-FAILING` was broken before you, and still stops the push.
-  [What the labels mean](concepts.md#the-digest)
+- `NEW` is yours. `BASE-FAILING` was broken before you. If nothing else fails, it only warns. If the push is held all
+  the same, the report says why: [Old failures](concepts.md#old-failures)
 - To let failing pushes through for everyone, set `mode: warn`. See [Modes](concepts.md#modes).
 
 ### `blocked by <n> guard flag`
@@ -92,12 +92,17 @@ programs and run `preci run`. If the push is held, the report says why. The tabl
 
 ### `internal error, not blocking (see preci doctor)`
 
-preci itself broke, took longer than 25 minutes, or the program that the hook calls is gone. It never
+preci itself broke, or the program that the hook calls is gone. It never
 holds a push for its own mistakes. Run `preci doctor`. The cause is in `preci/hook-errors.log` in the repo's
 git folder.
 
 If the program has moved, for example after a new Node version, put the hook back with
-`preci add git-hook`. If the checks need more than 25 minutes, see [Slow checks](guides/slow-tests.md).
+`preci add git-hook`.
+
+### `not checked: over 25 minutes`
+
+The push went ahead, because nothing had failed by then. The named checks were not finished. What passed is saved, so
+the next run goes on from there. [Slow checks](guides/slow-tests.md)
 
 ### `this push changes only CI files`
 

@@ -41,9 +41,11 @@ Yes: `git push --no-verify`. To let failing pushes through in general, set [`mod
 
 ### A test was broken before my change. Does it stop me?
 
-Yes. preci marks it `BASE-FAILING`, so you and your agent know that it isn't yours. It still stops the push.
+No, if preci can prove it. When everything that fails also fails in the same way on your default branch, the push goes
+ahead with a warning. One new failure still stops it, and so does one that preci couldn't compare. It says why:
+[Old failures](concepts.md#old-failures).
 
-- Now: `git push --no-verify`, in your own terminal.
+- To push all the same: `git push --no-verify`, in your own terminal.
 - For good: repair the test, or [turn the check off](guides/checks.md#turn-a-check-off) with a reason. That counts for
   everyone once it is merged.
 
