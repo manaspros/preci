@@ -1,4 +1,7 @@
-# preci with GitLab
+# GitLab
+
+Your org server can post its results on merge requests. Local checks and the git hook need nothing from this page: they
+work with GitLab as they are.
 
 Read these three points before you start.
 
@@ -86,3 +89,7 @@ GitLab calls optional.
 - A project can limit who may set pipeline variables. The server can't start hosted jobs then.
 - A newer pipeline that has no preci status can decide the merge until its webhook arrives.
 - Some error messages say "GitHub" although they mean GitLab.
+
+## Next
+
+[Run your own server](org-self-host.md), from the start to the first green pull request

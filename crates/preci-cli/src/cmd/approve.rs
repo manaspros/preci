@@ -32,7 +32,7 @@ use crate::approvals::{parse_rule, rule_name};
 #[derive(Args, Debug)]
 pub struct ApproveArgs {
     /// The run to approve, such as `r_1a2b3c4d`, or `r_1a2b3c4d:skip-marker-added` for one rule.
-    /// `policy` approves the commands that came with the org policy or a pull.
+    /// `policy` approves the commands that came with shared checks, the org policy or a `git pull`.
     pub run: String,
 }
 

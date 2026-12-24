@@ -307,7 +307,7 @@
         },
         "paths": {
           "default": [],
-          "description": "Globs; the check is skipped when none of them match a changed file.",
+          "description": "Globs, counted from the repo root, in which `*` also matches `/`. The check is skipped when\nnone of them match a changed file.",
           "items": {
             "type": "string"
           },
@@ -359,7 +359,7 @@
         },
         "timeout": {
           "default": null,
-          "description": "Time limit such as `90s` or `15m`.",
+          "description": "Time limit such as `90s` or `15m`. Without one it is 30 minutes. In a hook, all checks\ntogether get 25.",
           "type": [
             "string",
             "null"

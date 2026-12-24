@@ -1,8 +1,14 @@
 name: helm
 
+# A pull request runs once per commit, and a newer commit stops the older run.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

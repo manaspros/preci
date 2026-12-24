@@ -442,6 +442,27 @@ enum Within {
 
 /// The saved result of run `id`. `None`: it left no report, so nothing is known.
 fn summary_of(repo: &preci_core::git::Repo, id: &str) -> Option<RunSummary> {
+    let (report, summary) = saved(repo, id, OutputMode::Agent)?;
+    super::count_if_held(repo, &report.commit, &report, report.exit_code());
+    Some(summary)
+}
+
+/// The result that the agent's hook had for this push a moment ago.
+fn from_the_agents_hook() -> Option<RunSummary> {
+    let repo = super::repo_at(None).ok()??;
+    let id = shared::left_by_the_agents_hook(&repo)?;
+    // A signed run starts over each time.
+    if crate::verify::wanted(&repo).unwrap_or(true) {
+        return None;
+    }
+    saved(&repo, &id, OutputMode::Human).map(|(_, summary)| summary)
+}
+
+fn saved(
+    repo: &preci_core::git::Repo,
+    id: &str,
+    out: OutputMode,
+) -> Option<(preci_core::report::RunReport, RunSummary)> {
     let dir = preci_core::paths::PreciPaths::for_repo(repo).runs.join(id);
     let read = |name: &str| std::fs::read(dir.join(name)).ok();
     let report: preci_core::report::RunReport =
@@ -456,13 +477,13 @@ fn summary_of(repo: &preci_core::git::Repo, id: &str) -> Option<RunSummary> {
         .flatten()
         .filter_map(|n| n.as_str().map(String::from))
         .collect();
-    super::count_if_held(repo, &report.commit, &report, report.exit_code());
-    Some(RunSummary {
+    let summary = RunSummary {
         exit_code: report.exit_code(),
         warned: super::worth_a_word(&report),
         unchecked: report.lets_push_through(),
-        digest: crate::output::render(&report, OutputMode::Agent, &notes, false),
-    })
+        digest: crate::output::render(&report, out, &notes, false),
+    };
+    Some((report, summary))
 }
 
 /// Run the checks on HEAD and answer git.
@@ -481,9 +502,10 @@ fn check_head(
             ..HookResponse::pass()
         });
     }
-    let early = match crate::background::patience_now() {
-        Some(patience) => within(patience, mode, refs)?,
-        None => None,
+    let early = match (from_the_agents_hook(), crate::background::patience_now()) {
+        (Some(summary), _) => Some(Within::Done(summary)),
+        (None, Some(patience)) => within(patience, mode, refs)?,
+        (None, None) => None,
     };
     let mut summary = match early {
         Some(Within::GoesOn(response)) => return Ok(response),

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>preci: your CI checks, before the push</title>
+<meta name="description" content="preci runs your CI checks on your laptop before git push. A push that fails there starts no hosted CI run.">
+<meta property="og:title" content="Stop paying for CI runs that were always going to fail">
+<meta property="og:description" content="preci runs your CI checks on your laptop before git push. Free and open source.">
+<meta property="og:url" content="https://preci.manaschoudhary.dev/">
+<meta name="color-scheme" content="light dark">
+<style>
+:root { --page:#fff; --far:#f6f8fa; --line:#d5dbe2; --ink:#121821; --mute:#566170; --blue:#2f54d6; --on:#fff }
+@media (prefers-color-scheme: dark) {
+  :root { --page:#0e131a; --far:#141a22; --line:#2a333f; --ink:#e8edf3; --mute:#97a3b1; --blue:#86a2ff; --on:#0e131a }
+}
+* { box-sizing: border-box }
+body { margin:0; background:var(--page); color:var(--ink); font:17px/1.6 system-ui, "Segoe UI", sans-serif }
+main { max-width:880px; margin:0 auto; padding:32px 20px 64px }
+img { display:block; width:100%; height:auto }
+h1 { font-size:clamp(28px, 5vw, 42px); line-height:1.15; letter-spacing:-.02em; margin:40px 0 12px; text-wrap:balance }
+.lead { margin:0 0 32px; color:var(--mute); max-width:62ch }
+.os { display:flex; flex-direction:column; gap:20px }
+h2 { font-size:16px; margin:0 0 6px }
+.cmd { display:flex; align-items:stretch; border:1px solid var(--line); border-radius:8px; background:var(--far); overflow:hidden }
+.cmd code { flex:1; min-width:0; overflow-x:auto; white-space:nowrap; padding:14px 16px; font:15px/1.5 ui-monospace, Consolas, monospace }
+button { border:0; min-width:84px; padding:0 18px; background:var(--blue); color:var(--on); font:600 15px system-ui, "Segoe UI", sans-serif; cursor:pointer }
+a { color:var(--blue) }
+a:focus-visible, button:focus-visible, code:focus-visible { outline:3px solid var(--ink); outline-offset:-3px }
+.then { margin:28px 0 0 }
+.then code { font:15px ui-monospace, Consolas, monospace }
+nav { display:flex; flex-wrap:wrap; gap:8px 24px; margin-top:28px }
+</style>
+</head>
+<body>
+<main>
+<picture>
+  <source media="(max-width:600px) and (prefers-color-scheme:dark)" srcset="hero-phone-dark.svg">
+  <source media="(max-width:600px)" srcset="hero-phone-light.svg">
+  <source media="(prefers-color-scheme:dark)" srcset="hero-dark.svg">
+  <img src="hero-light.svg" width="880" height="424" alt="preci. The name is split by a line: pre is your laptop, ci is hosted CI. A push that fails on the laptop starts no hosted jobs.">
+</picture>
+<h1>Stop paying for CI runs that were always going to fail</h1>
+<p class="lead">preci runs your CI checks on your laptop before <code>git push</code>, and tells your coding agent only what failed. Free and open source.</p>
+<!-- Until the first release: the commands for install.sh and install.ps1 come back with it. -->
+<div class="os">
+  <section>
+    <h2>Build it from the source (Rust 1.89 or newer, a few minutes)</h2>
+    <div class="cmd"><code tabindex="0">cargo install --git https://github.com/manaspros/preci preci-cli --locked</code><button type="button">Copy</button></div>
+  </section>
+</div>
+<p class="then">The first release is on its way. Then installing takes one short command and no Rust.</p>
+<p class="then">Then run <code>preci</code> in your repo. It asks before it changes anything.</p>
+<nav>
+  <a href="docs/">Docs</a>
+  <a href="docs/getting-started/solo/">Start in two minutes</a>
+  <a href="docs/agents/install/">Let your agent install it</a>
+  <a href="https://github.com/manaspros/preci">Source on GitHub</a>
+</nav>
+</main>
+<script>
+for (const b of document.querySelectorAll('button')) b.addEventListener('click', async () => {
+  const code = b.previousElementSibling;
+  try { await navigator.clipboard.writeText(code.textContent); b.textContent = 'Copied'; }
+  catch { getSelection().selectAllChildren(code); b.textContent = 'Selected'; }
+  setTimeout(() => { b.textContent = 'Copy'; }, 2000);
+});
+</script>
+</body>
+</html>

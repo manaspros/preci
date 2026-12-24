@@ -1,7 +1,10 @@
 <!-- fixture: gh-workflow -->
 <!-- server: stub -->
 
-# Run preci for your org
+# Run your own server
+
+You need this only if a pull request must show a **signed** result that nobody can write by hand. For shared checks, hooks
+and lower CI cost you need [no server](team.md).
 
 This takes you from nothing to a pull request that `preci/verified` turns green. You host one
 server, keep your org's checks in one git repo, and GitHub posts the result on each pull request.
@@ -489,3 +492,9 @@ it is in your backups.
 A [build host](../build-hosts.md#what-the-host-sends-and-keeps) also sends up to 20 failures of a job,
 each with its file, line and first message, but no lines of code and no log. The server deletes these,
 and the digest of that job, 30 days after the job finished.
+
+## Next
+
+- [Policy files](../reference/policy-files.md): every key of the central repo
+- [Build hosts](../build-hosts.md): let another computer run checks
+- [Kubernetes](kubernetes.md), [GitHub Enterprise Server](github-enterprise.md), [GitLab](gitlab.md), [Bitbucket Cloud](bitbucket.md)

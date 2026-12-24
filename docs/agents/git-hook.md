@@ -2,7 +2,9 @@
 
 # Git hook
 
-A `pre-push` hook checks every push from this repo, by a person or an agent.
+A push from this repo is checked before it leaves your computer, whoever starts it: you, a script or any coding agent. The
+guided setup
+(`preci`) has it ticked when you start it inside a repo. To install only the hook:
 
 <!-- run contains="the pre-push hook is installed" -->
 ```sh
@@ -17,8 +19,8 @@ and changes only which `preci` the hook calls. If the hook no longer calls preci
 replaces it, after copying your version to `replaced/` in preci's config folder. It prints the path.
 `preci remove git-hook` leaves an edited hook in place and says so.
 
-The hook records the path of the `preci` you ran. Install preci globally (install script,
-`npm install -g preci` or a source build) before `preci add git-hook`, not through `npx`. The same
+The hook records the path of the `preci` you ran. [Install preci](../getting-started/install.md)
+to a fixed place before `preci add git-hook`. The same
 goes for the agent hooks. If that path goes away, for example after switching Node versions with
 nvm, the hook lets every push through. Run `preci add git-hook` again.
 
@@ -61,7 +63,7 @@ preci: pushing a commit other than HEAD — not checked (run preci run on it fir
 
 ## In an org repo
 
-With an `org:` block at stage `report` or `enforce`, a push runs `preci verify`: the checks run on a
+This holds for the hooks of Claude Code and Codex, too. With an `org:` block at stage `report` or `enforce`, a push runs `preci verify`: the checks run on a
 clean copy of the commit and the signed result goes to your server, which posts `preci/verified`.
 If the server can't be reached, the push goes ahead unverified and hosted CI runs. See the
 [self-hosting guide](../getting-started/org-self-host.md).
@@ -74,8 +76,9 @@ Once the line is there, `preci status` and `preci doctor` count the hook as wire
 
 ## With an agent hook too
 
-A push can run the checks twice: once from the agent hook and once from git. Checks that passed are
-not run again when nothing changed.
+Both hooks see the same push: first the agent's, then git's. The checks still run once. Checks that
+passed are not run again when nothing changed. When `mode: warn` lets a push with a failed check go
+ahead, git's hook shows the result that the agent's hook had.
 
 To remove:
 
@@ -83,3 +86,8 @@ To remove:
 ```sh
 preci remove git-hook
 ```
+
+## Next
+
+- [What each agent gets](compare.md)
+- Nothing seems to happen: [Troubleshooting](../troubleshooting.md#nothing-was-printed-at-all)

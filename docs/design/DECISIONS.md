@@ -1046,3 +1046,13 @@
 - Decision: the exclude file of git is only added to, in bytes, because it can hold text that is not UTF-8.
 - Limit: on Windows a file with a second hard link loses it, and permissions set on the file alone are replaced by those of the folder.
 - Affects: `preci_core::atomic::write_users` and everything that `preci add`, `preci remove`, `preci setup`, `preci init` and `preci quarantine` write.
+
+## The git hook starts ticked in a repo
+
+- Date: 2026-12-24
+- Decision: the guided setup ticks the git hook when it runs inside a repo, and `preci setup --agent` recommends it with the reason. The design doc had it unticked. The owner overruled that: after an install, each `git push` is checked first, whoever makes it.
+- Decision: a hook of husky, lefthook or `core.hooksPath`, or one that preci did not write, is never overwritten. The setup shows the line to add. An agent gets the line under `person_must` and not as a recommended part, because the command would fail each time.
+- Problem: with the hook of an agent and the one of git on, a failed check ran twice when the mode let the push go ahead (`warn`, or a check that isn't required). Only passes are saved.
+- Decision: the hook of the agent then leaves the id of its run for git's hook, with the key of the files, the checks and the base. git's hook takes it once, within 10 minutes, and only when the key is the same. This amends "preci does not dedupe in code".
+- Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
+- Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.

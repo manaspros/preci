@@ -3,31 +3,34 @@
 ## What preci runs
 
 - **Your repo's checks**, with your permissions and your environment variables. They come from
-  `.preci.yml`, or a CI script, workflow `run:` steps or package scripts. **preci does not ask
-  before running them.** A `.preci.yml` in your working copy runs even if it differs from the base
-  branch. Do not run preci, or let an agent push, in a repo you would not run tests in.
+  `.preci.yml`, or a CI script, workflow `run:` steps or package scripts. **For your own copy of
+  them preci does not ask.** A `.preci.yml` in your working copy runs even if it differs from the base
+  branch, also when it is a stranger's pull request that you checked out. A person has to approve the
+  commands of shared checks and of an org's policy, and new ones in the `.preci.yml` of the base branch. Do not run preci, or let an agent push, in a repo you would not run tests in.
 - Some failing tests again on the base branch, in a temporary git worktree.
-- `git`, always. `gh`, only for signoff, `preci propose` and the `preci policy` commands. `claude mcp add` and `claude mcp remove`, when you add or
+- `git`, always. `gh`, only for signoff, `preci ci`, `preci stats`, `preci propose` and the `preci policy`
+  commands. `claude mcp add` and `claude mcp remove`, when you add or
   remove the Claude Code part or the search tools.
 
 ## What preci writes
 
 | Where | What |
 |---|---|
-| `preci/` in the repo's git folder | Run logs, reports, the search index, the pass cache, flaky history, approvals, the hook error log, temporary worktrees |
+| `preci/` in the repo's git folder | Run logs, reports, the search index, the pass cache, flaky history, approvals, the hook error log |
 | `.preci/out/` in the repo | Test reports preci asks tools to write |
 | `.git/info/exclude` | One line, `.preci/` |
 | `.preci.yml` | Only with `preci init` |
 | `.git/hooks/pre-push` | Only with `preci add git-hook` |
 | Claude Code and Codex settings | Only with `preci add` |
-| `preci/installed.json`, `preci/settings.toml` and backups, in your config folder | What preci installed, and your on/off switches |
+| `preci/` in your config folder | What preci installed, with backups and copies of files it replaced; your on/off switches; approved commands; copies of shared checks; the memory budget; counts of `stats`; after `preci login` the device key |
+| `preci/` in your cache folder | Clean checkouts, for the base branch and `preci verify` |
 | Your last commit | With signoff on, preci amends it to add a `Preci-Verified:` trailer |
 
 Logs can hold whatever your checks print, including secrets. They are not encrypted.
 
 ## What leaves your machine
 
-preci has no telemetry. It talks to a server only if you set one up: your org's `preci-server`,
+preci has no telemetry. It talks to a preci server only if you set one up: your org's `preci-server`,
 when `.preci.yml` has an `org:` block, or when you run `preci login` or `preci policy release`.
 The server gets hashes, outcomes, durations, tool versions and fingerprints. Whole logs and source
 files are not uploaded.
@@ -57,6 +60,8 @@ These can use the network:
 - With signoff on: the commit trailer goes with your push, and `gh` posts a commit status to
   GitHub with the commit id and the number of checks that passed. `git ls-remote` is used to wait
   for the push.
+- `shared` fetches the central repo with git. `preci ci` and `preci stats` read runs from GitHub with `gh`.
+- Evals call the model that they test, with your key.
 - The install scripts and the npm package download the release from GitHub.
 
 An agent that reads a digest or a log sends that text to its model provider. That is between you

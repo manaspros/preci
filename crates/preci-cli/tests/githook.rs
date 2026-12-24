@@ -432,3 +432,83 @@ fn githook_names_the_refs_it_did_not_check() {
         "{note}"
     );
 }
+
+/// Claude Code runs the agent hook, and then git runs its own for the same push.
+fn push_as_claude(dir: &Path) -> (i32, std::process::Output) {
+    let cmd = hook_cmd(dir, &["hook", "claude", "pre-tool-use"]);
+    let payload = json!({
+        "session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_input": {"command": "git push origin main"}, "cwd": dir.to_string_lossy(),
+    });
+    let (code, _, _) = run_hook(cmd, &payload.to_string());
+    (code, git(dir, &["push", "origin", "main"]))
+}
+
+/// [`repo`], whose check adds a line to a file each time it really runs.
+fn counting_repo(mode: &str, exit: i32) -> (FixtureRepo, tempfile::TempDir, std::path::PathBuf) {
+    let (fx, remote) = repo(mode, exit);
+    let count = fx.repo.common_dir.join("ran.txt");
+    let text = std::fs::read_to_string(fx.dir.path().join(".preci.yml")).unwrap();
+    let counting = format!(
+        "[{}, --append-to, {}, ",
+        quoted(&fake_tool_path()),
+        quoted(&count)
+    );
+    fx.write(
+        ".preci.yml",
+        &text.replace(&format!("[{}, ", quoted(&fake_tool_path())), &counting),
+    );
+    git_ok(fx.dir.path(), &["commit", "-q", "-am", "count"]);
+    (fx, remote, count)
+}
+
+fn times(count: &Path) -> usize {
+    std::fs::read_to_string(count)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn a_push_by_claude_with_both_hooks_runs_the_checks_once() {
+    // A pass is saved. A failure that the mode lets through isn't, so git takes the agent's result.
+    for (mode, exit) in [("block", 0), ("warn", 0), ("warn", 1)] {
+        let (fx, remote, count) = counting_repo(mode, exit);
+        let (code, pushed) = push_as_claude(fx.dir.path());
+        let stderr = String::from_utf8_lossy(&pushed.stderr);
+        assert_eq!(code, 0, "{mode} {exit}");
+        assert!(pushed.status.success(), "{mode} {exit}: {stderr}");
+        assert!(remote_has_main(remote.path()), "{mode} {exit}");
+        assert_eq!(times(&count), 1, "{mode} {exit}: {stderr}");
+        // git still says what failed.
+        assert_eq!(
+            stderr.contains("fake"),
+            exit == 1,
+            "{mode} {exit}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_result_of_the_agent_hook_counts_once_and_only_for_the_same_files() {
+    let (fx, _remote, count) = counting_repo("warn", 1);
+    let dir = fx.dir.path();
+    push_as_claude(dir);
+    assert_eq!(times(&count), 1);
+    // The next push is a new question.
+    git_ok(dir, &["push", "origin", "main:again"]);
+    assert_eq!(times(&count), 2);
+
+    let (fx, _remote, count) = counting_repo("warn", 1);
+    let dir = fx.dir.path();
+    let cmd = hook_cmd(dir, &["hook", "claude", "pre-tool-use"]);
+    let payload = json!({"tool_name": "Bash", "tool_input": {"command": "git push origin main"}, "cwd": dir.to_string_lossy()});
+    run_hook(cmd, &payload.to_string());
+    fx.write("new.txt", "x");
+    git_ok(dir, &["push", "origin", "main"]);
+    assert_eq!(
+        times(&count),
+        2,
+        "the files are not the ones the agent hook checked"
+    );
+}

@@ -111,3 +111,8 @@ The default `queue_timeout` is 10 minutes. Evals and `where: remote` checks neve
 - preci's own git settings for the mirror are written again for every job. git talks to the remote
   with the environment that you start the host with, so your login works.
 - The mirrors of the repos are never cleaned up, so they grow.
+
+## Next
+
+- [Run your own server](getting-started/org-self-host.md)
+- [Slow checks](guides/slow-tests.md): other ways to a quick push

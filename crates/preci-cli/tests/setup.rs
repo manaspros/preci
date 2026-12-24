@@ -160,7 +160,7 @@ fn setup_screen_snapshot() {
      [x] Search tools  let agents search full logs instead of reading them
      [x] Test guard    warn when tests are skipped or deleted
      [ ] Codex         same, for Codex
-     [ ] Git hook      run checks on every git push (humans too)
+     [x] Git hook      run checks on every git push (humans too)
      [ ] Signoff       mark commits that passed locally so CI can skip them
      [ ] Copilot CLI   same, for Copilot CLI (beta)
      [ ] Cursor        same, for Cursor (beta)
@@ -728,7 +728,7 @@ What should preci set up?  (space to toggle, enter to confirm)
  [x] Search tools  let agents search full logs instead of reading them
  [x] Test guard    warn when tests are skipped or deleted
  [ ] Codex         same, for Codex
- [ ] Git hook      run checks on every git push (humans too)
+ [x] Git hook      run checks on every git push (humans too)
  [ ] Signoff       mark commits that passed locally so CI can skip them
  [ ] Copilot CLI   same, for Copilot CLI (beta)
  [ ] Cursor        same, for Cursor (beta)
@@ -780,7 +780,7 @@ fn choose(env: &Env, dir: &Path, ticked: &str, agents: bool) -> (Option<i32>, St
 fn default_success_is_the_screen_byte_for_byte() {
     let env = Env::new();
     let fx = repo();
-    let (code, out) = choose(&env, fx.dir.path(), "claude,mcp,guard", true);
+    let (code, out) = choose(&env, fx.dir.path(), "claude,mcp,guard,git-hook", true);
     assert_eq!(out, SCREEN);
     assert_eq!(code, Some(0));
 }

@@ -1,4 +1,7 @@
-# preci with Bitbucket Cloud
+# Bitbucket Cloud
+
+Your org server can post its results on pull requests. Local checks and the git hook need nothing from this page: they work
+with Bitbucket as they are.
 
 Read these points before you start.
 
@@ -80,3 +83,7 @@ approvals after a push unless Premium resets them; preci ignores them.
 
 - A pull request whose fork was deleted, or can't be read, fails with a message that says so.
 - Some error messages say "GitHub" although they mean Bitbucket.
+
+## Next
+
+[Run your own server](org-self-host.md), from the start to the first green pull request

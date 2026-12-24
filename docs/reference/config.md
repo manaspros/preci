@@ -8,8 +8,8 @@ finding is only shown. `preci init` writes the detected checks to the file with 
 settings. Set `mode: warn` if a failure should not stop a push.
 
 preci compares the file with the one on the base branch (the merge-base with your default branch).
-If your working copy differs, your copy runs and the run is marked `modified`. The test guard also flags
-the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
+If your working copy differs, `preci run` uses your copy and marks the run `modified`. A push is checked with the
+file on the base branch. The test guard also flags the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
 approves it with `preci approve`.
 
 ```yaml
@@ -56,14 +56,14 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 | `memory` | string | none | The most memory the check may use together with every process it starts, such as `4GB` or `900MB`. Above it preci stops this check and nothing else. Without it only the computer's own memory counts. |
 | `os` | list of `linux`, `macos`, `windows` | `[]` | Operating systems the check runs on. Empty means all. |
 | `parser` | `tsc`, `pytest`, `mypy`, `golangci-lint`, `generic` | none | A text parser, for tools without a structured report. |
-| `paths` | list of string | `[]` | Globs; the check is skipped when none of them match a changed file. |
+| `paths` | list of string | `[]` | Globs, counted from the repo root, in which `*` also matches `/`. The check is skipped when none of them match a changed file. |
 | `replaces` | list of string | `[]` | Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. |
 | `report` | map with `format` and `path` | none | A structured report the check writes. |
 | `required` | `true` or `false` | `true` | A failing required check fails the run. Defaults to true. |
 | `rerun_failed` | whole number | none | Re-runs of failed tests, used to spot flaky tests. Defaults to 1 for `kind: test`, else 0. |
 | `run` | string or list of string | required | The command as an argument array. A single string is allowed only with `shell: true`. |
 | `shell` | `true` or `false` | `false` | Run `run` through a shell. Several lines run in bash and stop at the first one that fails. One line runs in `sh`, or on Windows in `cmd` unless it is written for a shell such as bash. |
-| `timeout` | string | none | Time limit such as `90s` or `15m`. |
+| `timeout` | string | none | Time limit such as `90s` or `15m`. Without one it is 30 minutes. In a hook, all checks together get 25. |
 | `when` | string | none | A CEL condition over `files`, `branch` and `repo`, such as `files.exists(f, f.startsWith("ml/"))`. `repo` is written as in the policy files: `acme/web` on github.com, `gitlab.com/acme/web` elsewhere. The check is skipped when it is false, and runs when that can't be told. |
 | `where` | `local`, `remote`, `host` | `"local"` | `remote` checks never run locally. `host` checks run on a build host of the org. |
 

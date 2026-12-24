@@ -1,0 +1,100 @@
+# Questions
+
+Short answers. Each links to the page that has the whole one.
+
+## Before you start
+
+### Does it cost anything?
+
+No. It is free and open source, under Apache-2.0. There is no account and no paid plan.
+
+### Does my code leave my computer?
+
+Not with what is on from the start. preci has no telemetry and doesn't look for updates. Some parts that you turn on
+talk to GitHub or to a server of your own: [What leaves your computer](how-it-works.md#what-leaves-your-computer).
+
+### Does it replace GitHub Actions?
+
+No. Your workflows stay. Failing pushes stop before they start a run, and with
+[signoff](guides/ci-cost.md#stop-paying-twice) hosted CI can skip what has passed here. Releases and deploys stay hosted.
+
+### Do I have to write a second CI config?
+
+No. preci finds your checks in your scripts and workflows. `preci init` saves them as `.preci.yml`, and you can
+[change the file](guides/checks.md).
+
+### Which systems does it run on?
+
+Linux, macOS and Windows. It is new and has mostly been run on Windows so far. On Windows, checks that are written for a
+Unix shell need Git for Windows.
+
+### Does it need Docker?
+
+No. Checks run directly on your computer, with the tools that you have. So they are fast, but
+[not isolated](how-it-works.md#it-is-not-a-sandbox).
+
+## In daily use
+
+### Can I still push when I'm in a hurry?
+
+Yes: `git push --no-verify`. To let failing pushes through in general, set [`mode: warn`](concepts.md#modes).
+
+### A test was broken before my change. Does it stop me?
+
+Yes. preci marks it `BASE-FAILING`, so you and your agent know that it isn't yours. It still stops the push.
+
+- Now: `git push --no-verify`, in your own terminal.
+- For good: repair the test, or [turn the check off](guides/checks.md#turn-a-check-off) with a reason. That counts for
+  everyone once it is merged.
+
+### Do all checks run on every push?
+
+No. A check that passed is reused until something it watches changes, and a check with
+[`paths`](guides/monorepo.md) runs only for changes to those files.
+
+### Can my agent cheat?
+
+It is harder than without preci. A push is checked with the checks of the base branch, so editing `.preci.yml` in the same
+push doesn't help. The [test guard](concepts.md#test-guard) names tests that were deleted, skipped or weakened. An agent
+can't approve that itself. But it works with your permissions: this stops mistakes and shortcuts, not an attacker.
+
+### Several agents work at the same time. Is that a problem?
+
+No. Each worktree has its own runs, and the checks of all of them share [one memory budget](guides/memory.md). Commands
+that an agent starts without preci are not covered.
+
+### Does it commit or change my files?
+
+Not by itself. Three parts do, when you turn them on and use them: `signoff` adds a line to the message of your last
+commit, `preci fix` repairs files, and `preci propose` opens a pull request.
+
+### Why did my push go ahead although nothing was checked?
+
+preci never holds a push for its own mistakes, or when the computer had no memory left. It says so each time:
+[The push went ahead](troubleshooting.md#the-push-went-ahead-but-was-not-checked).
+
+## Teams
+
+### Does everybody have to install it?
+
+No. Who doesn't have it pushes as before, and hosted CI checks the push. `.preci.yml` in the repo does nothing by itself.
+
+### Do we need a server?
+
+No. Checks shared by many repos live in a [git repo of yours](getting-started/team.md). A
+[server](getting-started/org-self-host.md) is only for orgs that want signed results on pull requests.
+
+### Can a local pass be trusted?
+
+As much as you trust the person. [What each level proves](concepts.md#trust) is in the concepts.
+
+### Does it work with GitLab or Bitbucket?
+
+Local checks and hooks work with any git remote. `preci ci`, `signoff` and `propose` are for GitHub. The org server has
+support for [GitLab](getting-started/gitlab.md) and [Bitbucket Cloud](getting-started/bitbucket.md) that nobody has run
+against the real thing yet.
+
+## Next
+
+- [Start in two minutes](getting-started/solo.md)
+- [How it works, and what it touches](how-it-works.md)

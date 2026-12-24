@@ -150,6 +150,38 @@ pub(crate) fn taken_by_a_push(repo: &Repo, key: &str) {
     let _ = std::fs::remove_file(note_of_push(repo, key));
 }
 
+/// How long the result of an agent's hook is good for git's own hook, which comes right after it.
+const FOR_GITS_HOOK: Duration = Duration::from_secs(10 * 60);
+
+fn note_for_git(repo: &Repo) -> PathBuf {
+    let inflight = PreciPaths::for_repo(repo).state.join("inflight");
+    inflight.join("for-git.push")
+}
+
+/// An agent's push goes ahead although a check failed. git's own hook is asked about the same push
+/// next. A failure is never a saved pass, so without this the check would run a second time.
+pub(crate) fn leave_for_gits_hook(repo: &Repo, id: &str) {
+    let Some(key) = key_of_push(repo, "") else {
+        return;
+    };
+    let note = note_for_git(repo);
+    if let Some(dir) = note.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(note, format!("{key} {id}"));
+}
+
+/// The run that the agent's hook left, if it is about exactly this. It is taken once.
+pub(crate) fn left_by_the_agents_hook(repo: &Repo) -> Option<String> {
+    let note = note_for_git(repo);
+    let text = std::fs::read_to_string(&note).ok()?;
+    let written = std::fs::metadata(&note).and_then(|m| m.modified());
+    let _ = std::fs::remove_file(&note);
+    let fresh = written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < FOR_GITS_HOOK));
+    let (key, id) = text.split_once(' ')?;
+    (fresh && is_id(id) && key_of_push(repo, "").as_deref() == Some(key)).then(|| id.to_string())
+}
+
 fn is_id(id: &str) -> bool {
     !id.is_empty()
         && id

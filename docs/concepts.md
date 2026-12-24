@@ -1,4 +1,7 @@
-# Concepts and limits
+# Concepts
+
+The ideas behind preci, each in a few lines: what a check is, what your change is compared with, what the labels and
+modes mean, and what a pass is worth. For a task, take a [guide](README.md#guides).
 
 ## Checks
 
@@ -16,57 +19,9 @@ preci takes the first of these that gives it checks:
 
 ### Steps of a workflow
 
-Workflow steps are written for a machine that is thrown away. preci runs a step on your computer
-only if it knows every command in it, and each one is a check or does no harm. Checks are tools for
-tests, lint, formatting, types and builds, and scripts whose name says so, such as `npm run lint`,
-`make ci` or `./scripts/ci.sh`. Installing packages into the repo, as `npm ci` does, is fine too.
-
-Everything else gets `where: remote`, which means that preci doesn't run it here:
-
-- steps that publish, deploy, push, upload or notify
-- steps that install software, change settings, or name a path outside the repo
-- steps of a job that has an `environment:` or is named after a deployment or release
-- steps of a job with `services:` or `container:`, steps after one that starts a database, such as
-  `docker compose up`, and steps that get the address of a database on `localhost`. Here that could be
-  your own database. Formatters, linters and type checks such as `cargo clippy` or `eslint` run here
-  all the same
-- steps that use production or staging settings, or another computer. `NODE_ENV=production` is fine
-  for a build
-- steps that change your files, such as `prettier --write` or `eslint --fix`. `preci init` names the
-  form that only checks. To repair files, use `preci fix`
-- steps that need a value or a condition that only GitHub knows, or use a variable
-- steps for another shell than `bash` or `sh`, or that `cmd` on Windows would read differently
-- steps that preci can't tell apart from these
-
-Words count wherever they stand: in an argument, in the name of a script and in the name or value
-of an environment variable. So `make build PUSH=1`, `mvn verify -Pdeploy` and `npm run build:s3` don't
-run here. Options and variables that preci doesn't know to be harmless keep a step from running here,
-too. A program that starts another one, such as `npx` or `coverage run`, is judged by what it starts. A script of your repo may only have arguments that name a check, too.
-
-One such command is enough for the whole step. `preci init` lists such steps under "Only hosted CI runs
-these" with the reason, and writes them to `.preci.yml` with `where: remote`. If one can run here after
-all, delete that line. Only a step that is known to check nothing, such as `git config`, `apt-get
-install` or `npm publish`, is counted and not saved. If a step installs
-something and then runs a check, such as `pip install` and `pytest`, `preci init` names the check,
-and you can add it as a check of its own. What `.preci.yml` says is never changed or second-guessed.
-
-`always()`, `success()` and `!cancelled()` are no conditions, because the step runs whenever nothing
-goes wrong. A step for `failure()` is left out. If an environment variable has a value that only
-GitHub knows and the step's text doesn't mention it, the check runs without that variable, and
-`preci init` says so.
-
-A step with several lines runs in bash and ends at the first line that fails, as on GitHub. See
-[Shell commands](#shell-commands).
-
-For `npm run lint` and the like, preci also reads the script in `package.json`, with its `pre` and
-`post` scripts and those that it runs. A script that changes files or publishes doesn't run here:
-for `eslint . --fix`, `preci init` names `npx eslint .`. Scripts of other packages in a workspace
-(`--filter`, `-r`) are judged by their name.
-A script behind `run-s`, `npm-run-all`, `concurrently` or `turbo` isn't read, so an `eslint --fix`
-behind one of them still runs here. If you have that, write the check in `.preci.yml` yourself.
-
-A Makefile target is judged by its name only, and so are other scripts: if your `make test` also
-publishes something, write your own checks in `.preci.yml`.
+Workflow steps are written for a machine that is thrown away. preci runs a step on your computer only if it knows every
+command in it, and each one is a check or does no harm. All others get `where: remote`: only hosted CI runs them.
+[Which steps run here, and why](guides/github-actions.md#why-a-step-stays-on-github)
 
 ### Shell commands
 
@@ -114,7 +69,7 @@ whose `paths` no changed file matches is still skipped. Agents use `fresh` in th
 
 ## Results that count
 
-A passing check is not run again while its inputs stay the same. When a check has to run, those in
+When a check has to run, those in
 its `depends_on` run first, also if they passed before: what they left on the disk can be gone, or be
 of other files.
 
@@ -233,7 +188,7 @@ then flaky tests. Its last line says how to get more.
 - No label: preci has not seen how base does, so the failure may be older than your change.
 - `BASE-FAILING`: the same failure was seen on the base branch. It still fails the run.
 - `FLAKY`: the test has both passed and failed on the same inputs. preci reruns failed tests to
-  find this out.
+  find this out. [What that means for the push](guides/flaky-tests.md)
 
 `could not start` means a program the check needs is not installed, or its folder does not exist.
 It says nothing about your code. The check still counts as not passed, so in `mode: block` the push
@@ -241,74 +196,19 @@ is stopped. The digest names the program and the command to run once it is insta
 If the log has other errors too, the check did run: they are shown as failures, next to the missing
 program.
 
-A label is only as good as the history preci has. It runs some failing tests on the base branch in
-a temporary worktree to learn about them.
+A label is only as good as the history preci has. It runs up to five failing tests on a clean copy of the base
+branch to learn about them.
 
 ## Memory
 
-A build or a test run can need more memory than your computer has left. preci starts a check only
-while it fits.
-
-- It looks at the free memory and the cores before each check. The most a check used on
-  this computer in the last 14 days counts. For the first time preci guesses by the kind of tool. Some memory stays
-  free for your other programs. One check can always run.
-- All preci runs of your user share one budget, in every repo and worktree. A check that has to wait
-  says its place in the line and what it waits for. The line is first come, first served. A check
-  that fits may pass one that doesn't fit yet, but at most three times. `preci status` shows what runs now. After 10
-  minutes behind other runs, a check gives up. Two runs of the same commit share one result.
-- A check's tools get fewer workers when several checks run at once. preci sets only variables that
-  the tools document, and never one that you or the repo has set. `preci explain memory` lists them.
-  Your own number of cargo jobs wins, whether it is in the command (`-j`), in `CARGO_BUILD_JOBS`, or
-  in a cargo config of the repo, a folder above it or your home folder. preci still starts such a check only when it
-  fits, and stops it before the computer runs out of memory.
-- Checks run with a lower priority than your other programs, so beside other heavy work they take
-  longer. On Windows a low priority can mean no processor time at all, above all on battery. A check
-  that gets next to none for 10 seconds goes on with normal priority.
-
-A check that seems to run out of memory runs once more, alone and with fewer workers, and preci
-remembers the lower number for 14 days if it passes. That pass is a normal one only when preci itself
-measured the shortage the first time: free memory was low, preci stopped the check, or the check
-reached its own `memory` limit. Words such as `MemoryError` or an exit code such as 137 prove
-nothing. Then the first failure counts, with a hint about memory, and only `rerun_failed` can show it
-as flaky. When the first try also found another problem, it doesn't run again for memory.
-
-If memory runs out in the second try too, the check has no result. The digest says `NOT CHECKED` and `not enough
-memory` or `not enough disk space`. Such a run never counts as a pass and is never signed off.
-When this computer was really short, the push goes ahead, so that hosted CI checks it. Otherwise
-it waits like any failure:
-
-| What happened | The push |
-|---|---|
-| The computer ran out of memory or disk space, and nothing else is wrong | goes ahead, not checked |
-| Another check failed | is stopped |
-| The output has another error that the shortage doesn't explain | is stopped |
-| The output speaks of too little memory or disk space, but preci didn't measure it | is stopped |
-| The check went over its own `memory` limit, or a tool over a limit of its own | is stopped |
-| The check suddenly needs over twice as much as before, and over 1 GB more | is stopped |
-| `on_no_resources: block` in `.preci.yml`, in the shared checks or in the org's policy | is stopped |
-
-A change can't loosen `on_no_resources` for itself. `memory: 4GB` on a check stops that check, and
-nothing else, when it uses more.
-
-preci never holds a `git commit`.
+All preci runs of your user share one memory budget. A check that doesn't fit waits for its turn. When memory runs out,
+the report says `NOT CHECKED`, which is never a pass. [Memory](guides/memory.md) has the rules, and the table that says
+when the push goes ahead.
 
 ## Long runs
 
-The shell tool of a coding agent stops waiting after some time. Shortly before that, `preci run`
-and the git hook hand the run over: it goes on in the background, and preci prints its id and the
-command that waits for it. The exit code is 3. A push is held until the checks are done, and the
-next push of the same commit takes the result, also when it is `NOT CHECKED`. When a run was killed,
-`preci wait` says so.
-
-| Agent | preci hands over after |
-|---|---|
-| Claude Code | `BASH_DEFAULT_TIMEOUT_MS` or 2 minutes, less 15 seconds |
-| Codex | 8 seconds, because a command gets 10 seconds unless the model asks for more |
-| Others | 105 seconds |
-
-Set `PRECI_AGENT_TIMEOUT`, such as `5m`, if your agent waits longer or shorter. If the agent is
-stopped before that, the checks stop too. A run that is silent for 30 seconds says that it is still
-going.
+When a coding agent's shell is about to stop waiting, the run goes on in the background, and `preci wait` takes it up.
+[When an agent is cut off](guides/long-runs.md)
 
 ## Logs and search
 
@@ -347,107 +247,18 @@ turns it off and deletes the history of this repo.
 
 ## Hosted failures
 
-This is a part: `preci add ci`, and `preci remove ci` to take it out. Some failures happen only
-in hosted CI. `preci ci` reads them through your own `gh` and gives the same digest as a local
-run: which job, which test, file and line, and the local check that does the same thing.
-
-```sh
-preci ci              # this branch
-preci ci 42           # pull request 42
-preci ci --wait       # wait for the runs, then one line
-```
-
-A run id or the URL of a run or pull request works too. Exit codes: 0 passed, 1 failed or nothing
-ran, 3 no result yet.
-
-For a branch, only the runs of the commit that is checked out count. Right after a push GitHub still
-lists the runs of the commit before; `--wait` waits for the new ones. If the commit isn't pushed,
-preci says so at once. With several workflows, it is a pass only when every run that GitHub has begun
-for the commit is done. With a pull request number, the commit is the one GitHub names, and for a
-moment after a push that can still be the one before: check out the branch and run `preci ci --wait`
-without a number.
-
-When signoff made hosted CI skip a commit or some of its jobs, `preci ci` says that the commit was
-checked here, and by which run. That is a pass only if this computer has that run, it was green, and
-it checked exactly the files of the commit. Otherwise the message of the commit is only a claim:
-exit code 3, also when all the other jobs passed.
-
-`--wait` tries again when GitHub gives no answer, until its `--timeout`. It ends with 3 after two
-minutes without any run, because perhaps no workflow runs for the commit. An error that stays, such
-as a `gh` that isn't logged in, ends it at once with 1, and the message says that this is nothing
-about hosted CI.
-
-The full log is kept with your local runs, so `preci log` and `preci search` find it. A hosted
-run never counts as a local run. Agents get the same through the MCP tool `preci_ci`.
-
-Only the step that failed is read. Its command and `env:` lines and the runner's warnings are
-never taken for the failure. A job GitHub never started has no log: preci shows the reason GitHub
-gives, or says that it gives none, and `preci run` runs your checks without hosted minutes.
-
-A log can come from a stranger's pull request. preci strips control characters, hides what looks
-like a secret (not every secret has a recognisable shape), and says that the text is data. It
-never suggests a command taken from a log: only your own checks. A failure that the last run of
-the default branch also has is marked `BASE-FAILING`; when that run cannot be read, nothing is
-marked. Without `gh`, when `gh` is logged out, or when GitHub has dropped the log, preci says so
-and what to run.
+`preci ci` gives the short report also for a failed GitHub Actions run.
+[Read a hosted failure](guides/github-actions.md#read-a-hosted-failure)
 
 ## Fixes
 
-`preci add fix` turns on `preci fix`. When a formatter or a linter fails, the digest then names it as
-the next step. It runs the check's own `fix` command, or finds one for prettier, eslint, ruff, black,
-gofmt, `cargo fmt`, `cargo clippy` and biome. Then it shows which files changed and runs the check
-again. Without a name, `preci fix` repairs what failed when the checks last ran in this folder. A
-push never starts a fix.
-
-```yaml
-checks:
-  format:
-    run: [npm, run, format:check]
-    fix: [npm, run, format]
-```
-
-Commit what the fix changed before you push. Until then the check passes in your folder and still
-fails for the commit, so the hook holds the push, names the files and says how to commit them. preci
-remembers them from one fix to the next, also when you edit them again or keep a fix that was cut
-short, until a commit has them or an undo takes them back. `git push --no-verify` pushes all the same.
-Other changes that are not committed don't hold a push; the hook says how many there are.
-
-Before it starts, preci saves your files and what is staged, untracked files included. `preci fix
---undo` puts them back to the byte, and a second `--undo` brings the fix back. The undo stops and
-names the files when some of what it would replace may not come from the fix: you edited a file since
-then, the file is outside the `paths` of the check, or the fix was cut short. `--force` goes on all
-the same. No other fix starts then until you bring back what it took out, or give it up with `preci
-fix --keep`.
-
-Nobody else should work in the folder during a fix. For a check without `paths`, preci can't tell
-their changes from those of the fix, and an undo takes them out as well. So every undo leaves copies
-of the files it took out in a folder of their own, and says which files and where. The last five of
-these folders stay, also after `preci remove fix`, which names them. Files that git ignores and files
-outside the repo are not saved.
-
-After an undo, the runs since the fix no longer count, so `preci fix` repairs the same failure again.
-
-A fix that changes a test, a CI file or another protected file is named, and with `guard: block`
-`preci fix` exits with 2. For a test, everything but its layout counts as a change.
+`preci fix` repairs what a formatter or linter found, and `preci fix --undo` takes it back. A push never starts a fix.
+[Repair formatting and lint](guides/fixes.md)
 
 ## Stats
 
-`preci add stats` starts counting, `preci stats` shows the numbers, `preci remove stats` deletes
-them. They stay on this computer, in preci's config folder, apart from the runs that are pruned.
-
-Measured: push attempts that a hook held back (and how many different commits), checks run,
-checks taken from the cache, and flaky tests seen.
-
-Estimated: hosted minutes not spent, which is the number of blocked commits times the usual length
-of your CI jobs. It assumes each blocked commit would have started those jobs once. preci shows no
-minutes until it knows a length: with the part `ci` it reads recent successful runs with `gh`,
-otherwise add one with `preci stats --job "test=8m"`. It shows money only when you give the price
-per minute (`--price`) for the runner and the repo is not public.
-
-```sh
-preci stats --since 30d
-preci stats --json
-```
+`preci stats` counts the pushes that preci held back and estimates the hosted minutes, on this computer only.
+[See what you saved](guides/ci-cost.md#see-what-you-saved)
 
 ## Trust
 
@@ -456,17 +267,11 @@ preci stats --json
 | `signoff` | A `Preci-Verified:` commit trailer and a `preci` commit status posted with your `gh` login | Only that the person who pushed says the checks passed. It is an honor system. |
 | `verified` | `preci verify` checks a clean copy of the commit and signs the result. Your [org server](getting-started/org-self-host.md) checks the signature and posts `preci/verified`. | Who claimed which result, for which commit, with which approved checks. Not that the run was honest: the developer controls the computer. |
 
-With signoff on (`preci add signoff`), an agent's green `git push` gets the trailer added to the
-last commit, if every required check passed or wasn't needed, the checks ran with exactly the files
-of the commit, and the commit is not on a remote yet. Files that are new and not ignored count as
-uncommitted. The git hook alone cannot amend, so it only posts the status. The status needs the `gh`
-CLI and a GitHub remote. `preci signoff` prints a workflow snippet that skips CI for commits with the
-trailer. The trailer has the tree id of the files that were checked. preci takes one that is about
-other files off before a push, or stops the push. Anyone can write that trailer.
+How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twice).
 
 ## Other limits
 
-- A failure that already exists on base still blocks.
+- A failure that already exists on base still stops the push.
 - The git hook does not check a push of a commit other than `HEAD`.
 - An agent's `cd <path> && git push` and `git -C <path> push` are checked in that folder. With a
   variable in the path, or a `cd` that may not happen (in an `if`, after `||`), preci checks the
@@ -479,3 +284,9 @@ other files off before a push, or stops the push. Anyone can write that trailer.
 - Hooks fail open: if preci itself breaks or runs past 25 minutes, the push goes ahead.
 - Checks run directly on your machine, not in a sandbox.
 - A local pass says nothing about other operating systems.
+
+## Next
+
+- [How it works, and what it touches](how-it-works.md)
+- [Choose your checks](guides/checks.md)
+- [Troubleshooting](troubleshooting.md)
