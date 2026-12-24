@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use preci_agents::claude::hook::HookResponse;
 use preci_agents::claude::registration::config_dir_var;
 use preci_core::starter::Starter;
+use preci_discover::behind::{self, Behind, Look};
 use preci_discover::typed::{self, Syntax};
 use serde_json::{Value, json};
 
@@ -55,50 +56,71 @@ fn look(stdin: &str) -> Option<Found> {
         _ => return None,
     };
     let command = payload["tool_input"]["command"].as_str()?;
-    // Most commands end here.
-    let plain = command.replace(['\'', '"', '\\', '`'], "").to_lowercase();
-    if !plain.contains("--") || !(plain.contains("preci") || plain.contains('$')) {
+    // Most commands end here, before any file is read.
+    let look = behind::look(command, syntax);
+    if look.calls.is_empty() && !look.unsure {
         return None;
     }
-    let all = typed::behind_preci(command, syntax);
-    let first = all.first()?;
-    let rules = payload["cwd"]
-        .as_str()
-        .and_then(|cwd| Rules::read(Path::new(cwd)));
-    let about = |rules: &[String]| {
-        all.iter().find_map(|call| {
-            let rule = rules
-                .iter()
-                .find(|rule| could_be_about(rule, &call.forms))?;
-            Some((rule.clone(), call.text.clone()))
-        })
+    let cwd = payload["cwd"].as_str().map(Path::new);
+    let rules = cwd.and_then(Rules::read);
+    let (deny, reason, text) = why_not(&look, rules.as_ref(), cwd)?;
+    let why = match text {
+        Some(text) => format!(
+            "preci: {reason}. Claude Code doesn't see that behind `preci --`. Without preci it applies its rules itself: {text}"
+        ),
+        None => format!(
+            "preci: {reason}. If this only is text, put it into a file. Otherwise write the command out, without variables or a shell inside of the shell: preci -- <command>"
+        ),
     };
-    let (deny, reason, text) =
-        if let Some((rule, text)) = rules.as_ref().and_then(|r| about(&r.deny)) {
-            (
-                true,
-                format!("a deny rule (`{rule}`) could be about this"),
-                text,
-            )
-        } else if let Some((rule, text)) = rules.as_ref().and_then(|r| about(&r.ask)) {
-            (
-                false,
-                format!("an ask rule (`{rule}`) could be about this"),
-                text,
-            )
-        } else if rules.is_none() || forbidden_by_flags() {
-            let reason = "preci can't read all permission rules here, and one could be about this";
-            (false, reason.to_string(), first.text.clone())
-        } else {
-            return None;
-        };
-    let why = format!(
-        "preci: {reason}. Claude Code doesn't see that behind `preci --`. Without preci it applies its rules itself: {text}"
-    );
     Some(Found {
         deny,
         why: why.replace(['\n', '\r'], " "),
     })
+}
+
+/// Whether to deny, why, and the command that this is about, if there is a certain one.
+fn why_not(
+    look: &Look,
+    rules: Option<&Rules>,
+    cwd: Option<&Path>,
+) -> Option<(bool, String, Option<String>)> {
+    let first = look.calls.first().map(|call| call.text.clone());
+    let unread = "preci can't read all permission rules here, and one could be about this";
+    let Some(rules) = rules else {
+        return Some((false, unread.into(), first));
+    };
+    for (deny, name, list) in [(true, "a deny", &rules.deny), (false, "an ask", &rules.ask)] {
+        for call in &look.calls {
+            if let Some(rule) = list.iter().find(|rule| could_be_about(rule, &call.forms)) {
+                let reason = format!("{name} rule (`{rule}`) could be about this");
+                return Some((deny, reason, Some(call.text.clone())));
+            }
+        }
+    }
+    if (rules.maybe_more && look.named) || forbidden_by_flags() {
+        return Some((false, unread.into(), first));
+    }
+    if look.unsure && rules.any {
+        let reason =
+            "it isn't certain what `preci --` starts here, and there are deny or ask rules";
+        return Some((false, reason.into(), None));
+    }
+    if rules.files && look.named {
+        let other = look.calls.iter().find(|call| !is_check(call, cwd))?;
+        let reason = "a deny or ask rule about `Read` or `Edit` could be about a file of this";
+        return Some((false, reason.into(), Some(other.text.clone())));
+    }
+    None
+}
+
+/// Whether it is known as a build, a test or a lint. What else a command does with files, only its
+/// own name can tell.
+fn is_check(call: &Behind, cwd: Option<&Path>) -> bool {
+    let (Some(words), Some(cwd)) = (&call.words, cwd) else {
+        return false;
+    };
+    let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    typed::known(root.unwrap_or(cwd), cwd, words).is_some()
 }
 
 /// Whether Claude Code was started with rules or settings on its command line, or nobody can say.
@@ -123,6 +145,11 @@ pub(super) struct Rules {
     deny: Vec<String>,
     ask: Vec<String>,
     allow: Vec<String>,
+    /// There is a deny or ask rule, about whatever.
+    any: bool,
+    /// One of them is about reading or changing files. Claude Code also applies it to commands that
+    /// it knows, such as `cat`.
+    files: bool,
     /// Then a command that isn't the expected one can run outside of it.
     pub sandbox: bool,
     /// An organization's rules may be where preci can't look, and nothing says whether there are any.
@@ -172,7 +199,13 @@ impl Rules {
                 continue;
             };
             for rule in rules.as_array()? {
-                list.extend(about_commands(rule.as_str()?));
+                let rule = rule.as_str()?;
+                list.extend(about_commands(rule));
+                if name != "allow" {
+                    self.any = true;
+                    let tool = rule.split('(').next().unwrap_or_default().trim();
+                    self.files |= ["Read", "Edit", "Write"].contains(&tool);
+                }
             }
         }
         Some(())

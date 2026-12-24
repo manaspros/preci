@@ -542,6 +542,143 @@ fn preci_is_no_way_around_a_rule() {
     }
 }
 
+/// What a hook answers to `command`, typed into `tool`.
+fn answer(desk: &Desk, tool: &str, command: &str) -> Did {
+    let mut payload = desk.payload(command, "bypassPermissions");
+    payload["tool_name"] = json!(tool);
+    desk.did(&payload)
+}
+
+/// Each of these starts `npm test` in the real PowerShell or the real bash.
+#[test]
+fn no_spelling_hides_a_command_from_a_rule() {
+    let desk = Desk::new();
+    desk.write(USER, &rules("deny", "Bash(npm test)"));
+    let power = [
+        "preci -- `\nnpm test",
+        "preci -- `\r\nnpm test",
+        "preci `\n-- npm test",
+        "preci -- npm `\n test",
+        "preci -- np`m te`st",
+        "pre`ci -- npm test",
+        "preci -- \u{2018}npm\u{2019} test",
+        "& \u{201c}preci\u{201d} -- npm test",
+        "preci\u{a0}--\u{a0}npm\u{a0}test",
+        "preci > out.txt -- npm test",
+        "preci 2>&1 -- npm test",
+        "preci <# x #> -- npm test",
+        "$out = preci -- npm test",
+        "if ($x) { preci -- npm test }",
+        "preci --% -- npm test",
+        "cmd /c \"preci -- n^pm test\"",
+        "cmd /c \"preci ^-^- npm test\"",
+        "powershell -c \"preci -- np``m test\"",
+    ];
+    for command in power {
+        let did = answer(&desk, "PowerShell", command);
+        assert!(matches!(did, Did::Denied(_)), "{command:?}: {did:?}");
+    }
+    let doubt = [
+        ("PowerShell", "& ('preci') -- npm test"),
+        ("PowerShell", "$a = '--', 'npm', 'test'; preci @a"),
+        ("PowerShell", "preci -- $x test"),
+        ("PowerShell", "preci -- (echo npm) test"),
+        ("PowerShell", "$p = 'preci'; & $p $d npm test"),
+        ("PowerShell", "preci -- 'npm"),
+        ("PowerShell", "python -c 'run(\"preci -- npm test\")'"),
+        ("Bash", "bash <<< 'preci -- npm test'"),
+        ("Bash", "echo 'preci -- npm test' | bash"),
+        ("Bash", "bash <<E\npreci -- npm test\nE"),
+        ("Bash", "{preci,--,npm,test}"),
+        ("Bash", "a=--; preci $a npm test"),
+        ("Bash", "preci -- $'npm' test"),
+        ("Bash", "preci $'\\x2d\\x2d' npm test"),
+        ("Bash", "$(echo preci) $(echo --) npm test"),
+        ("Bash", "npx -c 'preci -- npm test'"),
+        ("Bash", "su -c 'preci -- npm test'"),
+        ("Bash", "python -c 'run(\"preci -- npm test\")'"),
+        ("Bash", "echo '-- npm test' | xargs preci"),
+        ("Bash", "bash -c 'preci \"$@\"' _ -- npm test"),
+        ("Bash", "pre\\\nci -- npm test"),
+        ("Bash", "preci -- \"$X\" test"),
+    ];
+    for (tool, command) in doubt {
+        let did = answer(&desk, tool, command);
+        assert!(
+            matches!(did, Did::Denied(_) | Did::Asked(_)),
+            "{tool}: {command:?}: {did:?}"
+        );
+    }
+    // The doubt is about every rule, also one that names something else.
+    desk.write(USER, &rules("ask", "Bash(terraform *)"));
+    for (tool, command) in doubt.into_iter().filter(|(_, c)| !c.contains("\\\n")) {
+        let did = answer(&desk, tool, command);
+        assert!(matches!(did, Did::Asked(_)), "{tool}: {command:?}: {did:?}");
+    }
+    // Without a rule there is nothing to ask about.
+    std::fs::remove_file(desk.path(USER)).unwrap();
+    for (tool, command) in doubt {
+        assert_eq!(answer(&desk, tool, command), Did::Nothing, "{command:?}");
+    }
+}
+
+/// A rule somewhere is no reason to ask about commands that are clear.
+#[test]
+fn clear_commands_are_no_question() {
+    let desk = Desk::new();
+    desk.write(USER, &rules("deny", "Bash(terraform *)"));
+    for tool in ["Bash", "PowerShell"] {
+        for command in [
+            "preci -- npm test",
+            "preci run --agent",
+            "cd web; preci -- npm test 2>&1 | tail -5",
+            "git commit -m 'use preci -- npm test'",
+            "git log -- preci",
+            "git diff preci -- src/a.rs",
+            "cargo run -p preci-cli -- --nocapture",
+            "cargo run -p preci -- --nocapture",
+            "git add .preci.yml; git status -- crates/preci",
+            "echo $x -- y",
+        ] {
+            let did = answer(&desk, tool, command);
+            assert_eq!(did, Did::Nothing, "{tool}: {command}");
+        }
+    }
+    let command = "cd \"$DIR\" && preci run --agent && git commit -m \"fix \\`preci -- x\\`\"";
+    assert_eq!(answer(&desk, "Bash", command), Did::Nothing);
+    let command = "git commit -m @'\nuse preci -- npm test\n'@";
+    assert_eq!(answer(&desk, "PowerShell", command), Did::Nothing);
+}
+
+/// Claude Code stops `cat .env` for a rule about `Read`, and `sed -i` for one about `Edit`. It
+/// doesn't see either behind `preci --`.
+#[test]
+fn rules_about_files_ask_for_what_is_no_known_check() {
+    let desk = Desk::new();
+    for (kind, rule) in [
+        ("deny", "Read(./.env)"),
+        ("ask", "Read(./.env)"),
+        ("deny", "Edit(./.env)"),
+        ("deny", "Read"),
+    ] {
+        desk.write(USER, &rules(kind, rule));
+        for command in ["preci -- cat .env", "preci -- bash -c 'cat .env'"] {
+            let did = answer(&desk, "Bash", command);
+            assert!(matches!(did, Did::Asked(_)), "{rule}: {command}: {did:?}");
+        }
+        for command in [
+            "preci -- npm test",
+            "preci -- cargo build",
+            "preci run",
+            "git checkout \"$B\" -- src/a.rs",
+        ] {
+            assert_eq!(answer(&desk, "Bash", command), Did::Nothing, "{command}");
+        }
+    }
+    desk.write(USER, &rules("deny", "WebFetch(domain:x.y)"));
+    assert_eq!(answer(&desk, "Bash", "preci -- cat .env"), Did::Nothing);
+}
+
 /// `npm` in PowerShell is a script, and PowerShell keeps the first `--` for itself then. Behind
 /// `preci --` it would arrive.
 #[test]
@@ -572,6 +709,8 @@ fn in_wsl_the_command_stays_as_it_is() {
     );
     let behind = did("preci -- npm test", "1");
     assert!(matches!(behind, Did::Denied(..)), "{behind:?}");
+    let behind = did("preci -- cargo test", "1");
+    assert!(matches!(behind, Did::Asked(..)), "{behind:?}");
 }
 
 /// The local settings of a worktree are those of the main checkout.

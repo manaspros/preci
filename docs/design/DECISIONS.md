@@ -1097,9 +1097,9 @@
 - Decision: the hooks of the parts `claude` and `memory` look for the command behind `preci --` and deny or ask when a rule could be about it. They never allow. This changes "the hook never returns a permission decision" of the part `memory`: it may now return the two strict ones.
 - Decision: in doubt a rule matches. When the rules can't be read, the hook asks, and names the command without preci, for which Claude Code applies its rules itself.
 - Decision: a question about a command that also pushes is a denial, because the checks of the push would not run.
-- Decision: in WSL the part `memory` changes nothing, because rules can be in the registry of Windows. The look behind `preci --` uses the rules that it can read there.
+- Decision: in WSL the part `memory` changes nothing, because rules can be in the registry of Windows. For the same reason a command behind `preci --` is a question there.
 - Limit: without one of the two hooks, and with other agents, nothing looks behind `preci --`. The skill and the MCP text tell the agent not to use it for a command that is denied or needs a question.
-- Affects: `preci_cli::cmd::Cli::typed`, `cmd/hook/rules.rs`, `preci_discover::typed::behind_preci`, the skill, the MCP instructions.
+- Affects: `preci_cli::cmd::Cli::typed`, `cmd/hook/rules.rs`, `preci_discover::behind`, the skill, the MCP instructions.
 
 ## Any coding agent: git hook, one skill, and few adapters
 
@@ -1116,3 +1116,16 @@
 - Decision: no A2A and no ACP. A2A lets agents give each other tasks, and ACP connects an editor with an agent. In both, preci would have to be an agent or sit between the two, and neither one sees a `git push` that the agent runs in its shell. The command line, the git hook and the MCP server reach the same agents without that.
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
+
+## Doubt about what stands behind `preci --` is a question
+
+- Date: 2026-12-25
+- Problem: the look behind `preci --` knew a list of spellings. A line break after a backtick in PowerShell, `{preci,--,npm,test}` or `echo '...' | bash` got past a deny rule for `npm test`.
+- Decision: no list can be complete, so the doubt is the default. preci counts the places where the text has `preci`. Each has to belong to a command that was read whole. If one is left over and there is any deny or ask rule, the hook asks.
+- Decision: PowerShell text is read as PowerShell does: the backtick, its quotes, Unicode spaces, `--%`, comments and redirections. The rules were taken from what Windows PowerShell 5.1 gave to a program.
+- Tried with Claude Code 2.1.358: `deny: Read(./.env)` stops `cat .env`, `grep` and `Get-Content`, and `deny: Edit(./.env)` stops `sed -i`. Behind `preci --` both ran.
+- Decision: with a deny or ask rule about `Read` or `Edit`, the hook asks about every command behind `preci --` that is no known build, test or lint. It doesn't compare paths, because only the command itself knows which of its words are files.
+- Rejected: to deny in doubt. Most of these texts are harmless, such as a commit message, and nobody could answer.
+- Limit: a program whose name is put together from pieces, or comes from a file or base64, is not seen.
+- Decision: a line to paste into cmd is only printed without `"` and `%`, because no quoting is safe for these there.
+- Affects: `preci_discover::behind`, `preci_discover::powershell`, `cmd/hook/rules.rs`, `cmd/run_command.rs`.

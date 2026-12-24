@@ -110,12 +110,19 @@ Claude Code compares its rules with the command as it is typed. So `Bash(npm tes
 |---|---|
 | A `deny` rule could be about `npm test` | it is denied |
 | An `ask` rule could be about it | Claude Code asks you |
-| preci can't read all rules, or some came with `--settings` or `--disallowedTools` | Claude Code asks you |
-| No such rule | nothing; Claude Code goes on as always |
+| preci can't read all rules, as in WSL, or some came with `--settings` or `--disallowedTools` | Claude Code asks you |
+| Any `deny` or `ask` rule, and it isn't certain what stands behind `preci --`, as in `preci -- $X` | Claude Code asks you |
+| A `deny` or `ask` rule about `Read` or `Edit`, and the command is no known build, test or lint | Claude Code asks you |
+| None of these | nothing; Claude Code goes on as always |
 
 - The hooks only make this stricter. They never allow anything.
 - They look at the start of a rule and would rather stop too much. The message names the command without preci:
   started that way, your rules decide about it.
+- Claude Code applies `Read(./.env)` also to commands that it knows, such as `cat .env`, but not to
+  `preci -- cat .env`. That is why preci asks about these.
+- A text that only mentions `preci -- npm test`, such as a commit message with a here document, can lead to a
+  question too. Put the text into a file then: `git commit -F message.txt`.
+- The hooks can't see a command that isn't in the text, such as one in a script or in base64.
 - Without either hook nothing looks behind `preci --`. Then add rules for that form too, such as
   `Bash(preci -- npm test *)`, or deny `Bash(preci -- *)`.
 - Don't allow `Bash(preci -- *)` or `Bash(preci *)`: that allows every command, because any can stand behind it.
