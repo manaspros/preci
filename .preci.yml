@@ -77,47 +77,44 @@ checks:
     depends_on: [format]
     paths: *rust
     timeout: 25m
-  # The tests of the command line, by the first letter of their file. A new file lands in one of them.
-  cli-a-d:
+  # The unit tests, then the test files of every crate by first letter. A new file lands in one.
+  # Each command says --workspace, like build-tests. With -p, cargo builds other features and
+  # replaces preci.exe while a test beside it is running it.
+  tests-lib:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--test", "[a-d]*"]
+    run: ["cargo", "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins"]
     depends_on: [build-tests]
     paths: *rust
-    timeout: 20m
-  cli-e-h:
+    timeout: 60m
+  tests-a-d:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--test", "[e-h]*"]
+    run: ["cargo", "test", "--workspace", "--locked", "--no-fail-fast", "--test", "[a-d]*"]
     depends_on: [build-tests]
     paths: *rust
-    timeout: 20m
-  cli-r:
+    timeout: 60m
+  tests-e-h:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--lib", "--bins", "--test", "r*"]
+    run: ["cargo", "test", "--workspace", "--locked", "--no-fail-fast", "--test", "[e-h]*"]
     depends_on: [build-tests]
     paths: *rust
-    timeout: 20m
-  cli-other:
+    timeout: 60m
+  tests-r:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--test", "[i-q]*", "--test", "[s-z]*"]
+    run: ["cargo", "test", "--workspace", "--locked", "--no-fail-fast", "--test", "r*"]
     depends_on: [build-tests]
     paths: *rust
-    timeout: 20m
-  server:
+    timeout: 60m
+  tests-other:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-server"]
+    run: ["cargo", "test", "--workspace", "--locked", "--no-fail-fast", "--test", "[i-q]*", "--test", "[s-z]*"]
     depends_on: [build-tests]
     paths: *rust
-    timeout: 20m
-  crates:
-    kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "--workspace", "--exclude", "preci-cli", "--exclude", "preci-server"]
-    depends_on: [build-tests]
-    paths: *rust
-    timeout: 20m
-
+    timeout: 60m
   # The generated reference is current, and the commands in the docs work as written.
   docs:
     kind: test
+    # It builds preci with other features: its own folder, so the tests keep theirs.
+    env: { CARGO_TARGET_DIR: target/docs-check }
     run: ["cargo", "run", "-p", "xtask", "--", "docs", "--check", "--check-commands"]
     depends_on: [build-tests]
     paths:
@@ -128,10 +125,11 @@ checks:
       - "examples/**"
       - "schemas/**"
       - "Cargo.lock"
-    timeout: 15m
+    timeout: 30m
   # release.test.mjs reads release.yml.
   installers:
     kind: test
+    env: { CARGO_TARGET_DIR: target/installers }
     run: ["node", "--test", "packaging/test/installers.test.mjs", "packaging/test/release.test.mjs"]
     depends_on: [build-tests]
     paths:
@@ -140,7 +138,7 @@ checks:
       - "packages/npm/**"
       - "Cargo.toml"
       - ".github/workflows/release.yml"
-    timeout: 15m
+    timeout: 30m
   # The oldest Rust that Cargo.toml promises (`rust-version`). Keep the two in step.
   msrv:
     kind: build
