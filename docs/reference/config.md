@@ -57,7 +57,7 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 | `os` | list of `linux`, `macos`, `windows` | `[]` | Operating systems the check runs on. Empty means all. |
 | `parser` | `tsc`, `pytest`, `mypy`, `golangci-lint`, `generic` | none | A text parser, for tools without a structured report. |
 | `paths` | list of string | `[]` | Globs, counted from the repo root, in which `*` also matches `/`. The check is skipped when none of them match a changed file. |
-| `replaces` | list of string | `[]` | Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. |
+| `replaces` | list of string | `[]` | Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. With a step, as in `ci.yml/test: npm test`, it says that this check does the same as that step, so that GitHub can skip the job after a passing run here (`preci hosted`). |
 | `report` | map with `format` and `path` | none | A structured report the check writes. |
 | `required` | `true` or `false` | `true` | A failing required check fails the run. Defaults to true. |
 | `rerun_failed` | whole number | none | Re-runs of failed tests, used to spot flaky tests. Defaults to 1 for `kind: test`, else 0. |

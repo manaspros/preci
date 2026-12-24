@@ -41,109 +41,67 @@ on:
 
 Pushes to a branch without a pull request then start nothing, and neither do tags. If the workflow also releases on a
 tag, add `tags:` with your pattern under `push`. GitHub starts no `pull_request` run while the pull request has a merge
-conflict. Take the name of your own main branch. For
-[signoff](#stop-paying-twice) you need `push` for all branches instead.
+conflict. Take the name of your own main branch. `preci hosted` offers this change, too.
 
 ## Stop paying twice
 
-**Signoff** marks a commit that passed here, and your workflow skips its jobs for such a commit. Use it when
-all your required checks can run on your laptop. If one of them only runs in hosted CI, commits don't get the
-mark, and hosted CI runs as always.
+`preci setup` asks where CI should run. With the second answer, GitHub skips a job when the checks
+that do the same passed on your computer. This command shows it for each job of the repo, and does it
+after a yes:
 
-**Today only a push by Claude Code or Codex gets the mark.** If you type `git push` yourself, hosted CI runs as always:
-the mark is part of the commit, and git's hook can't change a commit that is being pushed.
-
-Know this, too: **it is an honor system.** Anyone who can push can write the mark by hand. Use it where you
-trust the people who push, and keep CI on your main branch for releases and deploys.
-
-### 1. Turn it on, on your computer
-
-<!-- run contains="signoff" -->
 ```sh
-preci add signoff
+preci hosted
 ```
 
-### 2. Change your workflow
+It says which jobs GitHub can skip and which keep running, each with the reason. Then it shows the
+exact change of the workflow files: a condition for each job that can be skipped, and nothing for a
+job that releases, deploys, publishes or that preci doesn't fully understand. In a file that only
+checks it also cancels runs that a newer push replaced, and starts one run for a commit instead of
+two. Comments and formatting stay. `preci propose` opens a pull request with the change, and it
+counts for everyone once that is merged. `preci hosted --undo` takes it back.
 
-This prints a whole workflow with the condition, to copy from:
+### When a job is covered
 
-<!-- run contains="Preci-Verified" contains="tree_id" -->
-```sh
-preci signoff
-```
-
-Put the `if:` line on each job that your local checks replace:
+A job is covered when each of its steps that checks something runs here, too: the same command, in
+the same folder, with the same settings. If one step isn't, the job keeps running and preci names
+the step. For a job on another system than yours preci asks, because a failure that only that system
+has would then be found late. A yes is written into `.preci.yml`:
 
 ```yaml
-on:
-  push:
-
-jobs:
-  checks:
-    if: ${{ !contains(github.event.head_commit.message, 'Preci-Verified:') || !contains(github.event.head_commit.message, github.event.head_commit.tree_id) }}
-    runs-on: ubuntu-latest
+checks:
+  test:
+    run: [npm, test]
+    replaces: ["ci.yml/test: npm test"]
 ```
 
-- **Leave it off** jobs that do something your laptop doesn't: deploys, releases, other operating systems.
-- **Start the workflow on `push` only**, so take out `pull_request`. The runs still show up on the pull request. With `pull_request` as well, GitHub reports the job a second time as
-  skipped, and skipped counts as passed, next to a push that failed.
-- **Pull requests from forks** don't start a `push` workflow in your repo. If you take them, add the second
-  workflow file that `preci signoff` prints below the first.
+### What happens at a push
 
-### 3. Let your agent push
+From then on the git hook, or the hook of your agent, tells GitHub before each push which jobs passed
+here. It sets a variable of the repo with the id of the commit, through your `gh` login. Your commits
+are not changed.
 
-You need the part for [Claude Code](../agents/claude-code.md) or [Codex](../agents/codex.md). When the agent pushes and
-everything has passed, preci adds the mark to your last commit. You see it in the message of the commit:
+### When GitHub runs everything
 
-```sh
-git log -1
-```
+- for your default branch, for tags, and for pull requests to another branch than the default one
+- when you start a run again by hand
+- when files were not committed while the checks ran, or the checks didn't finish
+- when the push changes `.preci.yml` or the workflow
+- when the commit was on GitHub before
+- when your branch doesn't have the newest commit of the default branch
+- when there is no `gh`, no login, no write access or no answer within 5 seconds. The push goes
+  ahead, and one line says why
 
-The agent has to commit first and then run `git push` as a command of its own. After `git commit && git push` in one
-command, preci says `not marked`, and hosted CI runs.
+GitHub starts no runner for a skipped job and counts it as passed, also where it is required.
+`preci status` and `preci doctor` show whether it works.
 
-After your own `git push`, preci only posts a commit status with the name `preci` for the people who review. No job skips
-because of it.
+Anyone who can write to the repo can set such a variable by hand. Use this only where that is
+acceptable, and keep CI on your default branch for releases and deploys. For results that nobody can
+make up, an org can run a [server](../getting-started/org-self-host.md). It is optional, and nothing above needs it.
 
-GitHub starts no runner for a skipped job, and counts it as passed, also where it is required. After a merge,
-CI runs once more on your main branch, unless a squash or rebase merge kept the message and has exactly the
-files that were checked.
+### Tell reviewers, too
 
-### When a commit is marked
-
-Only when nothing is left for hosted CI to find:
-
-- **Every required check passed, or the change doesn't need it** (`paths`, `when`). A check that only runs in
-  hosted CI, is for another operating system or is turned off means no mark, and preci names it. If hosted CI
-  should run it for each commit, don't let its job skip, and set `required: false` for the check.
-- **The checks ran with exactly the files of the commit.** A new file that you forgot to add means no mark.
-  Files that git ignores are not looked at. In a sparse checkout there is no mark while files of the commit
-  are missing on your computer. An edit that you hide from git with `git update-index --skip-worktree` means
-  no mark, too.
-- **A remote has the commit that your change starts from**, if a check was skipped because the change doesn't
-  need it. For the first push of a repo, push your main branch first.
-- **The commit isn't on a remote yet**, no tag names it, and git would sign it again if it is signed.
-
-The status needs the `gh` command, logged in, and a GitHub remote.
-
-### When the mark is old
-
-The mark holds the id of the run and the tree id, git's id for the files of a commit. An amend, a rebase, a
-squash, a cherry-pick or `git commit -C` can take the message along to other files. The condition above doesn't
-skip such a commit, and preci takes the old mark off before a push. If it can't, it stops the push and says
-what to do. To take it off yourself, run `preci signoff --clear`.
-
-Of several commits in one push, GitHub looks at the last one.
-
-### Turn it off
-
-<!-- run -->
-```sh
-preci remove signoff
-```
-
-Commits get no mark from now on. The condition in the workflow then skips nothing, so you can take it out
-later.
+To tell reviewers that the checks passed, `preci add signoff` posts a commit status `preci` after the
+push. It is only information and skips nothing.
 
 ## See what you saved
 
@@ -159,7 +117,7 @@ It counts from the moment you turn it on, for the repo you are in. The numbers s
 - **Counted:** pushes that a hook held back, and how many different commits; checks that ran; checks that were
   taken from the cache; flaky tests.
 - **Estimated:** hosted minutes not spent. That is the number of commits held back, times the usual length of
-  your CI jobs. It assumes that each of these commits would have started the jobs once. Jobs that signoff skipped are not in it.
+  your CI jobs. It assumes that each of these commits would have started the jobs once. Jobs that GitHub skipped are not in it.
 
 preci shows no minutes before it knows how long a job takes. With the part `ci` it reads your recent
 successful runs with `gh`. Or tell it:
@@ -174,7 +132,7 @@ It shows money only when you give the price and the repo is not public. Take the
 
 ## When this doesn't help
 
-- A **passing** push still starts your workflows, unless you use signoff.
+- A **passing** push still starts your workflows, unless you use `preci hosted`.
 - Release and deploy jobs stay hosted.
 - `git push --no-verify` skips the git hook.
 

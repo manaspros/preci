@@ -1066,3 +1066,17 @@
 - Decision: the list of what is off is saved in the state folder of the repo before the first change, and after it only what GitHub shows as off stays in it.
 - Limit: another clone doesn't know what this one turned off. There `preci hosted` shows it as off with the `gh` command that turns it on.
 - Affects: `crates/preci-cli/src/cmd/hosted.rs`, `crates/preci-discover/src/workflows/hosted.rs`.
+
+## GitHub skips jobs that passed here, per job and without changing the commit
+
+- Date: 2026-12-24
+- Decision: before a push preci sets the repo variable `PRECI_PASSED_<commit>` to the jobs whose checks passed, and an `if:` in each job looks it up. This replaces the `Preci-Verified:` trailer, which amended commits, skipped a whole workflow, and did not work for a push without an agent. The trailer, its snippet and `preci signoff --clear` are gone. The commit status `preci` stays as information.
+- Decision: one variable per commit, looked up by its name. GitHub prints the condition with its values into the log, and `toJSON(vars)` would print every variable of the repo.
+- Decision: a job is covered per step. A step counts only when a check here has the same command, folder and environment, or names the step in `replaces`. `replaces: ["ci.yml/test"]` without a step is only for the savings that `preci stats` shows. Matrix jobs, services, containers and unknown actions are not covered.
+- Decision: a job on another system needs the yes of a person, and that goes into `.preci.yml`.
+- Decision: no mark for a commit that a remote has. A run there may have failed, and GitHub reports a skipped job as passed.
+- Decision: no mark when `.preci.yml` or the workflow differs from the default branch, because a push could else choose what checks it.
+- Decision: a job after a skipped one gets `!failure() && !cancelled()`, because GitHub skips it otherwise. If such a job deploys or has its own `if:`, the one before it keeps running.
+- Decision: marks go after 3 days, and beyond 300 the oldest. GitHub keeps 500 variables for a repo. The cleaning runs in the background.
+- Limit: a job that was run again by hand and failed is skipped when a later event starts the workflow for the same commit.
+- Affects: `crates/preci-discover/src/workflows/skip.rs`, `crates/preci-cli/src/hosted_mark.rs`, `crates/preci-cli/src/cmd/hosted/plan.rs`.

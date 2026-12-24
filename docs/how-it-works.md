@@ -19,7 +19,7 @@ Without a push, `preci run` does steps 2 to 4 with your own copy of `.preci.yml`
 - **Your checks**, with your permissions and your environment variables, as if you had typed them.
 - **Failed tests a second time**, and a few of them on a clean copy of the base branch, to tell your failures from older
   and flaky ones.
-- **`git`**, always. **`gh`**, only for signoff, `preci ci`, `preci stats`, `preci propose` and `preci policy`.
+- **`git`**, always. **`gh`**, only for signoff, `preci hosted`, `preci ci`, `preci stats`, `preci propose` and `preci policy`.
   **`claude mcp`**, when you add or remove the part for Claude Code or the search tools.
 
 ### It is not a sandbox
@@ -70,6 +70,7 @@ These go out only when you turn them on or use them:
 |---|---|---|
 | `shared` | fetches the central repo, at most every five minutes | git |
 | `signoff` | asks the remote for the commit, then posts a commit status | git, `gh` |
+| `preci hosted` | reads your workflows and their runs; before a push asks for the newest main and sets a variable of the repo | `gh` |
 | `ci`, and `stats` together with it | reads runs, logs and job times from GitHub | `gh` |
 | `preci propose`, `preci policy` | pushes a branch, opens a pull request | git, `gh` |
 | `evals` | calls the model with your key | your tool, through a meter on your computer |

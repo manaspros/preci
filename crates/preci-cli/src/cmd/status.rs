@@ -318,6 +318,7 @@ pub fn status(args: StatusArgs) -> i32 {
         };
     }
     let hosted_off = repo.as_ref().and_then(super::hosted::Off::of);
+    let hosted_skip = repo.as_ref().and_then(crate::hosted_mark::State::of);
     let exit_code = meta
         .as_ref()
         .and_then(|m| m.get("exit_code")?.as_i64())
@@ -372,6 +373,8 @@ pub fn status(args: StatusArgs) -> i32 {
             "checks": checks.json(),
             "off": checks.off,
             "shared": checks.shared,
+            "hosted_skip": hosted_skip.as_ref().map(|s| serde_json::json!({
+                "on_default_branch": s.waits_for.is_none(), "last": s.last})),
             "hosted_off": hosted_off.as_ref().map(super::hosted::Off::names).unwrap_or_default(),
             "waiting_for_approval": waiting,
             "last_run": last_json,
@@ -416,6 +419,9 @@ pub fn status(args: StatusArgs) -> i32 {
         println!("  problem: {}. Run `{}`.", p.message, p.fix);
     }
     println!("  mode: {mode}");
+    if let Some(skip) = &hosted_skip {
+        println!("  {}.", skip.text());
+    }
     if let Some(off) = &hosted_off {
         println!(
             "  off on GitHub: {}. To take that back, run `preci hosted on`.",

@@ -51,6 +51,7 @@ pub(crate) struct Gh {
     slug: String,
     /// The preci command that was running, for messages.
     again: String,
+    limit: Duration,
 }
 
 fn program() -> std::ffi::OsString {
@@ -69,7 +70,13 @@ impl Gh {
             host: name.host().to_string(),
             slug: name.slug().to_string(),
             again: again.to_string(),
+            limit: LIMIT,
         }
+    }
+
+    /// Wait at most this long for each answer.
+    pub fn with_limit(self, limit: Duration) -> Gh {
+        Gh { limit, ..self }
     }
 
     /// `GET repos/<owner>/<name>[/<rest>]` as JSON.
@@ -167,12 +174,41 @@ impl Gh {
     /// Turn a workflow on or off, for everyone who uses the repo.
     pub fn switch_workflow(&self, id: u64, on: bool) -> Result<(), GhError> {
         let verb = if on { "enable" } else { "disable" };
+        self.change(&["workflow", verb, &id.to_string()])
+    }
+
+    /// Set a variable that the workflows of the repo can read.
+    pub fn set_variable(&self, name: &str, value: &str) -> Result<(), GhError> {
+        self.change(&["variable", "set", name, "--body", value])
+    }
+
+    pub fn delete_variable(&self, name: &str) -> Result<(), GhError> {
+        self.change(&["variable", "delete", name])
+    }
+
+    /// All variables of the repo. GitHub sends at most 30 at a time and keeps at most 500.
+    pub fn variables(&self) -> Result<Vec<Value>, GhError> {
+        let mut all = Vec::new();
+        for page in 1..=17 {
+            let answer = self.json(&format!("actions/variables?per_page=30&page={page}"))?;
+            let got = answer["variables"].as_array().cloned().unwrap_or_default();
+            let last = got.len() < 30;
+            all.extend(got);
+            if last {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// A command that changes something in this repo.
+    fn change(&self, args: &[&str]) -> Result<(), GhError> {
         let repo = match self.host.as_str() {
             "github.com" => self.slug.clone(),
             host => format!("{host}/{}", self.slug),
         };
         let out = self.scratch_file("out")?;
-        let done = self.run(&["workflow", verb, &id.to_string(), "-R", &repo], &out);
+        let done = self.run(&[args, &["-R", &repo]].concat(), &out);
         let _ = fs::remove_file(&out);
         done
     }
@@ -196,10 +232,13 @@ impl Gh {
             if let Some(status) = child.try_wait().map_err(failed)? {
                 break status;
             }
-            if started.elapsed() > LIMIT {
+            if started.elapsed() > self.limit {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(GhError::Other("it did not answer within a minute".into()));
+                return Err(GhError::Other(format!(
+                    "it did not answer within {} seconds",
+                    self.limit.as_secs()
+                )));
             }
             std::thread::sleep(Duration::from_millis(10));
         };

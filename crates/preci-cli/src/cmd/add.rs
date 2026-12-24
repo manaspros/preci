@@ -214,7 +214,6 @@ fn dry_run_note(add_cmd: &str) -> String {
 }
 
 pub(crate) const CODEX_STEP: &str = "Codex: open Codex and run /hooks to review and trust preci's hooks. It runs them only after that.";
-pub(crate) const SIGNOFF_STEP: &str = "Signoff: your CI workflow needs a small snippet to skip commits preci verified. Print it with `preci signoff`.";
 
 // ---------------------------------------------------------------------------------------------
 // claude, codex, git-hook
@@ -503,10 +502,9 @@ pub(crate) fn add_signoff(opts: AddOpts) -> PartOutcome {
             let tail = if opts.dry_run {
                 dry_run_note("preci add signoff")
             } else {
-                out.next_steps.push(SIGNOFF_STEP.into());
                 "\npreci: signoff is on. Undo it any time with `preci remove signoff`.".into()
             };
-            // The workflow snippet, then the closing line, printed as one block.
+            // What it does, then the closing line, printed as one block.
             out.message = format!("{}{tail}", add_text());
             out
         }

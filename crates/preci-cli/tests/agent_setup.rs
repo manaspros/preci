@@ -75,8 +75,7 @@ fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     assert_eq!(part(&v, "git-hook")["result"], "installed");
     assert_eq!(v["parts"].as_array().unwrap().len(), 2);
     assert!(hook.exists());
-    let steps = v["person_must"].to_string();
-    assert!(steps.contains("Signoff"), "what is left to do: {steps}");
+    assert_eq!(part(&v, "signoff")["result"], "installed");
 
     // Once more changes nothing.
     let (code, v) = preci(dir, &words);

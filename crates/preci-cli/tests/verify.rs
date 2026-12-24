@@ -1587,11 +1587,7 @@ fn signoff_is_off_in_an_org_repo() {
     assert!(out.status.success(), "{}", text(&out));
     let head = c.head();
     c.hook(0);
-    assert_eq!(
-        c.head(),
-        head,
-        "no trailer: the signed commit must stay as it is"
-    );
+    assert_eq!(c.head(), head, "the signed commit must stay as it is");
     let status = c.status();
     assert!(status.contains("signoff: off"), "{status}");
     c.push();

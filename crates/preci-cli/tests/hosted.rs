@@ -30,7 +30,7 @@ impl World {
 
     fn without_hook() -> World {
         let fx = fixture("empty");
-        let ok = Command::new("git")
+        let ok = preci_testkit::sandboxed("git")
             .args(["remote", "add", "origin", "https://github.com/acme/app.git"])
             .current_dir(fx.dir.path())
             .status();
@@ -332,4 +332,187 @@ fn to_remove_the_git_hook_while_workflows_are_off_is_said_out_loud() {
     let text = all(&doctor);
     assert_eq!(doctor.status.code(), Some(1), "{text}");
     assert!(text.contains("nothing checks"), "{text}");
+}
+
+/// `CHECKS` for the system that runs the test, with a check here that does the same.
+fn world_to_skip() -> World {
+    let w = World::new();
+    let runner = match std::env::consts::OS {
+        "windows" => "windows-latest",
+        "macos" => "macos-latest",
+        _ => "ubuntu-latest",
+    };
+    let checks = CHECKS.replace("ubuntu-latest", runner) + "\n  # a comment that stays\n";
+    w.workflows(&[
+        ("CI", "ci.yml", &checks),
+        ("Release", "release.yml", RELEASE),
+    ]);
+    w.fx.write(
+        ".preci.yml",
+        "version: 1\nchecks:\n  unit:\n    run: [npm, test]\n",
+    );
+    w
+}
+
+fn file(w: &World, name: &str) -> String {
+    fs::read_to_string(w.fx.dir.path().join(name)).unwrap()
+}
+
+#[test]
+fn the_plan_shows_the_change_writes_it_after_a_yes_and_takes_it_back() {
+    let w = world_to_skip();
+    let before = file(&w, ".github/workflows/ci.yml");
+    let no = all(&w.person(&["hosted"], "no"));
+    assert!(
+        no.contains("skipped  ci.yml/test (checked here by unit)"),
+        "{no}"
+    );
+    assert!(
+        no.contains("+     if: ${{") && no.contains("Nothing changed"),
+        "{no}"
+    );
+    assert_eq!(file(&w, ".github/workflows/ci.yml"), before);
+
+    let out = w.person(&["hosted"], "yes,no");
+    assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+    assert!(all(&out).contains("preci propose"), "{}", all(&out));
+    let after = file(&w, ".github/workflows/ci.yml");
+    assert!(
+        after.contains("PRECI_PASSED_") && after.contains("# a comment that stays"),
+        "{after}"
+    );
+    assert_eq!(file(&w, ".github/workflows/release.yml"), RELEASE);
+    let again = all(&w.person(&["hosted"], "yes,no"));
+    assert!(again.contains("No file has to change"), "{again}");
+
+    let out = w.person(&["hosted", "--undo"], "yes");
+    assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+    assert_eq!(file(&w, ".github/workflows/ci.yml"), before);
+    assert!(w.switched().is_empty());
+}
+
+#[test]
+fn a_job_on_another_system_needs_a_yes_of_its_own() {
+    let w = world_to_skip();
+    let other = match std::env::consts::OS {
+        "linux" => "windows-latest",
+        _ => "ubuntu-latest",
+    };
+    w.workflows(&[(
+        "CI",
+        "ci.yml",
+        &CHECKS
+            .replace("ubuntu-latest", other)
+            .replace("npm test", "npm test\n        shell: bash"),
+    )]);
+    let no = all(&w.person(&["hosted"], "no"));
+    assert!(no.contains("Count a pass on this computer"), "{no}");
+    assert!(!file(&w, ".preci.yml").contains("replaces"), "{no}");
+    let out = w.person(&["hosted"], "yes,yes,no");
+    assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+    assert!(
+        file(&w, ".preci.yml").contains("replaces: [\"ci.yml/test: npm test\"]"),
+        "{}",
+        all(&out)
+    );
+    assert!(file(&w, ".github/workflows/ci.yml").contains("PRECI_PASSED_"));
+    w.person(&["hosted", "--undo"], "yes");
+    assert!(!file(&w, ".preci.yml").contains("replaces"));
+}
+
+#[test]
+fn an_agent_gets_json_and_writes_only_on_a_branch() {
+    let w = world_to_skip();
+    git(&w, &["add", "-A"]);
+    git(&w, &["commit", "-q", "-m", "files"]);
+    git(&w, &["branch", "-M", "main"]);
+    let agent = |args: &[&str]| w.command(args).env("CLAUDECODE", "1").output().unwrap();
+    let out = agent(&["hosted", "--agent"]);
+    let json: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(&out)));
+    assert_eq!(
+        json["jobs"][0]["result"], "skipped_after_a_pass_here",
+        "{json}"
+    );
+    assert_eq!(json["written"], false);
+    assert!(
+        json["diff"].as_str().unwrap().contains("PRECI_PASSED_"),
+        "{json}"
+    );
+    let out = agent(&["hosted", "--agent", "--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{}", all(&out));
+    assert!(all(&out).contains("git switch -c"), "{}", all(&out));
+    assert!(!file(&w, ".github/workflows/ci.yml").contains("PRECI_PASSED_"));
+    git(&w, &["checkout", "-q", "-b", "skip"]);
+    let out = agent(&["hosted", "--agent", "--yes"]);
+    assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+    assert!(file(&w, ".github/workflows/ci.yml").contains("PRECI_PASSED_"));
+}
+
+#[test]
+fn when_nothing_can_be_skipped_it_says_so() {
+    let w = world_to_skip();
+    w.workflows(&[("Release", "release.yml", RELEASE)]);
+    fs::remove_file(w.fx.dir.path().join(".github/workflows/ci.yml")).unwrap();
+    let text = all(&w.person(&["hosted"], "yes"));
+    assert!(text.contains("can't skip any of these jobs"), "{text}");
+    assert!(text.contains("No file has to change"), "{text}");
+}
+
+fn git(w: &World, args: &[&str]) {
+    let out = preci_testkit::sandboxed("git")
+        .args(args)
+        .current_dir(w.fx.dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", all(&out));
+}
+
+#[test]
+fn the_setup_asks_where_ci_should_run() {
+    let setup = |w: &World, answer: &str, says: &str| {
+        let mut cmd = w.command(&["setup"]);
+        cmd.env("PRECI_TEST_SETUP_SELECTION", "git-hook")
+            .env("PRECI_TEST_WHERE", answer)
+            .env("PRECI_TEST_SAYS", says);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+        all(&out)
+    };
+    let prepared = |w: &World| file(w, ".github/workflows/ci.yml").contains("PRECI_PASSED_");
+
+    let w = world_to_skip();
+    let said = setup(&w, "0", "yes");
+    assert!(said.contains("as before"), "{said}");
+    assert!(!prepared(&w) && w.switched().is_empty());
+
+    let said = setup(&w, "2", "no");
+    assert!(
+        said.contains("everyone") && w.switched().is_empty(),
+        "{said}"
+    );
+    let said = setup(&w, "1", "yes,no");
+    assert!(prepared(&w) && w.switched().is_empty(), "{said}");
+
+    let w = world_to_skip();
+    setup(&w, "2", "yes");
+    assert_eq!(w.switched(), ["workflow disable 1 -R acme/app"]);
+
+    // Without a login the setup is still done, and the next command is there.
+    let w = world_to_skip();
+    w.put("logged-out", "");
+    let said = setup(&w, "2", "yes");
+    assert!(said.contains("gh auth login"), "{said}");
+}
+
+#[test]
+fn an_agent_is_told_that_a_person_decides_where_ci_runs() {
+    let w = world_to_skip();
+    let out = w.preci(&["setup", "--agent"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        json["person_must"].to_string().contains("preci hosted off"),
+        "{json}"
+    );
+    assert!(w.switched().is_empty());
 }

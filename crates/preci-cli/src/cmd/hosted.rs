@@ -1,5 +1,6 @@
-//! `preci hosted`: what GitHub Actions does for this repo. `off` turns the workflows that only
-//! check off, for everyone who uses the repo, and `on` takes that back.
+//! `preci hosted`: what GitHub Actions does for this repo, and which of its jobs can be skipped
+//! after a passing run here ([`plan`]). `off` turns the workflows that only check off, for everyone
+//! who uses the repo, and `on` takes that back.
 //!
 //! Everything goes through the user's own `gh`. Only a person can change something here. What
 //! preci turned off is remembered in the state folder of the repo, but whether a workflow is on is
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 
 use base64::Engine as _;
 use clap::{Args, Subcommand};
-use dialoguer::Confirm;
+use dialoguer::{Confirm, Select};
 use preci_core::config::Where;
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
@@ -24,18 +25,32 @@ use super::setup::interactive_now;
 use super::store::fail;
 use crate::ux::theme;
 
-#[derive(Args, Debug)]
+mod plan;
+
+#[derive(Args, Debug, Default)]
 pub struct HostedArgs {
+    /// Take back what preci changed in the workflow files.
+    #[arg(long)]
+    pub undo: bool,
+    /// Print the plan and the change as JSON, and ask nothing.
+    #[arg(long)]
+    pub agent: bool,
+    /// Write the change of the files without asking. An agent can do that only on a branch.
+    #[arg(long, short = 'y')]
+    pub yes: bool,
     #[command(subcommand)]
     pub what: Option<What>,
 }
 
-#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum What {
     /// Turn the workflows that only check off on GitHub, for everyone. Asks first.
     Off,
     /// Turn the workflows on again that preci turned off.
     On,
+    /// Delete the marks on GitHub that nobody needs any more. Started after a push.
+    #[command(hide = true)]
+    Clean { remote: String },
 }
 
 const FOLDER: &str = ".github/workflows/";
@@ -50,23 +65,106 @@ pub fn hosted(args: HostedArgs) -> i32 {
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
         Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
     };
+    if let Some(What::Clean { remote }) = &args.what {
+        return match crate::hosted_mark::clean(&repo, remote) {
+            Ok(_) => 0,
+            Err(why) => {
+                super::hook::log_error("hosted", Some(&repo.root), "clean", &why);
+                fail(why)
+            }
+        };
+    }
     // Whatever it changes, it changes for everybody.
     if args.what.is_some() && super::approve::agent_started_this() {
         let command = if args.what == Some(What::On) {
-            "on"
+            "`preci hosted on`"
         } else {
-            "off"
+            "`preci hosted off`"
         };
         return fail(format!(
-            "this changes GitHub for everyone who uses the repo, so a person has to do it. Ask them to run `preci hosted {command}` in a terminal."
+            "this changes GitHub for everyone who uses the repo, so a person has to do it. Ask them to run {command} in a terminal."
         ));
     }
-    let done = GitHub::of(&repo).and_then(|github| match args.what {
-        None => github.show(),
-        Some(What::Off) => github.turn_off(),
-        Some(What::On) => github.turn_on(),
-    });
+    let done = match args.what {
+        Some(What::Off) => GitHub::of(&repo).and_then(|github| github.turn_off()),
+        Some(What::On) => GitHub::of(&repo).and_then(|github| github.turn_on()),
+        _ => {
+            let agent = args.agent || super::approve::agent_started_this();
+            let args = HostedArgs { agent, ..args };
+            // What is on or off. The plan doesn't need GitHub.
+            if !args.agent
+                && !args.undo
+                && let Err(why) = GitHub::of(&repo).and_then(|github| github.show())
+            {
+                eprintln!("preci: could not ask GitHub what is on: {why}\n");
+            }
+            match args.undo {
+                true => plan::undo(&repo, &args),
+                false => plan::plan(&repo, &args),
+            }
+        }
+    };
     done.unwrap_or_else(fail)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The question of the setup
+
+/// Whether there is something to decide: workflows, a repo on GitHub, a git hook that checks every
+/// push, and no answer so far.
+pub(crate) fn undecided(repo: &Repo) -> bool {
+    let hook = super::add::install_ctx().and_then(|ctx| Ok(crate::install_state::look(&ctx)?));
+    GitHub::of(repo).is_ok()
+        && !plan::workflow_texts(repo).is_empty()
+        && Off::of(repo).is_none()
+        && !crate::hosted_mark::wanted(repo)
+        && hook.is_ok_and(|now| now.part("git-hook").works)
+}
+
+/// Ask where CI should run, after the parts are set up. What goes wrong here ends with the next
+/// command and changes nothing about the setup.
+pub(crate) fn ask_where() {
+    let Some(repo) = super::open_repo().ok().flatten().filter(undecided) else {
+        return;
+    };
+    const ANSWERS: [&str; 3] = [
+        "Laptop first, then GitHub        (nothing changes on GitHub)",
+        "Laptop, GitHub only if needed    (GitHub skips jobs that passed here)",
+        "Laptop only                      (turns the check workflows on GitHub off, for everyone)",
+    ];
+    println!();
+    let answer = match test_answer() {
+        Some(answer) => Some(answer),
+        None if !interactive_now() => return,
+        None => {
+            theme::init();
+            Select::with_theme(&theme::theme())
+                .with_prompt("Where should CI run for your pushes?")
+                .items(ANSWERS)
+                .default(0)
+                .interact_on_opt(&console::Term::stdout())
+                .unwrap_or(None)
+        }
+    };
+    let done = match answer {
+        Some(1) => plan::plan(&repo, &HostedArgs::default()),
+        Some(2) => GitHub::of(&repo).and_then(|github| github.turn_off()),
+        _ => {
+            println!("GitHub runs everything as before. To change that later: preci hosted");
+            return;
+        }
+    };
+    if let Err(why) = done {
+        eprintln!("preci: {why}");
+    }
+}
+
+/// Stands in for the choice, so that tests need no terminal. Debug builds only.
+fn test_answer() -> Option<usize> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("PRECI_TEST_WHERE").ok()?.parse().ok()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -337,9 +435,7 @@ impl<'a> GitHub<'a> {
         let any_mine = all.iter().any(|w| w.state == OFF && by_preci(w.id));
         println!();
         if any_mine {
-            println!("Turn on what preci turned off: preci hosted on");
-        } else {
-            println!("Turn the ones off that only check, for everyone: preci hosted off");
+            println!("Turn on what preci turned off: preci hosted on\n");
         }
         Ok(0)
     }
@@ -392,7 +488,11 @@ impl<'a> GitHub<'a> {
             );
         }
         println!("Take it back any time: preci hosted on\n");
-        if !says_yes(off.len())? {
+        let what = match off.len() {
+            1 => "Turn this workflow off for everyone?".to_string(),
+            n => format!("Turn these {n} workflows off for everyone?"),
+        };
+        if !ask(&what, false, "preci hosted off")? {
             println!("Nothing changed.");
             return Ok(0);
         }
@@ -524,7 +624,7 @@ fn keep_one(
         .collect();
     (!needed.is_empty()).then(|| {
         format!(
-            "`{branch}` wants {} before a merge, so without it no pull request could be merged",
+            "`{branch}` wants {} before a merge, so without it no pull request could be merged. To have its jobs skipped only for commits that passed here: preci hosted",
             needed.join(", ")
         )
     })
@@ -552,26 +652,33 @@ fn only_there(repo: &Repo) -> Vec<String> {
         .collect()
 }
 
-/// A separate question that nothing answers by itself.
-fn says_yes(count: usize) -> Outcome<bool> {
-    let what = match count {
-        1 => "Turn this workflow off for everyone?".to_string(),
-        n => format!("Turn these {n} workflows off for everyone?"),
-    };
+/// Ask a person. `again`: the command to run when there is none.
+fn ask(what: &str, yes: bool, again: &str) -> Outcome<bool> {
     #[cfg(debug_assertions)]
     if let Ok(says) = std::env::var("PRECI_TEST_SAYS") {
-        println!("{what} {says}");
-        return Ok(says == "yes");
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // One answer for each question, and the last one for all that follow.
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let nth = ASKED.fetch_add(1, Ordering::Relaxed);
+        let said = says.split(',').nth(nth).or(says.split(',').next_back());
+        println!("{what} {}", said.unwrap_or_default());
+        return Ok(said == Some("yes"));
     }
     if !interactive_now() {
-        return Err("nothing changed, because there is no terminal to ask a person in. Run `preci hosted off` in a terminal.".into());
+        return Err(format!(
+            "nothing changed, because there is no terminal to ask a person in. Run `{again}` in a terminal."
+        ));
     }
     theme::init();
     Confirm::with_theme(&theme::theme())
         .with_prompt(what)
-        .default(false)
+        .default(yes)
         .interact_on(&console::Term::stdout())
-        .map_err(|e| format!("nothing changed, because the question got no answer ({e}). Run `preci hosted off` again."))
+        .map_err(|e| {
+            format!(
+                "nothing changed, because the question got no answer ({e}). Run `{again}` again."
+            )
+        })
 }
 
 /// A branch name as one part of a URL.

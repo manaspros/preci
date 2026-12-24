@@ -23,7 +23,7 @@ mod shell;
 mod verdict;
 mod workflows;
 
-pub use workflows::hosted;
+pub use workflows::{hosted, skip};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

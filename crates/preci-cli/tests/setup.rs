@@ -161,7 +161,7 @@ fn setup_screen_snapshot() {
      [x] Test guard    warn when tests are skipped or deleted
      [ ] Codex         same, for Codex
      [x] Git hook      run checks on every git push (humans too)
-     [ ] Signoff       mark commits that passed locally so CI can skip them
+     [ ] Signoff       show reviewers on GitHub that the checks passed
      [ ] Copilot CLI   same, for Copilot CLI (beta)
      [ ] Cursor        same, for Cursor (beta)
      [ ] CI failures   a short digest of a failed GitHub Actions run, through gh
@@ -729,7 +729,7 @@ What should preci set up?  (space to toggle, enter to confirm)
  [x] Test guard    warn when tests are skipped or deleted
  [ ] Codex         same, for Codex
  [x] Git hook      run checks on every git push (humans too)
- [ ] Signoff       mark commits that passed locally so CI can skip them
+ [ ] Signoff       show reviewers on GitHub that the checks passed
  [ ] Copilot CLI   same, for Copilot CLI (beta)
  [ ] Cursor        same, for Cursor (beta)
  [ ] CI failures   a short digest of a failed GitHub Actions run, through gh
@@ -797,12 +797,14 @@ fn setting_up_codex_says_to_trust_its_hooks() {
 }
 
 #[test]
-fn setting_up_signoff_names_the_snippet_command() {
+fn signoff_leaves_no_step_for_the_person() {
     let env = Env::new();
     let fx = repo();
     let (code, out) = choose(&env, fx.dir.path(), "guard,signoff", true);
-    assert!(out.contains("\n\nOne more step:\n  Signoff:"), "{out}");
-    assert!(out.contains("`preci signoff`"), "{out}");
+    assert!(
+        out.contains("✓ Done") && !out.contains("more step"),
+        "{out}"
+    );
     assert_eq!(code, Some(0), "{out}");
 }
 

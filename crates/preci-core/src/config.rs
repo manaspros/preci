@@ -127,6 +127,7 @@ impl Config {
             if let Some(job) = def
                 .replaces
                 .iter()
+                .filter(|id| !names_a_step(id))
                 .find(|id| !self.hosted.iter().any(|job| job.id == **id))
             {
                 return Err(ConfigError::plain(format!(
@@ -151,6 +152,12 @@ impl Config {
             ),
         }))
     }
+}
+
+/// Whether an entry of `replaces` names one step of a hosted job, as in `ci.yml/test: npm test`, and
+/// not a whole job. Then it needs no entry under `hosted`, and counts for no savings.
+pub fn names_a_step(replaces: &str) -> bool {
+    replaces.contains(": ")
 }
 
 /// Checks that wait for each other, in order, if there are any. `depends_on` is by check name;
@@ -556,7 +563,7 @@ pub(crate) struct RawCheck {
     /// What the check does; drives defaults and digest wording.
     #[serde(default)]
     pub(crate) kind: CheckKind,
-    /// Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`.
+    /// Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. With a step, as in `ci.yml/test: npm test`, it says that this check does the same as that step, so that GitHub can skip the job after a passing run here (`preci hosted`).
     #[serde(default)]
     pub(crate) replaces: Vec<String>,
     /// How to run and judge a `kind: eval` check.

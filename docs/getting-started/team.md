@@ -137,9 +137,9 @@ turn off a check of the central repo.
 
 ## Let hosted CI skip passed commits
 
-A commit that passed every required check on a laptop can skip its jobs in GitHub Actions. Each developer turns on
-`signoff`, and one of you adds a condition to the workflow. It is an honor system, so read the rules first:
-[Stop paying twice](../guides/ci-cost.md#stop-paying-twice).
+GitHub can skip each job whose checks passed on the computer that pushed. One of you runs `preci hosted`, looks at the
+change of the workflow files and merges it. After that it works for everyone who pushes with preci. It is an honor
+system, so read the rules first: [Stop paying twice](../guides/ci-cost.md#stop-paying-twice).
 
 ## What a new colleague does
 
@@ -153,8 +153,7 @@ checks, so keep the ones that matter in the workflow, too.
 
 ## Run the checks only on your computers
 
-`preci hosted` shows the workflows of the repo on GitHub and whether they are on. This turns off the
-ones that only check code:
+The third answer of `preci setup`. This turns off the workflows on GitHub that only check code:
 
 ```sh
 preci hosted off

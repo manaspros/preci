@@ -188,9 +188,9 @@ pub trait HookBackend {
     }
     fn stop_status(&self, cwd: Option<&Path>) -> Result<StopStatus, BackendError>;
     /// Called after a **green, blocking** run for a `git push`, before the push goes ahead, with
-    /// what the command says (without a remote, the branch's default counts). This is where signoff
-    /// adds its trailer: the amend must happen while the tool call is still held. Returns what to
-    /// tell the agent, such as why the commit got none. The default does nothing; an
+    /// what the command says (without a remote, the branch's default counts). This is where GitHub
+    /// is told what passed here, which has to happen before the commit arrives there. Returns what
+    /// to tell the agent, such as why the commit got no mark. The default does nothing; an
     /// implementation handles its own failures and never blocks the push.
     fn after_green_push(
         &self,
@@ -198,12 +198,6 @@ pub trait HookBackend {
         _push: &Matched,
     ) -> Result<Option<String>, String> {
         Ok(None)
-    }
-    /// Called for every `git push` before anything else, and again for one that goes ahead: hosted
-    /// CI skips a commit with a mark, so one that is not about its files must not go out. Takes it
-    /// off and says so, or holds the push when it can't.
-    fn old_mark(&self, _cwd: Option<&Path>, _push: &Matched) -> Option<LeftOut> {
-        None
     }
     /// What to tell the agent about the refs a `git push` names (`sources`) that are not at
     /// HEAD: the hook only ever checks HEAD. `None` when there are none.
@@ -373,38 +367,13 @@ pub fn pre_tool_use(stdin: &str, backend: &dyn HookBackend) -> HookResponse {
 }
 
 fn answer(m: &Matched, backend: &dyn HookBackend) -> HookResponse {
-    let old_mark = || match m.trigger {
-        // The commits of this folder are not the ones that are pushed.
-        Trigger::Push if !m.elsewhere && m.sends != Sends::Nothing => {
-            backend.old_mark(m.cwd.as_deref(), m)
-        }
-        _ => None,
-    };
-    // Before the checks: a background run would find that HEAD moved.
-    let before = old_mark();
-    if let Some(mark) = before.as_ref().filter(|mark| mark.holds) {
-        return HookResponse::block(mark.text.clone());
-    }
-    let mut response = decide(m, backend).unwrap_or_else(|e| match e {
+    decide(m, backend).unwrap_or_else(|e| match e {
         BackendError::Config(problem) => HookResponse::block(config_block_message(&problem)),
         BackendError::Unchecked(problem) => {
             HookResponse::context("PreToolUse", &unchecked_message(&problem))
         }
         BackendError::Internal(cause) => HookResponse::fail_open(cause),
-    });
-    if let Some(mark) = before {
-        response.say_first(&mark.text);
-    }
-    // The checks may have failed for a commit that was marked before, and `mode: warn` lets it go.
-    if response.exit_code == 0
-        && let Some(mark) = old_mark()
-    {
-        if mark.holds {
-            return HookResponse::block(mark.text);
-        }
-        response.say_first(&mark.text);
-    }
-    response
+    })
 }
 
 fn decide(m: &Matched, backend: &dyn HookBackend) -> Result<HookResponse, BackendError> {
@@ -422,7 +391,6 @@ fn decide(m: &Matched, backend: &dyn HookBackend) -> Result<HookResponse, Backen
     let Some(mode) = mode? else {
         return Ok(HookResponse::pass());
     };
-    // Asked before signoff amends HEAD, which would make every name for the old commit differ.
     let note = (!m.sources.is_empty())
         .then(|| backend.unchecked_note(cwd, &m.sources))
         .flatten()

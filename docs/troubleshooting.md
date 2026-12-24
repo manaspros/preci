@@ -291,16 +291,22 @@ people who own it. If the new one is right, a person runs `preci approve policy`
 
 ### `preci: not marked:`
 
-The push goes ahead and hosted CI runs as always. The rest of the line says why this commit can't skip it, and
-mostly how to change that. [The rules](guides/ci-cost.md#when-a-commit-is-marked)
+The push goes ahead and hosted CI runs as always. Reviewers see no commit status `preci`. The rest of the line says why,
+and mostly how to change that.
 
-### `this push was stopped. <commit> says`
+## Jobs that GitHub should skip
 
-The commit carries a `Preci-Verified:` line that is about other files, for example after a rebase. Hosted CI
-would skip it unchecked. Do what the end of the message says, mostly this:
+### `preci: GitHub runs all jobs of this push`
+
+The push goes ahead, only nothing is saved. The rest of the line says why and what to do.
+[When GitHub runs everything](guides/ci-cost.md#when-github-runs-everything)
+
+### `runs, because`
+
+The line names one job that GitHub runs all the same. This shows the plan for every job, with the reasons:
 
 ```sh
-preci signoff --clear
+preci hosted
 ```
 
 ## `preci ci`

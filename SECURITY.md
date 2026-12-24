@@ -8,8 +8,8 @@
   branch, also when it is a stranger's pull request that you checked out. A person has to approve the
   commands of shared checks and of an org's policy, and new ones in the `.preci.yml` of the base branch. Do not run preci, or let an agent push, in a repo you would not run tests in.
 - Some failing tests again on the base branch, in a temporary git worktree.
-- `git`, always. `gh`, only for signoff, `preci ci`, `preci stats`, `preci propose` and the `preci policy`
-  commands. `claude mcp add` and `claude mcp remove`, when you add or
+- `git`, always. `gh`, only for signoff, `preci hosted` and the workflows it changed, `preci ci`, `preci stats`,
+  `preci propose` and the `preci policy` commands. `claude mcp add` and `claude mcp remove`, when you add or
   remove the Claude Code part or the search tools.
 
 ## What preci writes
@@ -24,7 +24,8 @@
 | Claude Code and Codex settings | Only with `preci add` |
 | `preci/` in your config folder | What preci installed, with backups and copies of files it replaced; your on/off switches; approved commands; copies of shared checks; the memory budget; counts of `stats`; after `preci login` the device key |
 | `preci/` in your cache folder | Clean checkouts, for the base branch and `preci verify` |
-| Your last commit | With signoff on, preci amends it to add a `Preci-Verified:` trailer |
+| `.github/workflows/` and `.preci.yml` | Only with `preci hosted`, after it showed the change |
+| Variables `PRECI_PASSED_<commit>` of the repo on GitHub | Before a push, only if the workflows ask for them |
 
 Logs can hold whatever your checks print, including secrets. They are not encrypted.
 
@@ -57,7 +58,9 @@ the server, and with `cache_hours` it keeps the answers that long.
 These can use the network:
 
 - Your checks do whatever your commands do.
-- With signoff on: the commit trailer goes with your push, and `gh` posts a commit status to
+- In a repo whose workflows were changed with `preci hosted`: `gh` sets a variable of the repo with
+  the commit id, the branch, the jobs that passed and the id of the run, and deletes old ones.
+- With signoff on: `gh` posts a commit status to
   GitHub with the commit id and the number of checks that passed. `git ls-remote` is used to wait
   for the push.
 - `shared` fetches the central repo with git. `preci ci` and `preci stats` read runs from GitHub with `gh`.
@@ -93,7 +96,7 @@ The [self-hosting guide](docs/getting-started/org-self-host.md) has the setup an
 
 ## What the protections do not cover
 
-- Signoff is an honor system. Anyone can write the trailer or post the status.
+- Signoff is an honor system. Anyone who can write to the repo can post the status or set the mark that skips a job.
 - Approvals stop an agent that has no terminal. The approval file is not tamper-proof against a
   local user.
 - The test guard matches text patterns. It can be bypassed.

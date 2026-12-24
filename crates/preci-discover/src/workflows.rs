@@ -33,6 +33,7 @@ use crate::{
 };
 
 pub mod hosted;
+pub mod skip;
 
 /// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
 /// Matched case-insensitively against the part of `uses:` before `@`.

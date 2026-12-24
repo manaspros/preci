@@ -15,11 +15,17 @@ const LOGGED_OUT: &str = "You are not logged into any GitHub hosts. To log in, r
 /// other character as `_`. `<name>.<n>` answers only the n-th call, `<name>.err` is printed as
 /// the error. Calls are listed in `calls.log`, and a file `logged-out` refuses them all.
 ///
+/// `gh variable set` writes `<name>.var`, unless there is a `variable_set.err`. With a file `slow`,
+/// a change takes that many milliseconds.
+///
 /// `gh workflow enable` and `disable` change the state of the workflow in the canned list, unless
 /// there is a file `workflow_<verb>_<id>.err`.
 fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
     if let ["workflow", verb @ ("enable" | "disable"), id, "-R", repo] = words {
         return switch(dir, verb, id, repo);
+    }
+    if let ["variable", verb @ ("set" | "delete"), name, rest @ ..] = words {
+        return variable(dir, verb, name, rest);
     }
     let path = match words {
         ["api", "--hostname", _, path] | ["api", path] => path,
@@ -49,6 +55,37 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
     std::fs::read_to_string(dir.join(format!("{name}.{nth}")))
         .or_else(|_| std::fs::read_to_string(dir.join(&name)))
         .map_err(|_| format!("gh: Not Found (HTTP 404) {path}"))
+}
+
+fn variable(dir: &Path, verb: &str, name: &str, rest: &[&str]) -> Result<String, String> {
+    use std::io::Write;
+    let failed = |e: std::io::Error| e.to_string();
+    let read = |file: &str| std::fs::read_to_string(dir.join(file));
+    if let Some(ms) = read("slow").ok().and_then(|ms| ms.trim().parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("calls.log"));
+    let (body, repo) = match rest {
+        ["--body", body, "-R", repo] if verb == "set" => (*body, *repo),
+        ["-R", repo] if verb == "delete" => ("", *repo),
+        _ => return Err(format!("stub-gh: unsupported: gh variable {verb} {rest:?}")),
+    };
+    writeln!(log.map_err(failed)?, "variable {verb} {name} -R {repo}").map_err(failed)?;
+    if dir.join("logged-out").exists() {
+        return Err(LOGGED_OUT.into());
+    }
+    if let Ok(why) = read(&format!("variable_{verb}.err")) {
+        return Err(why);
+    }
+    let file = dir.join(format!("{name}.var"));
+    match verb {
+        "set" => std::fs::write(file, body).map_err(failed)?,
+        _ => drop(std::fs::remove_file(file)),
+    }
+    Ok(String::new())
 }
 
 fn switch(dir: &Path, verb: &str, id: &str, repo: &str) -> Result<String, String> {
