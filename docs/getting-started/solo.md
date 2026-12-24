@@ -24,7 +24,8 @@ preci
 </picture>
 
 It shows what it found and asks what to set up. The git hook is ticked, and so is Claude Code if you have it. If you use Codex as well, tick
-it too. Press Enter. That is all: **your next push is checked.**
+it too. Press Enter. From now on a push runs the checks that preci found. **Look at them once in the next step:**
+preci doesn't find the checks of every repo, and then it checks nothing.
 
 Does your agent do the setup for you? Paste it [this message](../agents/install.md).
 
@@ -39,7 +40,8 @@ preci run
 preci ✓ 1 check passed (run r_ea004a93, 4s)
 ```
 
-If the list of checks isn't right, [choose your checks](../guides/checks.md).
+Does it say `no checks to run here`, or is one missing? `preci status` lists what it found. Then
+[add your checks](../guides/checks.md). Without a check every push goes ahead, and the hook says nothing.
 
 ## 3. Save them for everyone
 
