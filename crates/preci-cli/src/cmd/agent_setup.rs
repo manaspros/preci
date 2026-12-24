@@ -33,6 +33,7 @@ fn changes(part: &str) -> &'static str {
         "flaky" => "a setting of preci itself; no file of yours",
         "copilot" => "hooks for the Copilot CLI in ~/.copilot",
         "cursor" => "hooks for Cursor in ~/.cursor",
+        "skill" => "one skill file in ~/.agents/skills, which several agents share",
         "ci" => "a setting of preci itself; `preci ci` then reads failed runs through your `gh`",
         "stats" => "a setting of preci itself; it then keeps counts in its own config folder",
         "fix" => {
@@ -82,6 +83,10 @@ fn why(part: &str, d: &Detection, recommended: bool) -> String {
         "copilot" => yes("the Copilot CLI was not found"),
         "cursor" if d.cursor => yes("Cursor is installed; this part is a beta"),
         "cursor" => yes("Cursor was not found"),
+        "skill" if d.reads_skill() => {
+            yes("an agent that reads skills from ~/.agents/skills is installed here")
+        }
+        "skill" => yes("no agent that reads ~/.agents/skills was found"),
         "ci" => yes("only when this repo uses GitHub Actions and `gh` is logged in"),
         "stats" => yes("only when the person wants to see what preci saved"),
         "fix" => {
@@ -105,6 +110,7 @@ fn recommended(d: &Detection, other_hook: Option<&Advice>) -> Vec<&'static str> 
         .filter_map(|(name, on)| on.then_some(*name))
         // It could not be installed, and an agent would try it again each time.
         .filter(|name| *name != "git-hook" || other_hook.is_none())
+        .chain(d.reads_skill().then_some("skill"))
         .collect()
 }
 
@@ -285,6 +291,7 @@ fn overview(now: &Installed, d: &Detection) -> i32 {
     ]
     .into_iter()
     .filter_map(|(there, name)| there.then_some(name))
+    .chain(d.others.iter().map(|(name, _)| *name))
     .collect();
     print_json(&json!({
         "format": FORMAT,

@@ -12,9 +12,9 @@ use preci_testkit::{preci_command, sandboxed};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const NAMES: [&str; 16] = [
-    "claude", "codex", "copilot", "cursor", "git-hook", "mcp", "guard", "flaky", "signoff", "ci",
-    "stats", "fix", "shared", "evals", "hosts", "server",
+const NAMES: [&str; 17] = [
+    "claude", "codex", "copilot", "cursor", "skill", "git-hook", "mcp", "guard", "flaky",
+    "signoff", "ci", "stats", "fix", "shared", "evals", "hosts", "server",
 ];
 
 fn text(out: &Output) -> String {

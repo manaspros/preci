@@ -33,6 +33,7 @@ mod owned;
 mod process;
 pub mod settings;
 pub mod signoff;
+pub mod skill;
 mod toml_edit;
 pub mod verify;
 
@@ -693,7 +694,7 @@ fn strip(edit: &Edit, bytes: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
             }
         }
         EditKind::WriteFile { contents } => match edit.preci_id.as_str() {
-            "claude.skill" if bytes == contents.as_bytes() => Some(None),
+            "claude.skill" | skill::ID if bytes == contents.as_bytes() => Some(None),
             "git-hook.pre-push" if githook::is_script(bytes) => Some(None),
             _ => None,
         },
@@ -782,6 +783,9 @@ fn apply_to_file(
         let as_recorded = old.is_some_and(|o| {
             matches!(&o.edit.kind, EditKind::WriteFile { contents } if contents.as_bytes() == bytes)
         });
+        if !had_record && edit.preci_id == skill::ID {
+            return Err(skill::not_ours(file));
+        }
         if !as_recorded && opts.keep_changed {
             out.notes.push(format!(
                 "preci: you changed {}, so preci left it as it is.",
@@ -1247,10 +1251,15 @@ fn undo_command(
 
 /// Remove the folders that only held preci's skill, when nothing else is in them.
 fn tidy_folders(edit: &Edit) {
-    if edit.preci_id != "claude.skill" || edit.file.exists() {
+    let levels = match edit.preci_id.as_str() {
+        "claude.skill" => 2,
+        skill::ID => 3,
+        _ => return,
+    };
+    if edit.file.exists() {
         return;
     }
-    for dir in edit.file.ancestors().skip(1).take(2) {
+    for dir in edit.file.ancestors().skip(1).take(levels) {
         // Fails, on purpose, for a folder that is not empty.
         if fs::remove_dir(dir).is_err() {
             break;

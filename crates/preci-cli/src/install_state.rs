@@ -7,15 +7,18 @@
 
 use std::path::{Path, PathBuf};
 
-use preci_agents::claude::ClaudePart;
 use preci_agents::claude::registration::config_dir_var;
+use preci_agents::claude::{ClaudePart, SKILL};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
 use preci_agents::cursor::CursorPart;
 use preci_agents::githook::{GitHookPart, hooks_moved_to};
 use preci_agents::mcp::McpPart;
-use preci_agents::verify::{EditState, look as look_at};
-use preci_agents::{Edit, InstallCtx, Manifest, ManifestEntry, Part, program_exists, settings};
+use preci_agents::skill::SkillPart;
+use preci_agents::verify::{EditState, edit_state, look as look_at};
+use preci_agents::{
+    Edit, EditKind, InstallCtx, Manifest, ManifestEntry, Part, program_exists, settings,
+};
 
 use preci_core::paths::shown;
 
@@ -235,6 +238,7 @@ pub(crate) fn planned(name: &str, project: bool, ctx: &InstallCtx) -> Vec<Edit> 
         "codex" => Box::new(CodexPart::new()),
         "copilot" => Box::new(CopilotPart::new()),
         "cursor" => Box::new(CursorPart::new()),
+        "skill" => Box::new(SkillPart),
         "git-hook" => Box::new(GitHookPart::new()),
         "mcp" => Box::new(McpPart::detected().claude_config_dir(config_dir_var())),
         _ => return vec![],
@@ -568,6 +572,23 @@ fn report(state: &mut PartState, found: &Found, recorded: &[&Edit], project: boo
             false,
         );
     }
+    // Agents that read two folders would get two texts.
+    let old_skill = |e: &&Edit| {
+        e.preci_id.ends_with(".skill")
+            && edit_state(e) == EditState::Present
+            && matches!(&e.kind, EditKind::WriteFile { contents } if contents != SKILL)
+    };
+    if let Some(skill) = recorded.iter().find(|e| old_skill(e)) {
+        problem(
+            format!(
+                "{name}: the skill in {} is from another version of preci",
+                shown(&skill.file)
+            ),
+            &fix,
+            Some(&repair),
+            false,
+        );
+    }
     if found.mcp_missing {
         // Without the command the repair would change nothing.
         let cli = ClaudePart::new(false).cli_found();
@@ -630,7 +651,8 @@ fn look_for_unrecorded(
     ctx: &InstallCtx,
 ) {
     let name = state.def.name;
-    if name == "mcp" {
+    // A skill file without a record may be anyone's.
+    if matches!(name, "mcp" | "skill") {
         return;
     }
     let plan = planned(name, project, ctx);

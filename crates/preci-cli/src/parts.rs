@@ -115,7 +115,7 @@ impl PartDef {
 }
 
 /// Every part, in the order the guided setup shows them.
-pub static ALL: [PartDef; 16] = [
+pub static ALL: [PartDef; 17] = [
     PartDef {
         name: "claude",
         title: "Claude Code",
@@ -187,6 +187,14 @@ pub static ALL: [PartDef; 16] = [
         on_by_default: false,
         add: crate::cmd::add::add_cursor,
         remove: crate::cmd::add::remove_cursor,
+    },
+    PartDef {
+        name: "skill",
+        title: "Skill",
+        description: "tell Codex, Gemini CLI, OpenCode and others how to use preci",
+        on_by_default: false,
+        add: crate::cmd::add::add_skill,
+        remove: crate::cmd::add::remove_skill,
     },
     PartDef {
         name: "ci",
@@ -299,7 +307,7 @@ mod tests {
         );
         assert!(by_name("flaky").is_some());
         assert!(by_name("nope").is_none());
-        assert_eq!(ALL.len(), 16);
+        assert_eq!(ALL.len(), 17);
         let mut seen = std::collections::HashSet::new();
         assert!(ALL.iter().all(|p| seen.insert(p.name)), "names are unique");
     }

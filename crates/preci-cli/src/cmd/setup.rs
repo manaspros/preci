@@ -48,6 +48,15 @@ pub struct Detection {
     pub copilot: bool,
     /// Whether Cursor is installed.
     pub cursor: bool,
+    /// The agents that only the skill and the git hook reach, as (name, title).
+    pub others: Vec<(&'static str, &'static str)>,
+}
+
+impl Detection {
+    /// Whether an agent is here that reads the skill of the part `skill`.
+    pub fn reads_skill(&self) -> bool {
+        self.codex || self.copilot || self.cursor || !self.others.is_empty()
+    }
 }
 
 /// Look at the current folder and the machine.
@@ -89,6 +98,7 @@ pub fn detect() -> Detection {
         codex: CodexPart::new().detect(),
         copilot: CopilotPart::new().detect(),
         cursor: CursorPart::new().detect(),
+        others: preci_agents::skill::readers(),
     }
 }
 
@@ -156,6 +166,7 @@ pub fn found_line(d: &Detection) -> String {
     ]
     .into_iter()
     .filter_map(|(found, name)| found.then_some(name))
+    .chain(d.others.iter().map(|(_, title)| *title))
     .collect();
     segments.push(match agents.split_last() {
         None => "no coding agent found".into(),
@@ -691,6 +702,7 @@ mod tests {
             codex,
             copilot: false,
             cursor: false,
+            others: vec![],
         }
     }
 
