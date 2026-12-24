@@ -228,6 +228,20 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
 /// A name that programs read as code or as options is remote. Any other name may have a plain value
 /// that no rule objects to.
 fn variable(name: &str, value: &str) -> Result<(), Why> {
+    known_variable(name, value)?;
+    match plain_value(value) {
+        true => Ok(()),
+        false => Err(Why::Unclear),
+    }
+}
+
+/// Whether nothing but its unusual value speaks against a variable that the project made up. A step
+/// that doesn't use it does the same without it.
+pub(crate) fn only_odd(name: &str, value: &str) -> bool {
+    known_variable(name, value).is_ok() && !plain_value(value)
+}
+
+fn known_variable(name: &str, value: &str) -> Result<(), Why> {
     let upper = name.to_ascii_uppercase();
     if upper.starts_with("NPM_CONFIG_") {
         return Err(Why::Settings);
@@ -236,6 +250,9 @@ fn variable(name: &str, value: &str) -> Result<(), Why> {
         return Err(Why::Installs);
     }
     harmful(name)?;
+    if crate::values::real_key(name, value) {
+        return Err(Why::RealUsers);
+    }
     harmful(value)?;
     // How a web app is built, not where it runs. For anything but a build see [`production`].
     if ["NODE_ENV", "BABEL_ENV"].contains(&name) && value == "production" {
@@ -247,7 +264,7 @@ fn variable(name: &str, value: &str) -> Result<(), Why> {
     if starts_code(&upper) {
         return Err(Why::Unclear);
     }
-    real_users(value)?;
+    real_users(&crate::values::without_denials(value))?;
     empties(name, value)?;
     let options = ["FLAGS", "OPTS", "OPTIONS", "ARGS"];
     if options.iter().any(|end| upper.ends_with(end)) {
@@ -266,17 +283,18 @@ fn variable(name: &str, value: &str) -> Result<(), Why> {
     {
         return Err(Why::Unclear);
     }
-    other_computer(value, names_an_address(&upper))?;
+    other_computer(value, names_an_address(&upper))
+}
+
+fn plain_value(value: &str) -> bool {
     let plain = |c: char| c.is_alphanumeric() || " _-.:,/=@+*?".contains(c);
     let script = |w: &str| {
         w.rsplit_once('.').is_some_and(|(_, end)| {
             listed("sh bash js cjs mjs ts py rb pl php ps1 bat cmd exe", end)
         })
     };
-    match value.chars().all(plain) && !value.starts_with('-') && !value.split(' ').any(script) {
-        true => Ok(()),
-        false => Err(Why::Unclear),
-    }
+    let looks_plain = !value.starts_with('-') || harmless_options(value);
+    value.chars().all(plain) && looks_plain && !value.split(' ').any(script)
 }
 
 /// `RESET_DB=1`, `DROP_TABLES=true`, `DRY_RUN=false`. A seed with another number is for the tests.
@@ -702,7 +720,7 @@ const HARMFUL_WORDS: &str = "\
     jib s3 gs gcs sonar sonarqube dockerhub pypi pastebin sign bump";
 
 /// The words of `test:unit`, `type-check` and `testDebugUnitTest`, in lower case.
-fn words_of(name: &str) -> Vec<String> {
+pub(crate) fn words_of(name: &str) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut lower_before = false;
     for c in name.chars() {
@@ -998,7 +1016,9 @@ pub(crate) fn local_store(text: &str, env: &BTreeMap<String, String>) -> Option<
     let local = |name: &str, value: &str| {
         let kind = value.split_once("://").map_or("", |(kind, _)| kind);
         let here = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"];
-        (names_a_store(name) || has(kind, STORES)) && here.iter().any(|h| value.contains(h))
+        !crate::values::dummy_store(value)
+            && (names_a_store(name) || has(kind, STORES))
+            && here.iter().any(|h| value.contains(h))
     };
     let from_job = env.iter().find(|(name, value)| local(name, value));
     from_job
@@ -1162,7 +1182,7 @@ pub(crate) fn action_is_no_check(uses: &str) -> bool {
     listed(KNOWN, &name)
 }
 
-fn listed(list: &str, word: &str) -> bool {
+pub(crate) fn listed(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
 }
 

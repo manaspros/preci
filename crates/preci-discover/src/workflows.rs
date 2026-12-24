@@ -29,7 +29,7 @@ use serde_norway::Value;
 use crate::condition::{Runs, runs};
 use crate::{
     DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
-    package, slugify, verdict,
+    package, slugify, values, verdict,
 };
 
 /// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
@@ -384,6 +384,15 @@ fn job_checks(
                     !service
                 });
             }
+
+            env.retain(|name, value| {
+                let secret = value.contains("${{") && values::only_helps(name);
+                let spare = (secret || verdict::only_odd(name, value)) && !text.contains(&**name);
+                if spare {
+                    without.push(name.clone());
+                }
+                !spare
+            });
 
             let judged = verdict::judge(&text, dir.as_deref(), writes);
             // A harmful variable is a reason too, but a command says more.
