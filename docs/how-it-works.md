@@ -1,0 +1,88 @@
+# How it works, and what it touches
+
+You can check here what preci does on your computer before you install it: what it runs, what it writes, and what it
+sends. The code is open, and this page is short on purpose.
+
+## One push, step by step
+
+1. You or your agent run `git push`. A hook starts preci before anything is sent.
+2. preci reads the checks from `.preci.yml` on your base branch. If there is none, it finds them in your scripts and
+   workflows.
+3. It leaves out the checks that your change doesn't touch, and takes over those that passed before with the same files.
+4. It runs the rest side by side, as far as memory allows, and keeps the full logs.
+5. **All passed:** the push goes on. **One failed:** the push stops, and you get a report of a few lines.
+
+Without a push, `preci run` does steps 2 to 4 with your own copy of `.preci.yml`.
+
+## What it runs
+
+- **Your checks**, with your permissions and your environment variables, as if you had typed them.
+- **Failed tests a second time**, and a few of them on a clean copy of the base branch, to tell your failures from older
+  and flaky ones.
+- **`git`**, always. **`gh`**, only for signoff, `preci ci`, `preci stats`, `preci propose` and `preci policy`.
+  **`claude mcp`**, when you add or remove the part for Claude Code or the search tools.
+
+### It is not a sandbox
+
+A check can do whatever you can do. **Don't run preci in a repo whose tests you wouldn't run yourself.** This includes a
+stranger's pull request: if you check it out and run `preci run`, its commands run.
+
+### When preci asks first
+
+| The commands come from | preci asks a person |
+|---|---|
+| checks it found, or your own copy of `.preci.yml` | no |
+| `.preci.yml` on the base branch, the first time | no |
+| `.preci.yml` on the base branch, when a command is new | yes, in a repo with a remote |
+| [shared checks](concepts.md#shared-checks) or an org's policy | yes, before the first run and for each new command |
+
+While something waits for an answer, nothing runs. A person agrees with `preci approve policy` in a terminal and types
+back a code. An agent can't.
+
+## What it writes
+
+| Where | What |
+|---|---|
+| `preci/` in the repo's git folder | Logs, reports and the search index of the last 50 runs, up to 500 MB. Also saved passes, the history of tests, approvals and the log of hook errors |
+| `.preci/out/` in the repo | Reports that preci asks test tools to write. git doesn't see the folder: preci adds a line to `.git/info/exclude` |
+| `preci/` in your config folder | What preci installed, your switches, copies of files it replaced, approved commands, copies of shared checks, the memory budget and, if you turned it on, the counts of `stats` |
+| `preci/` in your cache folder | Clean copies of a commit, for the base branch and `preci verify` |
+| Settings of your coding agents, `.git/hooks/pre-push` | Only with `preci add` or the guided setup. `preci remove` takes it out again |
+| The program, and a line in your shell profile or your user `Path` | Only the installer. It prints both, and how to undo them |
+| `.preci.yml` | With `preci init`, `preci add shared` and `preci remove shared` |
+
+| System | Config folder | Cache folder |
+|---|---|---|
+| Windows | `%APPDATA%` | `%LOCALAPPDATA%` |
+| macOS | `~/Library/Application Support` | `~/Library/Caches` |
+| Linux | `$XDG_CONFIG_HOME` or `~/.config` | `$XDG_CACHE_HOME` or `~/.cache` |
+
+**Logs hold whatever your checks print, secrets included, and are not encrypted.**
+
+## What leaves your computer
+
+With what the guided setup ticks for you (the git hook, your coding agent, the search tools and the test guard): **nothing.** preci has no telemetry, no update check and no server of its own. What
+your checks do on the network is up to them.
+
+These go out only when you turn them on or use them:
+
+| You use | What happens | Through |
+|---|---|---|
+| `shared` | fetches the central repo, at most every five minutes | git |
+| `signoff` | asks the remote for the commit, then posts a commit status | git, `gh` |
+| `ci`, and `stats` together with it | reads runs, logs and job times from GitHub | `gh` |
+| `preci propose`, `preci policy` | pushes a branch, opens a pull request | git, `gh` |
+| `evals` | calls the model with your key | your tool, through a meter on your computer |
+| an org server or build hosts | sends signed results and a short report. Never whole logs or source files | HTTPS, git |
+
+What the org server gets and keeps is in [SECURITY.md](../SECURITY.md#what-leaves-your-machine).
+
+## When preci itself breaks
+
+It lets the push through and says `preci: internal error, not blocking (see preci doctor)`. The same happens when the
+checks take longer than 25 minutes in a hook. A tool that saves you time must not lock you out.
+
+## Next
+
+- [Concepts](concepts.md): the rules in detail
+- [SECURITY.md](../SECURITY.md): the limits of approvals and signatures, and how to report a problem
