@@ -36,6 +36,7 @@ fn the_folder_of_the_check_comes_first_then_the_root() {
         assert_eq!(shown("../../b/y.ts"), "b/y.ts");
         assert_eq!(shown("packages/a/src/x.ts"), "packages/a/src/x.ts");
         assert_eq!(shown("src/gone.ts"), "src/gone.ts");
+        assert_eq!(shown("dist/../src/x.ts"), "packages/a/src/x.ts");
         assert_eq!(shown("../../../z.ts"), "../../../z.ts");
     }
     assert_eq!(shown(&root, None, "src/x.ts"), "src/x.ts");

@@ -348,16 +348,31 @@ pub(crate) fn changed_line(report: &RunReport) -> Option<String> {
         .checks
         .iter()
         .any(|c| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut));
-    let advice = if failed || report.changed_during_run.head.is_some() {
-        String::new()
+    let changes = &report.changed_during_run;
+    let advice = if failed || changes.head.is_some() {
+        "Run the checks again.".to_string()
+    } else if let Some(fix) = changes
+        .only_executable(&changes.tracked)
+        .then(|| command::make_executable(&changes.tracked))
+        .flatten()
+    {
+        format!(
+            "Installing packages does that to a program that the commit holds without the right to run. Run `{fix}`, commit that, and run the checks again."
+        )
+    } else if report.worktree.is_none() {
+        // A clean copy of the commit: nobody but `setup` and the checks writes there.
+        format!(
+            "A verified run accepts no change to a file of the commit, also not by a check. {}",
+            preci_core::report::STOP_REWRITING
+        )
     } else {
         format!(
-            " If a check wrote that itself, the next run accepts it. {}",
+            "Run the checks again. If a check wrote that itself, the next run accepts it. {}",
             preci_core::report::STOP_REWRITING
         )
     };
     Some(format!(
-        "⚠ {} while the checks ran, so this result does not cover the code as it is now. Run the checks again.{advice}",
+        "⚠ {} while the checks ran, so this result does not cover the code as it is now. {advice}",
         clip(&what, MAX_CHANGED_CHARS)
     ))
 }
@@ -590,11 +605,13 @@ fn more_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) ->
         );
     }
     match units.first() {
-        None if report.changed_during_run.invalidates()
-            || report.checks.iter().any(CheckResult::unfinished) =>
-        {
-            "next: preci run".to_string()
+        None if report.changed_during_run.invalidates() => {
+            format!(
+                "next: {}",
+                command::after_changes(&report.changed_during_run)
+            )
         }
+        None if report.checks.iter().any(CheckResult::unfinished) => "next: preci run".to_string(),
         None => format!("more: {}", command::explain(id)),
         Some(u) if u.not_started => format!("next: {}", unit_command(u, id)),
         Some(u) => {

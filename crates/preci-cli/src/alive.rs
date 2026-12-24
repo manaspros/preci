@@ -35,8 +35,9 @@ pub(crate) fn hold(run_dir: &Path) {
 
 pub(crate) fn release(run_dir: &Path) {
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(held) = held.as_mut() {
-        held.remove(run_dir);
+    if let Some(file) = held.as_mut().and_then(|held| held.remove(run_dir)) {
+        // Closing it is not enough while a program that was just started still has a copy.
+        let _ = file.unlock();
     }
 }
 
@@ -72,5 +73,20 @@ mod tests {
         assert!(is_gone(dir));
         std::fs::write(dir.join("done"), "0").unwrap();
         assert!(!is_gone(dir));
+    }
+
+    /// On macOS and Linux every program that preci starts has it for a moment, until it runs.
+    #[test]
+    fn a_copy_of_the_open_file_elsewhere_keeps_no_run_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        hold(dir);
+        let copy = {
+            let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            held.as_ref().unwrap()[dir].try_clone().unwrap()
+        };
+        release(dir);
+        assert!(is_gone(dir));
+        drop(copy);
     }
 }
