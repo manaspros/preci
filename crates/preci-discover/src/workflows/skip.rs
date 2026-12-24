@@ -7,31 +7,29 @@
 //!
 //! A job counts only when preci understands all of it and each step that checks something is a
 //! check of this repo, too. Everything else keeps running, with the reason.
+//!
+//! [`HostedFile::plan`] says what preci would make of a file. [`judge`] looks at the files as they
+//! are on a commit, and trusts nothing in them that isn't what preci would have written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use preci_core::config::{CheckDef, Config, Os, Where};
+use preci_core::config::{CheckDef, Config, Os, PullRequests, Where};
+use preci_core::hash::canonical_hash;
 use serde_norway::Value;
 
 use super::hosted::{events_of, not_a_check};
 use super::{Job, Outer, Step, WRAPPERS, Workflow, is_posix, is_setup, may_write, names_in};
-use super::{first_line, needs_github, runs, stringify_env};
+use super::{first_line, needs_github, runs, stringify_env, with_shell};
 use crate::condition::Runs;
 use crate::{Why, shell, verdict};
 
-/// Ends each line that preci adds to a file, so that [`take_out`] finds it again.
-const ADDED: &str = " # added by preci hosted";
-/// Starts the comment that keeps a line which preci replaced.
-const BEFORE: &str = "# before preci hosted: ";
-/// Around a job that preci split off.
-const BLOCK: (&str, &str) = (
-    "# start of a job added by preci hosted",
-    "# end of a job added by preci hosted",
-);
+mod edit;
+mod ours;
+mod reads;
 
-/// Lets a job run although one before it was skipped.
-const AFTER: &str = "!failure() && !cancelled()";
+pub use edit::{Changed, claim, skip_pull_requests, take_out};
+use ours::{AFTER, Ours, expression};
 
 /// The repo variable for `commit`.
 pub fn variable(commit: &str) -> String {
@@ -41,9 +39,25 @@ pub fn variable(commit: &str) -> String {
 /// What the names of all these variables start with.
 pub const VARIABLE: &str = "PRECI_PASSED_";
 
-/// What the value of the variable holds for one job that passed.
-pub fn entry(branch: &str, file: &str, job: &str) -> String {
-    format!("refs/heads/{branch}:{file}/{job};")
+/// What starts a workflow for a branch, as GitHub names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Push,
+    PullRequest,
+}
+
+/// What the value of the variable holds for one job that passed. One entry is only about one kind
+/// of event, because GitHub tests a pull request together with the default branch.
+pub fn entry(event: Event, branch: &str, file: &str, job: &str) -> String {
+    format!("{}{file}/{job};", entries_of(event, branch))
+}
+
+/// How all entries of `branch` start.
+pub fn entries_of(event: Event, branch: &str) -> String {
+    match event {
+        Event::Push => format!("push:refs/heads/{branch}:"),
+        Event::PullRequest => format!("pull_request:{branch}:"),
+    }
 }
 
 /// One workflow file.
@@ -51,17 +65,29 @@ pub fn entry(branch: &str, file: &str, job: &str) -> String {
 pub struct HostedFile {
     /// Such as `ci.yml`.
     pub file: String,
+    /// What GitHub calls it.
+    pub name: String,
     pub jobs: Vec<HostedJob>,
     /// Why no job of it can be skipped.
     never: Option<String>,
-    /// The branches whose pushes start it, when nothing else does.
-    branches: Option<Vec<String>>,
-    /// A person can start it by hand, and then it has to run.
-    by_hand: bool,
-    /// A push or a pull request starts it.
-    by_push: bool,
+    pushes: Pushes,
+    /// A pull request starts it.
+    pulls: bool,
     /// Whether all of it only checks: [`super::hosted`].
     only_checks: bool,
+    /// The workflows that it starts after.
+    after: Vec<String>,
+    /// A mark is used in another place than the `if:` of a job.
+    strange: bool,
+}
+
+/// The pushes that start a workflow.
+#[derive(Debug)]
+enum Pushes {
+    None,
+    All,
+    /// Only to these.
+    To(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -78,11 +104,17 @@ pub struct HostedJob {
     /// It publishes, deploys or may write, so preci doesn't touch it.
     acts: bool,
     steps: Vec<Check>,
+    /// Steps that preci can't compare with a check, by their first line.
+    unknown: Vec<String>,
+    /// The files that its installs read.
+    reads: Vec<String>,
     needs: Vec<String>,
-    /// Its own `if:`, as an expression.
+    /// Its own `if:`, as an expression, without what preci added.
     condition: Option<String>,
-    /// Its `if:` has preci's condition.
-    prepared: bool,
+    /// preci's condition, which may be the one of another job when this one is a copy.
+    ours: Option<Ours>,
+    /// The text of an `if:` that uses marks and that preci didn't write like this.
+    odd: Option<String>,
     /// Another job can use something that it leaves behind.
     leaves: bool,
     /// It looks at the jobs that it needs.
@@ -96,8 +128,11 @@ struct Check {
     text: String,
     dir: Option<String>,
     env: BTreeMap<String, String>,
+    shell: Option<String>,
     /// It needs a value that only GitHub has.
     github: bool,
+    /// The first line, and a short hash of everything that the step says.
+    says: String,
 }
 
 /// What happens to one job.
@@ -111,6 +146,8 @@ pub enum Planned {
     },
     /// Its checks run here, but on another system than the job has.
     OtherSystem { os: Os, claims: Vec<Claim> },
+    /// Somebody said that a check stands in for a step, and the step is another one now.
+    Changed { claims: Vec<Claim> },
     /// It keeps running, and has to be told that it may although a job before it was skipped.
     RunsAfter,
     /// It keeps running, for this reason.
@@ -121,8 +158,21 @@ pub enum Planned {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
     pub check: String,
-    /// `ci.yml/test: npm test`
+    /// `ci.yml/test: npm test #1f3a9c02`. The number is about the whole step, so a step that
+    /// changes needs a new yes.
     pub step: String,
+}
+
+/// `claim` without the number at its end.
+fn without_hash(claim: &str) -> &str {
+    match claim.rsplit_once(" #") {
+        Some((text, hash)) if is_hash(hash) => text,
+        _ => claim,
+    }
+}
+
+fn is_hash(text: &str) -> bool {
+    text.len() == 8 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub type Plan = Vec<(String, Planned)>;
@@ -154,23 +204,43 @@ pub fn read(root: &Path, file: &str, text: &str) -> Result<HostedFile, String> {
     } else {
         None
     };
-    let jobs = workflow
+    let pushes = match events.iter().find(|(e, _)| e == "push") {
+        None => Pushes::None,
+        Some((_, None)) => Pushes::All,
+        Some((_, Some(filter))) => match filter.get("branches") {
+            Some(list) => Pushes::To(names_in(Some(list))),
+            // Then only tags start it.
+            None if filter.get("tags").is_some() && filter.get("branches-ignore").is_none() => {
+                Pushes::None
+            }
+            None => Pushes::All,
+        },
+    };
+    let jobs: Vec<HostedJob> = workflow
         .jobs
         .iter()
         .map(|(id, job)| read_job(root, id, job, &workflow, &raw["jobs"][id.as_str()]))
         .collect();
+    let mut rest = raw;
+    edit::strip_conditions(Some(&mut rest));
+    let about = super::hosted::read(root, file, text)?;
     Ok(HostedFile {
         file: file.to_string(),
+        name: about.name,
         jobs,
         never,
-        branches: events
-            .iter()
-            .find(|(e, _)| e == "push" && !has("pull_request"))
-            .and_then(|(_, filter)| Some(names_in(Some(filter.as_ref()?.get("branches")?)))),
-        by_hand: has("workflow_dispatch"),
-        by_push: has("push") || has("pull_request"),
-        only_checks: super::hosted::read(root, file, text)?.keep.is_none(),
+        pushes,
+        pulls: has("pull_request"),
+        only_checks: about.keep.is_none(),
+        after: about.after,
+        strange: uses_marks(&serde_norway::to_string(&rest).unwrap_or_default()),
     })
+}
+
+/// Whether `text` looks up a mark, in whatever way.
+fn uses_marks(text: &str) -> bool {
+    // GitHub takes the name of a variable in any case.
+    text.to_uppercase().contains(VARIABLE)
 }
 
 fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) -> HostedJob {
@@ -208,6 +278,8 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         act(&mut never, format!("it calls another workflow, `{uses}`"));
     }
     let mut steps = Vec::new();
+    let mut unknown = Vec::new();
+    let mut reads = Vec::new();
     let mut leaves = raw.get("outputs").is_some_and(|o| !o.is_null());
     let mut versions = Vec::new();
     for (step, raw) in job
@@ -216,26 +288,36 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         .zip(raw["steps"].as_sequence().into_iter().flatten())
     {
         let uses = step.uses.as_deref().unwrap_or_default();
+        let action = uses.split('@').next().unwrap_or(uses).to_lowercase();
         leaves |= uses.to_lowercase().starts_with("actions/upload-artifact");
         for (key, value) in raw["with"].as_mapping().into_iter().flatten() {
             let key = key.as_str().unwrap_or_default();
             let value = match value {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
                 _ => continue,
             };
+            reads.extend(reads::of_action(&action, key, &value));
             if key == "toolchain" || key.ends_with("-version") {
                 versions.push(format!("{key} {value}"));
             }
         }
+        reads.extend(step.run.as_deref().map(reads::of_text).unwrap_or_default());
         match read_step(root, step, &raw["with"], &outer) {
             Ok(check) => {
                 // What runs only after a failure is missed by nobody when the checks passed.
                 steps.extend(check.filter(|_| runs(step.condition.as_ref()) != Runs::No));
             }
-            Err((true, why)) => act(&mut never, why),
-            Err((false, why)) => {
-                never.get_or_insert(why);
+            Err((acts, why)) => {
+                let named = step.run.as_deref().or(step.uses.as_deref());
+                unknown.extend(named.map(|n| first_line(n).trim().to_string()));
+                match acts {
+                    true => act(&mut never, why),
+                    false => {
+                        never.get_or_insert(why);
+                    }
+                }
             }
         }
     }
@@ -253,7 +335,9 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         };
     }
     let text = serde_norway::to_string(raw).unwrap_or_default();
-    let condition = expression(job.condition.as_ref());
+    let all = expression(job.condition.as_ref());
+    let ours = all.as_deref().and_then(Ours::read);
+    let odd = all.clone().filter(|c| ours.is_none() && uses_marks(c));
     HostedJob {
         id: id.to_string(),
         title: title.to_string(),
@@ -262,9 +346,15 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         never,
         acts,
         steps,
+        unknown,
+        reads,
         needs: names_in(job.needs.as_ref()),
-        prepared: condition.as_ref().is_some_and(|c| c.contains(VARIABLE)),
-        condition,
+        condition: match &ours {
+            Some(ours) => ours.own.clone(),
+            None => all,
+        },
+        ours,
+        odd,
         leaves,
         reads_needs: text.contains("needs."),
     }
@@ -290,11 +380,14 @@ fn read_step(
             let github = more
                 .into_iter()
                 .any(|(key, _)| !key.as_str().is_some_and(|k| k.ends_with("version")));
+            let says = says(&text, step, given, None, &env, None);
             return Ok(Some(Check {
                 text,
                 dir: None,
                 env,
+                shell: None,
                 github,
+                says,
             }));
         }
         if !is_setup(&name) {
@@ -327,10 +420,26 @@ fn read_step(
     }
     Ok(Some(Check {
         github: needs_github(text, dir.as_deref(), &env).is_some(),
+        says: says(text.trim(), step, given, dir.as_deref(), &env, shell),
         text: text.trim().to_string(),
+        shell: shell.cloned(),
         dir,
         env,
     }))
+}
+
+/// `npm test #1f3a9c02`: the first line for people, and a number for all that the step says.
+fn says(
+    text: &str,
+    step: &Step,
+    given: &Value,
+    dir: Option<&str>,
+    env: &BTreeMap<String, String>,
+    shell: Option<&String>,
+) -> String {
+    let given = serde_norway::to_string(given).unwrap_or_default();
+    let all = canonical_hash(&(text, &step.uses, given, dir, env, shell));
+    format!("{} #{}", first_line(text).trim(), &all[..8])
 }
 
 fn system_of(runner: &str) -> Option<Os> {
@@ -342,20 +451,6 @@ fn system_of(runner: &str) -> Option<Os> {
     .into_iter()
     .find(|(start, _)| runner.starts_with(start))
     .map(|(_, os)| os)
-}
-
-/// The text of an `if:` without the `${{ }}` around it.
-fn expression(condition: Option<&Value>) -> Option<String> {
-    let text = match condition? {
-        Value::String(text) => text.trim().to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => return None,
-    };
-    let inner = text.strip_prefix("${{").and_then(|t| t.strip_suffix("}}"));
-    Some(match inner.filter(|t| !t.contains("${{")) {
-        Some(inner) => inner.trim().to_string(),
-        None => text,
-    })
 }
 
 /// Whether the condition can only hold on the default branch or for a tag. Neither ever gets a mark.
@@ -380,60 +475,141 @@ fn asks_for_status(condition: &str) -> bool {
         .any(|f| low.contains(&format!("{f}(")) || low.contains(&format!("{f} (")))
 }
 
+/// `a waits for it, …, and would be skipped, too`
+fn lost(job: &HostedJob, why: &str) -> String {
+    format!(
+        "`{}` waits for it, {why}, and would be skipped, too",
+        job.id
+    )
+}
+
 impl HostedFile {
     /// Whether a push or a pull request starts it.
     pub fn starts_by_itself(&self) -> bool {
-        self.by_push
+        self.pulls || !matches!(self.pushes, Pushes::None)
     }
 
-    /// The jobs whose `if:` has preci's condition.
+    pub fn starts_on_pull_requests(&self) -> bool {
+        self.pulls
+    }
+
+    /// Whether a push to another branch than `default` starts it. On the default one GitHub always
+    /// runs everything.
+    pub fn starts_on_pushes(&self, default: &str) -> bool {
+        match &self.pushes {
+            Pushes::None => false,
+            Pushes::All => true,
+            Pushes::To(branches) => branches.iter().any(|b| b != default),
+        }
+    }
+
+    /// The jobs whose `if:` has preci's condition for them.
     pub fn prepared(&self) -> Vec<&str> {
-        let prepared = self.jobs.iter().filter(|j| j.prepared);
+        let prepared = self.jobs.iter().filter(|j| self.is_prepared(j));
         prepared.map(|j| j.id.as_str()).collect()
+    }
+
+    fn is_prepared(&self, job: &HostedJob) -> bool {
+        let ours = job.ours.as_ref();
+        ours.is_some_and(|o| o.is_for(&self.file, &job.id))
     }
 
     /// What happens to each job, in the order of the file, when the checks of `config` run on
     /// `here`. `default`: the default branch.
     pub fn plan(&self, config: &Config, here: Os, default: &str) -> Plan {
+        self.plan_without(config, here, default, &BTreeMap::new())
+    }
+
+    /// The same, when the jobs in `fixed` can't be changed, each with the reason.
+    fn plan_without(
+        &self,
+        config: &Config,
+        here: Os,
+        default: &str,
+        fixed: &BTreeMap<String, String>,
+    ) -> Plan {
+        let pulls = self.pulls && config.hosted_pull_requests == PullRequests::Skip;
+        let only = match (self.starts_on_pushes(default) || pulls, self.pulls) {
+            (true, _) => None,
+            (false, false) => Some(format!("it only runs on `{default}`")),
+            (false, true) => Some(
+                "only pull requests start it before a merge, and GitHub runs those in full".into(),
+            ),
+        };
         let mut out: Plan = Vec::new();
-        // GitHub always runs everything there, so a condition would do nothing.
-        let only = self.branches.as_ref().is_some_and(|b| *b == [default]);
         for job in &self.jobs {
-            let planned = match only {
-                true => Planned::Runs(format!("it only runs on `{default}`")),
-                false => self.plan_job(job, config, here),
+            let planned = match only.as_ref().or(fixed.get(&job.id)) {
+                Some(why) => Planned::Runs(why.clone()),
+                None => self.plan_job(job, config, here),
             };
             out.push((job.id.clone(), planned));
         }
-        // A job is skipped when one before it was, however far back. So everything after a covered
-        // job has to be safe. To leave one alone can make another one safe, or not.
-        loop {
-            let skipped: BTreeSet<String> = out
-                .iter()
-                .filter(|(_, p)| matches!(p, Planned::Skipped { .. }))
-                .map(|(id, _)| id.clone())
-                .collect();
-            let lost = skipped
-                .iter()
-                .find_map(|id| Some((id.clone(), self.lost_after(id, &skipped, default)?)));
-            let Some((id, why)) = lost else {
-                for (id, planned) in &mut out {
-                    let job = self.jobs.iter().find(|j| j.id == *id);
-                    let after =
-                        job.is_some_and(|j| self.before(j).iter().any(|b| skipped.contains(b)));
-                    match planned {
-                        Planned::Skipped { after_skipped, .. } => *after_skipped = after,
-                        Planned::Runs(_) | Planned::OtherSystem { .. }
-                            if after && job.is_some_and(|j| j.condition.is_none()) =>
-                        {
-                            *planned = Planned::RunsAfter;
-                        }
-                        _ => {}
-                    }
+        self.settle(
+            &mut out,
+            |job, skipped| {
+                if fixed.contains_key(&job.id) {
+                    return Some("which preci can't edit");
                 }
-                return out;
+                let told = job.condition.is_none() || self.runs_after(job);
+                (!told && !skipped.contains(&job.id)).then_some("which has an `if:` of its own")
+            },
+            default,
+        );
+        let skipped = skipped_in(&out);
+        for (id, planned) in &mut out {
+            let Some(job) = self.jobs.iter().find(|j| j.id == *id) else {
+                continue;
             };
-            for (other, planned) in &mut out {
+            let after = self.before(job).iter().any(|b| skipped.contains(b));
+            match planned {
+                Planned::Skipped { after_skipped, .. } => *after_skipped = after,
+                Planned::Runs(_) | Planned::OtherSystem { .. } | Planned::Changed { .. }
+                    if after && job.condition.is_none() =>
+                {
+                    *planned = Planned::RunsAfter;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Its `if:` lets it run after a skipped job.
+    fn runs_after(&self, job: &HostedJob) -> bool {
+        job.ours.as_ref().is_some_and(|o| o.after) || job.condition.as_deref() == Some(AFTER)
+    }
+
+    /// A job is skipped when one before it was, however far back. So everything after a skipped job
+    /// has to be safe. To leave one alone can make another one safe, or not. `missed` says why a
+    /// job would be missed that waits for a skipped one.
+    fn settle(
+        &self,
+        out: &mut Plan,
+        missed: impl Fn(&HostedJob, &BTreeSet<String>) -> Option<&'static str>,
+        default: &str,
+    ) {
+        loop {
+            let skipped = skipped_in(out);
+            let found = skipped.iter().find_map(|id| {
+                let leaves = self.jobs.iter().any(|j| j.id == *id && j.leaves);
+                let mut after = self.jobs.iter().filter(|j| self.before(j).contains(id));
+                after.find_map(|j| {
+                    let condition = j.condition.as_ref();
+                    if condition.is_some_and(|c| never_marked(c, default)) {
+                        return None;
+                    }
+                    let why = if j.acts {
+                        Some("which preci doesn't touch")
+                    } else if leaves || j.reads_needs {
+                        Some("which uses its result")
+                    } else {
+                        missed(j, &skipped)
+                    };
+                    Some((id.clone(), lost(j, why?)))
+                })
+            });
+            let Some((id, why)) = found else { return };
+            for (other, planned) in out.iter_mut() {
                 if *other == id {
                     *planned = Planned::Runs(why.clone());
                 }
@@ -455,79 +631,100 @@ impl HostedFile {
         all
     }
 
-    /// Why a job after `id` would be missed if `id` is skipped.
-    fn lost_after(&self, id: &str, skipped: &BTreeSet<String>, default: &str) -> Option<String> {
-        let leaves = self.jobs.iter().any(|j| j.id == id && j.leaves);
-        let after = self.jobs.iter().filter(|j| self.before(j).contains(id));
-        after
-            .filter(|j| {
-                let only_there = j
-                    .condition
-                    .as_ref()
-                    .is_some_and(|c| never_marked(c, default));
-                if only_there {
-                    return false;
-                }
-                let ours = j.prepared || j.condition.as_deref() == Some(AFTER);
-                let own = j.condition.is_some() && !skipped.contains(&j.id) && !ours;
-                leaves || j.reads_needs || j.acts || own
-            })
-            .map(|j| {
-                let why = match (j.acts, leaves || j.reads_needs) {
-                    (true, _) => "which preci doesn't touch",
-                    (_, true) => "which uses its result",
-                    _ => "which has an `if:` of its own",
-                };
-                format!("`{}` waits for it, {why}, and would be skipped, too", j.id)
-            })
-            .next()
-    }
-
     fn plan_job(&self, job: &HostedJob, config: &Config, here: Os) -> Planned {
         if let Some(why) = self.never.as_ref().or(job.never.as_ref()) {
             return Planned::Runs(why.clone());
         }
-        if let Some(own) = job.condition.as_ref().filter(|_| !job.prepared)
-            && asks_for_status(own)
-        {
-            return Planned::Runs(format!("its own `if: {own}` asks how other jobs ended"));
+        if let Some(own) = &job.condition {
+            if own.contains("${{") {
+                return Planned::Runs(
+                    "its own `if:` mixes text and `${{ }}`, so preci can't add to it".into(),
+                );
+            }
+            if asks_for_status(own) {
+                return Planned::Runs(format!("its own `if: {own}` asks how other jobs ended"));
+            }
         }
         let Some(os) = job.os else {
             return Planned::Runs("preci can't tell which system its runner has".into());
         };
         let mut checks = BTreeSet::new();
-        let mut claims = Vec::new();
+        let (mut elsewhere, mut changed) = (Vec::new(), Vec::new());
         for step in &job.steps {
-            let first = first_line(&step.text).trim();
-            let claim = format!("{}/{}: {first}", self.file, job.id);
-            let claimed: Vec<&String> = local(config, here)
-                .filter(|(_, def)| def.replaces.contains(&claim))
-                .map(|(name, _)| name)
-                .collect();
+            let claim = format!("{}/{}: {}", self.file, job.id, step.says);
+            let claim_by = |check: &String| Claim {
+                check: check.clone(),
+                step: claim.clone(),
+            };
+            let who_says = |about: &dyn Fn(&String) -> bool| -> Vec<String> {
+                local(config, here)
+                    .filter(|(_, def)| def.replaces.iter().any(about))
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            };
+            let claimed = who_says(&|said| *said == claim);
             if !claimed.is_empty() {
-                checks.extend(claimed.into_iter().cloned());
+                checks.extend(claimed);
                 continue;
             }
-            let Some(same) = step.same_as(config, here) else {
-                return Planned::Runs(format!("no check here runs `{first}`"));
-            };
-            if os != here {
-                claims.extend(same.iter().map(|check| Claim {
-                    check: check.clone(),
-                    step: claim.clone(),
-                }));
+            // Said about the step as it was.
+            let before = who_says(&|said| without_hash(said) == without_hash(&claim));
+            match step.same_as(config, here, Some(os)) {
+                Some(same) => {
+                    if os != here {
+                        let list = match before.is_empty() {
+                            true => &mut elsewhere,
+                            false => &mut changed,
+                        };
+                        list.extend(same.iter().map(claim_by));
+                    }
+                    checks.extend(same);
+                }
+                None if !before.is_empty() => changed.extend(before.iter().map(claim_by)),
+                None => {
+                    let first = without_hash(&step.says);
+                    return Planned::Runs(format!("no check here runs `{first}`"));
+                }
             }
-            checks.extend(same);
         }
-        if claims.is_empty() {
+        if !changed.is_empty() {
+            changed.append(&mut elsewhere);
+            Planned::Changed { claims: changed }
+        } else if !elsewhere.is_empty() {
+            Planned::OtherSystem {
+                os,
+                claims: elsewhere,
+            }
+        } else {
             Planned::Skipped {
                 checks,
                 after_skipped: false,
             }
-        } else {
-            Planned::OtherSystem { os, claims }
         }
     }
+
+    /// The steps that no check here does, such as `ci.yml/test: npm test`.
+    pub fn not_here(&self, config: &Config, here: Os) -> Vec<String> {
+        let mut out = Vec::new();
+        for job in &self.jobs {
+            let missing = job.steps.iter().filter(|step| {
+                let claim = format!("{}/{}: {}", self.file, job.id, step.says);
+                let claimed = local(config, here).any(|(_, def)| def.replaces.contains(&claim));
+                !claimed && step.same_as(config, here, job.os).is_none()
+            });
+            let missing = missing.map(|step| without_hash(&step.says).to_string());
+            let all = missing.chain(job.unknown.iter().cloned());
+            out.extend(all.map(|step| format!("{}/{}: {step}", self.file, job.id)));
+        }
+        out
+    }
+}
+
+fn skipped_in(plan: &Plan) -> BTreeSet<String> {
+    plan.iter()
+        .filter(|(_, p)| matches!(p, Planned::Skipped { .. }))
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// The checks that run on this computer.
@@ -539,13 +736,13 @@ fn local(config: &Config, here: Os) -> impl Iterator<Item = (&String, &CheckDef)
 
 impl Check {
     /// The checks that run the same: one for the whole step, or one for each of its lines.
-    fn same_as(&self, config: &Config, here: Os) -> Option<BTreeSet<String>> {
+    fn same_as(&self, config: &Config, here: Os, os: Option<Os>) -> Option<BTreeSet<String>> {
         if self.github {
             return None;
         }
         let find = |text: &str| {
             local(config, here)
-                .find(|(_, def)| self.is(text, def))
+                .find(|(_, def)| self.is(text, def, os))
                 .map(|(name, _)| name.clone())
         };
         if let Some(whole) = find(&self.text) {
@@ -568,9 +765,10 @@ impl Check {
         (!out.is_empty()).then_some(out)
     }
 
-    fn is(&self, text: &str, def: &CheckDef) -> bool {
-        // They change how a program prints, and `CI` is set on GitHub anyway.
-        const NO_MATTER: &[&str] = &["CI", "CARGO_TERM_COLOR", "FORCE_COLOR", "NO_COLOR", "TERM"];
+    /// `os`: that of the job, whose own shell a step has when it names none.
+    fn is(&self, text: &str, def: &CheckDef, os: Option<Os>) -> bool {
+        // They change how a program prints.
+        const NO_MATTER: &[&str] = &["CARGO_TERM_COLOR", "FORCE_COLOR", "NO_COLOR", "TERM"];
         let folder = |dir: &str| {
             let parts = dir
                 .split(['/', '\\'])
@@ -580,7 +778,11 @@ impl Check {
         let there = folder(self.dir.as_deref().unwrap_or(""));
         let here = def.cwd.as_ref().map(|d| folder(&d.to_string_lossy()));
         let settings = |env: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-            let matters = env.iter().filter(|(k, _)| !NO_MATTER.contains(&k.as_str()));
+            let matters = env.iter().filter(|(k, v)| {
+                // Both sides have this one: GitHub sets it, and so does preci for such a check.
+                let same = k.as_str() == "CI" && v.as_str() == "true";
+                !same && !NO_MATTER.contains(&k.as_str())
+            });
             matters
                 // What the step can't do without is `github`.
                 .filter(|(_, v)| !v.contains("${{"))
@@ -590,16 +792,38 @@ impl Check {
         if there != here.unwrap_or_default() || settings(&self.env) != settings(&def.env) {
             return false;
         }
-        match def.run.as_slice() {
-            [script] if def.shell => {
-                let own = ["set -eo pipefail\n", "set -e\n"]
-                    .iter()
-                    .find_map(|start| script.strip_prefix(start));
-                own.unwrap_or(script).trim() == text
-            }
-            words => words_of(text).is_some_and(|w| w == words),
+        let words = words_of(text);
+        let [script] = def.run.as_slice() else {
+            return words.is_some_and(|w| w == def.run);
+        };
+        if !def.shell {
+            return words.is_some_and(|w| w == def.run);
         }
+        // One plain command ends as it ends, in any shell.
+        let (given, body) = strictness(script);
+        if words.is_some() {
+            return body == text;
+        }
+        // PowerShell reads the text in another way.
+        if self.shell.is_none() && os == Some(Os::Windows) {
+            return false;
+        }
+        let (wanted, _) = strictness(&with_shell(text, self.shell.as_ref()));
+        body == text && given >= wanted
     }
+}
+
+/// How soon a script ends at a failure: 0 at its end, 1 at the first command, 2 also in a pipe. And
+/// its text without the line that says so.
+fn strictness(script: &str) -> (u8, &str) {
+    let script = script.trim();
+    let (said, body) = [("set -eo pipefail\n", 2), ("set -e\n", 1)]
+        .iter()
+        .find_map(|(start, level)| Some((*level, script.strip_prefix(start)?)))
+        .unwrap_or((0, script));
+    // preci runs more than one line as GitHub's `shell: bash` does.
+    let lines = script.lines().count() > 1;
+    (if lines { 2 } else { said }, body.trim())
 }
 
 /// The words of `line` when it is one plain command.
@@ -620,389 +844,203 @@ fn words_of(line: &str) -> Option<Vec<String>> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Editing
+// The mark
 
-impl HostedFile {
-    /// `text`, the file, with the conditions that `plan` asks for. `Err` when that can't be done
-    /// line by line: then the line to add by hand is in it.
-    pub fn edit(&self, text: &str, plan: &Plan, default: &str) -> Result<String, String> {
-        let mut out = text.to_string();
-        for (id, planned) in plan {
-            let Some(job) = self.jobs.iter().find(|j| j.id == *id && !j.prepared) else {
-                continue;
-            };
-            let condition = match planned {
-                Planned::Skipped { after_skipped, .. } => {
-                    self.condition(job, *after_skipped, default)
-                }
-                Planned::RunsAfter => AFTER.to_string(),
-                _ => continue,
-            };
-            let line = format!("if: ${{{{ {condition} }}}}");
-            if job.condition.as_deref() == Some(condition.as_str()) {
-                continue;
-            }
-            let by_hand = || {
-                format!(
-                    "preci can't edit the job `{id}` in {} without changing more. Add this line to it by hand: {line}",
-                    self.file
-                )
-            };
-            let old = job.condition.is_some().then_some("if:");
-            out = put(&out, "jobs", id, &line, old).ok_or_else(by_hand)?;
-            // Nothing else may have changed.
-            let parsed = |t: &str| serde_norway::from_str::<Value>(t).ok();
-            let (mut was, mut is) = (parsed(text), parsed(&out));
-            for value in [&mut was, &mut is] {
-                strip_conditions(value.as_mut());
-            }
-            let set = parsed(&out).and_then(|v| expression(Some(&v["jobs"][id.as_str()]["if"])));
-            if was.is_none() || was != is || set.as_deref() != Some(condition.as_str()) {
-                return Err(by_hand());
-            }
-        }
-        Ok(out)
-    }
-
-    fn condition(&self, job: &HostedJob, after_skipped: bool, default: &str) -> String {
-        let hand = match self.by_hand {
-            true => "github.event_name == 'workflow_dispatch' || ",
-            false => "",
-        };
-        let mark = format!(
-            "{hand}github.run_attempt > 1 || (github.base_ref != '' && github.base_ref != '{default}') || !contains(vars[format('{VARIABLE}{{0}}', github.event.pull_request.head.sha || github.sha)], format('{{0}}:{}/{};', github.head_ref || github.ref))",
-            self.file, job.id
-        );
-        let mut parts = Vec::new();
-        if after_skipped {
-            parts.push(AFTER.to_string());
-        }
-        if let Some(own) = &job.condition {
-            parts.push(format!("({own})"));
-        }
-        if parts.is_empty() {
-            return mark;
-        }
-        parts.push(format!("({mark})"));
-        parts.join(" && ")
-    }
-
-    /// `text` without runs that nobody needs: one that a newer push replaced is cancelled, and a
-    /// commit of a pull request isn't checked twice. Unchanged unless the file only checks and says
-    /// nothing about either.
-    pub fn tidy(&self, text: &str, default: &str) -> String {
-        let Ok(parsed) = serde_norway::from_str::<Value>(text) else {
-            return text.to_string();
-        };
-        if !self.only_checks || self.never.is_some() {
-            return text.to_string();
-        }
-        let end = line_end(text);
-        let mut out = text.to_string();
-        if parsed.get("concurrency").is_none()
-            && let Some(at) = start_of(&out, "jobs:")
-        {
-            let block = [
-                format!("concurrency:{ADDED}"),
-                format!(
-                    "  group: ${{{{ github.workflow }}}}-${{{{ github.event.pull_request.number || github.ref }}}}{ADDED}"
-                ),
-                format!(
-                    "  cancel-in-progress: ${{{{ github.ref != 'refs/heads/{default}' }}}}{ADDED}"
-                ),
-            ];
-            out.insert_str(at, &(block.join(end) + end));
-        }
-        // Without filters both start for the same commit, and both report the same checks.
-        let events = parsed.get("on").map(|on| events_of(Some(on)));
-        let events = events.unwrap_or_default();
-        let free = |event: &str| {
-            events
-                .iter()
-                .any(|(e, filter)| e == event && filter.is_none_or(Value::is_null))
-        };
-        if free("push") && free("pull_request") {
-            let branches = format!("    branches: [{default}]{ADDED}");
-            if let Some(at) = start_of(&out, "on: [") {
-                let old = out[at..].lines().next().unwrap_or_default().to_string();
-                let mut lines = vec![format!("{BEFORE}{old}"), format!("on:{ADDED}")];
-                for (event, _) in &events {
-                    lines.push(format!("  {event}:{ADDED}"));
-                    if event == "push" {
-                        lines.push(branches.clone());
-                    }
-                }
-                out.replace_range(at..at + old.len(), &lines.join(end));
-            } else if let Some(at) = start_of(&out, "on:")
-                && let Some(push) = out[at..].find("\n  push:").map(|i| at + i + 1)
-            {
-                let stop = out[push..].find('\n').map_or(out.len(), |i| push + i + 1);
-                out.insert_str(stop, &format!("{branches}{end}"));
-            }
-        }
-        match serde_norway::from_str::<Value>(&out) {
-            Ok(after) if after["jobs"] == parsed["jobs"] => out,
-            _ => text.to_string(),
-        }
-    }
-
-    /// `text` with one leg of each matrix over systems as a job of its own, when that leg is for
-    /// `here` and nothing else changes: the check keeps its name, and the other legs stay.
-    pub fn split(&self, text: &str, here: Os) -> String {
-        let mut out = text.to_string();
-        for job in &self.jobs {
-            if let Some(new) = split_job(&out, job, &self.jobs, here) {
-                out = new;
-            }
-        }
-        out
-    }
+/// What the workflows of a commit are judged by.
+pub struct Now<'a> {
+    pub config: &'a Config,
+    pub here: Os,
+    pub default: &'a str,
+    /// Why a check says nothing good about the commit. `None`: it does.
+    pub fails: &'a dyn Fn(&str) -> Option<String>,
+    /// The files in which the commit differs from the default branch.
+    pub changed: &'a [String],
 }
 
-fn split_job(text: &str, job: &HostedJob, all: &[HostedJob], here: Os) -> Option<String> {
-    let parsed: Value = serde_norway::from_str(text).ok()?;
-    let raw = &parsed["jobs"][job.id.as_str()];
-    let matrix = raw["strategy"]["matrix"].as_mapping()?;
-    let (key, legs) = matrix.iter().next().filter(|_| matrix.len() == 1)?;
-    let key = key.as_str()?;
-    let legs: Vec<&str> = legs
-        .as_sequence()?
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<_>>()?;
-    let leg = *legs.iter().find(|l| system_of(l) == Some(here))?;
-    let used = format!("${{{{ matrix.{key} }}}}");
-    let new_id = format!("{}-{}", job.id, leg.replace('.', "-"));
-    let waited = all.iter().any(|j| j.needs.contains(&job.id));
-    let taken = all.iter().any(|j| j.id.eq_ignore_ascii_case(&new_id));
-    if legs.len() < 2 || raw["runs-on"].as_str() != Some(&used) || waited || taken || job.leaves {
-        return None;
-    }
-    let block = block_of(text, "jobs", &job.id)?;
-    let body = &text[block.clone()];
-    let end = line_end(text);
-    let lines: Vec<&str> = body.lines().collect();
-    let child = indent(lines.get(1..)?.iter().find(|l| is_code(l))?);
-    // Its own block without `strategy:`.
-    let mut copy = Vec::new();
-    let mut inside = false;
-    for line in &lines[1..] {
-        if is_code(line) && indent(line) <= child {
-            inside = line.trim_start().starts_with("strategy:");
-        }
-        if !inside {
-            copy.push(line.replace(&used, leg));
-        }
-    }
-    if copy.iter().any(|l| l.contains("matrix.")) {
-        return None;
-    }
-    while copy.last().is_some_and(|l| l.trim().is_empty()) {
-        copy.pop();
-    }
-    if raw["name"].is_null() {
-        copy.insert(0, format!("{}name: {} ({leg})", " ".repeat(child), job.id));
-    }
-    let list = format!("{key}: [");
-    let at = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with(&list))?;
-    let rest: Vec<&str> = legs.iter().copied().filter(|l| *l != leg).collect();
-    let pad = " ".repeat(indent(lines[at]));
-    let mut kept: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    kept[at] = format!(
-        "{pad}{BEFORE}{}{end}{pad}{key}: [{}]{ADDED}",
-        lines[at].trim_start(),
-        rest.join(", ")
-    );
-    let pad = " ".repeat(indent(lines[0]));
-    let mut new = vec![format!("{pad}{}", BLOCK.0), format!("{pad}{new_id}:")];
-    new.extend(copy);
-    new.push(format!("{pad}{}", BLOCK.1));
-    let mut out = text[..block.start].to_string();
-    for line in new.iter().chain(&kept) {
-        out.push_str(line);
-        out.push_str(end);
-    }
-    out.push_str(&text[block.end..]);
-    let after: Value = serde_norway::from_str(&out).ok()?;
-    let (mut was, mut is) = (raw.clone(), after["jobs"][new_id.as_str()].clone());
-    let steps = |v: &Value| serde_norway::to_string(&v["steps"]).unwrap_or_default();
-    let same_steps = steps(&was).replace(&used, leg) == steps(&is);
-    let left = after["jobs"][job.id.as_str()]["strategy"]["matrix"][key]
-        .as_sequence()?
-        .len();
-    for job in [&mut was, &mut is] {
-        let map = job.as_mapping_mut()?;
-        for key in ["steps", "strategy", "name", "runs-on"] {
-            map.remove(key);
-        }
-    }
-    let jobs = |v: &Value| v["jobs"].as_mapping().map_or(0, |m| m.len());
-    (same_steps && left + 1 == legs.len() && jobs(&after) == jobs(&parsed) + 1)
-        .then_some(out)
-        .filter(|_| {
-            serde_norway::to_string(&was)
-                .ok()
-                .map(|t| t.replace(&used, leg))
-                == serde_norway::to_string(&is).ok()
-        })
+/// What a passing run means for one job.
+#[derive(Debug)]
+pub struct Verdict {
+    pub file: String,
+    pub job: String,
+    /// Its `if:` has preci's condition.
+    pub prepared: bool,
+    /// A push to a branch starts it.
+    pub push: bool,
+    pub pull_request: bool,
+    /// Why GitHub has to run it. `None`: it can be skipped.
+    pub runs: Option<String>,
 }
 
-/// `.preci.yml` with `steps` as what `check` stands in for.
-pub fn claim(text: &str, check: &str, steps: &[String]) -> Result<String, String> {
-    let quoted: Vec<String> = steps
+/// Which jobs of `files` (name and text) can be skipped, exactly as they are. Whatever isn't what
+/// preci would have written gets no mark: a condition is evaluated on GitHub, by its text, and not
+/// as it was meant.
+pub fn judge(root: &Path, files: &[(String, String)], now: &Now) -> Vec<Verdict> {
+    let mut read_all = Vec::new();
+    let mut strange: Option<String> = None;
+    for (file, text) in files {
+        match read(root, file, text) {
+            Ok(read) => read_all.push(read),
+            Err(_) if uses_marks(text) => {
+                strange.get_or_insert(format!("preci can't read {file}, which uses marks, too"));
+            }
+            Err(_) => {}
+        }
+    }
+    let known: Vec<String> = read_all
         .iter()
-        .map(|s| serde_json::Value::from(s.as_str()).to_string())
+        .flat_map(|f| f.jobs.iter().map(move |j| target(&f.file, &j.id)))
         .collect();
-    let line = format!("replaces: [{}]", quoted.join(", "));
-    let by_hand = || {
-        format!(
-            "preci can't edit the check `{check}` in .preci.yml. Add this line to it by hand: {line}"
-        )
-    };
-    let parsed = |t: &str| preci_core::config::parse_config(t).ok();
-    let was = parsed(text).ok_or_else(by_hand)?;
-    if was
-        .checks
-        .get(check)
-        .is_none_or(|def| !def.replaces.is_empty())
-    {
-        return Err(by_hand());
-    }
-    let out = put(text, "checks", check, &line, None).ok_or_else(by_hand)?;
-    let mut is = parsed(&out).ok_or_else(by_hand)?;
-    let def = is.checks.get_mut(check).ok_or_else(by_hand)?;
-    if std::mem::take(&mut def.replaces) != steps || is != was {
-        return Err(by_hand());
-    }
-    Ok(out)
-}
-
-/// `text` without anything that preci added.
-pub fn take_out(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_block = false;
-    for line in text.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\n', '\r']);
-        if bare.trim_start() == BLOCK.0 {
-            in_block = true;
+    // Which entries make somebody else react, and who that is.
+    let mut asked: BTreeMap<String, String> = BTreeMap::new();
+    for file in &read_all {
+        if file.strange {
+            strange.get_or_insert(format!(
+                "{} uses marks in a way that preci didn't write",
+                file.file
+            ));
         }
-        if in_block {
-            in_block = bare.trim_start() != BLOCK.1;
-        } else if let Some((pad, old)) = bare
-            .split_once(BEFORE)
-            .filter(|(pad, _)| pad.trim().is_empty())
-        {
-            out.push_str(pad);
-            out.push_str(old);
-            out.push_str(&line[bare.len()..]);
-        } else if !bare.ends_with(ADDED) {
-            out.push_str(line);
+        for job in &file.jobs {
+            let me = format!("`{}/{}`", file.file, job.id);
+            if let Some(ours) = &job.ours
+                && !ours.is_for(&file.file, &job.id)
+            {
+                asked
+                    .entry(target(&ours.file, &ours.job))
+                    .or_insert(format!("{me} asks for its mark, too"));
+            }
+            let Some(odd) = &job.odd else { continue };
+            let odd = odd.to_lowercase();
+            let named: Vec<&String> = known.iter().filter(|t| odd.contains(*t)).collect();
+            if named.is_empty() || named.len() != odd.matches("vars").count() {
+                strange.get_or_insert(format!(
+                    "the `if:` of {me} uses marks in a way that preci didn't write"
+                ));
+            }
+            for one in named {
+                asked
+                    .entry(one.clone())
+                    .or_insert(format!("the `if:` of {me} is not as preci wrote it"));
+            }
         }
+    }
+    let mut out = Vec::new();
+    for file in read_all.iter().filter(|f| f.starts_by_itself()) {
+        let follower = read_all.iter().find(|f| f.after.contains(&file.name));
+        let path = format!(".github/workflows/{}", file.file);
+        let of_file = strange.clone().or_else(|| {
+            let follower = follower?;
+            Some(format!(
+                "`{}` starts after this workflow and looks at how it ended",
+                follower.name
+            ))
+        });
+        let of_file = of_file.or_else(|| {
+            let differs = now.changed.contains(&path);
+            differs.then(|| format!("the file differs from `{}`", now.default))
+        });
+        let mut plan: Plan = Vec::new();
+        for job in &file.jobs {
+            let why = of_file
+                .clone()
+                .or_else(|| asked.get(&target(&file.file, &job.id)).cloned())
+                .or_else(|| file.why_not(job, now));
+            plan.push((
+                job.id.clone(),
+                match why {
+                    Some(why) => Planned::Runs(why),
+                    None => file.plan_job(job, now.config, now.here),
+                },
+            ));
+        }
+        for (_, planned) in &mut plan {
+            if let Planned::Skipped { checks, .. } = planned
+                && let Some(why) = checks.iter().find_map(|c| (now.fails)(c))
+            {
+                *planned = Planned::Runs(why);
+            }
+        }
+        file.settle(
+            &mut plan,
+            |job, skipped| {
+                let safe = skipped.contains(&job.id) || file.runs_after(job);
+                (!safe).then_some("without a condition that lets it run then")
+            },
+            now.default,
+        );
+        out.extend(plan.into_iter().map(|(id, planned)| Verdict {
+            prepared: file.jobs.iter().any(|j| j.id == id && uses(j)),
+            file: file.file.clone(),
+            job: id,
+            push: file.starts_on_pushes(now.default),
+            pull_request: file.pulls,
+            runs: match planned {
+                Planned::Skipped { .. } => None,
+                Planned::OtherSystem { .. } => {
+                    Some("it is for another system, and no check says that it counts for it".into())
+                }
+                Planned::Changed { .. } => {
+                    Some("a step changed after a check said that it stands in for it".into())
+                }
+                Planned::RunsAfter => Some("nothing here stands in for it".into()),
+                Planned::Runs(why) => Some(why),
+            },
+        }));
     }
     out
 }
 
-fn strip_conditions(file: Option<&mut Value>) {
-    let jobs = file
-        .and_then(|f| f.get_mut("jobs"))
-        .and_then(Value::as_mapping_mut);
-    for (_, job) in jobs.into_iter().flatten() {
-        if let Some(job) = job.as_mapping_mut() {
-            job.remove("if");
+/// Somebody meant this job to be skipped.
+fn uses(job: &HostedJob) -> bool {
+    job.ours.is_some() || job.odd.is_some()
+}
+
+/// How an entry names a job, in lower case because GitHub compares without regard to it.
+fn target(file: &str, job: &str) -> String {
+    format!(":{file}/{job};").to_lowercase()
+}
+
+impl HostedFile {
+    /// Why the condition of `job` on the commit is no reason to skip it.
+    fn why_not(&self, job: &HostedJob, now: &Now) -> Option<String> {
+        let ours = match (&job.ours, &job.odd) {
+            (Some(ours), _) if ours.is_for(&self.file, &job.id) => ours,
+            (Some(ours), _) => {
+                return Some(format!(
+                    "its `if:` asks for the mark of `{}/{}`",
+                    ours.file, ours.job
+                ));
+            }
+            (None, Some(_)) => return Some("its `if:` is not as preci wrote it".into()),
+            (None, None) => return Some("it doesn't have the condition".into()),
+        };
+        if ours.default != now.default {
+            return Some(format!("its `if:` is about the branch `{}`", ours.default));
         }
+        let file = reads::first_changed(&job.reads, now.changed)?;
+        Some(format!(
+            "`{file}` changed, and only GitHub installs from it"
+        ))
     }
 }
 
-fn line_end(text: &str) -> &'static str {
-    if text.contains("\r\n") { "\r\n" } else { "\n" }
-}
-
-fn indent(line: &str) -> usize {
-    line.len() - line.trim_start_matches(' ').len()
-}
-
-fn is_code(line: &str) -> bool {
-    let line = line.trim();
-    !line.is_empty() && !line.starts_with('#')
-}
-
-/// Where the line that starts with `start` begins, when it stands at the left edge.
-fn start_of(text: &str, start: &str) -> Option<usize> {
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        if line.starts_with(start) {
-            return Some(at);
-        }
-        at += line.len();
-    }
-    None
-}
-
-/// The lines of `section.name` in `text`, from its key up to the next thing beside it.
-fn block_of(text: &str, section: &str, name: &str) -> Option<std::ops::Range<usize>> {
-    let mut at = start_of(text, &format!("{section}:"))?;
-    let mut lines = text[at..].split_inclusive('\n');
-    at += lines.next()?.len();
-    let (mut own, mut start, mut end) = (None, None, at);
-    for line in lines {
-        if is_code(line) {
-            let depth = indent(line);
-            if depth == 0 {
-                break;
-            }
-            let own = *own.get_or_insert(depth);
-            if start.is_some() && depth <= own {
-                break;
-            }
-            let key = line
-                .trim_start()
-                .split('#')
-                .next()
-                .unwrap_or_default()
-                .trim_end();
-            let is_it = [
-                format!("{name}:"),
-                format!("\"{name}\":"),
-                format!("'{name}':"),
-            ];
-            if depth == own && is_it.iter().any(|k| k == key) {
-                start = Some(at);
+/// The checks of `config` that stand in for a hosted job with preci's condition. They run with `CI`
+/// set, as the steps do on GitHub.
+pub fn stand_ins(
+    root: &Path,
+    files: &[(String, String)],
+    config: &Config,
+    here: Os,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (file, text) in files.iter().filter(|(_, text)| uses_marks(text)) {
+        let Ok(read) = read(root, file, text) else {
+            continue;
+        };
+        for job in read.jobs.iter().filter(|j| uses(j)) {
+            if let Planned::Skipped { checks, .. } = read.plan_job(job, config, here) {
+                out.extend(checks);
             }
         }
-        at += line.len();
-        if start.is_some() && is_code(line) {
-            end = at;
-        }
     }
-    start.map(|start| start..end)
-}
-
-/// `text` with `line` as the first one of `section.name`, or in place of the line there that starts
-/// with `old`.
-fn put(text: &str, section: &str, name: &str, line: &str, old: Option<&str>) -> Option<String> {
-    let block = block_of(text, section, name)?;
-    let end = line_end(text);
-    let mut at = block.start;
-    let mut lines = text[block].split_inclusive('\n');
-    at += lines.next().filter(|l| l.ends_with('\n'))?.len();
-    let first = lines.clone().find(|l| is_code(l))?;
-    let depth = indent(first);
-    let pad = " ".repeat(depth);
-    let mut out = text.to_string();
-    let Some(old) = old else {
-        out.insert_str(at, &format!("{pad}{line}{ADDED}{end}"));
-        return Some(out);
-    };
-    for l in lines {
-        if indent(l) == depth && l.trim_start().starts_with(old) {
-            let bare = l.trim_end_matches(['\n', '\r']);
-            let new = format!("{pad}{BEFORE}{}{end}{pad}{line}{ADDED}", bare.trim_start());
-            out.replace_range(at..at + bare.len(), &new);
-            return Some(out);
-        }
-        at += l.len();
-    }
-    None
+    out
 }

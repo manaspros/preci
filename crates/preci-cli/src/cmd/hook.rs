@@ -444,6 +444,10 @@ impl HookBackend for CliBackend {
         }
         Ok((!said.is_empty()).then(|| said.join("\n")))
     }
+
+    fn before_pull_request(&self, cwd: Option<&Path>) -> Option<String> {
+        crate::hosted_mark::before_pull_request(&repo_at(cwd).ok()??)
+    }
 }
 
 /// The config, telling a `.preci.yml` the user has to fix from a failure of preci itself.

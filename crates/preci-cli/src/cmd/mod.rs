@@ -93,7 +93,7 @@ pub enum Commands {
     Hook(hook::HookArgs),
     /// Show what GitHub Actions does for this repo, and turn the workflows that only check off or on.
     Hosted(hosted::HostedArgs),
-    /// Print the workflow snippet that skips CI for commits preci verified.
+    /// Say what the commit status `preci` is, or post it for HEAD.
     Signoff(signoff::SignoffArgs),
     /// Connect this computer to your org's preci server.
     Login(login::LoginArgs),

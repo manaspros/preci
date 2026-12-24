@@ -207,6 +207,12 @@ pub trait HookBackend {
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// Called right before `gh pr create` goes ahead, whatever came of the checks. This is where
+    /// GitHub is told that it can't skip jobs any more, when the default branch moved since the push.
+    /// Returns what to tell the agent.
+    fn before_pull_request(&self, _cwd: Option<&Path>) -> Option<String> {
+        None
+    }
     /// What to tell the agent about the refs a `git push` names (`sources`) that are not at
     /// HEAD: the hook only ever checks HEAD. `None` when there are none.
     fn unchecked_note(&self, _cwd: Option<&Path>, _sources: &[String]) -> Option<String> {
@@ -373,6 +379,12 @@ fn check_push(stdin: &str, backend: &dyn HookBackend, wakes: bool) -> HookRespon
     };
     m.look_at_folder();
     let mut response = answer(&m, backend, wakes);
+    if m.trigger == Trigger::Pr
+        && response.exit_code == 0
+        && let Some(why) = backend.before_pull_request(m.cwd.as_deref())
+    {
+        response.say_first(&format!("{why}\n"));
+    }
     let unseen = m.not_seen();
     if !unseen.is_empty() {
         response.say_first(&unseen);

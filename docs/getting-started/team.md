@@ -166,10 +166,13 @@ can answer, so a coding agent can't do it.
 
 These stay on, each with the reason: a workflow that releases, deploys, publishes, runs on a
 schedule or for tags, or that has a step preci doesn't understand; one that another workflow waits
-for; and one with a check that the default branch requires, because without it no pull request could
-be merged. preci needs `gh` with write access to the repo, and a git hook that works.
+for; and one with a check that a protected branch or a rule requires, because without it no pull
+request could be merged. preci also names each step that no check on your computer does. preci needs
+`gh` with write access to the repo, and a git hook that works.
 
-`preci hosted on` turns on again what preci turned off, and nothing else. `preci status` and
+`preci hosted on` turns on again what preci turned off, and nothing else. It works only in the clone
+where `preci hosted off` ran, because only that one has the list. In another clone `preci hosted` shows
+the `gh` command for each workflow that is off. `preci status` and
 `preci doctor` say so as long as something is off.
 
 ## Next

@@ -196,6 +196,15 @@ pub(crate) async fn run_resolved(
     }
     let on_no_resources = crate::machine::on_no_resources(repo, &config, compliance);
     let mut selected: IndexMap<String, CheckDef> = config.checks.clone();
+    // They stand in for steps on GitHub, which have this. It is part of what a result is about.
+    let workflows = crate::cmd::hosted::workflow_texts(repo);
+    for name in
+        preci_discover::skip::stand_ins(&repo.root, &workflows, &config, crate::hosted_mark::here())
+    {
+        if let Some(def) = selected.get_mut(&name) {
+            def.env.entry("CI".into()).or_insert_with(|| "true".into());
+        }
+    }
     if !opts.only.is_empty() {
         for name in &opts.only {
             if let Some(off) = off.iter().find(|off| off.name == *name) {

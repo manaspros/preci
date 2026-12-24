@@ -11,21 +11,24 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use clap::{Args, Subcommand};
 use dialoguer::{Confirm, Select};
-use preci_core::config::Where;
+use preci_core::config::{Config, Where};
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_core::repo_name::RepoName;
 use preci_discover::hosted::{self, HostedWorkflow};
+use preci_discover::skip;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ci::clean_name;
 use super::ci::gh::{Gh, GhError};
-use super::setup::interactive_now;
+use super::setup::cannot_ask_now;
 use super::store::fail;
 use crate::ux::theme;
 
 mod plan;
+
+pub(crate) use plan::workflow_texts;
 
 #[derive(Args, Debug, Default)]
 pub struct HostedArgs {
@@ -135,7 +138,7 @@ pub(crate) fn ask_where() {
     println!();
     let answer = match test_answer() {
         Some(answer) => Some(answer),
-        None if !interactive_now() => return,
+        None if cannot_ask_now().is_some() => return,
         None => {
             theme::init();
             Select::with_theme(&theme::theme())
@@ -176,6 +179,9 @@ pub(crate) struct Off {
     /// `acme/app`.
     pub repo: String,
     pub workflows: Vec<OffWorkflow>,
+    /// The same for the repos that `origin` was before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<Off>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,8 +197,58 @@ impl Off {
 
     /// `None` when nothing is off.
     pub fn of(repo: &Repo) -> Option<Off> {
-        let off: Off = serde_json::from_slice(&std::fs::read(Off::file(repo)).ok()?).ok()?;
-        (!off.workflows.is_empty()).then_some(off)
+        Off::load(repo).filter(|off| !off.workflows.is_empty())
+    }
+
+    fn load(repo: &Repo) -> Option<Off> {
+        serde_json::from_slice(&std::fs::read(Off::file(repo)).ok()?).ok()
+    }
+
+    /// What is off in the repo that is called `slug` now and has the workflows `now`. An id is there
+    /// only once on GitHub, so it tells a repo with a new name from another one.
+    fn in_repo(repo: &Repo, slug: &str, now: &[Listed]) -> Off {
+        let mut all: Vec<Off> = Vec::new();
+        if let Some(mut first) = Off::load(repo) {
+            let others = std::mem::take(&mut first.others);
+            all.push(first);
+            all.extend(others);
+        }
+        let is_it = |off: &Off| match off
+            .workflows
+            .iter()
+            .any(|w| now.iter().any(|n| n.id == w.id))
+        {
+            true => true,
+            false => off.repo == slug,
+        };
+        let (mine, others): (Vec<Off>, Vec<Off>) = all.into_iter().partition(is_it);
+        let mut out = Off {
+            repo: slug.to_string(),
+            workflows: vec![],
+            others: others
+                .into_iter()
+                .filter(|o| !o.workflows.is_empty())
+                .collect(),
+        };
+        for w in mine.into_iter().flat_map(|off| off.workflows) {
+            if !out.has(w.id) {
+                out.workflows.push(w);
+            }
+        }
+        out
+    }
+
+    fn print_others(&self) {
+        for other in &self.others {
+            println!(
+                "In {}, which `origin` was before, preci turned off {}. To turn it on there:",
+                other.repo,
+                other.names().join(", ")
+            );
+            for w in &other.workflows {
+                println!("  gh workflow enable {} -R {}", w.id, other.repo);
+            }
+        }
     }
 
     fn save(&self, repo: &Repo) -> Outcome<()> {
@@ -240,6 +296,7 @@ pub(crate) fn warn_without_hook() {
 struct GitHub<'a> {
     repo: &'a Repo,
     gh: Gh,
+    name: RepoName,
     slug: String,
 }
 
@@ -277,7 +334,12 @@ impl<'a> GitHub<'a> {
             repo,
             gh: Gh::new(repo, &name, "preci hosted"),
             slug: name.slug().to_string(),
+            name,
         })
+    }
+
+    fn gh_with_limit(&self, limit: std::time::Duration) -> Gh {
+        Gh::new(self.repo, &self.name, "preci hosted").with_limit(limit)
     }
 
     fn json(&self, rest: &str) -> Outcome<Value> {
@@ -318,9 +380,8 @@ impl<'a> GitHub<'a> {
         Ok(bytes.ok().and_then(|bytes| String::from_utf8(bytes).ok()))
     }
 
-    /// The checks that `branch` wants before a merge.
-    fn required(&self, branch: &str) -> Outcome<Vec<String>> {
-        let branch = in_url(branch);
+    /// What some branch or rule wants before a merge, and which one it is.
+    fn required(&self, default: &str) -> Outcome<Required> {
         let names = |list: &Value, key: Option<&str>| -> Vec<String> {
             let items = list.as_array().into_iter().flatten();
             let name = |v: &Value| key.map_or(v.clone(), |key| v[key].clone());
@@ -328,25 +389,80 @@ impl<'a> GitHub<'a> {
                 .filter_map(|v| name(v).as_str().map(str::to_string))
                 .collect()
         };
-        let old = self.json(&format!("branches/{branch}"))?;
-        let old = &old["protection"]["required_status_checks"];
-        let mut all = names(&old["contexts"], None);
-        all.extend(names(&old["checks"], Some("context")));
-        let rules = match self
-            .gh
-            .json(&format!("rules/branches/{branch}?per_page=100"))
-        {
-            Ok(rules) => rules,
-            // No rules without the plan for them.
-            Err(GhError::Other(why)) if why.contains("Upgrade to GitHub") => Value::Null,
-            Err(e) => return Err(self.gh.explain(&e)),
+        let mut all = Required::default();
+        let by_branch = |all: &mut Required, about: &Value, name: &str| {
+            let old = &about["protection"]["required_status_checks"];
+            let mut checks = names(&old["contexts"], None);
+            checks.extend(names(&old["checks"], Some("context")));
+            all.checks
+                .extend(checks.into_iter().map(|c| (c, format!("`{name}`"))));
         };
-        for rule in rules.as_array().into_iter().flatten() {
-            let checks = &rule["parameters"]["required_status_checks"];
-            all.extend(names(checks, Some("context")));
+        let by_rules = |all: &mut Required, rules: &Value, who: &str| {
+            for rule in rules.as_array().into_iter().flatten() {
+                let about = &rule["parameters"];
+                let checks = names(&about["required_status_checks"], Some("context"));
+                all.checks
+                    .extend(checks.into_iter().map(|c| (c, who.to_string())));
+                if rule["type"] == "workflows" {
+                    let files = names(&about["workflows"], Some("path"));
+                    all.workflows
+                        .extend(files.into_iter().map(|f| (f, who.to_string())));
+                }
+            }
+        };
+        let branch = in_url(default);
+        by_branch(
+            &mut all,
+            &self.json(&format!("branches/{branch}"))?,
+            default,
+        );
+        let rules = self.rules(&format!("rules/branches/{branch}?per_page=100"))?;
+        by_rules(&mut all, &rules, &format!("`{default}`"));
+        // A release branch can want them, too, and a rule can be about branches that come later.
+        for about in self.pages("branches?protected=true")? {
+            let name = clean_name(about["name"].as_str().unwrap_or_default());
+            by_branch(&mut all, &about, &name);
         }
-        all.sort();
-        all.dedup();
+        for set in self.pages("rulesets?includes_parents=true")? {
+            let about_code = set["target"].as_str().is_none_or(|t| t == "branch");
+            let Some(id) = set["id"].as_u64().filter(|_| about_code) else {
+                continue;
+            };
+            if set["enforcement"] == "disabled" {
+                continue;
+            }
+            let about = self.rules(&format!("rulesets/{id}?includes_parents=true"))?;
+            let name = clean_name(set["name"].as_str().unwrap_or_default());
+            by_rules(&mut all, &about["rules"], &format!("the rule `{name}`"));
+        }
+        Ok(all)
+    }
+
+    /// `Null` when the plan of the repo has no rules.
+    fn rules(&self, rest: &str) -> Outcome<Value> {
+        match self.gh.json(rest) {
+            Ok(rules) => Ok(rules),
+            Err(GhError::Other(why)) if why.contains("Upgrade to GitHub") => Ok(Value::Null),
+            Err(e) => Err(self.gh.explain(&e)),
+        }
+    }
+
+    /// A list that GitHub sends in parts, without saying how long it is.
+    fn pages(&self, rest: &str) -> Outcome<Vec<Value>> {
+        let mut all = Vec::new();
+        for page in 1..=10 {
+            let page = match page {
+                1 => String::new(),
+                n => format!("&page={n}"),
+            };
+            let got = self.rules(&format!("{rest}&per_page=100{page}"))?;
+            let got = got.as_array().cloned().unwrap_or_default();
+            let last = got.len() < 100;
+            all.extend(got);
+            if last {
+                break;
+            }
+        }
         Ok(all)
     }
 
@@ -374,7 +490,7 @@ impl<'a> GitHub<'a> {
             .map(|(workflow, texts)| {
                 let keep = match &texts {
                     Err(why) => Some(why.clone()),
-                    Ok(texts) => keep_one(&workflow, texts, &required, &waiting, branch),
+                    Ok(texts) => keep_one(&workflow, texts, &required, &waiting),
                 };
                 Judged { workflow, keep }
             })
@@ -410,11 +526,8 @@ impl<'a> GitHub<'a> {
             println!("{} has no workflows on GitHub.", self.slug);
             return Ok(0);
         }
-        let off = Off::of(self.repo);
-        let by_preci = |id| {
-            let mut mine = off.iter().flat_map(|off| &off.workflows);
-            mine.any(|w| w.id == id)
-        };
+        let off = Off::in_repo(self.repo, &self.slug, &all);
+        let by_preci = |id| off.has(id);
         println!("Workflows of {} on GitHub:\n", self.slug);
         for w in &all {
             let state = match w.state.as_str() {
@@ -437,6 +550,7 @@ impl<'a> GitHub<'a> {
         if any_mine {
             println!("Turn on what preci turned off: preci hosted on\n");
         }
+        off.print_others();
         Ok(0)
     }
 
@@ -445,6 +559,9 @@ impl<'a> GitHub<'a> {
         if !hook.is_ok_and(|now| now.part("git-hook").works) {
             return Err("the git hook doesn't work in this repo, so nothing at all would check a push. Run `preci add git-hook`, then `preci hosted off`.".into());
         }
+        // Without the checks of this repo nobody can say what is checked nowhere then.
+        let resolved = crate::resolve::resolve(self.repo)
+            .map_err(|e| format!("nothing changed, because preci can't read the checks of this repo: {e:#}. Run `preci doctor`, then `preci hosted off`."))?;
         let about = self.json("")?;
         if about["permissions"]["push"] != true {
             return Err(format!(
@@ -480,7 +597,15 @@ impl<'a> GitHub<'a> {
         println!(
             "Pull requests from forks and from people without preci are then not checked at all."
         );
-        let gone = only_there(self.repo);
+        let steps = self.not_here(&off, &resolved.config, branch)?;
+        if !steps.is_empty() {
+            println!("No check on this computer does these steps, so they would run nowhere:\n");
+            for step in &steps {
+                println!("  {}", clean_name(step));
+            }
+            println!();
+        }
+        let gone = only_there(&resolved.config);
         if !gone.is_empty() {
             println!(
                 "These checks don't run on this computer, so they may then run nowhere: {}.",
@@ -499,18 +624,29 @@ impl<'a> GitHub<'a> {
         self.switch_off(&off)
     }
 
-    fn switch_off(&self, off: &[Listed]) -> Outcome<i32> {
-        let mut known = Off::of(self.repo).unwrap_or(Off {
-            repo: self.slug.clone(),
-            workflows: vec![],
-        });
-        if known.repo != self.slug {
-            // `origin` is another repo now, whose ids are others.
-            known = Off {
-                repo: self.slug.clone(),
-                workflows: vec![],
+    /// The steps in the workflows `off` that no check on this computer does.
+    fn not_here(&self, off: &[Listed], config: &Config, branch: &str) -> Outcome<Vec<String>> {
+        let mut out = Vec::new();
+        for w in off {
+            let here = std::fs::read_to_string(self.repo.root.join(&w.path)).ok();
+            let Some(text) = here.map_or_else(|| self.text_of(&w.path, branch), |t| Ok(Some(t)))?
+            else {
+                continue;
             };
+            let read = skip::read(&self.repo.root, w.file(), &text).map_err(|e| {
+                format!(
+                    "preci can't read {}: {}. Run `preci hosted`.",
+                    w.file(),
+                    clean_name(&e)
+                )
+            })?;
+            out.extend(read.not_here(config, crate::hosted_mark::here()));
         }
+        Ok(out)
+    }
+
+    fn switch_off(&self, off: &[Listed]) -> Outcome<i32> {
+        let mut known = Off::in_repo(self.repo, &self.slug, &self.workflows()?);
         let before = known.clone();
         // First, so that a crash in between can't leave one off that nobody remembers.
         for w in off.iter().filter(|w| !known.has(w.id)).collect::<Vec<_>>() {
@@ -555,14 +691,16 @@ impl<'a> GitHub<'a> {
     }
 
     fn turn_on(&self) -> Outcome<i32> {
-        let Some(mut known) = Off::of(self.repo).filter(|off| off.repo == self.slug) else {
+        let now = self.workflows()?;
+        let mut known = Off::in_repo(self.repo, &self.slug, &now);
+        if known.workflows.is_empty() {
             println!(
-                "preci turned nothing off in {} from here. To see all workflows, run `preci hosted`.",
+                "preci turned nothing off in {} from this clone. To see all workflows, run `preci hosted`.",
                 self.slug
             );
+            known.print_others();
             return Ok(0);
-        };
-        let now = self.workflows()?;
+        }
         let is_off = |all: &[Listed], id| all.iter().any(|n| n.id == id && n.state == OFF);
         let mut failed = Vec::new();
         for w in known.workflows.iter().filter(|w| is_off(&now, w.id)) {
@@ -584,6 +722,7 @@ impl<'a> GitHub<'a> {
             println!("✓ On again: {}. The next push runs it.", on.join(", "));
         }
         if known.workflows.is_empty() {
+            known.print_others();
             return Ok(0);
         }
         for why in &failed {
@@ -602,13 +741,20 @@ impl Off {
     }
 }
 
+/// What has to pass before a merge, each with the branch or the rule that wants it.
+#[derive(Default)]
+struct Required {
+    checks: Vec<(String, String)>,
+    /// Files, such as `.github/workflows/ci.yml`.
+    workflows: Vec<(String, String)>,
+}
+
 /// Why a workflow has to stay on although it may only check.
 fn keep_one(
     workflow: &Listed,
     texts: &[HostedWorkflow],
-    required: &[String],
+    required: &Required,
     waiting: &[(String, String)],
-    branch: &str,
 ) -> Option<String> {
     if let Some(why) = texts.iter().find_map(|t| t.keep.clone()) {
         return Some(clean_name(&why));
@@ -617,17 +763,29 @@ fn keep_one(
         return Some(format!("`{other}` starts after it"));
     }
     let checks = texts.iter().flat_map(|t| &t.checks);
-    let needed: Vec<String> = required
+    let instead = "so without it no pull request could be merged. To have its jobs skipped only for commits that passed here: preci hosted";
+    let mut files = required.workflows.iter();
+    if let Some((_, who)) = files.find(|(path, _)| *path == workflow.path) {
+        return Some(format!(
+            "{who} wants this workflow before a merge, {instead}"
+        ));
+    }
+    let mut needed = required
+        .checks
         .iter()
-        .filter(|context| checks.clone().any(|c| c.may_be(context)))
-        .map(|context| format!("`{}`", clean_name(context)))
+        .filter(|(context, _)| checks.clone().any(|c| c.may_be(context)));
+    let (_, who) = needed.clone().next()?;
+    let mut names: Vec<String> = needed
+        .by_ref()
+        .filter(|(_, other)| other == who)
+        .map(|(context, _)| format!("`{}`", clean_name(context)))
         .collect();
-    (!needed.is_empty()).then(|| {
-        format!(
-            "`{branch}` wants {} before a merge, so without it no pull request could be merged. To have its jobs skipped only for commits that passed here: preci hosted",
-            needed.join(", ")
-        )
-    })
+    names.sort();
+    names.dedup();
+    Some(format!(
+        "{who} wants {} before a merge, {instead}",
+        names.join(", ")
+    ))
 }
 
 fn print_kept(stay: &[Judged]) {
@@ -641,15 +799,36 @@ fn print_kept(stay: &[Judged]) {
 }
 
 /// The checks of this repo that never run on this computer.
-fn only_there(repo: &Repo) -> Vec<String> {
-    let Ok(resolved) = crate::resolve::resolve(repo) else {
-        return vec![];
-    };
-    let checks = resolved.config.checks.into_iter();
+fn only_there(config: &Config) -> Vec<String> {
+    let checks = config.checks.iter();
     checks
         .filter(|(_, def)| def.r#where == Where::Remote)
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// Whether GitHub skips pull requests, too. Without a person it doesn't.
+fn ask_pulls() -> bool {
+    const ANSWERS: [&str; 2] = ["Run pull requests on GitHub", "Skip them too"];
+    #[cfg(debug_assertions)]
+    if let Ok(says) = std::env::var("PRECI_TEST_PULLS") {
+        println!("{}", ANSWERS[usize::from(says == "skip")]);
+        return says == "skip";
+    }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("PRECI_TEST_SAYS").is_some() {
+        return false;
+    }
+    if cannot_ask_now().is_some() {
+        return false;
+    }
+    theme::init();
+    let answer = Select::with_theme(&theme::theme())
+        .with_prompt("What should GitHub do with pull requests?")
+        .items(ANSWERS)
+        .default(0)
+        .interact_on_opt(&console::Term::stdout());
+    matches!(answer, Ok(Some(1)))
 }
 
 /// Ask a person. `again`: the command to run when there is none.
@@ -664,9 +843,9 @@ fn ask(what: &str, yes: bool, again: &str) -> Outcome<bool> {
         println!("{what} {}", said.unwrap_or_default());
         return Ok(said == Some("yes"));
     }
-    if !interactive_now() {
+    if let Some(why) = cannot_ask_now() {
         return Err(format!(
-            "nothing changed, because there is no terminal to ask a person in. Run `{again}` in a terminal."
+            "nothing changed, because {why}. Run `{again}` in a terminal."
         ));
     }
     theme::init();

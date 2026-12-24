@@ -751,7 +751,7 @@ pub(crate) fn surely_no_check(text: &str) -> bool {
     })
 }
 
-fn prepares_or_publishes(words: &[&str]) -> bool {
+pub(crate) fn prepares_or_publishes(words: &[&str]) -> bool {
     const KEYWORDS: &str = "if then elif else fi while until do done ! { } time exec sudo doas env";
     // `test`, `[`, `exit`, `false` and `grep` are not here: a step can fail by them.
     const GLUE: &str = "\

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use preci_core::config::{Config, Os, parse_config};
-use preci_discover::skip::{self, HostedFile, Planned};
+use preci_discover::skip::{self, Event, HostedFile, Planned};
 
 const CI: &str = "\
 name: CI # the name
@@ -49,6 +49,15 @@ fn plan(text: &str, config: &Config, here: Os) -> (BTreeSet<String>, String) {
         }
     }
     (yes, why)
+}
+
+/// What a check has to say about the step of `job` on another system.
+fn claim_of(text: &str, job: &str) -> String {
+    let plan = read(text).plan(&both(), Os::Windows, "main");
+    match &plan.iter().find(|(id, _)| id == job).unwrap().1 {
+        Planned::OtherSystem { claims, .. } => claims[0].step.clone(),
+        other => panic!("{other:?}"),
+    }
 }
 
 fn names(list: &[&str]) -> BTreeSet<String> {
@@ -114,10 +123,26 @@ fn each_line_of_a_step_can_have_its_own_check() {
 fn another_system_counts_only_when_the_checks_say_so() {
     let (yes, why) = plan(CI, &both(), Os::Windows);
     assert!(yes.is_empty() && why.contains("OtherSystem"), "{why}");
-    let said = config(
-        "  test:\n    run: [npm, test]\n    replaces: [\"ci.yml/test: npm test\"]\n  lint:\n    run: [npx, eslint, .]\n    replaces: [\"ci.yml/lint: npm run lint\"]\n",
-    );
+    let (test, lint) = (claim_of(CI, "test"), claim_of(CI, "lint"));
+    assert!(test.starts_with("ci.yml/test: npm test #"), "{test}");
+    let said = config(&format!(
+        "  test:\n    run: [npm, test]\n    replaces: [\"{test}\"]\n  lint:\n    run: [npx, eslint, .]\n    replaces: [\"{lint}\"]\n",
+    ));
     assert_eq!(plan(CI, &said, Os::Windows).0, names(&["test", "lint"]));
+    // Without the number, or after any part of the step changed, it is asked about again.
+    let old = config("  test:\n    run: [npm, test]\n    replaces: [\"ci.yml/test: npm test\"]\n");
+    assert!(plan(CI, &old, Os::Windows).1.contains("Changed"));
+    for more in ["env: {SUITE: all}", "working-directory: web", "shell: bash"] {
+        let text = CI.replace(
+            "- run: npm test",
+            &format!("- run: npm test\n        {more}"),
+        );
+        let (yes, why) = plan(&text, &said, Os::Windows);
+        assert!(
+            !yes.contains("test") && why.contains("Changed"),
+            "{more}: {why}"
+        );
+    }
     // The claim is about one step. A job alone, as for the savings, covers nothing.
     let job = config(
         "  lint:\n    run: [npx, eslint, .]\n    replaces: [\"ci.yml/lint: npm run other\"]\n",
@@ -249,7 +274,7 @@ fn an_edit_adds_one_line_per_job_and_undo_gives_the_file_back() {
             "{edited}"
         );
         assert_eq!(edited.contains("\r\n"), text.contains("\r\n"));
-        assert_eq!(skip::take_out(&edited), text);
+        assert_eq!(skip::take_out(&edited, "main").unwrap(), text);
         // A second time there is nothing to do, and the jobs count as prepared.
         let again = read(&edited);
         let first = plan;
@@ -270,12 +295,17 @@ fn the_condition_is_exactly_this_line() {
     let file = read(CI);
     let plan = file.plan(&both(), Os::Linux, "main");
     let edited = file.edit(CI, &plan, "main").unwrap();
-    let line = "    if: ${{ github.run_attempt > 1 || (github.base_ref != '' && github.base_ref != 'main') || !contains(vars[format('PRECI_PASSED_{0}', github.event.pull_request.head.sha || github.sha)], format('{0}:ci.yml/test;', github.head_ref || github.ref)) }} # added by preci hosted\n";
+    let line = "    if: ${{ github.run_attempt > 1 || (github.base_ref != '' && github.base_ref != 'main') || !contains(vars[format('PRECI_PASSED_{0}', github.event.pull_request.head.sha || github.sha)], format('{0}:{1}:ci.yml/test;', github.event_name, github.head_ref || github.ref)) }} # added by preci hosted\n";
     assert!(edited.contains(&format!("  test:\n{line}")), "{edited}");
     assert_eq!(
-        skip::entry("feat/x", "ci.yml", "test"),
-        "refs/heads/feat/x:ci.yml/test;"
+        skip::entry(Event::Push, "feat/x", "ci.yml", "test"),
+        "push:refs/heads/feat/x:ci.yml/test;"
     );
+    assert_eq!(
+        skip::entry(Event::PullRequest, "feat/x", "ci.yml", "test"),
+        "pull_request:feat/x:ci.yml/test;"
+    );
+    // A run that a person starts by hand looks for `workflow_dispatch:`, which is never there.
     let hand = CI.replace(
         "[push, pull_request]",
         "[push, pull_request, workflow_dispatch]",
@@ -283,10 +313,7 @@ fn the_condition_is_exactly_this_line() {
     let file = read(&hand);
     let plan = file.plan(&both(), Os::Linux, "main");
     let edited = file.edit(&hand, &plan, "main").unwrap();
-    assert!(
-        edited.contains("${{ github.event_name == 'workflow_dispatch' || github.run"),
-        "{edited}"
-    );
+    assert!(edited.contains(line), "{edited}");
 }
 
 #[test]
@@ -310,7 +337,7 @@ fn a_condition_of_its_own_is_joined() {
             )),
             "{edited}"
         );
-        assert_eq!(skip::take_out(&edited), text);
+        assert_eq!(skip::take_out(&edited, "main").unwrap(), text);
         assert_eq!(read(&edited).prepared(), ["test", "lint"]);
     }
     // More than one line isn't replaced.
@@ -341,7 +368,7 @@ fn one_leg_of_a_matrix_becomes_a_job_with_the_same_check_name() {
         "{split}"
     );
     assert!(split.contains("        os: [windows-latest] #"), "{split}");
-    assert_eq!(skip::take_out(&split), text);
+    assert_eq!(skip::take_out(&split, "main").unwrap(), text);
     let (yes, why) = plan(&split, &both(), Os::Linux);
     assert_eq!(yes, names(&["test-ubuntu-latest", "lint"]), "{why}");
     let named = text.replace("  test:\n", "  test:\n    name: all on ${{ matrix.os }}\n");
@@ -385,25 +412,43 @@ fn a_file_that_cannot_be_edited_line_by_line_is_refused() {
 #[test]
 fn the_checks_file_gets_the_claim_under_its_check() {
     let text = "version: 1\nchecks:\n  # mine\n  test:\n    run: [npm, test] # all\n  lint:\n    run: [npx, eslint, .]\n";
-    let said = skip::claim(text, "test", &["ci.yml/test: npm test".into()]).unwrap();
+    let one = "ci.yml/test: npm test #0123abcd".to_string();
+    let said = skip::claim(text, "test", std::slice::from_ref(&one)).unwrap();
     assert!(
         said.contains("    run: [npm, test] # all\n")
-            && said.contains("    replaces: [\"ci.yml/test: npm test\"] #"),
+            && said.contains("    replaces: [\"ci.yml/test: npm test #0123abcd\"] #"),
         "{said}"
     );
     let config = parse_config(&said).unwrap();
-    assert_eq!(config.checks["test"].replaces, ["ci.yml/test: npm test"]);
-    assert_eq!(skip::take_out(&said), text);
-    assert!(skip::claim(&said, "test", &["ci.yml/x: npm test".into()]).is_err());
+    assert_eq!(config.checks["test"].replaces, [one.as_str()]);
+    assert_eq!(skip::take_out(&said, "main").unwrap(), text);
+    // A second one joins it, and a newer one about the same step takes its place.
+    let two = "ci.yml/x: npm test #0123abcd".to_string();
+    let new = "ci.yml/test: npm test #ffffffff".to_string();
+    let more = skip::claim(&said, "test", std::slice::from_ref(&two)).unwrap();
+    let more = skip::claim(&more, "test", std::slice::from_ref(&new)).unwrap();
+    let config = parse_config(&more).unwrap();
+    assert_eq!(config.checks["test"].replaces, [two, new]);
+    assert_eq!(skip::take_out(&more, "main").unwrap(), text);
 }
 
 #[test]
 fn runs_that_were_replaced_are_cancelled_and_nothing_runs_twice() {
-    let file = read(CI);
-    let tidy = file.tidy(CI, "main");
-    assert_eq!(skip::take_out(&tidy), CI);
+    let tidied = |text: &str, checks: &Config| {
+        let file = read(text);
+        file.tidy(text, "main", checks, &file.plan(checks, Os::Linux, "main"))
+    };
+    // The run for a push is the only one that GitHub can skip when it runs pull requests in full.
+    assert!(!tidied(CI, &both()).contains("branches:"));
+    let skips = Config {
+        hosted_pull_requests: preci_core::config::PullRequests::Skip,
+        ..both()
+    };
+    let tidy = tidied(CI, &skips);
+    assert_eq!(skip::take_out(&tidy, "main").unwrap(), CI);
     assert!(
-        tidy.contains("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}"),
+        tidy.contains("${{ github.ref == 'refs/heads/main' && github.run_id || ")
+            && tidy.contains("  cancel-in-progress: true"),
         "{tidy}"
     );
     assert!(
@@ -420,6 +465,35 @@ fn runs_that_were_replaced_are_cancelled_and_nothing_runs_twice() {
             "on:\n  push:\n    paths: [a]\n  pull_request:\nconcurrency: x",
         ),
     ] {
-        assert_eq!(read(&text).tidy(&text, "main"), text);
+        assert_eq!(tidied(&text, &skips), text);
+    }
+}
+
+/// The line has to be valid whatever the condition of the job says.
+#[test]
+fn the_new_line_is_valid_yaml_or_the_job_is_left_alone() {
+    for (own, word) in [
+        ("\"github.actor != 'a: b'\"", Some("a: b")),
+        ("\"github.actor != 'a #b'\"", Some("a #b")),
+        // GitHub puts the parts together, so nothing can be added around it.
+        ("${{ github.actor }} != ${{ 'x' }}", None),
+        ("a ${{ github.actor }}", None),
+    ] {
+        let text = CI.replace("  test:\n", &format!("  test:\n    if: {own}\n"));
+        let file = read(&text);
+        let plan = file.plan(&both(), Os::Linux, "main");
+        let edited = file.edit(&text, &plan, "main");
+        let edited = edited.unwrap_or_else(|why| panic!("{own}: {why}"));
+        let again = read(&edited);
+        match word {
+            Some(word) => {
+                assert!(again.prepared().contains(&"test"), "{edited}");
+                assert!(edited.contains(word), "{edited}");
+            }
+            None => {
+                assert_eq!(again.prepared(), ["lint"], "{edited}");
+                assert!(edited.contains(&format!("    if: {own}\n")), "{edited}");
+            }
+        }
     }
 }

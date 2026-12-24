@@ -381,6 +381,7 @@ pub fn effective(
                 Vec::new()
             },
             hosted: merge.hosted,
+            hosted_pull_requests: base.hosted_pull_requests,
             shared: base.shared.clone(),
             disabled: disabled_by(&off),
             mode_set: Some(mode),

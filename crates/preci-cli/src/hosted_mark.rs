@@ -6,25 +6,27 @@
 //! and GitHub runs everything: a job is only ever skipped for a check that passed on exactly the
 //! files that are pushed.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use preci_agents::signoff::{is_pushed, other_files};
-use preci_core::config::{Config, Os};
+use preci_core::config::{Config, Os, PullRequests};
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_core::proc::command;
 use preci_core::repo_name::RepoName;
-use preci_core::report::{CheckStatus, RunReport, SkipReason, name_some};
-use preci_discover::skip::{self, HostedFile, Planned, VARIABLE};
+use preci_core::report::{CheckResult, CheckStatus, RunReport, SkipReason, name_some};
+use preci_discover::skip::{self, Event, Now, VARIABLE, Verdict};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::cmd::ci::gh::{Gh, GhError};
 
-/// A push doesn't wait longer for GitHub.
+/// A push doesn't wait longer, for GitHub and for git together.
 const LIMIT: Duration = Duration::from_secs(5);
 /// A mark that is older has done its work: the run of its push started long ago.
 const KEEP: time::Duration = time::Duration::days(3);
@@ -40,6 +42,9 @@ pub(crate) struct Mark {
     pub run: String,
     /// The jobs that GitHub skips, such as `ci.yml/test`.
     pub skipped: Vec<String>,
+    /// GitHub skips them for a pull request, too.
+    #[serde(default)]
+    pub pulls: bool,
 }
 
 impl Mark {
@@ -156,6 +161,61 @@ pub(crate) fn may_mark(repo: &Repo) -> Result<(), String> {
     }
 }
 
+/// What a push waits for, at most.
+#[derive(Clone)]
+struct Time {
+    until: Instant,
+    /// Some workflow asks for a mark, so there is something to say.
+    wanted: Arc<AtomicBool>,
+    /// Nobody waits any more, so nothing may be set.
+    over: Arc<AtomicBool>,
+}
+
+impl Time {
+    fn new() -> Time {
+        Time {
+            until: Instant::now() + limit(),
+            wanted: Arc::default(),
+            over: Arc::default(),
+        }
+    }
+
+    fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
+    }
+
+    /// Run `work` for as long as there is time. `None`: it took too long.
+    fn limit<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Time) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (send, answer) = mpsc::channel();
+        let time = self.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(work(&time));
+        });
+        // `gh` ends itself when the time is up, and that says more.
+        let answer = answer.recv_timeout(self.left() + Duration::from_millis(500));
+        self.over.store(true, Ordering::SeqCst);
+        answer.ok()
+    }
+
+    fn is_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst) || self.left().is_zero()
+    }
+}
+
+/// Test hook (debug builds only, R7): `PRECI_TEST_MARK_MS` is another limit, for tests that are about
+/// something else and run on a busy computer.
+fn limit() -> Duration {
+    let ms = cfg!(debug_assertions)
+        .then(|| std::env::var("PRECI_TEST_MARK_MS").ok()?.parse().ok())
+        .flatten();
+    ms.map_or(LIMIT, Duration::from_millis)
+}
+
+const TOO_LONG: &str = "it took more than 5 seconds to tell GitHub what passed here.";
+
 /// Set the mark for `HEAD`, which is about to be pushed to `branches` of `remote` and whose checks
 /// just passed. Returns what to say about it: which jobs GitHub skips, or why it runs them all.
 pub(crate) fn before_push(
@@ -163,6 +223,21 @@ pub(crate) fn before_push(
     branches: &[String],
     remote: Option<&str>,
 ) -> Option<String> {
+    let time = Time::new();
+    let (repo, branches) = (repo.clone(), branches.to_vec());
+    let remote = remote.unwrap_or("origin").to_string();
+    let said = time.limit(move |time| set_mark(&repo, &branches, &remote, time));
+    said.unwrap_or_else(|| {
+        let wanted = time.wanted.load(Ordering::SeqCst);
+        wanted.then(|| runs_all(TOO_LONG))
+    })
+}
+
+fn runs_all(why: &str) -> String {
+    format!("preci: GitHub runs all jobs of this push: {why}")
+}
+
+fn set_mark(repo: &Repo, branches: &[String], remote: &str, time: &Time) -> Option<String> {
     let files = workflow_files(repo, "HEAD");
     if !files.iter().any(|(_, text)| text.contains(VARIABLE)) {
         return None;
@@ -173,75 +248,253 @@ pub(crate) fn before_push(
     if branches.is_empty() {
         return None;
     }
-    let remote = remote.unwrap_or("origin");
     let name = RepoName::of_remote(repo, remote).filter(|n| n.host() == "github.com")?;
-    let all = |why: String| Some(format!("preci: GitHub runs all jobs of this push: {why}"));
+    time.wanted.store(true, Ordering::SeqCst);
+    let all = |why: String| Some(runs_all(&why));
     let (run, config) = match passing_run(repo, &rev, &default) {
         Ok(found) => found,
         Err(why) => return all(why),
     };
-    let jobs = jobs_of(repo, &files, &rev, &default, &run, &config);
-    if jobs.skipped.is_empty() {
-        return jobs
-            .why
-            .map(|why| format!("preci: GitHub runs all jobs of this push. {why}"));
-    }
-    let value: String = branches
-        .iter()
-        .flat_map(|b| {
-            jobs.skipped
-                .iter()
-                .map(|(file, job)| skip::entry(b, file, job))
-        })
+    let changed = match changed_files(repo, &rev) {
+        Ok(changed) => changed,
+        Err(why) => return all(why),
+    };
+    let verdicts = skip::judge(
+        &repo.root,
+        &files,
+        &Now {
+            config: &config,
+            here: here(),
+            default: &default,
+            fails: &|check| fails(&run, &config, check),
+            changed: &changed,
+        },
+    );
+    let verdicts: Vec<Verdict> = verdicts
+        .into_iter()
+        .filter(|v| v.push || v.pull_request)
         .collect();
-    let started = Instant::now();
-    let gh = Gh::new(repo, &name, "git push").with_limit(LIMIT);
-    let head = repo.head().ok()?;
-    if let Err(why) = has_main(repo, &gh, &default, &head) {
-        return all(why);
+    let why = verdicts.iter().find_map(|v| {
+        let why = v.runs.as_ref().filter(|_| v.prepared)?;
+        Some(format!(
+            "`{}/{}` runs, because {why}. To see the plan, run `preci hosted`.",
+            v.file, v.job
+        ))
+    });
+    let (skipped, running): (Vec<&Verdict>, Vec<&Verdict>) =
+        verdicts.iter().partition(|v| v.runs.is_none());
+    if skipped.is_empty() {
+        return why.map(|why| format!("preci: GitHub runs all jobs of this push. {why}"));
     }
-    // Both questions share the time that a push waits.
-    let left = LIMIT.saturating_sub(started.elapsed());
-    let gh = gh.with_limit(left.max(Duration::from_secs(1)));
+    let head = repo.head().ok()?;
+    if time.is_over() {
+        return all(TOO_LONG.into());
+    }
+    let gh = Gh::new(repo, &name, "git push").with_limit(time.left());
+    // GitHub runs a pull request on a merge with the default branch, and when that moves before the
+    // pull request is opened, nobody has checked that merge. So that needs a yes of its own.
+    let any_pull = skipped.iter().any(|v| v.pull_request);
+    let said_so = config.hosted_pull_requests == PullRequests::Skip;
+    let (main, pulls) = std::thread::scope(|scope| {
+        let strict = (any_pull && !said_so).then(|| scope.spawn(|| wants_newest(&gh, &default)));
+        let main = has_main(repo, &gh, &default, &head);
+        let strict = strict.is_some_and(|s| s.join().unwrap_or(false));
+        (main, any_pull && (said_so || strict))
+    });
+    if let Err(why) = main {
+        return all(match time.is_over() {
+            true => TOO_LONG.into(),
+            false => why,
+        });
+    }
+    let marked: Vec<&Verdict> = skipped
+        .iter()
+        .copied()
+        .filter(|v| v.push || pulls)
+        .collect();
+    if marked.is_empty() {
+        return Some(format!("preci: {PULLS_RUN}"));
+    }
+    let mut value = String::new();
+    for branch in &branches {
+        for v in &marked {
+            if v.push {
+                value.push_str(&skip::entry(Event::Push, branch, &v.file, &v.job));
+            }
+            if v.pull_request && pulls {
+                value.push_str(&skip::entry(Event::PullRequest, branch, &v.file, &v.job));
+            }
+        }
+    }
+    if time.is_over() {
+        return all(TOO_LONG.into());
+    }
+    // All questions share the time that a push waits.
+    let gh = gh.with_limit(time.left());
     if let Err(e) = gh.set_variable(&skip::variable(&head), &format!("{value} {}", run.id.0)) {
         return all(match e {
             GhError::NoRight | GhError::NotFound => format!(
                 "your `gh` login may not write to {}, so preci can't tell it what passed here. Ask for write access, or run `gh auth status`.",
                 name.slug()
             ),
+            _ if time.is_over() => TOO_LONG.into(),
             e => gh.explain(&e),
         });
     }
-    let names = |list: &[(String, String)]| -> Vec<String> {
+    let names = |list: &[&Verdict]| -> Vec<String> {
         list.iter()
-            .map(|(file, job)| format!("{file}/{job}"))
+            .map(|v| format!("{}/{}", v.file, v.job))
             .collect()
     };
     let mark = Mark {
         commit: head,
         branch: branches[0].clone(),
         run: run.id.0.clone(),
-        skipped: names(&jobs.skipped),
+        skipped: names(&marked),
+        pulls,
     };
     if let Ok(text) = serde_json::to_vec(&mark) {
         let _ = preci_core::atomic::write(&Mark::file(repo), text);
     }
     clean_later(repo, remote);
-    let total = jobs.skipped.len() + jobs.running.len();
     let mut said = format!(
-        "preci: {} of {total} jobs skipped on GitHub, checked here.",
-        jobs.skipped.len()
+        "preci: {} of {} jobs skipped on GitHub, checked here.",
+        marked.len(),
+        verdicts.len()
     );
-    if !jobs.running.is_empty() {
+    if !running.is_empty() {
         said.push_str(&format!(
             " Still running there: {}.",
-            name_some(&names(&jobs.running))
+            name_some(&names(&running))
         ));
     }
-    if let Some(why) = jobs.why {
+    if let Some(why) = why {
         said.push_str(&format!(" {why}"));
     }
+    if any_pull && !pulls {
+        said.push_str(&format!(" {PULLS_RUN}"));
+    }
     Some(said)
+}
+
+const PULLS_RUN: &str =
+    "A pull request runs them all on GitHub. To change that, run `preci hosted`.";
+
+/// Whether GitHub merges into `branch` only what has its newest commit. Then a pull request that is
+/// behind can't be merged before it gets that, and with it a new run. Only a fresh yes counts.
+pub(crate) fn wants_newest(gh: &Gh, branch: &str) -> bool {
+    let has_checks = |checks: &serde_json::Value| checks.as_array().is_some_and(|c| !c.is_empty());
+    let rules = gh.json(&format!("rules/branches/{branch}?per_page=100"));
+    let rules = rules.unwrap_or_default();
+    let by_rule = rules.as_array().into_iter().flatten().any(|rule| {
+        let about = &rule["parameters"];
+        rule["type"] == "required_status_checks"
+            && about["strict_required_status_checks_policy"] == true
+            && has_checks(&about["required_status_checks"])
+    });
+    // The older kind of rule. Only an admin may read it.
+    by_rule
+        || gh
+            .json(&format!(
+                "branches/{branch}/protection/required_status_checks"
+            ))
+            .is_ok_and(|old| {
+                old["strict"] == true
+                    && (has_checks(&old["contexts"]) || has_checks(&old["checks"]))
+            })
+}
+
+/// Before a pull request is opened for `HEAD`: when the default branch moved since the push, or
+/// nobody can tell, GitHub must not skip anything for it. Returns what to say.
+pub(crate) fn before_pull_request(repo: &Repo) -> Option<String> {
+    let time = Time::new();
+    let of = repo.clone();
+    let said = time.limit(move |time| take_back(&of, time));
+    said.unwrap_or_else(|| {
+        // Whether there is such a mark is known only for one from here.
+        let head = repo.head().ok()?;
+        let mark = Mark::last(repo).filter(|m| m.commit == head && m.pulls)?;
+        let name = RepoName::of_remote(repo, "origin")?;
+        Some(not_taken_back(
+            &mark.commit,
+            name.slug(),
+            "GitHub took more than 5 seconds.",
+        ))
+    })
+}
+
+fn not_taken_back(commit: &str, slug: &str, why: &str) -> String {
+    format!(
+        "preci: GitHub may skip jobs of this pull request that nobody ran with the newest commits of the default branch, and preci couldn't stop that: {why} Before you open it, run `gh variable delete {} -R {slug}`.",
+        skip::variable(commit)
+    )
+}
+
+fn take_back(repo: &Repo, time: &Time) -> Option<String> {
+    if !wanted(repo) {
+        return None;
+    }
+    let (_, default) = default_branch(repo)?;
+    let head = repo.head().ok()?;
+    let name = RepoName::of_remote(repo, "origin").filter(|n| n.host() == "github.com")?;
+    let gh = Gh::new(repo, &name, "gh pr create").with_limit(time.left());
+    let variable = skip::variable(&head);
+    let failed = |why: &str| Some(not_taken_back(&head, name.slug(), why));
+    let value = match gh.json(&format!("actions/variables/{variable}")) {
+        Ok(answer) => answer["value"].as_str().unwrap_or_default().to_string(),
+        Err(GhError::NotFound) => return None,
+        Err(e) => {
+            let mine = Mark::last(repo).filter(|m| m.commit == head && m.pulls);
+            return mine.and_then(|_| failed(&gh.explain(&e)));
+        }
+    };
+    let (entries, run) = value.split_once(' ').unwrap_or((&value, ""));
+    let is_pull = |entry: &&str| entry.starts_with("pull_request:");
+    if !entries.split_inclusive(';').any(|e| is_pull(&e)) {
+        return None;
+    }
+    let why = has_main(repo, &gh.with_limit(time.left()), &default, &head).err()?;
+    let kept: String = entries
+        .split_inclusive(';')
+        .filter(|e| !is_pull(e))
+        .collect();
+    let gh = Gh::new(repo, &name, "gh pr create").with_limit(time.left());
+    let done = match kept.is_empty() {
+        true => gh.delete_variable(&variable),
+        false => gh.set_variable(&variable, &format!("{kept} {run}")),
+    };
+    match done {
+        Ok(()) => Some(format!(
+            "preci: GitHub runs all jobs of this pull request: {why}"
+        )),
+        Err(e) => failed(&gh.explain(&e)),
+    }
+}
+
+/// The files in which `HEAD` differs from `rev`.
+fn changed_files(repo: &Repo, rev: &str) -> Result<Vec<String>, String> {
+    let out = repo
+        .command()
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            rev,
+            "HEAD",
+            "--",
+        ])
+        .output();
+    match out {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect()),
+        _ => Err(format!(
+            "git can't tell what changed since `{rev}`. Run `git fetch`."
+        )),
+    }
 }
 
 /// Whether `commit` has everything that is on the default branch of GitHub at this moment. GitHub
@@ -315,81 +568,41 @@ fn passing_run(repo: &Repo, rev: &str, default: &str) -> Result<(RunReport, Conf
     Ok((run, config))
 }
 
-/// The checks of `run` that say something good about the commit.
-fn passed(run: &RunReport) -> BTreeSet<&str> {
-    let good = |status| match status {
-        CheckStatus::Passed | CheckStatus::Cached => true,
-        // What the change doesn't touch is as good as it is on the base, and that was checked only
-        // when a remote has it.
-        CheckStatus::Skipped(SkipReason::PathsUnaffected | SkipReason::Condition) => {
-            run.base_pushed
+/// Why `check` in `run` says nothing good about the commit. `None`: it does.
+fn fails(run: &RunReport, config: &Config, check: &str) -> Option<String> {
+    let result = run.checks.iter().find(|c| c.name == check);
+    let Some(result) = result else {
+        return Some(format!("the check `{check}` did not run here"));
+    };
+    let retried =
+        |c: &CheckResult| !c.failures.is_empty() || c.resources.as_ref().is_some_and(|r| r.retried);
+    // What the change doesn't touch is as good as it is on the base, and that was checked only when
+    // a remote has it.
+    let untouched = match result.status {
+        CheckStatus::Skipped(SkipReason::PathsUnaffected) => run.base_pushed,
+        // A condition about the branch or the repo says nothing about the change.
+        CheckStatus::Skipped(SkipReason::Condition) => {
+            let when = config.checks.get(check).and_then(|def| def.when.as_ref());
+            run.base_pushed && when.is_some_and(|when| preci_when::only_files(when))
         }
         _ => false,
     };
-    let checks = run.checks.iter();
-    checks
-        .filter(|c| good(c.status) && c.quarantined.is_empty())
-        .map(|c| c.name.as_str())
-        .collect()
-}
-
-#[derive(Default)]
-struct Jobs {
-    skipped: Vec<(String, String)>,
-    /// Only those that a push or a pull request starts.
-    running: Vec<(String, String)>,
-    /// Why one that has the condition runs all the same.
-    why: Option<String>,
-}
-
-fn jobs_of(
-    repo: &Repo,
-    files: &[(String, String)],
-    rev: &str,
-    default: &str,
-    run: &RunReport,
-    config: &Config,
-) -> Jobs {
-    let passed = passed(run);
-    let mut out = Jobs::default();
-    for (file, text) in files {
-        let read: HostedFile = match skip::read(&repo.root, file, text) {
-            Ok(read) if read.starts_by_itself() => read,
-            _ => continue,
-        };
-        let path = format!(".github/workflows/{file}");
-        let same = repo.show(rev, &path).ok().flatten().as_ref() == Some(text);
-        let prepared = read.prepared();
-        for (id, planned) in read.plan(config, here(), default) {
-            let job = (file.clone(), id.clone());
-            if !prepared.contains(&id.as_str()) {
-                out.running.push(job);
-                continue;
-            }
-            let why = match planned {
-                _ if !same => format!("the file differs from `{default}`"),
-                Planned::Skipped { checks, .. } => {
-                    match checks.iter().find(|c| !passed.contains(c.as_str())) {
-                        None => {
-                            out.skipped.push(job);
-                            continue;
-                        }
-                        Some(check) => format!("the check `{check}` did not pass here"),
-                    }
-                }
-                Planned::OtherSystem { .. } => {
-                    "it is for another system, and no check says that it counts for it".into()
-                }
-                Planned::RunsAfter => "nothing here stands in for it".into(),
-                Planned::Runs(why) => why,
-            };
-            out.why.get_or_insert_with(|| {
-                format!("`{file}/{id}` runs, because {why}. To see the plan, run `preci hosted`.")
-            });
-            out.running.push(job);
+    match result.status {
+        _ if !result.quarantined.is_empty() => Some(format!(
+            "the check `{check}` passed only because failed tests of it are excused"
+        )),
+        CheckStatus::Passed if retried(result) => {
+            Some(format!("the check `{check}` passed only on a second try"))
         }
+        CheckStatus::Passed | CheckStatus::Cached => None,
+        CheckStatus::Skipped(SkipReason::Condition) if run.base_pushed && !untouched => {
+            Some(format!(
+                "the check `{check}` was skipped by its `when`, which asks for more than the changed files"
+            ))
+        }
+        _ if untouched => None,
+        _ => Some(format!("the check `{check}` did not pass here")),
     }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -416,7 +629,9 @@ pub(crate) fn clean(repo: &Repo, remote: &str) -> Result<usize, String> {
     let all = gh.variables().map_err(|e| gh.explain(&e))?;
     let last = Mark::last(repo);
     let mine = last.as_ref().map(|m| skip::variable(&m.commit));
-    let branch = last.as_ref().map(|m| format!("refs/heads/{}:", m.branch));
+    let of_branch = last
+        .as_ref()
+        .map(|m| [Event::Push, Event::PullRequest].map(|event| skip::entries_of(event, &m.branch)));
     let mut marks: Vec<(String, OffsetDateTime, bool)> = all
         .iter()
         .filter_map(|v| {
@@ -432,9 +647,10 @@ pub(crate) fn clean(repo: &Repo, remote: &str) -> Result<usize, String> {
             }
             let at = OffsetDateTime::parse(v["updated_at"].as_str()?, &Rfc3339).ok()?;
             let value = v["value"].as_str().unwrap_or_default();
-            let replaced = branch
-                .as_ref()
-                .is_some_and(|b| value.starts_with(b.as_str()));
+            let replaced = of_branch
+                .iter()
+                .flatten()
+                .any(|start| value.starts_with(start.as_str()));
             Some((name.to_string(), at, replaced))
         })
         .collect();
@@ -451,4 +667,29 @@ pub(crate) fn clean(repo: &Repo, remote: &str) -> Result<usize, String> {
         }
     }
     Ok(gone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also what never asks GitHub, such as a git command that hangs, ends with the push's limit.
+    #[test]
+    fn everything_before_a_push_shares_one_limit() {
+        let started = Instant::now();
+        let time = Time::new();
+        let (send, late) = mpsc::channel();
+        let answer = time.limit(move |time| {
+            std::thread::sleep(Duration::from_secs(8));
+            let _ = send.send(time.is_over());
+        });
+        assert!(answer.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        // And then it sets nothing any more.
+        assert!(late.recv().unwrap());
+    }
 }

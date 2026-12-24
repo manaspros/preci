@@ -74,7 +74,7 @@ Local CI for coding agents: run your checks before you push.
 * `add` — Add a part of preci: a coding agent, a git hook, shared checks and more
 * `remove` — Undo `preci add`
 * `hosted` — Show what GitHub Actions does for this repo, and turn the workflows that only check off or on
-* `signoff` — Print the workflow snippet that skips CI for commits preci verified
+* `signoff` — Say what the commit status `preci` is, or post it for HEAD
 * `login` — Connect this computer to your org's preci server
 * `logout` — Disconnect this computer from your org's preci server
 * `verify` — Run the approved checks on a clean copy of a commit and send the signed result
@@ -361,7 +361,7 @@ Turn the workflows on again that preci turned off
 
 ## `preci signoff`
 
-Print the workflow snippet that skips CI for commits preci verified
+Say what the commit status `preci` is, or post it for HEAD
 
 **Usage:** `preci signoff [OPTIONS]`
 

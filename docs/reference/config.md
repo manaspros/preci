@@ -34,6 +34,7 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 | `disabled` | list of (map with `check` and `reason`) | `[]` | Checks of this file that do not run, each with a reason. A check that the shared checks or the org policy define can only be turned off there. |
 | `guard` | `block`, `warn` | none | What a test-guard flag does. `block` stops the push, `warn` only shows it. Without it the guard blocks when `mode` is `block` and warns otherwise. |
 | `hosted` | list of (map with `id`, `name` and `os` (optional: `leg`, `runner`, `toolchain`)) | `[]` | The hosted CI jobs that checks can stand in for with `replaces`. |
+| `hosted_pull_requests` | `run`, `skip` | `"run"` | What GitHub does with the jobs of a pull request that `preci hosted` can skip. `run` runs them, unless the default branch only takes branches that are up to date. `skip` skips them always: a pull request that is opened after the default branch moved is then not tested with the newest one. |
 | `mode` | `block`, `warn`, `async` | `"block"` | What a failing check does. `block` stops the push, `warn` reports it, `async` runs in the background. |
 | `on_no_resources` | any value | `"push"` | What a push does when a check can't run because this computer lacks memory or disk space. `push` lets it go ahead, marked as not checked, so that hosted CI checks it. `block` holds it. A real failure holds the push either way. |
 | `org` | map with `bundle_keys` and `server` | none | The org server this repo belongs to, and the keys that may sign its policy. |

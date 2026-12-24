@@ -4,8 +4,9 @@
 //! It only writes files of the repo. Nothing on GitHub changes before the change is merged.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
-use preci_core::config::{Config, Os};
+use preci_core::config::{Config, Os, PullRequests};
 use preci_core::git::Repo;
 use preci_core::report::count_of;
 use preci_discover::hosted;
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::{FOLDER, GitHub, HostedArgs, Outcome, ask};
+use super::{FOLDER, GitHub, HostedArgs, Outcome, ask, ask_pulls};
 use crate::cmd::ci::clean_name;
 use crate::hosted_mark::{default_branch, here};
 
@@ -37,6 +38,20 @@ struct Change {
     left: Vec<String>,
     /// A push to a branch without a pull request doesn't start this file any more.
     fewer_runs: Vec<String>,
+    /// Jobs that a pull request starts and that could be skipped there.
+    pulls: Vec<String>,
+    /// Files whose pushes to a branch start nothing.
+    only_pulls: Vec<String>,
+}
+
+/// What happens to pull requests, and why.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pulls {
+    Run,
+    /// Somebody chose it, in `.preci.yml`.
+    Chosen,
+    /// GitHub merges only what has the newest commit of the default branch.
+    Strict,
 }
 
 pub(super) fn plan(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
@@ -48,36 +63,67 @@ pub(super) fn plan(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
     let resolved =
         crate::resolve::resolve(repo).map_err(|e| format!("{e:#}. Run `preci doctor`."))?;
     let checks = std::fs::read_to_string(repo.root.join(CHECKS)).ok();
-    let mut change = make(repo, &texts, &resolved.config, &default);
+    let mut config = resolved.config;
+    let github = GitHub::of(repo).ok();
+    let mut pulls = pulls_of(&config, github.as_ref(), &texts, &default);
+    let make = |config: &Config, pulls: Pulls| {
+        let hosted_pull_requests = match pulls {
+            Pulls::Run => PullRequests::Run,
+            _ => PullRequests::Skip,
+        };
+        let config = Config {
+            hosted_pull_requests,
+            ..config.clone()
+        };
+        make(repo, &texts, &config, &default)
+    };
+    let mut change = make(&config, pulls);
 
     if args.agent {
-        return for_agent(repo, args, &change, &default);
+        return for_agent(repo, args, &change, &default, pulls);
     }
     print_plan(&change);
-    if let Some(line) = GitHub::of(repo).ok().and_then(|g| g.waste()) {
+    if let Some(line) = github.as_ref().and_then(|g| g.waste()) {
         println!("\n{line}");
     }
 
+    let mut new_checks: Option<String> = None;
     // Another system can hide a failure that only it has, so nobody but a person decides that.
     let claims = claims_of(&change);
     if !claims.is_empty() {
-        println!(
-            "\n{} on GitHub, and this computer has {}. The same commands run here. What only fails there would then be found on `{default}`.",
-            others(&change),
-            name_of(here())
-        );
+        println!("\n{}", why_ask(&change, &default));
         if ask(
             "Count a pass on this computer for them, too?",
             false,
             "preci hosted",
         )? {
-            let new = with_claims(repo, checks.as_deref(), &claims)?;
-            let config = preci_core::config::parse_config(&new).map_err(|e| e.to_string())?;
-            change = make(repo, &texts, &config, &default);
-            change
-                .files
-                .insert(CHECKS.into(), (checks.unwrap_or_default(), new));
+            let new = with_claims(checks_text(repo, checks.as_deref())?, &claims)?;
+            config = preci_core::config::parse_config(&new).map_err(|e| e.to_string())?;
+            change = make(&config, pulls);
+            new_checks = Some(new);
         }
+    }
+    if pulls == Pulls::Run {
+        let with = make(&config, Pulls::Chosen);
+        if !with.pulls.is_empty() {
+            let slug = github.as_ref().map(|g| g.slug.as_str());
+            about_pulls(&with, slug, &default);
+            if !args.yes && ask_pulls() {
+                let text = match new_checks {
+                    Some(text) => text,
+                    None => checks_text(repo, checks.as_deref())?,
+                };
+                let new = skip::skip_pull_requests(&text)
+                    .map_err(|why| format!("{why} Then run `preci hosted` again."))?;
+                (change, pulls) = (with, Pulls::Chosen);
+                new_checks = Some(new);
+            }
+        }
+    }
+    if let Some(new) = new_checks {
+        change
+            .files
+            .insert(CHECKS.into(), (checks.unwrap_or_default(), new));
     }
 
     if change.files.is_empty() {
@@ -86,7 +132,7 @@ pub(super) fn plan(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
     }
     println!("\nThe change:\n");
     print!("{}", diff_of(&change));
-    explain(&change, &default);
+    explain(&change, &default, pulls);
     let yes = args.yes || ask("Write this change?", true, "preci hosted --yes")?;
     if !yes {
         println!("Nothing changed.");
@@ -118,8 +164,10 @@ pub(super) fn undo(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
     if let Ok(text) = std::fs::read_to_string(repo.root.join(CHECKS)) {
         all.push((CHECKS.into(), text));
     }
+    let default = default_branch(repo).map_or_else(|| "main".to_string(), |(_, name)| name);
     for (path, text) in all {
-        let without = skip::take_out(&text);
+        let without = skip::take_out(&text, &default)
+            .map_err(|why| format!("nothing changed. {path}: {}", in_lines(&why)))?;
         if without != text {
             files.insert(path, (text, without));
         }
@@ -129,6 +177,8 @@ pub(super) fn undo(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
         files,
         left: vec![],
         fewer_runs: vec![],
+        pulls: vec![],
+        only_pulls: vec![],
     };
     if args.agent {
         let written = args.yes && !change.files.is_empty();
@@ -162,7 +212,13 @@ pub(super) fn undo(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
     Ok(0)
 }
 
-fn for_agent(repo: &Repo, args: &HostedArgs, change: &Change, default: &str) -> Outcome<i32> {
+fn for_agent(
+    repo: &Repo,
+    args: &HostedArgs,
+    change: &Change,
+    default: &str,
+    pulls: Pulls,
+) -> Outcome<i32> {
     let jobs: Vec<Value> = change.lines.iter().map(|line| {
         let (result, checks, why) = match &line.planned {
             Planned::Skipped { checks, .. } => ("skipped_after_a_pass_here", checks.iter().cloned().collect(), None),
@@ -170,6 +226,11 @@ fn for_agent(repo: &Repo, args: &HostedArgs, change: &Change, default: &str) -> 
                 "a_person_decides",
                 claims.iter().map(|c| c.check.clone()).collect(),
                 Some(format!("it runs on {}, and this computer has {}", name_of(*os), name_of(here()))),
+            ),
+            Planned::Changed { claims } => (
+                "a_person_decides",
+                claims.iter().map(|c| c.check.clone()).collect(),
+                Some("a step changed after somebody said that a check stands in for it".to_string()),
             ),
             Planned::RunsAfter => ("runs", vec![], Some("nothing here stands in for it".to_string())),
             Planned::Runs(why) => ("runs", vec![], Some(clean_name(why))),
@@ -179,7 +240,7 @@ fn for_agent(repo: &Repo, args: &HostedArgs, change: &Change, default: &str) -> 
     let mut person_must = Vec::new();
     if !claims_of(change).is_empty() {
         person_must.push(
-            "decide whether a pass on this computer counts for jobs on another system: run `preci hosted` in a terminal",
+            "decide whether a pass on this computer counts for jobs on another system, or for a step that changed: run `preci hosted` in a terminal",
         );
     }
     if !change.files.is_empty() {
@@ -193,6 +254,7 @@ fn for_agent(repo: &Repo, args: &HostedArgs, change: &Change, default: &str) -> 
     println!(
         "{}",
         json!({"jobs": jobs, "files": names(change), "diff": diff_of(change), "left_alone": change.left,
+            "pull_requests": if pulls == Pulls::Run { "run" } else { "skipped_after_a_pass_here" },
             "written": written, "default_branch": default, "person_must": person_must})
     );
     Ok(0)
@@ -211,7 +273,8 @@ fn on_own_branch(repo: &Repo) -> Outcome<()> {
 // ---------------------------------------------------------------------------------------------
 // The plan
 
-pub(super) fn workflow_texts(repo: &Repo) -> Vec<(String, String)> {
+/// The workflow files as they are here, by name.
+pub(crate) fn workflow_texts(repo: &Repo) -> Vec<(String, String)> {
     let dir = repo.root.join(FOLDER);
     let mut all: Vec<(String, String)> = std::fs::read_dir(dir)
         .into_iter()
@@ -228,32 +291,70 @@ pub(super) fn workflow_texts(repo: &Repo) -> Vec<(String, String)> {
     all
 }
 
+fn pulls_of(
+    config: &Config,
+    github: Option<&GitHub>,
+    texts: &[(String, String)],
+    default: &str,
+) -> Pulls {
+    if config.hosted_pull_requests == PullRequests::Skip {
+        return Pulls::Chosen;
+    }
+    if !texts.iter().any(|(_, text)| text.contains("pull_request")) {
+        return Pulls::Run;
+    }
+    let Some(github) = github else {
+        return Pulls::Run;
+    };
+    let gh = github.gh_with_limit(Duration::from_secs(5));
+    match crate::hosted_mark::wants_newest(&gh, default) {
+        true => Pulls::Strict,
+        false => Pulls::Run,
+    }
+}
+
 fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str) -> Change {
     let mut out = Change {
         lines: vec![],
         files: BTreeMap::new(),
         left: vec![],
         fewer_runs: vec![],
+        pulls: vec![],
+        only_pulls: vec![],
     };
     let judged: Vec<_> = texts
         .iter()
         .filter_map(|(file, text)| hosted::read(&repo.root, file, text).ok())
         .collect();
+    let filter = format!("    branches: [{default}] # added by preci hosted");
     for (file, text) in texts {
-        let Ok(read) = skip::read(&repo.root, file, text) else {
+        // From the file as people wrote it, so that a job which was copied or renamed gets the
+        // condition of its own.
+        let (own, why) = match skip::take_out(text, default) {
+            Ok(own) => (own, None),
+            Err(why) => (text.clone(), Some(why)),
+        };
+        let Ok(mut read) = skip::read(&repo.root, file, &own) else {
             out.left
                 .push(format!("{file}: preci can't read it as a workflow"));
             continue;
         };
-        let name = hosted::read(&repo.root, file, text).map(|w| w.name);
+        let name = hosted::read(&repo.root, file, &own).map(|w| w.name);
         let follower = judged
             .iter()
             .find(|w| name.as_ref().is_ok_and(|name| w.after.contains(name)));
-        if let Some(follower) = follower {
-            let why = format!(
+        let stays = match (&why, follower) {
+            (Some(why), _) => {
+                out.left.push(format!("{file}: {why}"));
+                Some("somebody changed what preci wrote in this file, see below".to_string())
+            }
+            (None, Some(follower)) => Some(format!(
                 "`{}` starts after this workflow and looks at how it ended",
                 clean_name(&follower.name)
-            );
+            )),
+            (None, None) => None,
+        };
+        if let Some(why) = stays {
             out.lines.extend(read.jobs.iter().map(|job| Line {
                 file: file.clone(),
                 job: job.id.clone(),
@@ -262,44 +363,43 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
             }));
             continue;
         }
+        let mut done = read.change(&own, config, here(), default);
         // A split only pays when GitHub can skip the new job then.
-        let (mut start, mut read) = (text.clone(), read);
-        let split = read.split(text, here());
-        if split != *text
+        let split = read.split(&own, here());
+        if split != own
             && let Ok(after) = skip::read(&repo.root, file, &split)
         {
-            let count = |f: &skip::HostedFile| {
-                let plan = f.plan(config, here(), default);
+            let count = |plan: &skip::Plan| {
                 let skipped = plan
                     .iter()
                     .filter(|(_, p)| matches!(p, Planned::Skipped { .. }));
                 skipped.count()
             };
-            if count(&after) > count(&read) {
-                (start, read) = (split, after);
+            let with = after.change(&split, config, here(), default);
+            if count(&with.plan) > count(&done.plan) {
+                (read, done) = (after, with);
             }
         }
-        let plan = read.plan(config, here(), default);
-        let mut new = match read.edit(&start, &plan, default) {
-            Ok(new) => new,
-            Err(why) => {
-                out.left.push(why);
-                text.clone()
-            }
-        };
-        let tidy = read.tidy(&new, default);
-        if tidy != new {
-            // Only a filter on `push` changes when it starts.
-            if tidy.contains(&format!(
-                "    branches: [{default}] # added by preci hosted"
-            )) && !new.contains(&format!(
-                "    branches: [{default}] # added by preci hosted"
-            )) {
-                out.fewer_runs.push(file.clone());
-            }
-            new = tidy;
+        out.left.append(&mut done.refused);
+        let new = read.tidy(&done.text, default, config, &done.plan);
+        // Only a filter on `push` changes when it starts.
+        if new.contains(&filter) && !text.contains(&filter) {
+            out.fewer_runs.push(file.clone());
         }
-        for (id, planned) in plan {
+        let on_pushes = read.starts_on_pushes(default);
+        if read.starts_on_pull_requests() {
+            let before = out.pulls.len();
+            let skipped = done
+                .plan
+                .iter()
+                .filter(|(_, p)| matches!(p, Planned::Skipped { .. }));
+            out.pulls
+                .extend(skipped.map(|(id, _)| format!("{file}/{id}")));
+            if out.pulls.len() > before && !on_pushes {
+                out.only_pulls.push(file.clone());
+            }
+        }
+        for (id, planned) in done.plan {
             let versions = read.jobs.iter().find(|j| j.id == id);
             out.lines.push(Line {
                 file: file.clone(),
@@ -320,24 +420,26 @@ fn claims_of(change: &Change) -> Vec<Claim> {
     let lines = change.lines.iter();
     lines
         .filter_map(|line| match &line.planned {
-            Planned::OtherSystem { claims, .. } => Some(claims.clone()),
+            Planned::OtherSystem { claims, .. } | Planned::Changed { claims } => {
+                Some(claims.clone())
+            }
             _ => None,
         })
         .flatten()
         .collect()
 }
 
-/// `.preci.yml` with `claims`. Without the file, first the one that `preci init` would write.
-fn with_claims(repo: &Repo, text: Option<&str>, claims: &[Claim]) -> Outcome<String> {
-    let mut out = match text {
-        Some(text) => text.to_string(),
-        None => {
-            let found = preci_discover::discover_detected(repo);
-            let found =
-                found.map_err(|e| format!("{e}. Run `preci init`, then `preci hosted`."))?;
-            crate::cmd::init::render_yml(&found)
-        }
-    };
+/// `.preci.yml`. Without the file, the one that `preci init` would write.
+fn checks_text(repo: &Repo, text: Option<&str>) -> Outcome<String> {
+    if let Some(text) = text {
+        return Ok(text.to_string());
+    }
+    let found = preci_discover::discover_detected(repo);
+    let found = found.map_err(|e| format!("{e}. Run `preci init`, then `preci hosted`."))?;
+    Ok(crate::cmd::init::render_yml(&found))
+}
+
+fn with_claims(mut out: String, claims: &[Claim]) -> Outcome<String> {
     let mut by_check: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for claim in claims {
         by_check
@@ -377,20 +479,70 @@ fn name_of(os: Os) -> &'static str {
     }
 }
 
-/// `ci.yml/test and ci.yml/lint run on Linux`
-fn others(change: &Change) -> String {
+/// What there is to say before the question about the claims.
+fn why_ask(change: &Change, default: &str) -> String {
     let mut jobs = Vec::new();
     let mut systems = Vec::new();
+    let mut steps = Vec::new();
     for line in &change.lines {
-        if let Planned::OtherSystem { os, .. } = line.planned {
-            jobs.push(format!("{}/{}", line.file, line.job));
-            if !systems.contains(&name_of(os)) {
-                systems.push(name_of(os));
+        match &line.planned {
+            Planned::OtherSystem { os, .. } => {
+                jobs.push(format!("{}/{}", line.file, line.job));
+                if !systems.contains(&name_of(*os)) {
+                    systems.push(name_of(*os));
+                }
             }
+            Planned::Changed { claims } => {
+                steps.extend(claims.iter().map(|c| format!("  {}", clean_name(&c.step))));
+            }
+            _ => {}
         }
     }
-    let verb = if jobs.len() == 1 { "runs" } else { "run" };
-    format!("{} {verb} on {}", jobs.join(", "), systems.join(" and "))
+    let mut out = Vec::new();
+    if !jobs.is_empty() {
+        out.push(format!(
+            "{} {} on {} on GitHub, and this computer has {}. The same commands run here. What only fails there would then be found on `{default}`.",
+            jobs.join(", "),
+            if jobs.len() == 1 { "runs" } else { "run" },
+            systems.join(" and "),
+            name_of(here())
+        ));
+    }
+    if !steps.is_empty() {
+        steps.dedup();
+        out.push(format!(
+            "These steps changed after somebody said that a check here stands in for them. Look at what they do now:\n{}",
+            steps.join("\n")
+        ));
+    }
+    out.join("\n")
+}
+
+/// What there is to say before the question about pull requests. `with`: the change when they are
+/// skipped.
+fn about_pulls(with: &Change, slug: Option<&str>, default: &str) {
+    println!(
+        "\nPull requests: GitHub tests one as a merge with the newest `{default}`. preci looks at that only when you push."
+    );
+    println!(
+        "If GitHub skips them too, a pull request that is opened later, when `{default}` has moved, isn't tested again with the newest `{default}`. Where preci sees that a pull request is opened, it prevents this. In a browser it can't."
+    );
+    println!(
+        "Without the rule \"Require branches to be up to date before merging\" GitHub also merges a green pull request after `{default}` moved. With that rule the gap is gone, and preci has nothing to ask: {}",
+        slug.map_or_else(
+            || "it is under Settings, Rules of the repo".to_string(),
+            |slug| format!("https://github.com/{slug}/settings/rules")
+        )
+    );
+    println!(
+        "Skipping them saves the run of {} for each pull request.",
+        count_of(with.pulls.len(), "job")
+    );
+    for file in &with.only_pulls {
+        println!(
+            "{file} starts only for pull requests and on `{default}`, so without this choice preci saves nothing there."
+        );
+    }
 }
 
 fn print_plan(change: &Change) {
@@ -420,12 +572,15 @@ fn print_plan(change: &Change) {
                     name_of(*os)
                 );
             }
+            Planned::Changed { .. } => println!(
+                "  runs     {name}: a step changed after somebody said that a check here stands in for it, you decide below"
+            ),
             Planned::RunsAfter => println!("  runs     {name}: nothing here stands in for it"),
             Planned::Runs(why) => println!("  runs     {name}: {}", clean_name(why)),
         }
     }
     for why in &change.left {
-        println!("\n{}", clean_name(why));
+        println!("\n{}", in_lines(why));
     }
     println!();
     if count == 0 {
@@ -440,7 +595,19 @@ fn print_plan(change: &Change) {
     }
 }
 
-fn explain(change: &Change, default: &str) {
+/// `text` without what a terminal would act on, each line for itself.
+fn in_lines(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let pad = &line[..line.len() - line.trim_start().len()];
+            format!("{pad}{}", clean_name(line.trim_start()))
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn explain(change: &Change, default: &str, pulls: Pulls) {
     println!();
     if change
         .lines
@@ -450,7 +617,24 @@ fn explain(change: &Change, default: &str) {
         println!(
             "A job is skipped only for a commit that passed here. Pushes to `{default}`, tags, and pushes without preci run everything."
         );
+        if !change.pulls.is_empty() {
+            println!(
+                "{}",
+                match pulls {
+                    Pulls::Run => "GitHub runs every pull request in full.".to_string(),
+                    Pulls::Chosen => format!(
+                        "GitHub skips them for a pull request, too. One that is opened after `{default}` moved may not be tested with it."
+                    ),
+                    Pulls::Strict => format!(
+                        "GitHub skips them for a pull request, too, because `{default}` takes only branches that are up to date."
+                    ),
+                }
+            );
+        }
         println!("Everyone who can write to the repo can also set such a mark by hand.");
+        println!(
+            "A check here sees files that git ignores, and GitHub doesn't have them. To check a clean copy of your commit: preci verify"
+        );
     }
     for file in &change.fewer_runs {
         println!(

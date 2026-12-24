@@ -13,6 +13,9 @@ const RELEASE: &str = "name: Release\non:\n  push:\n    tags: ['v*']\njobs:\n  o
 const LIST: &str = "repos/acme/app/actions/workflows?per_page=100&page=1";
 const RULES: &str = "repos/acme/app/rules/branches/main?per_page=100";
 
+const PROTECTED: &str = "repos/acme/app/branches?protected=true&per_page=100";
+const RULESETS: &str = "repos/acme/app/rulesets?includes_parents=true&per_page=100";
+
 struct World {
     fx: FixtureRepo,
     gh: tempfile::TempDir,
@@ -46,6 +49,8 @@ impl World {
         );
         w.answer("repos/acme/app/branches/main", json!({"protected": false}));
         w.answer(RULES, json!([]));
+        w.answer(PROTECTED, json!([]));
+        w.answer(RULESETS, json!([]));
         w.workflows(&[
             ("CI", "ci.yml", CHECKS),
             ("Release", "release.yml", RELEASE),
@@ -411,7 +416,7 @@ fn a_job_on_another_system_needs_a_yes_of_its_own() {
     let out = w.person(&["hosted"], "yes,yes,no");
     assert_eq!(out.status.code(), Some(0), "{}", all(&out));
     assert!(
-        file(&w, ".preci.yml").contains("replaces: [\"ci.yml/test: npm test\"]"),
+        file(&w, ".preci.yml").contains("replaces: [\"ci.yml/test: npm test #"),
         "{}",
         all(&out)
     );
@@ -515,4 +520,433 @@ fn an_agent_is_told_that_a_person_decides_where_ci_runs() {
         "{json}"
     );
     assert!(w.switched().is_empty());
+}
+
+const CI: &str = ".github/workflows/ci.yml";
+
+/// The text of `ci.yml` after `preci hosted` wrote its change.
+fn written(w: &World) -> String {
+    let out = w.person(&["hosted"], "yes,no");
+    assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+    let text = file(w, CI);
+    assert!(text.contains("PRECI_PASSED_"), "{}", all(&out));
+    text
+}
+
+fn runner() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "windows-latest",
+        "macos" => "macos-latest",
+        _ => "ubuntu-latest",
+    }
+}
+
+/// What somebody changed is never lost, and the file stays one that GitHub can read.
+#[test]
+fn undo_refuses_what_somebody_changed_and_names_the_line() {
+    // A matrix, of which preci splits one leg off, and a job after it.
+    let other = if runner() == "ubuntu-latest" {
+        "macos-latest"
+    } else {
+        "ubuntu-latest"
+    };
+    let matrix = format!(
+        "name: CI\non: [push, pull_request]\njobs:\n  test:\n    strategy:\n      matrix:\n        os: [{}, {other}]\n    runs-on: ${{{{ matrix.os }}}}\n    steps:\n      - run: npm test\n  mine:\n    if: github.actor != 'x'\n    runs-on: {}\n    steps:\n      - run: npm test\n",
+        runner(),
+        runner()
+    );
+    let w = world_to_skip();
+    w.workflows(&[("CI", "ci.yml", &matrix)]);
+    let good = written(&w);
+    let end = "  # end of a job added by preci hosted\n";
+    assert!(good.contains(end), "{good}");
+    let marked = good
+        .lines()
+        .find(|l| l.starts_with("    if: ${{ (github.actor"))
+        .unwrap()
+        .to_string();
+    let cases = [
+        ("the end comment is gone", good.replace(end, "")),
+        (
+            "a condition was edited",
+            good.replacen("(github.actor != 'x')", "(github.actor != 'y')", 1),
+        ),
+        (
+            "the split job was edited",
+            good.replacen(
+                "    steps:\n      - run: npm test\n",
+                "    steps:\n      - run: npm test\n      - run: npm run mine\n",
+                1,
+            ),
+        ),
+        (
+            "a comment on the line",
+            good.replace(
+                &marked,
+                &format!(
+                    "{} && true # added by preci hosted",
+                    marked.split(" }} #").next().unwrap()
+                ),
+            ),
+        ),
+    ];
+    for (what, edited) in cases {
+        assert_ne!(edited, good, "{what}");
+        w.fx.write(CI, &edited);
+        let out = w.person(&["hosted", "--undo"], "yes");
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", all(&out));
+        assert!(
+            all(&out).contains("ci.yml") && all(&out).contains("line "),
+            "{what}: {}",
+            all(&out)
+        );
+        assert_eq!(file(&w, CI), edited, "{what}");
+    }
+    // Only the mark at the end of the line is gone. It is still the line that preci wrote.
+    w.fx.write(
+        CI,
+        &good.replace(&marked, marked.trim_end_matches(" # added by preci hosted")),
+    );
+    let out = w.person(&["hosted", "--undo"], "yes");
+    assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+    assert_eq!(file(&w, CI), matrix);
+}
+
+#[test]
+fn undo_gives_back_each_byte() {
+    let text = CHECKS.replace("ubuntu-latest", runner());
+    let own = text.replace("  test:\n", "  test:\n    if: github.actor != 'x'\n");
+    for before in [
+        // Both kinds of line ends in one file.
+        own.replace(
+            "    if: github.actor != 'x'\n",
+            "    if: github.actor != 'x'\r\n",
+        ),
+        own.replacen('\n', "\r\n", 2),
+        text.replacen('\n', "\r\n", 3),
+        text.trim_end().to_string(),
+        // The line that is replaced is the last one, and nothing ends it.
+        text.replace("  test:\n", "  test:\n    name: test\n")
+            .trim_end()
+            .to_string()
+            + "\n    if: github.actor != 'x'",
+    ] {
+        let w = world_to_skip();
+        w.workflows(&[("CI", "ci.yml", &before)]);
+        written(&w);
+        let out = w.person(&["hosted", "--undo"], "yes");
+        assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+        assert_eq!(file(&w, CI), before);
+    }
+}
+
+/// `preci hosted` is the command that repairs a copied or an added job.
+#[test]
+fn the_plan_repairs_a_copied_and_an_added_job() {
+    let w = world_to_skip();
+    let good = written(&w);
+    let from = good.find("  test:\n").unwrap();
+    let to = good.find("\n  # a comment that stays").unwrap();
+    let copy = good[from..to]
+        .replace("  test:\n", "  other:\n")
+        .replace("npm test", "npm run other");
+    let after = format!(
+        "  e2e:\n    needs: test\n    runs-on: {}\n    steps:\n      - run: make e2e\n",
+        runner()
+    );
+    w.fx.write(CI, &format!("{}\n{copy}{after}", &good[..to].trim_end()));
+    let text = written(&w);
+    assert_eq!(text.matches("ci.yml/test;").count(), 1, "{text}");
+    assert!(
+        text.contains("  e2e:\n    if: ${{ !failure() && !cancelled() }}"),
+        "{text}"
+    );
+}
+
+/// One job that can't be edited doesn't take the others with it.
+#[test]
+fn a_job_that_cannot_be_edited_leaves_the_others_alone() {
+    let w = world_to_skip();
+    let more = format!(
+        "{}  lint:\n    if: >-\n      github.actor != 'x' &&\n      github.actor != 'y'\n    runs-on: {}\n    steps:\n      - run: npm run lint\n",
+        CHECKS.replace("ubuntu-latest", runner()),
+        runner()
+    );
+    w.workflows(&[("CI", "ci.yml", &more)]);
+    w.fx.write(
+        ".preci.yml",
+        "version: 1\nchecks:\n  unit:\n    run: [npm, test]\n  lint:\n    run: [npm, run, lint]\n",
+    );
+    let out = w.person(&["hosted"], "yes,no");
+    let said = all(&out);
+    let text = file(&w, CI);
+    assert!(text.contains(":ci.yml/test;"), "{said}");
+    assert!(!text.contains(":ci.yml/lint;"), "{text}");
+    assert!(said.contains("runs     ci.yml/lint"), "{said}");
+    // The job has an `if:` already, and two of them are no valid file.
+    assert!(said.contains("Replace the `if:`"), "{said}");
+}
+
+#[test]
+fn a_second_claim_is_added_to_the_first() {
+    let other = if runner() == "ubuntu-latest" {
+        "macos-latest"
+    } else {
+        "ubuntu-latest"
+    };
+    let one = CHECKS.replace("ubuntu-latest", other);
+    for first in [
+        "    replaces: [\"ci.yml/x: make x\"]\n",
+        "    replaces:\n      - \"ci.yml/x: make x\"\n",
+    ] {
+        let w = world_to_skip();
+        w.workflows(&[("CI", "ci.yml", &one)]);
+        let checks = format!("version: 1\nchecks:\n  unit:\n    run: [npm, test]\n{first}");
+        w.fx.write(".preci.yml", &checks);
+        let out = w.person(&["hosted"], "yes,yes,no");
+        assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+        let text = file(&w, ".preci.yml");
+        assert!(
+            text.contains("make x") && text.contains("ci.yml/test: npm test #"),
+            "{text}"
+        );
+        // And one more, for a job that is new.
+        let more = file(&w, CI)
+            + &format!("  again:\n    runs-on: {other}\n    steps:\n      - run: npm test\n");
+        w.fx.write(CI, &more);
+        let out = w.person(&["hosted"], "yes,yes,no");
+        assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+        let text = file(&w, ".preci.yml");
+        assert!(
+            text.contains("ci.yml/again: npm test #") && text.contains("ci.yml/test: npm test #"),
+            "{text}"
+        );
+        preci_core::config::parse_config(&text).unwrap();
+        w.fx.write(CI, &one);
+        w.person(&["hosted", "--undo"], "yes");
+        assert_eq!(file(&w, ".preci.yml"), checks);
+    }
+}
+
+/// After a person said that a check stands in for a step, and the step changed.
+#[test]
+fn a_changed_step_is_asked_about_again() {
+    let other = if runner() == "ubuntu-latest" {
+        "macos-latest"
+    } else {
+        "ubuntu-latest"
+    };
+    let one = CHECKS.replace("ubuntu-latest", other);
+    let w = world_to_skip();
+    w.workflows(&[("CI", "ci.yml", &one)]);
+    w.person(&["hosted"], "yes,yes,no");
+    let first = file(&w, ".preci.yml");
+    w.fx.write(
+        CI,
+        &file(&w, CI).replace(
+            "- run: npm test",
+            "- run: npm test\n        env: {SUITE: all}",
+        ),
+    );
+    let no = all(&w.person(&["hosted"], "no"));
+    assert!(no.contains("changed"), "{no}");
+    w.person(&["hosted"], "yes,yes,no");
+    let second = file(&w, ".preci.yml");
+    assert_ne!(first, second);
+    assert_eq!(second.matches("ci.yml/test").count(), 1, "{second}");
+}
+
+/// The choice about pull requests: asked once, `run` is what happens without an answer.
+#[test]
+fn the_plan_asks_about_pull_requests() {
+    let ask = |w: &World, answer: &str, says: &str| {
+        let mut cmd = w.command(&["hosted"]);
+        cmd.env("PRECI_TEST_SAYS", says)
+            .env("PRECI_TEST_PULLS", answer);
+        all(&cmd.output().unwrap())
+    };
+    let w = world_to_skip();
+    let said = ask(&w, "run", "yes,no");
+    assert!(
+        said.contains("https://github.com/acme/app/settings/rules"),
+        "{said}"
+    );
+    assert!(said.contains("up to date"), "{said}");
+    assert!(
+        !file(&w, ".preci.yml").contains("hosted_pull_requests"),
+        "{said}"
+    );
+    // The run for the push is the only one that GitHub can skip then.
+    assert!(!file(&w, CI).contains("branches: ["), "{}", file(&w, CI));
+
+    let checks = "version: 1\nchecks:\n  unit:\n    run: [npm, test]\n";
+    let w = world_to_skip();
+    let said = ask(&w, "skip", "yes,no");
+    let text = file(&w, ".preci.yml");
+    assert!(
+        text.contains("\nhosted_pull_requests: skip"),
+        "{text} {said}"
+    );
+    preci_core::config::parse_config(&text).unwrap();
+    let said = ask(&w, "skip", "yes,no");
+    assert!(!said.contains("settings/rules"), "asked once: {said}");
+    w.person(&["hosted", "--undo"], "yes");
+    assert_eq!(file(&w, ".preci.yml"), checks);
+
+    // With the rule there is nothing to ask.
+    let w = world_to_skip();
+    w.answer(
+        RULES,
+        json!([{"type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [{"context": "x"}]}}]),
+    );
+    let said = ask(&w, "skip", "yes,no");
+    assert!(
+        !file(&w, ".preci.yml").contains("hosted_pull_requests"),
+        "{said}"
+    );
+    assert!(file(&w, CI).contains("PRECI_PASSED_"));
+}
+
+#[test]
+fn a_workflow_for_pull_requests_only_saves_nothing_without_the_choice() {
+    let text = CHECKS.replace("ubuntu-latest", runner()).replace(
+        "on: [push, pull_request]",
+        "on:\n  push:\n    branches: [main]\n  pull_request:",
+    );
+    let w = world_to_skip();
+    w.workflows(&[("CI", "ci.yml", &text)]);
+    let said = all(&w.person(&["hosted"], "yes,no"));
+    assert!(said.contains("saves nothing"), "{said}");
+    assert!(!file(&w, CI).contains("PRECI_PASSED_"), "{said}");
+    let mut cmd = w.command(&["hosted"]);
+    cmd.env("PRECI_TEST_SAYS", "yes,no")
+        .env("PRECI_TEST_PULLS", "skip");
+    let said = all(&cmd.output().unwrap());
+    assert!(file(&w, CI).contains("PRECI_PASSED_"), "{said}");
+}
+
+#[test]
+fn off_names_each_step_that_no_check_here_does() {
+    let w = World::new();
+    w.fx.write(
+        ".preci.yml",
+        "version: 1\nchecks:\n  lint:\n    run: [npm, run, lint]\n",
+    );
+    let said = all(&w.person(&["hosted", "off"], "no"));
+    assert!(
+        said.contains("ci.yml/test: npm test") && said.contains("nowhere"),
+        "{said}"
+    );
+    w.fx.write(
+        ".preci.yml",
+        "version: 1\nchecks:\n  unit:\n    run: [npm, test]\n",
+    );
+    let said = all(&w.person(&["hosted", "off"], "no"));
+    assert!(!said.contains("nowhere"), "{said}");
+    // Without the checks of this repo nobody can say what is missing.
+    w.fx.write(".preci.yml", "version: 1\nchecks: 7\n");
+    let out = w.person(&["hosted", "off"], "yes");
+    assert_eq!(out.status.code(), Some(1), "{}", all(&out));
+    assert!(w.switched().is_empty(), "{}", all(&out));
+}
+
+#[test]
+fn a_repo_with_a_new_name_keeps_its_list() {
+    let w = World::new();
+    w.person(&["hosted", "off"], "yes");
+    // The same repo, under the name that it has now.
+    git(
+        &w,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/new.git",
+        ],
+    );
+    let list = fs::read_to_string(w.gh.path().join(name_of(LIST))).unwrap();
+    for (path, body) in [
+        (LIST, serde_json::from_str(&list).unwrap()),
+        (
+            "repos/acme/app",
+            json!({"default_branch": "main", "permissions": {"push": true}}),
+        ),
+    ] {
+        w.answer(&path.replace("acme/app", "acme/new"), body);
+    }
+    let shown = all(&w.preci(&["hosted"]));
+    assert!(shown.contains("turned off by preci"), "{shown}");
+    let out = w.preci(&["hosted", "on"]);
+    assert_eq!(out.status.code(), Some(0), "{}", all(&out));
+    assert_eq!(
+        w.switched()[1..],
+        ["workflow enable 1 -R acme/new"],
+        "{}",
+        all(&out)
+    );
+
+    // Really another repo: the list is about the first one, and says how to turn that on.
+    let w = World::new();
+    w.person(&["hosted", "off"], "yes");
+    git(
+        &w,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/new.git",
+        ],
+    );
+    let other = json!({"total_count": 1, "workflows": [{"id": 77, "name": "X", "path": "x.yml", "state": "active"}]});
+    w.answer(&LIST.replace("acme/app", "acme/new"), other);
+    let said = all(&w.preci(&["hosted", "on"]));
+    assert!(said.contains("gh workflow enable 1 -R acme/app"), "{said}");
+}
+
+#[test]
+fn a_check_that_any_branch_requires_keeps_its_workflow_on() {
+    let required = json!({"type": "required_status_checks", "parameters":
+        {"required_status_checks": [{"context": "test"}]}});
+    let w = World::new();
+    w.answer(
+        PROTECTED,
+        json!([{"name": "release/1", "protected": true, "protection":
+        {"required_status_checks": {"contexts": ["test"], "checks": []}}}]),
+    );
+    let said = all(&w.person(&["hosted", "off"], "yes"));
+    assert!(
+        w.switched().is_empty() && said.contains("release/1"),
+        "{said}"
+    );
+
+    // A rule for a branch that isn't there yet, and one that names the workflow itself.
+    let workflow = json!({"type": "workflows", "parameters":
+        {"workflows": [{"path": ".github/workflows/ci.yml", "repository_id": 1}]}});
+    for rule in [required, workflow] {
+        let w = World::new();
+        w.answer(
+            RULESETS,
+            json!([{"id": 5, "name": "releases", "target": "branch", "enforcement": "active"}]),
+        );
+        w.answer(
+            "repos/acme/app/rulesets/5?includes_parents=true",
+            json!({"id": 5, "rules": [rule]}),
+        );
+        let said = all(&w.person(&["hosted", "off"], "yes"));
+        assert!(
+            w.switched().is_empty() && said.contains("releases"),
+            "{said}"
+        );
+    }
+}
+
+/// GitHub also drops a run that still waits when a newer one joins its group, whatever
+/// `cancel-in-progress` says. So on the default branch each run has a group of its own.
+#[test]
+fn no_run_on_the_default_branch_is_ever_dropped() {
+    let text = written(&world_to_skip());
+    let line = "  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }} # added by preci hosted\n  cancel-in-progress: true # added by preci hosted\n";
+    assert!(text.contains(line), "{text}");
 }

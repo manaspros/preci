@@ -16,7 +16,7 @@ const LOGGED_OUT: &str = "You are not logged into any GitHub hosts. To log in, r
 /// the error. Calls are listed in `calls.log`, and a file `logged-out` refuses them all.
 ///
 /// `gh variable set` writes `<name>.var`, unless there is a `variable_set.err`. With a file `slow`,
-/// a change takes that many milliseconds.
+/// a change takes that many milliseconds, and so does a question for `git/ref`.
 ///
 /// `gh workflow enable` and `disable` change the state of the workflow in the canned list, unless
 /// there is a file `workflow_<verb>_<id>.err`.
@@ -40,6 +40,9 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    if path.contains("/git/ref/") {
+        be_slow(dir);
+    }
     let log = dir.join("calls.log");
     let mut calls = std::fs::read_to_string(&log).unwrap_or_default();
     let nth = calls.lines().filter(|l| l == path).count() + 1;
@@ -57,13 +60,18 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
         .map_err(|_| format!("gh: Not Found (HTTP 404) {path}"))
 }
 
+fn be_slow(dir: &Path) {
+    let ms = std::fs::read_to_string(dir.join("slow")).ok();
+    if let Some(ms) = ms.and_then(|ms| ms.trim().parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
 fn variable(dir: &Path, verb: &str, name: &str, rest: &[&str]) -> Result<String, String> {
     use std::io::Write;
     let failed = |e: std::io::Error| e.to_string();
     let read = |file: &str| std::fs::read_to_string(dir.join(file));
-    if let Some(ms) = read("slow").ok().and_then(|ms| ms.trim().parse().ok()) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-    }
+    be_slow(dir);
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
