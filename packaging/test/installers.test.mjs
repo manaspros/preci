@@ -390,6 +390,55 @@ describe('install.ps1', { skip: !windows }, () => {
   }
 });
 
+// The two short scripts on preci.manaschoudhary.dev. They fetch the installer of the newest
+// release. Stand-ins take the place of curl, wget and Invoke-RestMethod: nothing is downloaded.
+describe('site/install.sh', () => {
+  const script = fs.readFileSync(path.join(root, 'site', 'install.sh'), 'utf8').replaceAll('\r\n', '\n');
+  const site = (stubs) => run(shell(), ['-s'], {}, stubs + script);
+  // `command -v curl` finds nothing, as on Alpine.
+  const noCurl = 'command() { [ "$*" != "-v curl" ]; }\ncurl() { echo "curl: not found" >&2; return 127; }\n';
+
+  test('runs the installer it downloaded', async () => {
+    const res = await site('curl() { echo "echo the release installer ran"; }\n');
+    assert.equal(res.code, 0, res.out);
+    assert.equal(lastLine(res.out), 'the release installer ran');
+  });
+
+  test('works with wget when there is no curl', async () => {
+    const res = await site(noCurl + 'wget() { echo "echo the release installer ran"; }\n');
+    assert.equal(res.code, 0, res.out);
+    assert.equal(lastLine(res.out), 'the release installer ran');
+  });
+
+  test('a failed download says where the releases are', async () => {
+    const res = await site('curl() { return 22; }\n');
+    assert.equal(res.code, 1, res.out);
+    assert.match(res.out, /could not be downloaded/);
+    assert.match(lastLine(res.out), /^Next: .*https:\/\/github\.com\/manaspros\/preci\/releases/);
+  });
+});
+
+describe('site/install.ps1', { skip: !windows }, () => {
+  const script = path.join(root, 'site', 'install.ps1');
+  const site = (switches, after = '', input) => {
+    const command = `function Invoke-RestMethod { throw 'Not Found' }; Get-Content -Raw '${script}' | Invoke-Expression${after}`;
+    return run('powershell.exe', ['-NoProfile', ...switches, '-Command', command], { PSModulePath: undefined }, input);
+  };
+
+  test('a failed download run as a command exits non-zero and says where the releases are', async () => {
+    const res = await site(['-NonInteractive']);
+    assert.equal(res.code, 1, res.out);
+    assert.match(res.out, /could not be downloaded/);
+    assert.match(lastLine(res.out), /^Next: .*https:\/\/github\.com\/manaspros\/preci\/releases/);
+  });
+
+  test('a failed download does not close a window that stays open', async () => {
+    const res = await site(['-NoExit'], '', "'still open'\nexit 7\n");
+    assert.match(res.out, /still open/);
+    assert.equal(res.code, 7, res.out);
+  });
+});
+
 describe('npm package', () => {
   let tarball;
   const npm = (args, env) => {
