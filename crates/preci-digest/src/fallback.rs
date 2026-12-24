@@ -43,6 +43,10 @@ fn error_words(text: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+pub(crate) fn is_error_line(line: &str) -> bool {
+    error_words(line.as_bytes()).next().is_some()
+}
+
 /// CSI sequences (colors, cursor moves), OSC sequences (titles, hyperlinks) and two-byte escapes.
 pub(crate) static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")

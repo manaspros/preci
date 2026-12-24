@@ -930,13 +930,13 @@ fn checked_and_green(runs: &Path, config: &Config) -> Vec<RunReport> {
         .filter_map(|e| {
             let dir = e.path();
             let code = std::fs::read_to_string(dir.join("done")).ok()?;
-            if !matches!(code.trim(), "0" | "2") || dir.join("error.txt").exists() {
+            if !matches!(code.trim(), "0" | "1" | "2") || dir.join("error.txt").exists() {
                 return None;
             }
             let report: RunReport =
                 serde_json::from_slice(&std::fs::read(dir.join("report.json")).ok()?).ok()?;
-            // Only a person can do something about what waits, so another run would not help.
-            if code.trim() != "0" && !report.only_waits() {
+            // Another run would not help: a person has to approve something, or the base is broken.
+            if code.trim() != "0" && !report.only_waits() && !report.only_old() {
                 return None;
             }
             missing_checks(&report, config).is_empty().then_some(report)

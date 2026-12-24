@@ -23,6 +23,7 @@ fn check(name: &str, status: CheckStatus) -> CheckResult {
         not_started: None,
         eval: None,
         quarantined: vec![],
+        on_base: None,
         quarantine_ends: BTreeMap::new(),
         ran_on: None,
         fixable: false,

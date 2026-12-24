@@ -66,6 +66,9 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
         ))
     } else if report.only_waits() {
         p.yellow(&format!("⚠ {}", report.checks_summary()))
+    } else if report.only_old() {
+        let checks = report.checks_summary();
+        p.yellow(&format!("⚠ {}: {checks}", crate::old::HEADLINE))
     } else if report.lets_push_through() {
         p.yellow(&format!(
             "⚠ {}: {}",
@@ -114,6 +117,7 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
         }
     }
 
+    out.extend(crate::old::lines(report).iter().map(|line| p.yellow(line)));
     if let Some(line) = crate::shortage::waiting_line(report, usize::MAX) {
         out.push(p.yellow(&format!("⚠ {line}")));
     }

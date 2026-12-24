@@ -47,6 +47,8 @@ const MAX_CHANGE_CHARS: usize = 420;
 const MAX_OFF_CHARS: usize = 240;
 /// Longest line of [`RunReport::checks_notes`].
 const MAX_NOTE_CHARS: usize = 200;
+/// Longest line about a check that the base was asked about.
+const MAX_OLD_CHARS: usize = 420;
 
 /// Where a failure sits in the digest: NEW first, then failures preci knows nothing about
 /// (`Unknown`, rendered untagged), which may well be new, then base failures, then flakes.
@@ -160,6 +162,11 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         format!("preci ✗ {CHANGED_HEADLINE}, {checks} (run {id}, {secs}s)")
     } else if report.only_waits() {
         format!("preci ⚠ {checks} (run {id}, {secs}s)")
+    } else if report.only_old() {
+        format!(
+            "preci ⚠ {}: {checks} (run {id}, {secs}s)",
+            crate::old::HEADLINE
+        )
     } else if report.lets_push_through() {
         format!(
             "preci ⚠ {}: {checks} (run {id}, {secs}s)",
@@ -282,7 +289,8 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
 /// a change to the checks has no effect, checks that are off, and the same command under a new
 /// name.
 fn not_run_lines(report: &RunReport) -> Vec<String> {
-    let mut lines = Vec::new();
+    let old = crate::old::lines(report);
+    let mut lines: Vec<String> = old.iter().map(|l| clip(l, MAX_OLD_CHARS)).collect();
     if let Some(line) = crate::shortage::waiting_line(report, MAX_UNFINISHED_CHARS) {
         lines.push(format!("⚠ {line}"));
     }
@@ -699,13 +707,7 @@ fn tag(n: Novelty) -> &'static str {
 }
 
 fn base_name(report: &RunReport) -> String {
-    clip(
-        report
-            .base
-            .as_deref()
-            .map_or("base", |b| b.split('@').next().unwrap_or(b)),
-        MAX_BASE_CHARS,
-    )
+    clip(crate::old::base_name(report), MAX_BASE_CHARS)
 }
 
 /// Of a compiler error, its `file:line:column` and the line of source it points at.

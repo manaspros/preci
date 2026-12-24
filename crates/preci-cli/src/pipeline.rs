@@ -20,8 +20,9 @@ use preci_core::policy::Effective;
 use preci_core::repo_name::RepoName;
 use preci_core::report::{
     CheckResult, CheckStatus, EvalResult, Failure, GuardFlag, InputChanges, NotStarted, Novelty,
-    OffCheck, ResourceUse, RunId, RunReport, SkipReason,
+    OffCheck, OnBase, ResourceUse, RunId, RunReport, SkipReason,
 };
+use preci_digest::compare::ReadFrom;
 use preci_digest::{ParseInput, fallback_failures, missing_program, parse_in, real_failures};
 use preci_flaky::{History, fingerprint};
 use preci_index::Index;
@@ -37,6 +38,7 @@ use crate::trust::{Admission, Waiting};
 mod condition;
 mod evals;
 mod hosts;
+mod on_base;
 mod org_proxy;
 mod passes;
 pub(crate) mod progress;
@@ -366,6 +368,8 @@ struct Ran {
     tests_run: Option<u32>,
     not_started: Option<NotStarted>,
     structured: bool,
+    read_from: ReadFrom,
+    on_base: Option<OnBase>,
     /// Passed on the first try, so its result may be cached.
     clean_pass: bool,
     eval: Option<EvalResult>,
@@ -386,6 +390,8 @@ impl Ran {
             tests_run: None,
             not_started: None,
             structured: false,
+            read_from: ReadFrom::Guess,
+            on_base: None,
             clean_pass: false,
             eval: None,
             quarantined: BTreeMap::new(),
@@ -407,6 +413,7 @@ impl Ran {
         // The failures from before must not pass for the reason of this one: a quarantine that
         // lists them would excuse a crash.
         self.structured = parsed.structured && !parsed.failures.is_empty();
+        self.read_from = parsed.read_from;
         self.tests_run = parsed.tests_run;
         self.status = exec.status;
         self.exec.exit_code = exec.exit_code;
@@ -774,6 +781,7 @@ impl Ctx<'_> {
                 };
                 entry.tests_run = parsed.tests_run;
                 entry.structured = parsed.structured;
+                entry.read_from = parsed.read_from;
                 entry.clean_pass = status == CheckStatus::Passed;
                 if let Some(h) = history.as_ref().filter(|_| valid) {
                     for f in &entry.failures {
@@ -861,10 +869,17 @@ impl Ctx<'_> {
         if history.is_some() {
             self.new_if_passed_on_base(&mut ran, &cache, &env);
         }
+        let counts = match valid && !changes.invalidates() {
+            true => {
+                self.compare_with_base(&mut ran, &prepared, history.as_ref(), &mut notes)
+                    .await
+            }
+            false => HashMap::new(),
+        };
         let mut tests_run_base: Option<u32> = None;
         if let (Some(h), Some(base)) = (&history, self.label_base.as_deref()) {
             tests_run_base = self
-                .probe_base(&mut ran, &prepared, h, base, &mut notes)
+                .probe_base(&mut ran, &prepared, h, base, counts, &mut notes)
                 .await;
         }
         // A saved run of the base commit is a better count than a probe's.
@@ -968,6 +983,7 @@ impl Ctx<'_> {
                 not_started: r.not_started,
                 eval: r.eval,
                 quarantined: r.quarantined.keys().cloned().collect(),
+                on_base: r.on_base,
                 quarantine_ends: r.quarantined,
                 fixable: false,
                 name: r.name,
@@ -1289,6 +1305,7 @@ impl Ctx<'_> {
         prepared: &HashMap<String, Prepared>,
         history: &History,
         base: &str,
+        mut counts: HashMap<String, Option<u32>>,
         notes: &mut Vec<String>,
     ) -> Option<u32> {
         // Failures that the base has never been asked about.
@@ -1306,7 +1323,7 @@ impl Ctx<'_> {
             }
         }
         if candidates.is_empty() || candidates.len() > PROBE_MAX_FAILURES || self.time_is_over() {
-            return None;
+            return self.tests_on_base(ran, &counts);
         }
 
         let base_files = crate::verify::worktree::folder_of(self.repo).and_then(|home| {
@@ -1322,7 +1339,6 @@ impl Ctx<'_> {
         };
         let deadline = Instant::now() + PROBE_BUDGET;
         let mut failing_on_base: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut counts: HashMap<String, Option<u32>> = HashMap::new();
         let names: Vec<String> = {
             let mut seen = HashSet::new();
             candidates
@@ -1410,7 +1426,11 @@ impl Ctx<'_> {
             }
         }
 
-        // The base's test count, when every test check was measured there.
+        self.tests_on_base(ran, &counts)
+    }
+
+    /// The base's test count, when every test check was measured there.
+    fn tests_on_base(&self, ran: &[Ran], counts: &HashMap<String, Option<u32>>) -> Option<u32> {
         let test_checks: Vec<&Ran> = ran
             .iter()
             .filter(|r| {
@@ -1587,6 +1607,7 @@ struct CheckOutput {
     failures: Vec<Failure>,
     tests_run: Option<u32>,
     structured: bool,
+    read_from: ReadFrom,
 }
 
 /// Step 7: structured report first, then the text parser, then the fallback. Fingerprints are
@@ -1618,12 +1639,17 @@ fn read_check(
     };
     let mut parsed = parse_in(&input, Some(&cwd));
     let failed = matches!(exec.status, CheckStatus::Failed | CheckStatus::TimedOut);
+    let mut read_from = match parsed.structured {
+        true => ReadFrom::Report,
+        false => ReadFrom::Output,
+    };
     if !failed {
         // A passing check has no failures to show, whatever its report says.
         parsed.failures.clear();
     } else if parsed.failures.is_empty() {
         parsed.failures = fallback_failures(name, def.kind, &exec.log_path);
         parsed.structured = false;
+        read_from = ReadFrom::Guess;
     }
     let dir = CheckDir::new(root, def.cwd.as_deref().map(Path::new));
     for f in &mut parsed.failures {
@@ -1636,6 +1662,7 @@ fn read_check(
         failures: parsed.failures,
         tests_run: parsed.tests_run,
         structured: parsed.structured,
+        read_from,
     }
 }
 
@@ -1810,6 +1837,7 @@ mod tests {
             not_started: None,
             eval: None,
             quarantined: vec![],
+            on_base: None,
             quarantine_ends: Default::default(),
             ran_on: None,
             fixable: false,
@@ -1875,6 +1903,7 @@ mod tests {
             failures: vec![],
             tests_run: None,
             structured: false,
+            read_from: ReadFrom::Guess,
         };
         let used = ResourceUse {
             shortage,

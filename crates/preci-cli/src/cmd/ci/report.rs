@@ -477,6 +477,7 @@ pub(super) fn digest(
             not_started: None,
             eval: None,
             quarantined: Vec::new(),
+            on_base: None,
             quarantine_ends: Default::default(),
             ran_on: None,
             fixable: false,

@@ -115,6 +115,7 @@
 ## A failure that already exists on base still blocks: labelled BASE-FAILING, not waived
 
 - Date: 2026-12-22
+- Replaced on 2026-12-24 by "What was already broken on the base warns", for the push. What it says about the exit code and about marks still holds.
 - Decision: a check that fails only with failures the base branch also has still fails. `preci run` exits 1 and a `mode: block` hook blocks the push; the digest tags those failures `BASE-FAILING`.
 - Reason: the exit codes are fixed ("1 checks failed", one failed check gives 1), and a green result also drives signoff and later the verified attestation, so a run with a failing check must never report as passing: hosted CI would still be red.
 - Trade-off: a red `main` blocks every push until it is fixed, or until the check is removed on the base branch.
@@ -1056,3 +1057,14 @@
 - Decision: the hook of the agent then leaves the id of its run for git's hook, with the key of the files, the checks and the base. git's hook takes it once, within 10 minutes, and only when the key is the same. This amends "preci does not dedupe in code".
 - Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
 - Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.
+
+## What was already broken on the base warns, and doesn't hold a push
+
+- Date: 2026-12-24
+- Decision, by the owner: when everything that fails in a push is proven to fail in the same way on the base, the push goes ahead with a warning. The check stays failed, `preci run` exits 1, no pass is saved and the commit gets no mark.
+- Proof: the whole check runs on the base commit. Each finding (file, rule or test, message, and what a test got) has to be there at least as often. Only places in a file may differ. The exit code has to be the same, and an output without a report file may have no other line that looks like an error.
+- No proof means that the push is held as before, and the reason is said: no result on the base in five minutes, no findings that can be compared, a check with `depends_on`, a run on a build host, or a change to a manifest or lockfile. The last one because the base worktree links the installed `node_modules`, so a package that the change removed would be missing on both sides.
+- What an old failure hides: a build that stops at an old error says nothing about what comes after it. preci decides by what is proven, so the push goes ahead, and the warning says what was not checked. Holding it would bring back what this decision removes: one broken build on `main` that stops everybody. Hosted CI still runs, because there is no mark.
+- Central rules: a check that an org policy or a central repo defines and requires holds the push as before. The server's `decide` counts only checks that passed, and that did not change.
+- Cost: only a failed run asks the base, and only when the answer can still let the push go. It is kept for 24 hours per base commit and command.
+- Affects: `RunReport::lets_push_through`, `OnBase` in `report.rs`, `pipeline/on_base.rs`, `preci-digest/src/compare.rs`, `tests/old_failures.rs`.

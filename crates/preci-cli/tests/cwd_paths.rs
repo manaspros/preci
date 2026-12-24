@@ -324,11 +324,18 @@ fn a_test_that_bail_left_out_still_fails_the_check() {
 #[test]
 fn a_failure_the_base_has_too_is_recognised_in_another_checkout() {
     // Relative to the check's folder, absolute inside it, and absolute elsewhere in the repo.
-    for (printed, want) in [
+    let places = [
         ("src/x.test.ts", "packages/a/src/x.test.ts"),
         ("$here/src/x.test.ts", "packages/a/src/x.test.ts"),
         ("${here%/a}/b/y.test.ts", "packages/b/y.test.ts"),
-    ] {
+    ];
+    // The base runs the whole check. After a change of the packages that proves nothing, and then it
+    // runs only the test that failed.
+    let changes = [("src/new.ts", false), ("package.json", true)];
+    for ((printed, want), (changed, only_the_test)) in places
+        .into_iter()
+        .flat_map(|place| changes.map(|change| (place, change)))
+    {
         let env = Env::new(VITEST);
         env.fx.write("packages/a/src/x.test.ts", "x\n");
         env.fx.write("packages/b/y.test.ts", "y\n");
@@ -339,18 +346,20 @@ fn a_failure_the_base_has_too_is_recognised_in_another_checkout() {
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
         );
         git(env.dir(), &["checkout", "-q", "-b", "feature"]);
-        env.fx.write("packages/a/src/new.ts", "n\n");
+        env.fx
+            .write(&format!("packages/a/{changed}"), "{\"name\": \"n\"}\n");
         env.commit("change");
 
         let out = env.preci(&["run", "--agent"]);
         let digest = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(digest.contains("BASE-FAILING"), "{printed}: {digest}");
-        // The probe ran only this test, from the folder of the check.
+        // From the folder of the check.
         let args = std::fs::read_to_string(env.outside("args")).unwrap();
-        assert!(
-            args.lines().last().unwrap().contains(".test.ts -t "),
-            "{args}"
-        );
+        let last = args.lines().last().unwrap();
+        assert_eq!(last.contains(".test.ts -t "), only_the_test, "{args}");
+        if !only_the_test {
+            assert_eq!(Some(last), args.lines().next(), "{args}");
+        }
         assert!(!args.contains("packages/"), "{args}");
         let f = env.json_run();
         assert_eq!(failure(&f, "unit")["novelty"], json!("base_failing"));

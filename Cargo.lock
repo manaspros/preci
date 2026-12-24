@@ -2531,6 +2531,7 @@ dependencies = [
  "preci-core",
  "quick-xml",
  "regex",
+ "serde",
  "serde_json",
  "tempfile",
 ]

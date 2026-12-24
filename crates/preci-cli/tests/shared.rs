@@ -803,6 +803,36 @@ fn they_can_hold_a_push_that_a_full_disk_left_unchecked() {
     }
 }
 
+/// A repo's own check only warns about what the base has too. One that the central repo requires keeps
+/// that repo's rule.
+#[test]
+fn an_old_failure_of_a_required_shared_check_holds_the_push() {
+    let broken = |more: &str| {
+        let error = "error[E0425]: no such name\\n --> src/a.rs:4:5";
+        format!(
+            "checks:\n  lint: {{ run: [{}, \"--say\", \"{error}\", \"--exit\", \"1\"]{more} }}\n",
+            tool()
+        )
+    };
+    for (own, theirs, held) in [
+        (broken(""), String::new(), false),
+        (String::new(), broken(""), true),
+        (String::new(), broken(", required: false"), false),
+    ] {
+        let own = format!("shared: acme/ci\n{own}");
+        let w = World::new(&own, &[("org.yml", &org_yml(&theirs))]);
+        w.commit_on_a_branch();
+        w.approved();
+        let out = w.git_push();
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = match held {
+            true => "the shared rules require this check",
+            false => "already broken on origin/main",
+        };
+        assert!(text(&out).contains(says), "{}", text(&out));
+    }
+}
+
 #[test]
 fn a_repo_cannot_turn_off_a_shared_check() {
     let own = format!("shared: acme/ci\n{E2E_OFF}");

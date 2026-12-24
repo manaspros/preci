@@ -2,10 +2,12 @@
 
 pub mod budget;
 pub mod command;
+pub mod compare;
 mod compiler;
 pub mod fallback;
 mod log_tests;
 pub mod not_found;
+pub mod old;
 pub mod parse;
 pub mod render_agent;
 pub mod render_human;

@@ -184,7 +184,7 @@ another check runs the same command under a new name, preci says so.
 
 | `mode` | On a failing push |
 |---|---|
-| `block` | The push is stopped. |
+| `block` | The push is stopped, unless the base [fails in the same way](#old-failures). |
 | `warn` | The failure is reported. The push goes ahead. |
 | `async` | The checks start in the background. The push goes ahead at once. |
 
@@ -214,7 +214,7 @@ then flaky tests. Its last line says how to get more.
 - `NEW`: caused by your change, as far as preci knows. The check or the test passed on base, or
   there is no base to compare with.
 - No label: preci has not seen how base does, so the failure may be older than your change.
-- `BASE-FAILING`: the same failure was seen on the base branch. It still fails the run.
+- `BASE-FAILING`: the same failure was seen on the base branch. See [Old failures](#old-failures).
 - `FLAKY`: the test has both passed and failed on the same inputs. preci reruns failed tests to
   find this out. [What that means for the push](guides/flaky-tests.md)
 
@@ -226,6 +226,38 @@ program.
 
 A label is only as good as the history preci has. It runs up to five failing tests on a clean copy of the base
 branch to learn about them.
+
+## Old failures
+
+If all that fails was already broken on the base branch, the push goes ahead with a warning. It names
+the check, and the commands to look at it and to repair it. Agents are told to leave it alone unless
+someone asks. This holds for lint, types, tests and builds, in every agent's hook and in the git hook.
+
+It is still no pass. The check stays failed, `preci run` exits with 1, and the commit isn't marked as
+checked, so hosted CI runs.
+
+preci runs the failed check on the base commit to find out, in a temporary worktree. It compares
+finding by finding: the file, the rule or the test, and the message. Only the line may differ. One
+finding that is not on the base holds the push, and so does a second one of the same kind.
+
+The push is also held when preci can't tell, and it says why:
+
+- The check does not finish on the base. All checks together get five minutes there. A build starts
+  from nothing in the worktree, so a large one can take longer.
+- The output can't be compared. preci needs a report file, a `parser`, or errors as cargo and rustc
+  print them.
+- The check needs another check (`depends_on`), or it ran on a build host.
+- The change edits a file such as `package.json`. The worktree uses the packages that are installed now.
+- The check prints another error, or ends with another exit code.
+
+A build that stops at an old error can hide a new one behind it. The push goes ahead then, and the
+warning says what was not checked.
+
+A passing run never waits for this, nor does one that fails for something known to be new. The answer
+for a base commit is kept for a day. `preci run --fresh` asks again.
+
+A check that an org's or a central repo's rules require counts as before: it holds the push, even if
+the base fails too.
 
 ## Memory
 
@@ -316,7 +348,6 @@ How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twi
 
 ## Other limits
 
-- A failure that already exists on base still stops the push.
 - The git hook does not check a push of a commit other than `HEAD`.
 - An agent's `cd <path> && git push` and `git -C <path> push` are checked in that folder. With a
   variable in the path, or a `cd` that may not happen (in an `if`, after `||`), preci checks the

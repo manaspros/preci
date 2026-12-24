@@ -142,6 +142,26 @@ pub struct CheckResult {
     /// What the check used of this computer, and what it lacked. `None` when nothing was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceUse>,
+    /// What the base says about a failed check. `None` when the check found something new, when the
+    /// base wasn't asked, and for all other checks. It never changes `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_base: Option<OnBase>,
+}
+
+/// Whether a failed check fails in the same way on the base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnBase {
+    /// All that it found is there too, so none of it is from this change. It doesn't hold a push.
+    Same {
+        /// What the failure may hide, in words without a full stop.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unseen: Option<String>,
+    },
+    /// preci can't tell, for this reason. The failure counts like a new one.
+    Unclear { why: String },
+    /// The rules of an org or a central repo require the check, so it counts whatever the base does.
+    Required,
 }
 
 /// What a check used of the computer it ran on.
@@ -532,9 +552,29 @@ impl RunReport {
     /// True when a push goes ahead although not everything was checked. The run is no pass.
     ///
     /// `on_no_resources` is about memory and disk space. A push never waits longer than the limit.
+    ///
+    /// So does one that only fails like the base: see [`OnBase::Same`].
     pub fn lets_push_through(&self) -> bool {
-        (self.only_short() && (self.on_no_resources.is_push() || self.only_unfinished()))
-            || self.only_waits()
+        let goes = |c: &CheckResult| match (&c.on_base, c.not_checked()) {
+            (Some(OnBase::Same { .. }), _) => c.status == CheckStatus::Failed,
+            (_, Some(short)) => {
+                short.computer && (self.on_no_resources.is_push() || c.unfinished())
+            }
+            _ => false,
+        };
+        let bad =
+            |c: &&CheckResult| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut);
+        let mut bad = self.checks.iter().filter(bad).peekable();
+        (bad.peek().is_some() || self.waiting().next().is_some())
+            && bad.all(goes)
+            && !self.guard_blocked()
+            && !self.changed_during_run.invalidates()
+    }
+
+    /// True when a push goes ahead although checks failed, because the base fails in the same way.
+    pub fn only_old(&self) -> bool {
+        let old = |c: &CheckResult| matches!(c.on_base, Some(OnBase::Same { .. }));
+        self.checks.iter().any(old) && self.lets_push_through()
     }
 
     /// The checks that wait for a person's approval.
