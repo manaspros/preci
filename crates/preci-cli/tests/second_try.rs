@@ -306,6 +306,23 @@ fn a_name_from_the_output_never_gets_into_a_shell() {
     assert_eq!(args.lines().collect::<Vec<_>>(), ["run", "run"], "{args}");
 }
 
+/// `vitest` on PATH is `vitest.cmd` on Windows, which cmd reads.
+#[cfg(windows)]
+#[test]
+fn a_program_that_is_a_cmd_file_gets_only_harmless_signs() {
+    let env = Env::new(
+        "  unit:\n    run: [vitest, run]\n    kind: test\n    rerun_failed: 1\n    report: { format: junit, path: .preci/out/j.xml }\n",
+    );
+    let test = junit(&[("a.test.js", "a & echo x>pwned", Some("expected 1"))]);
+    let from = env.save("bad.xml", &test);
+    env.vitest(&format!("cp '{from}' .preci/out/j.xml; exit 1"));
+    env.commit();
+    env.check();
+    let args = std::fs::read_to_string(env.outside("args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args, ["run", "run a.test.js -t a.+echo.+x.+pwned"]);
+}
+
 /// The base has no such test, so it can't have passed there.
 #[test]
 fn a_test_that_did_not_run_on_the_base_is_not_called_new() {
