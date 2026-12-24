@@ -172,6 +172,73 @@ fn read(scripts: &[(String, String)], call: &Call, seen: &mut Vec<String>) -> Op
     None
 }
 
+/// Whether the scripts that a typed command runs are all known to end, and to change and publish
+/// nothing. False when they can't be read. `dir` is the folder that the command starts in.
+pub(crate) fn ends(root: &Path, dir: &str, words: &[&str]) -> bool {
+    let Some(at) = words
+        .iter()
+        .position(|w| ["npm", "pnpm", "yarn", "bun"].contains(&tool_name(w)))
+    else {
+        return true;
+    };
+    // Scripts of other packages of the workspace, which nobody has read.
+    let others = |a: &str| {
+        let option = a.split('=').next().unwrap_or(a);
+        ["--filter", "-F", "--workspace", "-w", "--workspaces", "-r"].contains(&option)
+    };
+    if words[at + 1..].iter().any(|a| others(a)) {
+        return false;
+    }
+    let Some(call) = script_call(words) else {
+        return true;
+    };
+    let folder = enter(&[], dir).and_then(|dir| match call.folder {
+        Some(to) => enter(&dir, to),
+        None => Some(dir),
+    });
+    let Some(folder) = folder else { return false };
+    let file = [folder, vec!["package.json".to_string()]]
+        .concat()
+        .join("/");
+    let text = read_optional(root, &file).ok().flatten();
+    let scripts = text.and_then(|text| crate::scripts::package_scripts(&text, &file).ok());
+    let Some(scripts) = scripts else { return false };
+    if !scripts.iter().any(|(name, _)| name == call.script) {
+        // `yarn eslint` is the program itself.
+        return call.manager != "npm" && verdict::is_check_tool(call.script);
+    }
+    read(&scripts, &call, &mut vec![]).is_none() && all_end(&scripts, &call, &mut vec![])
+}
+
+fn all_end(scripts: &[(String, String)], call: &Call, seen: &mut Vec<String>) -> bool {
+    let name = call.script;
+    if seen.iter().any(|s| s == name) {
+        return true;
+    }
+    seen.push(name.to_string());
+    let around = [
+        format!("pre{name}"),
+        name.to_string(),
+        format!("post{name}"),
+    ];
+    let texts = scripts.iter().filter(|(s, _)| around.contains(s));
+    texts.into_iter().all(|(_, text)| {
+        let Some(commands) = shell::commands(text) else {
+            return false;
+        };
+        commands.iter().all(|command| {
+            let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+            let inner = script_call(verdict::without_keywords(&words));
+            // `npm run dev` says it by its name, too.
+            let dev = |c: &Call| verdict::endless(&["x", c.script]);
+            !verdict::endless(&words)
+                && inner
+                    .filter(|c| c.folder.is_none())
+                    .is_none_or(|c| !dev(&c) && all_end(scripts, &c, seen))
+        })
+    })
+}
+
 /// In a script `eslint` is found in `node_modules`. Elsewhere it needs `npx` in front.
 fn startable(manager: &str, command: &str) -> String {
     const PACKAGES: [&str; 11] = [

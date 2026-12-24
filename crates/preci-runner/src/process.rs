@@ -102,13 +102,73 @@ pub(crate) fn spawn(
     share: &Share,
 ) -> io::Result<Spawned> {
     let start = start_of(def)?;
-    let cwd = match &def.cwd {
-        Some(c) => repo_root.join(c),
-        None => repo_root.to_path_buf(),
-    };
     let (output, writer) = os_pipe::pipe()?;
     let writer_err = writer.try_clone()?;
+    // The closure, and with it our copies of the pipe's write end, is gone once this returns, so the
+    // reader sees EOF once the whole tree has closed its output.
+    let tree = start_tree(&start, def, repo_root, env, share, Group::Own, |cmd| {
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::from(writer));
+        cmd.stderr(Stdio::from(writer_err));
+    })?;
+    Ok(Spawned { tree, output })
+}
 
+/// Start a command with preci's own stdin, stdout and stderr, and with the environment that preci
+/// got, so that it can't tell the difference.
+pub(crate) fn spawn_same(def: &CheckDef, share: &Share) -> io::Result<Tree> {
+    use std::io::IsTerminal;
+    let dir = def.cwd.as_deref().unwrap_or(Path::new("."));
+    let env = std::env::vars_os().collect();
+    let terminal = std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal();
+    let group = match terminal {
+        true => Group::Session,
+        false => Group::Own,
+    };
+    let start = shell::start_as_typed(&def.run, dir)?;
+    let run = |start: &Start| {
+        start_tree(start, def, dir, Some(&env), share, group, |cmd| {
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        })
+    };
+    match run(&start) {
+        // A script without a first line that names its shell. Shells run it all the same.
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(8) => {
+            run(&Start::Program("/bin/sh".into(), def.run.clone()))
+        }
+        done => done,
+    }
+}
+
+/// How the tree is kept together on Unix. On Windows a job object does that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// A process group of its own.
+    Own,
+    /// A session of its own. In the session of a terminal, a group in the background that reads from
+    /// the terminal is stopped. From another session it can read and write.
+    #[cfg_attr(windows, allow(dead_code))]
+    Session,
+}
+
+fn start_tree(
+    start: &Start,
+    def: &CheckDef,
+    root: &Path,
+    env: Option<&BTreeMap<OsString, OsString>>,
+    share: &Share,
+    group: Group,
+    streams: impl FnOnce(&mut tokio::process::Command),
+) -> io::Result<Tree> {
+    let cwd = match &def.cwd {
+        Some(c) => root.join(c),
+        None => root.to_path_buf(),
+    };
     let mut wrap = CommandWrap::with_new(start.program(), |cmd| {
         preci_core::proc::clear_repo_env(cmd.as_std_mut());
         if let Some(env) = env {
@@ -120,30 +180,37 @@ pub(crate) fn spawn(
         if let Some(id) = &share.inside {
             cmd.env(crate::budget::INSIDE, id);
         }
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::from(writer));
-        cmd.stderr(Stdio::from(writer_err));
+        streams(cmd);
         start.apply(cmd);
         cmd.args(&share.limits.args);
     });
     wrap.wrap(KillOnDrop);
-    // What a check starts inherits its priority, so the person's programs go first. `starve` lifts
-    // it when they leave nothing.
     #[cfg(windows)]
-    if share.inside.is_some() {
+    {
+        let _ = group;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
-        wrap.wrap(process_wrap::tokio::CreationFlags(
-            BELOW_NORMAL_PRIORITY_CLASS,
-        ));
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // What a check starts inherits its priority, so the person's programs go first. `starve`
+        // lifts it when they leave nothing.
+        let mut flags = match share.inside {
+            Some(_) => BELOW_NORMAL_PRIORITY_CLASS,
+            None => 0,
+        };
+        if !has_console() {
+            // Without one to inherit, Windows would open a window for it.
+            flags |= CREATE_NO_WINDOW;
+        }
+        if flags != 0 {
+            wrap.wrap(process_wrap::tokio::CreationFlags(flags));
+        }
+        wrap.wrap(process_wrap::tokio::JobObject);
     }
-    #[cfg(windows)]
-    wrap.wrap(process_wrap::tokio::JobObject);
     #[cfg(unix)]
-    wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
+    match group {
+        Group::Own => wrap.wrap(process_wrap::tokio::ProcessGroup::leader()),
+        Group::Session => wrap.wrap(process_wrap::tokio::ProcessSession),
+    };
     let child = wrap.spawn()?;
-    // `wrap` (and with it our copies of the pipe's write end) is dropped here, so the reader
-    // sees EOF once the whole tree has closed its output.
-    drop(wrap);
     #[cfg(unix)]
     let guard = child.id().and_then(|group| {
         if share.inside.is_some() {
@@ -151,15 +218,18 @@ pub(crate) fn spawn(
         }
         OrphanGuard::start(group)
     });
-    Ok(Spawned {
-        tree: Tree {
-            child,
-            settled: false,
-            #[cfg(unix)]
-            _guard: guard,
-        },
-        output,
+    Ok(Tree {
+        child,
+        settled: false,
+        #[cfg(unix)]
+        _guard: guard,
     })
+}
+
+#[cfg(windows)]
+fn has_console() -> bool {
+    let console = std::fs::OpenOptions::new().write(true).open("CONOUT$");
+    console.is_ok()
 }
 
 /// Best effort: the group has just started, so what it starts later inherits this.
@@ -264,6 +334,17 @@ impl Tree {
                 let _ = self.child.inner_mut().wait().await;
                 Outcome::TimedOut
             }
+        }
+    }
+
+    /// Pass a signal on to everything in the tree.
+    #[cfg(unix)]
+    pub fn signal(&self, signal: i32) {
+        let group = self.child.id().and_then(|id| i32::try_from(id).ok());
+        if let Some(group) = group.and_then(rustix::process::Pid::from_raw)
+            && let Some(signal) = rustix::process::Signal::from_named_raw(signal)
+        {
+            let _ = rustix::process::kill_process_group(group, signal);
         }
     }
 

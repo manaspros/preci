@@ -171,6 +171,87 @@ fn one(command: &Command, step: &mut Step) -> Result<(), Why> {
     result
 }
 
+/// Whether one command may run on a person's own computer. `dir` is the folder it starts in.
+pub(crate) fn may_run(command: &Command, dir: &str) -> bool {
+    let mut step = Step {
+        job_writes: false,
+        compares: false,
+        depth: 0,
+    };
+    change_folder(dir, &mut step.depth).is_ok() && one(command, &mut step).is_ok()
+}
+
+/// Whether a command that may run is a build, a test or a lint, and not one that only looks at
+/// something: `ls tests`, `git diff`, `npm ls`.
+pub(crate) fn works_on_the_project(words: &[&str], kind: CheckKind) -> bool {
+    const RUNNERS: &str = "\
+        npx bunx pnpx uv uvx python python3 py node bundle mvn mvnw tox nox go";
+    // Heavy ones that `infer_kind` has no name for.
+    const ALSO: &str = "check vet verify validate assemble e2e integration compile bench";
+    let words = started(words);
+    let [program, args @ ..] = words else {
+        return false;
+    };
+    let name = tool_name(program);
+    let said = plain(args, &[]);
+    let first = said.iter().find(|w| !w.starts_with('+')).copied();
+    let first = first.unwrap_or("");
+    let looks = |a: &str| ["--help", "-h", "--version", "-V", "help"].contains(&a);
+    if args.iter().any(|a| looks(a)) {
+        return false;
+    }
+    let named = kind != CheckKind::Other || said.iter().any(|w| listed(ALSO, w));
+    match name {
+        "diff" | "cmp" => false,
+        "cargo" => listed(
+            "build b test t check c clippy bench nextest fmt hack llvm-cov tarpaulin miri",
+            first,
+        ),
+        "go" => listed("build test vet", first),
+        _ if listed(CHECK_TOOLS, name) => true,
+        _ if listed(PACKAGE_MANAGERS, name) => {
+            named
+                && !listed(
+                    "ci clean-install install i add remove ls list outdated why audit pack show \
+                     publish lock update",
+                    first,
+                )
+        }
+        _ if listed(TASK_RUNNERS, name) || listed(SUBCOMMANDS, name) => named,
+        _ => named && (listed(RUNNERS, name) || program.contains('/')),
+    }
+}
+
+/// Whether a command goes on until somebody stops it: a dev server, a watcher. Also true for one
+/// that starts others by names that nobody looks up here.
+pub(crate) fn endless(words: &[&str]) -> bool {
+    const SERVERS: &str = "\
+        nodemon ts-node-dev webpack-dev-server serve http-server live-server browser-sync \
+        concurrently npm-run-all run-p run-s watchexec entr cargo-watch wait-on \
+        start-server-and-test pm2 forever";
+    // For others it is the number of workers, or the root of the workspace.
+    const SHORT: &str = "tsc webpack rollup esbuild mocha tsup babel sass parcel vue-tsc";
+    let words = started(without_keywords(words));
+    let [program, args @ ..] = words else {
+        return false;
+    };
+    let name = tool_name(program);
+    let name = name.split('@').next().unwrap_or(name);
+    let said = plain(args, &[]);
+    let first = said.first().copied().unwrap_or("");
+    listed(SERVERS, name)
+        || listed("dev start serve server watch preview develop", first)
+        || (name == "vite" && !listed("build optimize", first))
+        || args.iter().any(|arg| {
+            let (option, value) = arg.split_once('=').unwrap_or((arg, ""));
+            let on = !["false", "0"].contains(&value);
+            let long = option.strip_prefix("--").unwrap_or("");
+            on && (long.starts_with("watch")
+                || ["serve", "ui", "open", "server"].contains(&long)
+                || (option == "-w" && listed(SHORT, name)))
+        })
+}
+
 fn change_folder(to: &str, depth: &mut i32) -> Result<(), Why> {
     if to.starts_with('-') {
         return Err(Why::Unclear);
@@ -1160,6 +1241,10 @@ pub(crate) fn action_is_no_check(uses: &str) -> bool {
         determinatesystems/nix-installer-action step-security/harden-runner";
     let name = uses.split('@').next().unwrap_or(uses).to_ascii_lowercase();
     listed(KNOWN, &name)
+}
+
+pub(crate) fn is_check_tool(name: &str) -> bool {
+    listed(CHECK_TOOLS, name)
 }
 
 fn listed(list: &str, word: &str) -> bool {

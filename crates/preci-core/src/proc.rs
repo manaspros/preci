@@ -108,16 +108,128 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
-/// Two Win32 calls, see the module docs of [`super`]. The only other `unsafe` is `preci_runner::win32`.
+/// A few Win32 calls: for [`spawn_detached`], see the module docs of [`super`], and to look at other
+/// processes for [`crate::starter`]. The only other `unsafe` is `preci_runner::win32`.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-mod windows {
+pub mod windows {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, PROCESSINFOCLASS, ProcessBasicInformation,
+        ProcessCommandLineInformation,
+    };
     use windows_sys::Win32::Foundation::{
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        ERROR_FILE_NOT_FOUND, FILETIME, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    };
+
+    /// Keeps the process known, also after its end, so its id can't come to mean another one.
+    pub(crate) fn open(id: u32) -> Option<OwnedHandle> {
+        // SAFETY: takes no pointers. A null result is checked before use.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                id,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `raw` was just opened by us and nobody else closes it.
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    pub(crate) fn has_ended(process: &OwnedHandle) -> bool {
+        // SAFETY: the handle is open, and a wait of 0 ms only looks.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    /// When the process started, in units of 100 nanoseconds.
+    pub(crate) fn started_at(process: &OwnedHandle) -> Option<u64> {
+        let mut times = [FILETIME::default(); 4];
+        let [start, end, kernel, user] = &mut times;
+        // SAFETY: the handle is open and all four structs are writable.
+        let ok = unsafe { GetProcessTimes(process.as_raw_handle(), start, end, kernel, user) };
+        (ok != 0)
+            .then(|| (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime))
+    }
+
+    /// Fills `words` with what Windows knows of that kind, and returns the number of bytes.
+    fn ask(process: &OwnedHandle, what: PROCESSINFOCLASS, words: &mut [usize]) -> Option<usize> {
+        let size = u32::try_from(std::mem::size_of_val(words)).ok()?;
+        let mut filled = 0u32;
+        // SAFETY: the handle is open, `words` is writable for `size` bytes and aligned for the
+        // pointers in both kinds of answers, and `filled` is writable.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                what,
+                words.as_mut_ptr().cast(),
+                size,
+                &mut filled,
+            )
+        };
+        (status >= 0).then_some(filled as usize)
+    }
+
+    /// The id of the process that started this one. It may have ended, and another one have it now.
+    pub(crate) fn parent_of(process: &OwnedHandle) -> Option<u32> {
+        // PROCESS_BASIC_INFORMATION: six fields of the size of a pointer, the parent last.
+        let mut info = [0usize; 6];
+        ask(process, ProcessBasicInformation, &mut info)?;
+        u32::try_from(info[5]).ok().filter(|id| *id != 0)
+    }
+
+    pub(crate) fn command_line(process: &OwnedHandle) -> Option<String> {
+        // UNICODE_STRING: its length in bytes, and a pointer to the text, which comes right after
+        // it. No command line has more than 32767 characters.
+        let head = 2 * std::mem::size_of::<usize>();
+        let mut answer = vec![0usize; (head + 2 * 32_768) / std::mem::size_of::<usize>()];
+        let filled = ask(process, ProcessCommandLineInformation, &mut answer)?;
+        let bytes: Vec<u8> = answer.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let length = usize::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
+        let text = bytes.get(head..head + length)?;
+        let text: Vec<u16> = text
+            .chunks_exact(2)
+            .map(|two| u16::from_ne_bytes([two[0], two[1]]))
+            .collect();
+        (filled >= head).then(|| String::from_utf16_lossy(&text))
+    }
+
+    /// Whether the registry has the value `name` under `key`, for the computer or for the user.
+    /// Anything but a plain "no" counts as yes.
+    pub fn registry_has(key: &str, name: &str) -> bool {
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, name) = (wide(key), wide(name));
+        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].iter().any(|root| {
+            // SAFETY: both names end in a zero and outlive the call; no data is asked for, only
+            // whether the value is there.
+            let error = unsafe {
+                RegGetValueW(
+                    *root,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_ANY,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            error != ERROR_FILE_NOT_FOUND
+        })
+    }
 
     /// Make this process's stdin, stdout and stderr handles non-inheritable. Best effort: a
     /// missing handle or a failing call (for example a handle that is not ours to change) is

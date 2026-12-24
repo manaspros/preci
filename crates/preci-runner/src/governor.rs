@@ -112,6 +112,8 @@ struct Retry {
 #[derive(Default)]
 pub(crate) struct Share {
     pub workers: usize,
+    /// All that the computer has.
+    pub cores: usize,
     pub limits: Limits,
     pub inside: Option<String>,
 }
@@ -265,6 +267,7 @@ impl Turn {
         };
         Ok(Share {
             workers,
+            cores,
             limits: tame::limits(def, root, workers, cores, heap, get),
             inside: Some(self.by.governor.inside.clone()),
         })

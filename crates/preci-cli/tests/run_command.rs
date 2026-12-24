@@ -1,0 +1,603 @@
+//! `preci run -- <command>` through the real binary. What the computer "has" comes from a file that
+//! only debug builds read, so nothing here fills its memory.
+
+#![cfg(debug_assertions)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use preci_testkit::{fake_tool_path, fixture, preci_command, preci_exe, sandboxed};
+use serde_json::Value;
+use tempfile::TempDir;
+
+const HANG: Duration = Duration::from_secs(120);
+
+/// A computer of our own making, and folders that are no repos.
+struct Desk {
+    dir: TempDir,
+}
+
+impl Desk {
+    fn new() -> Desk {
+        let desk = Desk {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir_all(desk.path("a")).unwrap();
+        std::fs::create_dir_all(desk.path("b")).unwrap();
+        desk.computer(16_000, 12_000);
+        desk
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn text(&self, name: &str) -> String {
+        self.path(name).to_string_lossy().into_owned()
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    fn computer(&self, total_mb: u64, left_mb: u64) {
+        // In one step, because it is read all the time.
+        let new = self.path("computer.new");
+        std::fs::write(&new, format!("{total_mb} {left_mb} {}", cores())).unwrap();
+        until("the numbers are in place", || {
+            std::fs::rename(&new, self.path("computer")).is_ok()
+        });
+    }
+
+    fn with_env(&self, mut cmd: Command, dir: &Path) -> Command {
+        cmd.env("PRECI_TEST_MACHINE", self.path("computer"))
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .current_dir(dir);
+        for name in ["CLAUDECODE", "CODEX_SANDBOX", "GOMAXPROCS", "PRECI_INSIDE"] {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    /// `preci run -- <words>` in the folder `a`.
+    fn run(&self, words: &[&str]) -> Command {
+        self.run_in(&self.path("a"), words)
+    }
+
+    fn run_in(&self, dir: &Path, words: &[&str]) -> Command {
+        let mut cmd = self.with_env(preci_command(), dir);
+        cmd.args(["run", "--"]).args(words);
+        cmd
+    }
+
+    fn tool(&self, args: &[&str]) -> Command {
+        let tool = fake_tool_path().to_string_lossy().into_owned();
+        self.run(&[&[tool.as_str()], args].concat())
+    }
+
+    /// `pytest -q`, which preci knows, and which does what `args` say.
+    fn pytest(&self, args: &[&str]) -> Command {
+        let bin = self.path("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let name = format!("pytest{}", std::env::consts::EXE_SUFFIX);
+        std::fs::copy(fake_tool_path(), bin.join(name)).unwrap();
+        let mut path = vec![bin];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let mut cmd = self.run(&["pytest", "-q"]);
+        cmd.env("PATH", std::env::join_paths(path).unwrap())
+            .env("PRECI_FAKE_ARGS", args.join("\n"));
+        cmd
+    }
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(4, usize::from)
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < HANG, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn piped(cmd: &mut Command) -> Child {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn err(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn is_quiet(beat: &Path) -> bool {
+    let read = || std::fs::read(beat).unwrap_or_default();
+    let before = read();
+    std::thread::sleep(Duration::from_millis(700));
+    before == read()
+}
+
+// ---- nobody can tell the difference ----
+
+#[test]
+fn output_and_exit_code_are_those_of_the_command() {
+    let desk = Desk::new();
+    let args = [
+        "--stdout-lines",
+        "3",
+        "--bytes",
+        "70000",
+        "--say",
+        "MemoryError: out of memory",
+        "--stderr-lines",
+        "2",
+        "--echo-args",
+        "--print-env",
+        "git_dir",
+        "--exit",
+    ];
+    for code in ["0", "1", "3", "137"] {
+        let args = [&args[..], &[code]].concat();
+        let mut alone = sandboxed(fake_tool_path());
+        alone.args(&args).env("GIT_DIR", "x").stdin(Stdio::null());
+        let alone = alone.output().unwrap();
+        let out = desk.tool(&args).env("GIT_DIR", "x").output().unwrap();
+        assert_eq!(out.status.code(), alone.status.code());
+        assert_eq!(out.status.code().unwrap().to_string(), code);
+        assert!(out.stdout == alone.stdout, "stdout differs");
+        assert_eq!(err(&out), err(&alone));
+    }
+}
+
+#[test]
+fn stdin_goes_through_and_output_comes_at_once() {
+    let desk = Desk::new();
+    let mut run = piped(
+        desk.tool(&["--echo-stdin", "--exit", "5"])
+            .stdin(Stdio::piped()),
+    );
+    let sent: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    let mut stdin = run.stdin.take().unwrap();
+    let copy = sent.clone();
+    let writer = std::thread::spawn(move || stdin.write_all(&copy).unwrap());
+    let out = run.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert_eq!((out.status.code(), err(&out)), (Some(5), String::new()));
+    assert!(out.stdout == sent, "{} bytes", out.stdout.len());
+
+    let go = desk.text("go");
+    let args = ["--stdout-lines", "1", "--wait-for-file", &go];
+    let mut run = piped(&mut desk.tool(&args));
+    let mut first = [0; 13];
+    std::io::Read::read_exact(run.stdout.as_mut().unwrap(), &mut first).unwrap();
+    assert_eq!(&first, b"stdout line 0");
+    std::fs::write(&go, "").unwrap();
+    assert!(run.wait().unwrap().success());
+}
+
+#[test]
+fn a_program_that_is_not_there_is_no_failed_test() {
+    let desk = Desk::new();
+    let out = desk.run(&["no-such-program-x", "test"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    let text = err(&out);
+    assert!(text.contains("is not installed"), "{text}");
+    assert!(
+        text.trim_end()
+            .ends_with("preci run -- no-such-program-x test"),
+        "{text}"
+    );
+    let out = desk.with_env(preci_command(), &desk.path("a"));
+    let out = { out }
+        .args(["run", "--only", "x", "--", "y"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", err(&out));
+}
+
+/// What a shell finds and Windows itself doesn't: `npm` is `npm.cmd`, and `./gradlew` a script.
+#[test]
+fn scripts_start_as_they_do_in_a_shell() {
+    let desk = Desk::new();
+    let script = desk.path("a").join("tool.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::write(desk.path("a").join("x1.txt"), "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let args = [
+        "./tool.sh",
+        "a b",
+        "",
+        "x*.txt",
+        "say \"hi\"",
+        "back\\slash\\",
+        "$HOME",
+    ];
+    let out = desk.run(&args).output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", err(&out));
+    let expected: String = args[1..].iter().map(|a| format!("[{a}]\n")).collect();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+
+    #[cfg(windows)]
+    {
+        std::fs::write(
+            desk.path("b").join("mytool.cmd"),
+            "@echo got %1\r\n@exit /b 4\r\n",
+        )
+        .unwrap();
+        let mut path = vec![desk.path("b")];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let path = std::env::join_paths(path).unwrap();
+        let out = desk
+            .run(&["mytool", "one"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{}", err(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "got one");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn signals_reach_the_command_and_show_in_the_exit_code() {
+    let desk = Desk::new();
+    for signal in [9, 11, 15] {
+        let out = desk
+            .tool(&["--die-by", &signal.to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(128 + signal), "{}", err(&out));
+        assert_eq!(err(&out), "");
+    }
+    // Ctrl C and `kill` reach only preci. The command decides what to do with them.
+    let up = desk.text("up");
+    let script = format!("trap 'echo bye; exit 9' TERM; : > '{up}'; while :; do sleep 0.1; done");
+    let run = piped(&mut desk.run(&["sh", "-c", &script]));
+    until("the command runs", || Path::new(&up).exists());
+    let id = run.id().to_string();
+    assert!(Command::new("kill").arg(&id).status().unwrap().success());
+    let out = run.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(9), "{}", err(&out));
+    assert_eq!(out.stdout, b"bye\n");
+}
+
+// ---- memory ----
+
+/// Takes 150 MB, says so, and would go on for 25 seconds.
+fn greedy(desk: &Desk) -> Vec<String> {
+    let args = [
+        "--append-to",
+        &desk.text("starts"),
+        "--allocate-mb",
+        "150",
+        "--touch-file",
+        &desk.text("up"),
+        "--sleep-ms",
+        "25000",
+    ];
+    args.iter().map(|a| (*a).to_string()).collect()
+}
+
+#[test]
+fn too_much_is_stopped_with_three_lines_and_an_unknown_command_never_runs_twice() {
+    let desk = Desk::new();
+    // Room for both of them.
+    desk.computer(8_000, 100_000);
+    let args = greedy(&desk);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let big = piped(&mut desk.tool(&args));
+    let go = desk.text("go");
+    let small = piped(&mut desk.tool(&[
+        "--touch-file",
+        &desk.text("small"),
+        "--wait-for-file",
+        &go,
+        "--stdout-lines",
+        "1",
+    ]));
+    until("both run", || {
+        desk.path("up").exists() && desk.path("small").exists()
+    });
+    desk.computer(8_000, 40);
+    let out = big.wait_with_output().unwrap();
+    let text = err(&out);
+    assert_eq!(out.status.code(), Some(3), "{text}");
+    assert!(out.stdout.is_empty(), "preci adds nothing to stdout");
+    // Before that it can have said that it waits, or that it gets fewer workers.
+    let about = text.lines().skip_while(|l| !l.contains("not enough"));
+    let lines: Vec<&str> = about.collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].contains("not enough memory"), "{text}");
+    assert!(lines[0].contains("not a failure of the code"), "{text}");
+    assert!(
+        lines[1].contains("Most of the memory was used by "),
+        "{text}"
+    );
+    assert!(lines[2].contains("may have changed something"), "{text}");
+    assert!(lines[2].contains(": preci run -- "), "{text}");
+    assert_eq!(desk.read("starts").lines().count(), 1, "it ran twice");
+    // The other one is small, and never noticed.
+    std::fs::write(&go, "").unwrap();
+    let out = small.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert!(!err(&out).contains("not enough"), "{}", err(&out));
+}
+
+#[test]
+fn a_known_command_runs_again_with_fewer_workers_and_passes() {
+    let desk = Desk::new();
+    desk.computer(2_000, 100_000);
+    // 200 MB with all workers, and 50 with a quarter of them. preci stops nothing below 64.
+    let each = (200 / cores()).max(1).to_string();
+    let run = piped(&mut desk.pytest(&[
+        "--append-to",
+        &desk.text("starts"),
+        "--allocate-mb-per-worker",
+        &each,
+        "--print-env",
+        "gomaxprocs",
+        "--touch-file",
+        &desk.text("up"),
+        "--sleep-ms",
+        "9000",
+    ]));
+    until("it has its memory", || desk.path("up").exists());
+    desk.computer(2_000, 40);
+    let out = run.wait_with_output().unwrap();
+    let text = err(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(desk.read("starts").lines().count(), 2, "{text}");
+    assert!(text.contains("It runs once more"), "{text}");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let last = said.trim_end().rsplit("GOMAXPROCS=").next().unwrap();
+    let workers: usize = last.parse().unwrap_or_else(|_| panic!("no limit: {said}"));
+    assert!((1..=(cores() / 4).max(1)).contains(&workers), "{said}");
+}
+
+#[test]
+fn a_known_command_that_never_fits_has_no_result() {
+    let desk = Desk::new();
+    desk.computer(2_000, 100_000);
+    let args = greedy(&desk);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let run = piped(&mut desk.pytest(&args));
+    until("it has its memory", || desk.path("up").exists());
+    desk.computer(2_000, 40);
+    let out = run.wait_with_output().unwrap();
+    let text = err(&out);
+    assert_eq!(out.status.code(), Some(3), "{text}");
+    assert_eq!(desk.read("starts").lines().count(), 2, "{text}");
+    assert!(
+        text.trim_end()
+            .ends_with("then run: preci run -- pytest -q"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_ordinary_failure_stays_one_with_a_hint_when_memory_was_low() {
+    let desk = Desk::new();
+    desk.computer(2_000, 200);
+    let args = [
+        "--append-to",
+        &desk.text("starts"),
+        "--say",
+        "MemoryError",
+        "--sleep-ms",
+        "600",
+        "--exit",
+        "1",
+    ];
+    let out = desk.pytest(&args).output().unwrap();
+    let text = err(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert_eq!(desk.read("starts").lines().count(), 1, "{text}");
+    assert!(
+        text.contains("200 MB of memory was left while this ran"),
+        "{text}"
+    );
+    assert!(!text.contains("not a failure"), "{text}");
+}
+
+#[test]
+fn commands_in_different_folders_and_repos_share_one_budget() {
+    let desk = Desk::new();
+    let repo = fixture("empty");
+    // Room for one of them, as in `six_runs_in_six_worktrees_share_one_budget`.
+    desk.computer(8_000, 1_064);
+    std::fs::create_dir_all(desk.path("count")).unwrap();
+    let tool = fake_tool_path().to_string_lossy().into_owned();
+    let count = desk.text("count");
+    let words = [
+        tool.as_str(),
+        "--count-in",
+        &count,
+        "--allocate-mb",
+        "60",
+        "--sleep-ms",
+        "900",
+    ];
+    let folders = [
+        desk.path("a"),
+        desk.path("b"),
+        repo.dir.path().to_path_buf(),
+    ];
+    let runs: Vec<Child> = folders
+        .iter()
+        .map(|dir| piped(&mut desk.run_in(dir, &words)))
+        .collect();
+    let mut said = String::new();
+    for run in runs {
+        let out = run.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+        said.push_str(&err(&out));
+    }
+    assert_eq!(
+        desk.read("count/most").trim(),
+        "1",
+        "so many ran at the same time"
+    );
+    assert!(
+        said.contains("preci: waiting for memory, number 1 in line, after `"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_wait_that_is_too_long_has_no_result_either() {
+    let desk = Desk::new();
+    desk.computer(8_000, 880);
+    let up = desk.text("up");
+    let mut first = piped(&mut desk.tool(&["--touch-file", &up, "--sleep-ms", "60000"]));
+    until("the first one runs", || Path::new(&up).exists());
+    let out = desk
+        .tool(&["--exit", "0"])
+        .env("PRECI_TEST_WAIT_MS", "1500")
+        .output()
+        .unwrap();
+    let text = err(&out);
+    assert_eq!(out.status.code(), Some(3), "{text}");
+    assert!(text.contains("did not start"), "{text}");
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
+
+#[test]
+fn preci_inside_preci_does_not_wait_for_itself() {
+    let desk = Desk::new();
+    desk.computer(8_000, 880);
+    let (preci, tool) = (preci_exe(), fake_tool_path());
+    let words = [
+        &preci.to_string_lossy(),
+        "run",
+        "--",
+        &tool.to_string_lossy(),
+        "--stdout-lines",
+        "1",
+    ];
+    let out = desk
+        .run(&words)
+        .env("PRECI_TEST_WAIT_MS", "3000")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert!(!err(&out).contains("waiting"), "{}", err(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "stdout line 0");
+}
+
+// ---- whoever waited is gone ----
+
+#[test]
+fn a_killed_agent_leaves_nothing_behind() {
+    let desk = Desk::new();
+    let beat = desk.path("beat");
+    let args = ["--beat", &desk.text("beat"), "--sleep-ms", "60000"];
+    let mut run = piped(&mut desk.tool(&args));
+    until("the command runs", || beat.exists());
+    run.kill().unwrap();
+    run.wait().unwrap();
+    until("the command has ended", || is_quiet(&beat));
+
+    // Only the shell in between is killed, and preci with it lives on for a moment.
+    std::fs::remove_file(&beat).unwrap();
+    let line = |quote: &str| {
+        let words = [preci_exe(), fake_tool_path(), beat.clone()];
+        let [preci, tool, beat] = words.map(|w| format!("{quote}{}{quote}", w.display()));
+        format!("{preci} run -- {tool} --beat {beat} --sleep-ms 60000")
+    };
+    #[cfg(windows)]
+    let mut shell = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = sandboxed("cmd");
+        cmd.raw_arg(format!("/D /S /C \"{} & echo done\"", line("\"")));
+        cmd
+    };
+    #[cfg(unix)]
+    let mut shell = {
+        let mut cmd = sandboxed("sh");
+        cmd.args(["-c", &format!("{}; echo done", line("'"))]);
+        cmd
+    };
+    shell = desk.with_env(shell, &desk.path("a"));
+    let mut shell = shell
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the command runs", || beat.exists());
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    until("the command has ended", || is_quiet(&beat));
+}
+
+/// Agents start preci without a console. Windows would then open a window for the command.
+#[cfg(windows)]
+#[test]
+fn no_console_window_opens() {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x8;
+    let look = "Add-Type -Name W -Namespace P -MemberDefinition '[DllImport(\"kernel32\")] public static extern System.IntPtr GetConsoleWindow(); [DllImport(\"user32\")] public static extern bool IsWindowVisible(System.IntPtr w);'; 'visible: ' + [P.W]::IsWindowVisible([P.W]::GetConsoleWindow())";
+    let desk = Desk::new();
+    let file = desk.path("look.ps1");
+    std::fs::write(&file, look).unwrap();
+    let file = file.to_string_lossy();
+    let args = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &file,
+    ];
+    let mut cmd = desk.run(&args);
+    let out = cmd.creation_flags(DETACHED_PROCESS).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(said.trim(), "visible: False", "{}", err(&out));
+}
+
+// ---- it is no run of the checks ----
+
+#[test]
+fn it_never_counts_as_a_run_of_the_checks() {
+    let desk = Desk::new();
+    let repo = fixture("empty");
+    let tool = fake_tool_path().to_string_lossy().replace('\\', "/");
+    repo.write(
+        ".preci.yml",
+        &format!("version: 1\nchecks:\n  test:\n    run: [\"{tool}\", \"--exit\", \"0\"]\n    kind: test\n"),
+    );
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "x"]] {
+        let mut git = sandboxed("git");
+        git.arg("-C").arg(repo.dir.path());
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+        assert!(git.args(args).status().unwrap().success());
+    }
+    let dir = repo.dir.path();
+    let out = desk.run_in(dir, &[&tool, "--exit", "0"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert!(
+        !repo.repo.common_dir.join("preci").exists(),
+        "it left a record"
+    );
+    let json = |args: &[&str]| -> Value {
+        let mut cmd = desk.with_env(preci_command(), dir);
+        let out = cmd.args(args).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", err(&out)))
+    };
+    assert!(json(&["status", "--json"])["last_run"].is_null());
+    assert_eq!(json(&["run", "--json"])["checks"][0]["status"], "passed");
+}

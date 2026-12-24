@@ -20,6 +20,7 @@ mod conventions;
 mod package;
 mod scripts;
 mod shell;
+pub mod typed;
 mod verdict;
 mod workflows;
 

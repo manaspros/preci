@@ -8,6 +8,7 @@
 pub mod budget;
 pub mod cache;
 mod capture;
+pub mod command;
 mod dag;
 mod governor;
 pub mod history;

@@ -28,6 +28,7 @@ pub mod policy_workflows;
 pub mod propose;
 pub mod quarantine;
 pub mod run;
+mod run_command;
 pub mod search;
 pub mod setup;
 pub mod signoff;
@@ -51,7 +52,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Run the checks for this repo.
+    /// Run the checks for this repo, or one command of your own after `--`.
     Run(run::RunArgs),
     /// Wait for a run to finish and print its digest.
     Wait(wait::WaitArgs),

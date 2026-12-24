@@ -32,7 +32,12 @@
 //! --workers N               with --work: start N copies of this tool that each do all of it
 //! --like-jest               under a folder called `.git`: say that no tests were found and exit 0
 //! --wait-cap-ms N           give up waiting after N ms and exit 97 (default 60000)
+//! --echo-stdin              copy stdin to stdout, byte for byte, until it ends
+//! --die-by N                end by signal N (Unix)
 //! ```
+//!
+//! With `PRECI_FAKE_ARGS` in the environment, one option a line, the options come from there and the
+//! real arguments are not read. So a copy of this tool can stand in for `pytest -q`.
 
 use std::fs;
 use std::io::Write;
@@ -66,6 +71,8 @@ struct Opts {
     count_in: Option<String>,
     beat: Option<String>,
     spin: bool,
+    echo_stdin: bool,
+    die_by: Option<u32>,
     work: u64,
     workers: usize,
 }
@@ -153,6 +160,8 @@ fn parse(args: &[String]) -> Opts {
             "--bytes" => o.bytes = num(a, it.next()),
             "--echo-args" => o.echo_args = true,
             "--spin" => o.spin = true,
+            "--echo-stdin" => o.echo_stdin = true,
+            "--die-by" => o.die_by = Some(num(a, it.next())),
             "--work" => o.work = num(a, it.next()),
             "--workers" => o.workers = num(a, it.next()),
             "--like-jest" => o.like_jest = true,
@@ -180,7 +189,9 @@ fn parse(args: &[String]) -> Opts {
 
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let o = parse(&raw);
+    let given = std::env::var("PRECI_FAKE_ARGS").ok();
+    let given = given.map(|g| g.lines().map(str::to_string).collect::<Vec<_>>());
+    let o = parse(given.as_ref().unwrap_or(&raw));
     // Jest skips every file whose path has such a folder in it, wherever its own root is.
     if o.like_jest
         && std::env::current_dir().is_ok_and(|d| d.components().any(|c| c.as_os_str() == ".git"))
@@ -233,6 +244,9 @@ fn main() {
         let noise: Vec<u8> = (0..o.bytes).map(|i| ((i + 0x80) % 256) as u8).collect();
         let _ = stdout.write_all(&noise);
     }
+    if o.echo_stdin {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut stdout);
+    }
     let _ = stdout.flush();
     drop(stdout);
 
@@ -242,6 +256,7 @@ fn main() {
         #[allow(clippy::zombie_processes)]
         let child = Command::new(exe)
             .args(["--child-sleep", &ms.to_string()])
+            .env_remove("PRECI_FAKE_ARGS")
             .spawn()
             .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
         if let Some(p) = &o.pid_file {
@@ -259,6 +274,7 @@ fn main() {
         let mb = mb.to_string();
         let done = Command::new(exe)
             .args(["--allocate-mb", &mb, "--sleep-ms", "1200"])
+            .env_remove("PRECI_FAKE_ARGS")
             .status()
             .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
         if !done.success() {
@@ -285,6 +301,7 @@ fn main() {
         let start = |_| {
             Command::new(&exe)
                 .args(["--work", &o.work.to_string()])
+                .env_remove("PRECI_FAKE_ARGS")
                 .spawn()
         };
         let all: Vec<_> = (0..o.workers).map(start).collect();
@@ -308,5 +325,11 @@ fn main() {
         let _ = fs::remove_file(file);
     }
     std::hint::black_box(&held);
+    if let Some(signal) = o.die_by {
+        let _ = Command::new("kill")
+            .args([format!("-{signal}"), std::process::id().to_string()])
+            .status();
+        sleep(Duration::from_secs(10));
+    }
     exit(o.exit);
 }

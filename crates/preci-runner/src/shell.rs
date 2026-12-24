@@ -50,6 +50,9 @@ pub(crate) enum Start {
     /// Bash, with the text in [`TEXT`].
     #[cfg(windows)]
     Text(PathBuf, Vec<String>, String),
+    /// Git's bash, which starts a script with these arguments.
+    #[cfg(windows)]
+    Script(PathBuf, Vec<String>),
 }
 
 impl Start {
@@ -62,6 +65,8 @@ impl Start {
             Start::Cmd(..) => Path::new("cmd"),
             #[cfg(windows)]
             Start::Text(program, ..) => program,
+            #[cfg(windows)]
+            Start::Script(program, _) => program,
         }
     }
 
@@ -91,6 +96,13 @@ impl Start {
             #[cfg(windows)]
             Start::Text(_, args, text) => {
                 cmd.args(args).env(TEXT, text);
+            }
+            #[cfg(windows)]
+            Start::Script(_, args) => {
+                cmd.args(["-c", "exec \"$0\" \"$@\""]);
+                for arg in args {
+                    cmd.raw_arg(in_quotes(arg));
+                }
             }
         }
     }
@@ -148,6 +160,80 @@ pub(crate) fn start_list(program: &str, args: &[String]) -> io::Result<Start> {
         return Ok(Start::ProgramWith(program, args.to_vec(), dir));
     }
     Ok(Start::Program(program, args.to_vec()))
+}
+
+/// How to start a command that somebody typed in a shell, with the program that the shell would take.
+#[cfg(not(windows))]
+pub(crate) fn start_as_typed(run: &[String], _dir: &Path) -> io::Result<Start> {
+    Ok(Start::Program((&run[0]).into(), run[1..].to_vec()))
+}
+
+/// On Windows Rust looks in the system folders before the PATH, and only for `.exe` files. So
+/// `npm`, which is `npm.cmd`, and `./gradlew`, which only a shell can start, are looked up here.
+#[cfg(windows)]
+pub(crate) fn start_as_typed(run: &[String], dir: &Path) -> io::Result<Start> {
+    let (program, args) = (&run[0], &run[1..]);
+    if is_shell(program) {
+        return start_list(program, args);
+    }
+    let not_found = || io::Error::from(io::ErrorKind::NotFound);
+    let ends = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let ends: Vec<String> = ends
+        .split(';')
+        .map(str::to_ascii_lowercase)
+        .filter(|end| [".com", ".exe", ".bat", ".cmd"].contains(&end.as_str()))
+        .collect();
+    let folders = match program.contains(['/', '\\', ':']) {
+        true => vec![dir.to_path_buf()],
+        false => std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect(),
+    };
+    let lower = program.to_ascii_lowercase();
+    let complete = ends.iter().any(|end| lower.ends_with(end.as_str()));
+    let names = ends.iter().map(|end| match complete {
+        true => program.clone(),
+        false => format!("{program}{end}"),
+    });
+    let names: Vec<String> = names.collect();
+    let paths = folders.iter().flat_map(|f| names.iter().map(|n| f.join(n)));
+    if let Some(found) = paths.into_iter().find(|p| p.is_file()) {
+        return Ok(Start::Program(found, args.to_vec()));
+    }
+    let script = folders
+        .iter()
+        .map(|f| f.join(program))
+        .find(|p| p.is_file());
+    let script = script.ok_or_else(not_found)?;
+    if !preci_core::paths::is_script(&script) {
+        return Err(io::Error::other("it is neither a program nor a script"));
+    }
+    let bash = bash().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, no_bash().reason))?;
+    let script = script.to_string_lossy().replace('\\', "/");
+    let all = [script].into_iter().chain(args.iter().cloned()).collect();
+    Ok(Start::Script(bash, all))
+}
+
+/// An argument in quotes, whatever is in it. Git's bash reads one without them as a pattern for file
+/// names when another program starts it.
+#[cfg(windows)]
+fn in_quotes(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes + 1));
+                slashes = 0;
+            }
+            _ => slashes = 0,
+        }
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(slashes));
+    out.push('"');
+    out
 }
 
 fn names_a_shell(program: &str) -> bool {
