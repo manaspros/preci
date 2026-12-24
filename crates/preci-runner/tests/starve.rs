@@ -13,14 +13,19 @@ use preci_core::report::CheckStatus;
 use preci_runner::{ExecPlan, Governed, Governor, RunOptions, execute};
 use preci_testkit::fake_tool_path;
 
-/// About two seconds of a processor, in a debug build.
+/// One or two seconds of a processor, in a debug build.
 const WORK: &str = "70";
 
-/// What to run in a PowerShell that stays on processor `cpu`, as does all that it starts.
-fn on_one(cpu: u32, script: &str) -> Vec<String> {
-    let mask = 1u64 << cpu;
+fn processors() -> usize {
+    std::thread::available_parallelism().unwrap().get()
+}
+
+/// What to run in a PowerShell that stays on processor `cpu`, as does all that it starts. A small
+/// computer that doesn't have this one takes the first.
+fn on_one(cpu: usize, script: &str) -> Vec<String> {
+    let mask = 1u64 << if cpu < processors() { cpu } else { 0 };
     let script = format!(
-        "(Get-Process -Id $PID).ProcessorAffinity = {mask}; $ErrorActionPreference = 'Stop'; {script}"
+        "$ErrorActionPreference = 'Stop'; (Get-Process -Id $PID).ProcessorAffinity = {mask}; {script}"
     );
     ["powershell", "-NoProfile", "-Command", &script]
         .map(String::from)
@@ -29,6 +34,15 @@ fn on_one(cpu: u32, script: &str) -> Vec<String> {
 
 fn tool(args: &str) -> String {
     format!("& '{}' {args}", fake_tool_path().display())
+}
+
+/// Works until preci lifts the check. A fixed amount of work is over too soon on a fast computer.
+/// If preci never does it, the check meets its time limit, and the log has a line for each round.
+fn until_lifted(work: &str) -> String {
+    format!(
+        "while (($now = (Get-Process -Id $PID).PriorityClass) -eq 'BelowNormal') {{ \"$(Get-Date -Format T) $now\"; {} }}",
+        tool(work)
+    )
 }
 
 fn check(run: Vec<String>) -> CheckDef {
@@ -64,7 +78,7 @@ struct Busy {
 }
 
 impl Busy {
-    fn on(cpu: u32) -> Busy {
+    fn on(cpu: usize) -> Busy {
         let dir = tempfile::tempdir().unwrap();
         let (ready, end) = (dir.path().join("ready"), dir.path().join("end"));
         let spin = format!(
@@ -72,7 +86,9 @@ impl Busy {
             ready.display(),
             end.display()
         );
-        let run = on_one(cpu, &tool(&spin));
+        // It would inherit a low priority from the program that runs the tests.
+        let normal = "(Get-Process -Id $PID).PriorityClass = 'Normal'";
+        let run = on_one(cpu, &format!("{normal}; {}", tool(&spin)));
         let child = Command::new(&run[0])
             .args(&run[1..])
             .stdout(Stdio::null())
@@ -126,7 +142,7 @@ async fn a_check_beside_a_busy_program_gets_its_turn() {
     // What it starts later has the priority, too.
     let script = format!(
         "{}; $c = Start-Process '{}' '--sleep-ms 1500' -PassThru -NoNewWindow; \"later: $($c.PriorityClass)\"",
-        tool(&format!("--work {WORK}")),
+        until_lifted(&format!("--work {WORK}")),
         fake_tool_path().display()
     );
     let (status, log) = run(dir.path(), check(on_one(1, &script)), LIMIT).await;
@@ -138,9 +154,12 @@ async fn a_check_beside_a_busy_program_gets_its_turn() {
 #[tokio::test]
 async fn a_check_with_many_slow_processes_gets_its_turn() {
     let dir = tempfile::tempdir().unwrap();
+    // No more processes count than there are processors. With four of them a whole one is just
+    // enough, so there they get a part of it.
+    let _busy = (processors() <= 4).then(|| Busy::on(3));
     let script = format!(
         "{}; \"now: $((Get-Process -Id $PID).PriorityClass)\"",
-        tool(&format!("--work {WORK} --workers 16"))
+        until_lifted(&format!("--work {WORK} --workers 16"))
     );
     let (status, log) = run(dir.path(), check(on_one(3, &script)), LIMIT).await;
     assert_eq!(status, CheckStatus::Passed, "{log}");

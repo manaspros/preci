@@ -539,8 +539,9 @@ async fn an_own_limit_bounds_what_is_planned() {
 #[tokio::test]
 async fn checks_run_with_a_low_priority() {
     let room = Room::new(None);
-    // preci lowers it just after the start.
-    let (done, _) = room.run(vec![("t", shell("sleep 1; nice"))]).await;
+    // preci lowers it just after the start. The `nice` of macOS doesn't tell it.
+    let asks = shell("sleep 1; ps -o nice= -p $$");
+    let (done, _) = room.run(vec![("t", asks)]).await;
     assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
     assert_eq!(room.text("run/t.log").trim(), "10");
 }

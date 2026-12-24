@@ -646,7 +646,10 @@ async fn fingerprints_need_a_device() {
 /// The same statements on Postgres, in a schema of their own. CI's Linux job sets the address.
 #[test]
 fn shared_data_works_on_postgres() {
-    let Ok(url) = std::env::var("PRECI_TEST_POSTGRES_URL") else {
+    let Some(url) = std::env::var("PRECI_TEST_POSTGRES_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+    else {
         eprintln!("PRECI_TEST_POSTGRES_URL isn't set, so Postgres wasn't tested");
         return;
     };
