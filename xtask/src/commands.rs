@@ -276,15 +276,14 @@ impl World {
             .env("PATH", &self.path)
             .env("GIT_CONFIG_NOSYSTEM", "1");
         // These switch preci to its agent output, or point git somewhere else.
-        for name in [
-            "CLAUDECODE",
-            "CODEX_SANDBOX",
-            "CURSOR_AGENT",
-            "COPILOT_AGENT",
+        let others = [
+            "GROK_HOME",
+            "QWEN_HOME",
             "GIT_DIR",
             "GIT_WORK_TREE",
             "PRECI_BUNDLE_KEY",
-        ] {
+        ];
+        for name in preci_core::agent::variables().chain(others) {
             cmd.env_remove(name);
         }
         cmd

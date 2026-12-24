@@ -62,6 +62,10 @@ A Codex hook can only change a command if it also allows it, which would skip yo
 such as `&` or `~`. Install preci in a folder without them. With the install script, set
 `PRECI_INSTALL_DIR` first.
 
+Codex runs commands in PowerShell there, or in bash if the model asks for it, and calls both `Bash`.
+preci reads a command both ways, so a path such as `cd "C:\work\"` leads to the right repo, and a
+push is checked in both shells. If the folder depends on the shell, preci says that it isn't certain.
+
 ## Next
 
 - Codex gives a command only 10 seconds unless the model asks for more:

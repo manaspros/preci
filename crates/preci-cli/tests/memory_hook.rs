@@ -162,6 +162,26 @@ fn safe(command: &str) -> Did {
     Did::Changed(format!("preci -- {command}"))
 }
 
+/// Cursor, Grok Build and Devin load the hooks of Claude Code, too. Their own rules for commands
+/// can't be read here, so nothing may be changed there.
+#[test]
+fn another_agent_that_loads_this_hook_keeps_its_commands() {
+    let desk = Desk::new();
+    let claude = desk.payload("npm test", "default");
+    assert_eq!(desk.did(&claude), safe("npm test"));
+
+    let mut cursor = claude.clone();
+    cursor["cursor_version"] = json!("2.1");
+    let mut grok = claude.clone();
+    grok["hookEventName"] = json!("PreToolUse");
+    let mut devin = claude;
+    devin["prompt_id"] = json!("p1");
+    devin.as_object_mut().unwrap().remove("cwd");
+    for guest in [cursor, grok, devin] {
+        assert_eq!(desk.did(&guest), Did::Nothing, "{guest}");
+    }
+}
+
 #[test]
 fn only_certain_commands_are_changed_and_exactly_so() {
     let desk = Desk::new();

@@ -5,6 +5,7 @@
 use clap::Args;
 use preci_agents::claude::registration::config_dir_var;
 use preci_agents::claude::{ClaudePart, MemoryPart};
+use preci_agents::claude_like::{self, LikePart};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
 use preci_agents::cursor::CursorPart;
@@ -12,6 +13,7 @@ use preci_agents::githook::{Advice, GitHookPart};
 use preci_agents::mcp::McpPart;
 use preci_agents::settings::{FlagOffPart, load_checked, set_switch};
 use preci_agents::signoff::{SignoffPart, add_text};
+use preci_agents::skill::{AGENTS_MD, SkillPart};
 use preci_agents::{
     ApplyOpts, Changes, Error, InstallCtx, Part, RemoveOpts, apply_with, program_exists, remove_in,
 };
@@ -22,9 +24,9 @@ use crate::repo_parts;
 
 #[derive(Args, Debug)]
 pub struct AddArgs {
-    /// What to add: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci,
-    /// stats, fix, memory, shared, evals, hosts or server. Without it, preci lists them and says
-    /// which are on.
+    /// What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp,
+    /// guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server. Without it,
+    /// preci lists them and says which are on.
     pub part: Option<String>,
     /// For `shared`: the repo with the shared checks, as `owner/name` or `host/owner/name`.
     pub value: Option<String>,
@@ -38,8 +40,8 @@ pub struct AddArgs {
 
 #[derive(Args, Debug)]
 pub struct RemoveArgs {
-    /// What to remove: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci,
-    /// stats, fix, memory, shared, evals, hosts or server.
+    /// What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook,
+    /// mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server.
     #[arg(required_unless_present = "agent", conflicts_with = "agent")]
     pub part: Option<String>,
     /// Show what would change and change nothing.
@@ -291,8 +293,47 @@ pub(crate) fn add_memory(opts: AddOpts) -> PartOutcome {
     }
 }
 
+fn like(name: &str) -> &'static claude_like::Like {
+    claude_like::by_name(name).expect("every one of these parts is in the table")
+}
+
+pub(crate) fn add_like(name: &str, opts: AddOpts) -> PartOutcome {
+    let like = like(name);
+    add_beta(&LikePart::new(like), like.title, opts)
+}
+
+pub(crate) fn remove_like(name: &str, dry_run: bool) -> PartOutcome {
+    let like = like(name);
+    remove_part(
+        like.name,
+        &format!("The integration with {} is", like.title),
+        dry_run,
+    )
+}
+
+pub(crate) fn add_skill(opts: AddOpts) -> PartOutcome {
+    match install_ctx().and_then(|ctx| Ok(install(&SkillPart, &ctx, opts)?)) {
+        Ok(changes) => {
+            let mut out = done(Status::Installed, changes);
+            out.message = if opts.dry_run {
+                dry_run_note("preci add skill")
+            } else {
+                format!(
+                    "preci: the skill is in ~/.agents/skills, where Codex, Copilot CLI, Gemini CLI, OpenCode and others read it. For an agent that reads no skills, put this into AGENTS.md of the repo:\n\n{AGENTS_MD}\npreci does not edit that file. Undo the skill any time with `preci remove skill`."
+                )
+            };
+            out
+        }
+        Err(e) => failed(e),
+    }
+}
+
 pub(crate) fn remove_memory(dry_run: bool) -> PartOutcome {
-    remove_part("memory", "hook for safe builds is", dry_run)
+    remove_part("memory", "The hook for safe builds is", dry_run)
+}
+
+pub(crate) fn remove_skill(dry_run: bool) -> PartOutcome {
+    remove_part("skill", "The skill in ~/.agents/skills is", dry_run)
 }
 
 pub(crate) fn add_git_hook(opts: AddOpts) -> PartOutcome {

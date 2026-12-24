@@ -143,6 +143,7 @@ fn detection() -> Detection {
         codex: false,
         copilot: false,
         cursor: false,
+        others: vec![],
     }
 }
 
@@ -743,11 +744,16 @@ Undo anything with `preci remove <part>`.
 There is more, such as checks shared by many repos: `preci add` lists it all.
 ";
 
-/// PATH without any folder that holds a real (or stub) `claude` or `codex`.
+/// PATH without any folder that holds the command of a real (or stub) agent.
 fn path_without_agents() -> std::ffi::OsString {
     let exe = preci_testkit::preci_exe();
     let has_agent = |d: &Path| {
-        ["claude", "codex"].iter().any(|n| {
+        [
+            "claude", "codex", "copilot", "cursor", "grok", "droid", "devin", "qwen", "gemini",
+            "opencode", "amp",
+        ]
+        .iter()
+        .any(|n| {
             ["", ".exe", ".cmd", ".bat", ".ps1"]
                 .iter()
                 .any(|x| d.join(format!("{n}{x}")).is_file())
