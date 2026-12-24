@@ -10,6 +10,7 @@ use preci_testkit::fake_tool_path;
 
 use crate::machine::Machine;
 use crate::org::{Org, Repo, text, until};
+use preci_testkit::install_program;
 
 /// How the host calls itself. The laptop is this very computer, so the real name would be the same.
 pub const HOST_NAME: &str = "big-build-host";
@@ -34,7 +35,7 @@ pub fn slashes(path: &Path) -> String {
 /// Puts a program into the `bin` of one computer.
 pub fn install(machine: &Machine, program: &Path, name: &str) {
     let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    fs::copy(program, machine.root.path().join("bin").join(name)).expect("install a program");
+    install_program(program, machine.root.path().join("bin").join(name));
 }
 
 // ---- the gate -----------------------------------------------------------------------------------

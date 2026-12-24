@@ -557,7 +557,7 @@ async fn checks_run_with_a_low_priority() {
     // Nothing else on this computer has the name.
     let name = format!("preci-low-{}", std::process::id());
     let copy = room.file(&format!("{name}.exe"));
-    std::fs::copy(fake_tool_path(), &copy).unwrap();
+    preci_testkit::install_program(fake_tool_path(), &copy);
     let ask = format!(
         "Set-Content '{}' x; while (-not ($p = Get-Process {name} -ErrorAction Ignore)) {{ Start-Sleep -Milliseconds 20 }}; $p.PriorityClass",
         ready.display()

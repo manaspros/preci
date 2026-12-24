@@ -454,7 +454,7 @@ async fn shell_keeps_quoted_program_and_arguments() {
     let spaced = dir.path().join("dir with space");
     std::fs::create_dir_all(&spaced).unwrap();
     let tool = spaced.join(format!("fake tool{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(fake_tool_path(), &tool).unwrap();
+    preci_testkit::install_program(fake_tool_path(), &tool);
     let input = spaced.join("in put.txt");
     std::fs::write(&input, "quoted-arg-arrived").unwrap();
     let mut c = check(&[]);
