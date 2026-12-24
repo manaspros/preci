@@ -229,6 +229,8 @@ preci -- cargo test --workspace
 - The command ends when the shell or the agent that started it does. preci says so, with exit code 3. With
   `nohup` in front the command goes on. If you started the agent itself with `nohup`, preci can't see
   another `nohup` on macOS and Linux, and stops the command when the agent ends.
+- On Windows, preci can miss that the agent was killed when one Git Bash runs inside of another. Windows
+  doesn't know there who started what. Then the command goes on to its end. End it in the Task Manager.
 - When the command has ended by itself, preci leaves alone what it left running, such as the servers of Gradle,
   MSBuild or sccache.
 - Both ends of a pipe may use preci: `preci -- a | preci -- b` don't wait for each other.
