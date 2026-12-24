@@ -186,6 +186,11 @@ pub trait HookBackend {
     /// The config mode when a run for `trigger` applies here; `None` when there is nothing to
     /// run (not a repo, no checks, trigger not enabled).
     fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Mode>, BackendError>;
+    /// What to say about a push that [`HookBackend::mode`] has nothing to run for, because the repo
+    /// has no check. `None` when that is what somebody chose, or when it is no repo.
+    fn nothing_note(&self, _cwd: Option<&Path>, _trigger: Trigger) -> Option<String> {
+        None
+    }
     fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, String>;
     /// Start a background run and return its id.
     fn start_detached(&self, cwd: Option<&Path>) -> Result<String, String>;
@@ -429,7 +434,10 @@ fn decide(
     let cwd = m.cwd.as_deref();
     let mode = backend.mode(cwd, m.trigger);
     if mode == Ok(None) {
-        return Ok(HookResponse::pass());
+        return Ok(match backend.nothing_note(cwd, m.trigger) {
+            Some(text) => HookResponse::context("PreToolUse", &text),
+            None => HookResponse::pass(),
+        });
     }
     // Before a problem with the config is one: this push may be what repairs it.
     if m.alone

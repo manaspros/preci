@@ -142,7 +142,7 @@ pub fn found_line(d: &Detection) -> String {
         let hosted = d.hosted_only.len();
         let here = match d.checks.len() {
             0 if hosted > 0 => "no checks for this computer".into(),
-            0 => "no checks found yet".into(),
+            0 => "no checks found yet, so pushes are not checked".into(),
             n => {
                 let mut names = d
                     .checks
@@ -160,6 +160,9 @@ pub fn found_line(d: &Detection) -> String {
         };
         segments.push(match hosted {
             0 => here,
+            n if d.checks.is_empty() => {
+                format!("{here}, {n} more only in hosted CI, so pushes are not checked yet")
+            }
             n => format!("{here}, {n} more only in hosted CI"),
         });
     }

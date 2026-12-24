@@ -509,7 +509,12 @@ fn pre_push(refs: &str, remote: Option<&str>) -> Result<HookResponse, BackendErr
     };
     let mode = backend.mode(None, Trigger::Push);
     if mode == Ok(None) {
-        return Ok(HookResponse::pass());
+        return Ok(HookResponse {
+            stderr: backend
+                .nothing_note(None, Trigger::Push)
+                .unwrap_or_default(),
+            ..HookResponse::pass()
+        });
     }
     let head = repo.head().map_err(|e| e.to_string())?;
     let PushPlan::Check { others } = plan_push(refs, &head) else {
