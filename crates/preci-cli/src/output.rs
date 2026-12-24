@@ -88,8 +88,20 @@ pub fn report_notes(report: &RunReport) -> Vec<String> {
     }
     let rewritten = &report.changed_during_run.rewritten;
     if !rewritten.is_empty() {
+        let changes = &report.changed_during_run;
+        let fix = changes
+            .only_executable(rewritten)
+            .then(|| preci_digest::command::make_executable(rewritten))
+            .flatten();
+        let (what, advice) = match fix {
+            Some(fix) => (
+                "made executable",
+                format!("To stop that for good, run `{fix}` and commit that."),
+            ),
+            None => ("written", STOP_REWRITING.to_string()),
+        };
         notes.push(format!(
-            "in the commit, and written by a check on every run: {}. The result counts, but no pass that depends on it can be reused. {STOP_REWRITING}",
+            "in the commit, and {what} by a check on every run: {}. The result counts, but no pass that depends on it can be reused. {advice}",
             name_some(rewritten)
         ));
     }

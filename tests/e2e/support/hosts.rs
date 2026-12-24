@@ -237,14 +237,59 @@ pub fn processes(machine: &Machine) -> Vec<(u32, String)> {
     let found = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = found.lines().collect();
     assert!(lines.len() > 5, "no list of processes: {found}");
+    // After the list, so that a process in it that still runs has an entry here.
+    #[cfg(unix)]
+    let programs = programs();
     lines
         .iter()
-        .filter(|line| line.contains(&*folder))
         .filter_map(|line| {
             let (pid, command) = line.trim().split_once(' ')?;
-            Some((pid.parse().ok()?, command.trim().to_string()))
+            let pid = pid.parse().ok()?;
+            let command = command.trim().to_string();
+            // `ps` only tells the name a program was started by, such as `heavy-tool`.
+            #[cfg(unix)]
+            let command = match programs.get(&pid) {
+                Some(program) => format!("{program} {command}"),
+                None => command,
+            };
+            Some((pid, command))
         })
+        .filter(|(_, command)| command.contains(&*folder))
         .collect()
+}
+
+/// Where the program of each process is. Those of other users are left out.
+#[cfg(target_os = "linux")]
+fn programs() -> std::collections::HashMap<u32, String> {
+    let all = fs::read_dir("/proc").expect("the processes").flatten();
+    all.filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let program = fs::read_link(entry.path().join("exe")).ok()?;
+        Some((pid, program.to_string_lossy().into_owned()))
+    })
+    .collect()
+}
+
+/// Where the program of each process is. Those of other users are left out.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn programs() -> std::collections::HashMap<u32, String> {
+    // The program and then its libraries. It exits with 1 when it may not look at some process.
+    let out = Command::new("lsof")
+        .args(["-w", "-n", "-P", "-d", "txt", "-F", "pn"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("list the programs");
+    let mut found = std::collections::HashMap::new();
+    let mut pid = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(id) = line.strip_prefix('p') {
+            pid = id.parse().ok();
+        } else if let (Some(id), Some(name)) = (pid, line.strip_prefix('n')) {
+            found.entry(id).or_insert_with(|| name.to_string());
+        }
+    }
+    assert!(!found.is_empty(), "no programs: {}", text(&out));
+    found
 }
 
 /// Ends every process of a computer. Never panics: it also cleans up after a failed test.

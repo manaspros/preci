@@ -903,6 +903,7 @@ impl Ctx<'_> {
             )?);
         }
         changes.settle(&known_writes);
+        changes.executable = self.only_became_executable(&changes);
         let wrote = !changes.invalidates() && !changes.is_empty();
         let tree_after = (wrote && self.opts.at.is_none())
             .then(|| self.files_id(&mut notes))
@@ -1048,6 +1049,41 @@ impl Ctx<'_> {
                 }
             })
             .ok()
+    }
+
+    /// Those of the changed files that differ from the commit in one thing: they may be run now.
+    /// Only the words of the report depend on it, so a git that can't tell is no error.
+    fn only_became_executable(&self, changes: &InputChanges) -> Vec<String> {
+        let changed: BTreeSet<&String> = changes.of_commit().collect();
+        // Windows has no such right.
+        if cfg!(windows) || changed.is_empty() {
+            return Vec::new();
+        }
+        // Lines such as ":100644 100755 <id> <id> M\0<name>".
+        let differ = |setting: &str| -> Option<BTreeMap<String, String>> {
+            let mut git = self.repo.command();
+            git.args(["--literal-pathspecs", "-c", setting, "diff", "--raw", "-z"]);
+            git.args(["--no-ext-diff", "--no-renames", "--ignore-submodules=all"]);
+            let out = git.args([&self.head, "--"]).args(&changed).output().ok()?;
+            let text = String::from_utf8(out.stdout).ok()?;
+            let mut parts = text.split('\0');
+            let mut found = BTreeMap::new();
+            while let (Some(about), Some(name)) = (parts.next(), parts.next()) {
+                found.insert(name.to_string(), about.to_string());
+            }
+            out.status.success().then_some(found)
+        };
+        let (Some(all), Some(content)) =
+            (differ("core.fileMode=true"), differ("core.fileMode=false"))
+        else {
+            return Vec::new();
+        };
+        all.into_iter()
+            .filter(|(name, about)| {
+                about.starts_with(":100644 100755 ") && !content.contains_key(name)
+            })
+            .map(|(name, _)| name)
+            .collect()
     }
 
     /// The files of the commit that changed during the last run of the same checks: the newest run

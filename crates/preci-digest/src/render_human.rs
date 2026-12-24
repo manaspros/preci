@@ -336,7 +336,7 @@ fn next_command(report: &RunReport) -> String {
         return command::log(id, &c.name, None);
     }
     if report.changed_during_run.invalidates() && !report.guard_blocked() {
-        return "preci run".to_string();
+        return command::after_changes(&report.changed_during_run);
     }
     if !report.guard.is_empty() {
         return command::explain(id);

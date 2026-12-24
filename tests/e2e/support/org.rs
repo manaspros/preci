@@ -685,6 +685,17 @@ impl Org {
         self.head(repo)
     }
 
+    /// The next commit holds the file as a program, on Windows too.
+    pub fn make_executable(&self, repo: &Repo, path: &str) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let may_run = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(repo.dir.join(path), may_run).expect("make it executable");
+        }
+        self.git(&repo.dir, &["add", "--chmod=+x", path]);
+    }
+
     /// A plain `git push` of the current branch, which GitHub tells the server about.
     #[track_caller]
     pub fn push(&self, repo: &Repo) {
