@@ -226,6 +226,8 @@ preci run -- cargo test --workspace
   or a signoff.
 - The command ends when the shell or the agent that started it does. So don't start a server with it that is
   meant to stay.
+- The time in the line, up to 10 minutes, counts for the time limit of an agent's shell tool. If the agent
+  gives up, the command ends too.
 - On macOS and Linux a command that is started from a terminal gets a session of its own. It can read
   what you type, and Ctrl C reaches it. It can't open `/dev/tty`, and Ctrl Z doesn't pause it.
 
