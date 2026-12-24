@@ -29,6 +29,33 @@ fn failure(
     }
 }
 
+/// `npm ci` does this to the programs of a package that is a folder of the repo.
+#[test]
+fn a_file_that_only_became_executable_is_named_with_the_command_that_ends_it() {
+    let mut r = report(vec![check("test", CheckStatus::Passed, vec![])], vec![]);
+    r.changed_during_run.tracked = vec!["tools/my jest.js".into()];
+    r.changed_during_run.executable = r.changed_during_run.tracked.clone();
+    let command = "git add --chmod=+x 'tools/my jest.js'";
+    let agent = preci_digest::render_agent(&r);
+    let human = preci_digest::render_human(&r, false);
+    for text in [&agent, &human] {
+        assert!(
+            text.contains("tools/my jest.js became executable while the checks ran"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("`{command}`")), "{text}");
+        assert!(!text.contains("when its content changes"), "{text}");
+    }
+    assert!(agent.ends_with(&format!("next: {command}")), "{agent}");
+    assert!(human.ends_with(&format!("{command}\n")), "{human}");
+
+    // Next to an edit, the edit is what matters.
+    r.changed_during_run.tracked.push("src/a.ts".into());
+    let mixed = preci_digest::render_agent(&r);
+    assert!(mixed.contains("src/a.ts changed while"), "{mixed}");
+    assert!(mixed.ends_with("next: preci run"), "{mixed}");
+}
+
 fn check(name: &str, status: CheckStatus, failures: Vec<Failure>) -> CheckResult {
     CheckResult {
         name: name.into(),

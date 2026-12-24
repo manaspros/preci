@@ -739,6 +739,8 @@ fn critical_holes(org: &Org, policy: &Repo, web: &Repo) {
     ] {
         web.write(file, text);
     }
+    // As `npm ci` leaves the program of a package on Linux and macOS.
+    org.make_executable(web, "tools/jest/jest.js");
     org.commit(web, "More to check");
     to_main(org, web);
 

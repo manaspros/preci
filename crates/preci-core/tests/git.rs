@@ -344,3 +344,30 @@ fn a_repo_without_commits_inside_counts() {
     assert_ne!(repo.files_id().unwrap(), one);
     assert_ne!(Some(one), repo.tree_of("HEAD").unwrap());
 }
+
+/// A check that runs `git add` fails while somebody else holds the lock of the index. git takes it
+/// for a mere look when it wants to note that a file is as before.
+#[test]
+fn looking_never_writes_the_index() {
+    let dir = init_repo();
+    let inner = dir.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "-q", "-b", "main"]);
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    for folder in [dir.path(), &inner] {
+        let file = folder.join("seen.txt");
+        std::fs::write(&file, "same\n").unwrap();
+        git(folder, &["add", "seen.txt"]);
+        git(folder, &["commit", "-q", "-m", "seen"]);
+        // The same text at another time, so git reads the file again.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let opened = std::fs::File::options().write(true).open(&file).unwrap();
+        opened.set_modified(long_ago).unwrap();
+        drop(opened);
+        let index = folder.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        repo.command().arg("status").output().unwrap();
+        repo.submodule_edits("inner").unwrap();
+        assert!(before == std::fs::read(&index).unwrap(), "{folder:?}");
+    }
+}

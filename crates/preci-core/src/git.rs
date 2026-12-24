@@ -177,6 +177,8 @@ struct Output {
 }
 
 fn in_dir(mut git: Command, dir: &Path) -> Command {
+    // preci looks while checks run, and one of them may want to write the index.
+    git.arg("--no-optional-locks");
     git.arg("-C").arg(dir).args(PLAIN_OUTPUT);
     git
 }
@@ -304,8 +306,7 @@ impl Repo {
     /// `git` in this repo, without the caller's variables. Every git call of preci starts here.
     pub fn command(&self) -> Command {
         let mut git = in_dir(command("git"), &self.root);
-        // preci looks while checks run, and one of them may want to write the index.
-        git.arg("--no-optional-locks").args(NO_UPKEEP);
+        git.args(NO_UPKEEP);
         if let Some(dir) = &self.git_dir {
             git.arg("--git-dir").arg(dir);
             git.arg("--work-tree").arg(&self.root);
@@ -835,7 +836,10 @@ impl Repo {
             return Ok(None);
         };
         let mut state = String::from_utf8_lossy(&head).trim().to_string();
-        let edits = ask(&["diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"])?;
+        // A diff writes the index in spite of `--no-optional-locks`.
+        let look = ["-c", "diff.autoRefreshIndex=false", "diff"];
+        let how = ["--no-ext-diff", "--no-textconv", "--binary", "HEAD"];
+        let edits = ask(&[&look[..], &how[..]].concat())?;
         if let Some(edits) = edits.filter(|e| !e.is_empty()) {
             state.push('+');
             state.push_str(&hex::encode(Sha256::digest(&edits)));

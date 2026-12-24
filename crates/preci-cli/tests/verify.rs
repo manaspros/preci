@@ -348,6 +348,52 @@ fn other_os() -> &'static str {
 
 // ---- what runs ------------------------------------------------------------------------------
 
+/// `npm ci` does that to the program of a package that is a folder of the repo. It happens in each
+/// clean copy, so to run the checks again can't help.
+#[cfg(unix)]
+#[test]
+fn a_program_that_setup_makes_executable_is_named_with_the_command_that_helps() {
+    let make = r#"require("fs").chmodSync("tool.js", 0o755)"#;
+    let (_org, c) = Org::with(&format!(
+        "setup: [[node, -e, {}]]\n{}",
+        serde_json::to_string(make).unwrap(),
+        enforced(&check("test", 0))
+    ));
+    c.write("tool.js", "#!/usr/bin/env node\n");
+    c.commit();
+    let command = "git add --chmod=+x tool.js";
+    for _ in 0..2 {
+        let said = c.verify(1, &["--no-submit"]);
+        assert!(said.contains("tool.js became executable"), "{said}");
+        assert!(said.contains(&format!("`{command}`")), "{said}");
+        assert!(!said.contains("the next run accepts it"), "{said}");
+    }
+
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    git(c.path(), &words);
+    git(c.path(), &["commit", "-q", "-m", "It may run"]);
+    c.verify(0, &["--no-submit"]);
+}
+
+/// In a clean copy of the commit a second run changes the same file again.
+#[test]
+fn a_file_that_setup_writes_is_not_promised_to_be_accepted_next_time() {
+    let write = r#"require("fs").appendFileSync("notes.txt", "more\n")"#;
+    let (_org, c) = Org::with(&format!(
+        "setup: [[node, -e, {}]]\n{}",
+        serde_json::to_string(write).unwrap(),
+        enforced(&check("test", 0))
+    ));
+    c.write("notes.txt", "words\n");
+    c.commit();
+    for _ in 0..2 {
+        let said = c.verify(1, &["--no-submit"]);
+        assert!(said.contains("notes.txt changed"), "{said}");
+        assert!(said.contains("A verified run accepts no change"), "{said}");
+        assert!(!said.contains("the next run accepts it"), "{said}");
+    }
+}
+
 #[test]
 fn verified_run_uses_committed_files_only() {
     let (org, c) = Org::with(&enforced(&needs("test", "fix.txt")));
