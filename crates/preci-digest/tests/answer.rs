@@ -402,3 +402,16 @@ fn a_go_log_in_json_is_quoted_as_go_prints_it() {
         ]
     );
 }
+
+/// A linter quotes names from the code, and a rule of one's own can say anything.
+#[test]
+fn what_is_sent_has_no_words_of_a_linter() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::copy(data("eslint/stylish.txt"), &log).unwrap();
+    let report = run(vec![check(CheckKind::Lint, &log, None, "/work/eslint")]);
+    says(&render_agent(&report), &["'missing' is not defined"]);
+    let sent = preci_digest::render_for_sending(&report);
+    says(&sent, &["no-undef", "src/b.js:1"]);
+    assert!(!sent.contains("is not defined"), "{sent}");
+}

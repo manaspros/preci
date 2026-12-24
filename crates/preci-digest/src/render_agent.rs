@@ -374,7 +374,8 @@ fn tags_of(c: &CheckResult) -> String {
 }
 
 /// [`render_agent`] for a copy that leaves this computer. The names of eval cases, and the reason in
-/// words, can quote prompts. Of a failure it has the first line only: values can be anything.
+/// words, can quote prompts. Of a failure it has the first line only: values can be anything. Of a
+/// linter's finding it has the rule and the place.
 pub fn render_for_sending(report: &RunReport) -> String {
     let mut report = report.clone();
     for eval in report.checks.iter_mut().filter_map(|c| c.eval.as_mut()) {
@@ -383,7 +384,15 @@ pub fn render_for_sending(report: &RunReport) -> String {
     }
     for f in report.checks.iter_mut().flat_map(|c| &mut c.failures) {
         // Under the place of a compiler error is a line of code.
-        f.detail = compiler_block(f).map(|(at, _)| format!("--> {at}"));
+        let detail = compiler_block(f).map(|(at, _)| format!("--> {at}"));
+        // A linter quotes names from the code, so of its findings only rule and place are sent.
+        if f.kind == CheckKind::Lint && !is_unread(f) {
+            f.message = match f.test_id {
+                Some(_) => String::new(),
+                None => "a finding without a rule".to_string(),
+            };
+        }
+        f.detail = detail;
     }
     render_agent(&report)
 }
