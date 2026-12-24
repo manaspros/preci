@@ -790,6 +790,13 @@ impl CliBackend {
         if repo.head().is_err() {
             return Ok(StopStatus::Nothing);
         }
+        // Nothing is left to push, so a run would come too late: whoever only read or answered
+        // something isn't asked for one.
+        if repo.not_committed().is_ok_and(|files| files.is_empty())
+            && preci_agents::signoff::is_pushed(&repo, "HEAD").unwrap_or(false)
+        {
+            return Ok(StopStatus::Nothing);
+        }
         let base = repo
             .default_branch()
             .ok()

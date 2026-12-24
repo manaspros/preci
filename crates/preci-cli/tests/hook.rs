@@ -629,3 +629,20 @@ fn a_pass_is_saved_the_moment_the_check_is_done() {
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["checks"][0]["status"], "cached", "{report}");
 }
+
+/// Whoever only read something on a branch that is already pushed has nothing to check.
+#[test]
+fn the_stop_hook_is_silent_when_everything_is_pushed() {
+    let (fx, _remote) = repo_with("", &[("quick", "")]);
+    let dir = fx.dir.path();
+    let stop = || hook(dir, "stop", "{}", &[]);
+    assert_eq!(stop().code, 2, "the commit is not pushed yet");
+    git(dir, &["push", "-q", "--no-verify", "origin", "feature"]);
+    let out = stop();
+    assert_eq!((out.code, out.stdout.as_str()), (0, ""), "{}", out.stderr);
+    fx.write("new.txt", "change\n");
+    assert_eq!(stop().code, 2, "a new file is something to check");
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "more"]);
+    assert_eq!(stop().code, 2, "a new commit too");
+}
