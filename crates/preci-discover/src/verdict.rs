@@ -1120,7 +1120,12 @@ pub(crate) fn script_harm(words: &[&str]) -> Option<Why> {
                 && !said.iter().take(1).any(|w| w.starts_with("run"))
         }
         "git" | "docker" | "podman" | "helm" => first == "push",
-        "gh" => first == "release" && said.get(1).is_some_and(|w| !listed("view list", w)),
+        // `gh signoff` marks the commit as checked.
+        "gh" => {
+            let looks = |w: &&str| listed("view list status checks diff", w);
+            first == "signoff"
+                || (listed("release pr issue workflow", first) && !said.get(1).is_some_and(looks))
+        }
         _ => false,
     };
     sends.then_some(Why::Publishes)
@@ -1186,7 +1191,7 @@ pub(crate) fn listed(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
 }
 
-fn has(name: &str, list: &str) -> bool {
+pub(crate) fn has(name: &str, list: &str) -> bool {
     words_of(name).iter().any(|w| listed(list, w))
 }
 

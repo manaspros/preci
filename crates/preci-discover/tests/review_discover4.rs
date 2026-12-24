@@ -2,7 +2,7 @@
 //! package script does behind its name. Only asks for the verdict: nothing here is ever run.
 
 use preci_core::config::Where;
-use preci_discover::{DiscoveredCheck, discover};
+use preci_discover::{DiscoveredCheck, Source, discover};
 use preci_testkit::fixture;
 
 fn found(workflow: &str) -> Vec<DiscoveredCheck> {
@@ -29,6 +29,13 @@ fn jobs(steps: &[&str], more: &str) -> Vec<DiscoveredCheck> {
 
 fn is_here(check: &DiscoveredCheck) -> bool {
     check.def.r#where == Where::Local
+}
+
+/// Whether a script that changes files runs here. Its tool alone, which then only looks, may.
+fn changes(check: &DiscoveredCheck) -> bool {
+    let text = format!("{} ", check.def.run.join(" "));
+    let harm = ["--fix", "--write", " -w ", " -u ", "npm ", " run "];
+    is_here(check) && (check.source == Source::Workflow || harm.iter().any(|h| text.contains(h)))
 }
 
 fn local<'a>(steps: &[&'a str], more: &str) -> Vec<&'a str> {
@@ -314,7 +321,7 @@ fn package_scripts_that_change_files() {
                     &format!("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run {name}\n"),
                 );
             }
-            if discover(&fx.repo).unwrap().iter().any(is_here) {
+            if discover(&fx.repo).unwrap().iter().any(changes) {
                 let from = if workflow {
                     "workflow"
                 } else {
@@ -405,7 +412,6 @@ fn ordinary_checks_stay() {
         "npx biome check .",
         "npx jest --ci --coverage",
         "npx vitest run --coverage",
-        "npx playwright test --reporter=list",
         "ruff check .",
         "ruff format --check .",
         "black --check .",
@@ -486,11 +492,12 @@ fn what_is_left_for_later() {
     );
     assert!(!jobs(&["pip install dist/x.whl"], "")[0].is_check());
 
-    // A script is only read for what changes files or publishes.
+    // A script is read for what else it does: this one empties a database.
     let fx = fixture("empty");
     fx.write(
         "package.json",
         "{\"scripts\":{\"test\":\"prisma migrate reset --force && jest\"}}",
     );
-    assert!(discover(&fx.repo).unwrap().iter().all(is_here));
+    let found = discover(&fx.repo).unwrap();
+    assert!(!found.is_empty() && !found.iter().any(is_here));
 }

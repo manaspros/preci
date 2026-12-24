@@ -17,6 +17,7 @@
 mod ci_entry;
 mod condition;
 mod conventions;
+mod needs;
 mod package;
 mod scripts;
 mod shell;
@@ -98,6 +99,8 @@ pub enum Why {
     Services,
     /// Production, staging and the like.
     RealUsers,
+    /// Tests of the whole app.
+    EndToEnd,
     /// It repairs or formats the files that it should only look at.
     Rewrites,
     Unclear,
@@ -119,6 +122,7 @@ impl Why {
             Why::Shell => "written for another shell",
             Why::Services => "needs the database or container of its job",
             Why::RealUsers => "uses production or staging settings",
+            Why::EndToEnd => "needs a browser or the running app",
             Why::Rewrites => "changes your files",
             Why::Unclear => "not clearly a check",
         }
@@ -173,6 +177,10 @@ impl Why {
                 "uses production or staging settings",
                 "use production or staging settings",
             ),
+            Why::EndToEnd => (
+                "needs a browser or the running app",
+                "need a browser or the running app",
+            ),
             Why::Rewrites => ("changes your files", "change your files"),
             Why::Unclear => ("is not clearly a check", "are not clearly checks"),
         };
@@ -186,7 +194,7 @@ impl Why {
     pub fn may_be_a_check(self) -> bool {
         matches!(
             self,
-            Why::Unclear | Why::JobWrites | Why::Condition | Why::Services
+            Why::Unclear | Why::JobWrites | Why::Condition | Why::Services | Why::EndToEnd
         )
     }
 }

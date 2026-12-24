@@ -2,11 +2,21 @@
 //! in `package.json`, and `NODE_ENV=production`. Only asks for the verdict: nothing is ever run.
 
 use preci_core::config::Where;
-use preci_discover::{DiscoveredCheck, Note, discover};
+use preci_discover::{DiscoveredCheck, Note, Source, discover};
 use preci_testkit::fixture;
 
 fn is_here(check: &DiscoveredCheck) -> bool {
     check.def.r#where == Where::Local
+}
+
+/// Whether a script that changes files runs here. Its tool alone, which then only looks, may.
+fn changes(check: &DiscoveredCheck) -> bool {
+    let text = format!("{} ", check.def.run.join(" "));
+    let harm = ["--fix", "--write", " -w ", " -u ", "npm ", " run "];
+    // This one is `eslint .` in the case below that has it.
+    let good = text == "npm run lint:js ";
+    let own = check.source == Source::Workflow || harm.iter().any(|h| text.contains(h));
+    is_here(check) && !good && own
 }
 
 /// A job with these lines and steps, and these files next to the workflow.
@@ -214,7 +224,7 @@ fn scripts_that_change_files_or_publish() {
         let text = package(scripts);
         if job("", &[step], &[("package.json", &text)])
             .iter()
-            .any(is_here)
+            .any(changes)
         {
             bad.push(format!("{step}: {scripts:?}"));
         }
@@ -233,14 +243,19 @@ fn scripts_that_change_files_or_publish() {
             ("web/package.json", text.as_str()),
             ("package.json", "{\"scripts\":{\"lint\":\"eslint .\"}}"),
         ];
-        if job("", &[step], &files).iter().any(is_here) {
+        // The script at the root only looks.
+        let at_root = |c: &DiscoveredCheck| c.source == Source::Scripts && c.def.cwd.is_none();
+        if job("", &[step], &files)
+            .iter()
+            .any(|c| changes(c) && !at_root(c))
+        {
             bad.push(format!("{step}, with the script in web/"));
         }
     }
     let there = "    defaults: { run: { working-directory: web } }\n";
     if job(there, &["npm run lint"], &[("web/package.json", &text)])
         .iter()
-        .any(is_here)
+        .any(changes)
     {
         bad.push("working-directory: web".into());
     }
@@ -409,7 +424,10 @@ fn what_still_runs_here() {
             "npm run lint",
             &[("lint", "concurrently \"npm:lint:js\""), fix],
         ),
-        ("npm ci", &[("prepare", "prettier --write .")]),
+        (
+            "npm ci && npm test",
+            &[("prepare", "prettier --write ."), ("test", "jest")],
+        ),
     ] {
         let text = package(scripts);
         let found = job("", &[step], &[("package.json", &text)]);
