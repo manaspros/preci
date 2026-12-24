@@ -328,14 +328,7 @@ pub fn is_interactive(
     stdout_tty: bool,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    const AGENT_ENV: [&str; 4] = [
-        "CLAUDECODE",
-        "CODEX_SANDBOX",
-        "CURSOR_AGENT",
-        "COPILOT_AGENT",
-    ];
-    let set = |n: &str| env(n).is_some_and(|v| !v.is_empty());
-    stdin_tty && stdout_tty && !AGENT_ENV.iter().any(|n| set(n))
+    stdin_tty && stdout_tty && preci_core::agent::detect(env).is_none()
 }
 
 /// [`is_interactive`] for this process.
@@ -1081,12 +1074,7 @@ Undo anything with `preci remove <part>`.";
         assert!(is_interactive(true, true, &none));
         assert!(!is_interactive(false, true, &none));
         assert!(!is_interactive(true, false, &none));
-        for var in [
-            "CLAUDECODE",
-            "CODEX_SANDBOX",
-            "CURSOR_AGENT",
-            "COPILOT_AGENT",
-        ] {
+        for var in preci_core::agent::variables() {
             let env = move |n: &str| (n == var).then(|| "1".to_string());
             assert!(!is_interactive(true, true, &env), "{var}");
         }

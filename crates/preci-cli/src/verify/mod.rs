@@ -445,17 +445,9 @@ fn ticket(
     })
 }
 
-/// The coding agent that started this run, by the variables that agents set.
+/// The coding agent that started this run.
 fn agent() -> Option<String> {
-    let agents = [
-        ("CLAUDECODE", "claude"),
-        ("CODEX_SANDBOX", "codex"),
-        ("CURSOR_AGENT", "cursor"),
-        ("COPILOT_AGENT", "copilot"),
-    ];
-    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    let found = agents.iter().find(|(name, _)| set(name))?;
-    Some(found.1.to_string())
+    preci_core::agent::detect_now().map(|agent| agent.name.to_string())
 }
 
 // --- the result ----------------------------------------------------------------------------------

@@ -5,14 +5,6 @@ use std::io::IsTerminal;
 use preci_core::config::{GuardMode, Mode};
 use preci_core::report::{Compliance, RunReport, STOP_REWRITING, name_some};
 
-/// Environment variables set by coding agents; any of them selects agent output.
-const AGENT_ENV: [&str; 4] = [
-    "CLAUDECODE",
-    "CODEX_SANDBOX",
-    "CURSOR_AGENT",
-    "COPILOT_AGENT",
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
     /// At most 400 tokens, no colour, no progress.
@@ -29,7 +21,7 @@ pub fn detect_mode(
     stdout_is_tty: bool,
 ) -> OutputMode {
     let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
-    if agent_flag || AGENT_ENV.iter().any(|n| set(n)) {
+    if agent_flag || preci_core::agent::detect(env).is_some() {
         return OutputMode::Agent;
     }
     if !stdout_is_tty && !set("PRECI_HUMAN") {
@@ -151,7 +143,7 @@ mod tests {
 
     #[test]
     fn each_agent_variable_selects_agent() {
-        for name in AGENT_ENV {
+        for name in preci_core::agent::variables() {
             let env = move |n: &str| (n == name).then(|| "1".to_string());
             assert_eq!(detect_mode(false, &env, true), OutputMode::Agent, "{name}");
         }
