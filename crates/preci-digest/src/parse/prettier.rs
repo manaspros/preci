@@ -11,6 +11,9 @@ static ERROR: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !log.contains("[error] ") && !log.contains("[warn] ") {
+        return Report::default();
+    }
     let mut failures = Vec::new();
     let mut checking = false;
     for (i, line) in log.lines().enumerate() {

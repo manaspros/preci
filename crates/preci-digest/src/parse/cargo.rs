@@ -15,12 +15,13 @@ static PANIC: LazyLock<Regex> =
 static RESULT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^test result: \w+\. (\d+) passed; (\d+) failed;").expect("valid regex")
 });
-static FAILED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^test (.+) \.\.\. FAILED$").expect("valid regex"));
 
-static PASSED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^test (.+?)(?: - should panic)? \.\.\. ok$").expect("valid regex")
-});
+/// `test shop::adds ... FAILED`, also with ` - should panic` behind the name.
+fn result<'a>(line: &'a str, said: &str) -> Option<&'a str> {
+    let test = line.strip_prefix("test ")?.strip_suffix(said)?;
+    let name = test.strip_suffix(" - should panic").unwrap_or(test);
+    (!name.is_empty()).then_some(name)
+}
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let lines: Vec<&str> = log.lines().collect();
@@ -29,20 +30,26 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let mut named: Vec<(String, u64)> = Vec::new();
     let mut tests = Vec::new();
     for (at, line) in lines.iter().enumerate() {
+        // Most lines are none of these.
+        if !line.starts_with("test ") && !line.starts_with("---- ") {
+            continue;
+        }
         if let Some(c) = RESULT.captures(line) {
             let of = |i: usize| c[i].parse::<u32>().unwrap_or(0);
             tests_run = Some(tests_run.unwrap_or(0) + of(1) + of(2));
-        } else if let Some(c) = FAILED.captures(line) {
-            let name = c[1].trim_end_matches(" - should panic").to_string();
-            named.push((name, at as u64 + 1));
-        } else if let Some(c) = PASSED.captures(line) {
+        } else if let Some(name) = result(line, " ... FAILED") {
+            named.push((name.to_string(), at as u64 + 1));
+        } else if let Some(name) = result(line, " ... ok") {
             tests.push(TestRun {
-                name: c[1].to_string(),
+                name: name.to_string(),
                 ..TestRun::default()
             });
         } else if let Some(c) = NAME.captures(line) {
             let end = (at + 1..lines.len())
-                .find(|&i| NAME.is_match(lines[i]) || lines[i] == "failures:")
+                .find(|&i| {
+                    lines[i].starts_with("---- ") && NAME.is_match(lines[i])
+                        || lines[i] == "failures:"
+                })
                 .unwrap_or(lines.len());
             let (text, last) = block(&lines, at + 1, end);
             failures.push(failure(cx, &c[1], &text, (at as u64 + 1, last)));

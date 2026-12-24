@@ -15,6 +15,9 @@ static HEAD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !log.contains("━━━") {
+        return Report::default();
+    }
     let lines: Vec<&str> = log.lines().collect();
     let ends =
         |l: &str| HEAD.is_match(l) || l.starts_with("Checked ") || l.contains(" ━━━") || wrap_up(l);

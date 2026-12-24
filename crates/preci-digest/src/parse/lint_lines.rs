@@ -26,6 +26,9 @@ static RUFF: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
+    if !["error", "warning", ".py"].iter().any(|w| log.contains(w)) {
+        return Report::default();
+    }
     let mut file: Option<&str> = None;
     for (i, line) in log.lines().enumerate() {
         let at = Some((i as u64 + 1, i as u64 + 1));
@@ -44,11 +47,16 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
                 at,
             ));
         };
-        if let Some(c) = OXLINT.captures(line) {
+        // Most lines are none of these.
+        let level = line.contains("error") || line.contains("warning");
+        if level && let Some(c) = OXLINT.captures(line) {
             add(&c[3], Some(&c[4]), &c[1], &c[2], &c[5]);
-        } else if let Some(c) = RUFF.captures(line) {
+        } else if line.contains(".py")
+            && let Some(c) = RUFF.captures(line)
+        {
             add("error", Some(&c[3]), &c[1], &c[2], &c[4]);
-        } else if let Some(name) = file
+        } else if level
+            && let Some(name) = file
             && let Some(c) = ESLINT.captures(line)
         {
             add(&c[2], c.get(4).map(|m| m.as_str()), name, &c[1], &c[3]);

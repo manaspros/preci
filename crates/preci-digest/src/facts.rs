@@ -64,10 +64,17 @@ pub(crate) fn own_frame(text: &str) -> Option<(String, u32)> {
         let line = c[2].parse().ok()?;
         (!is_foreign(&c[1])).then(|| (c[1].to_string(), line))
     };
-    text.lines()
-        .find_map(|l| find(&JS_FRAME, l))
-        .or_else(|| text.lines().rev().find_map(|l| find(&PY_FRAME, l)))
-        .or_else(|| text.lines().rev().find_map(|l| find(&PYTEST_FRAME, l)))
+    // Most lines are none of these, and a look at the first word is quicker than a pattern.
+    let first = |line: &str, words: &[&str]| {
+        let line = line.trim_start();
+        words.iter().any(|w| line.starts_with(w))
+    };
+    let mut js = text.lines().filter(|l| first(l, &["at ", "❯ "]));
+    let mut python = text.lines().rev().filter(|l| first(l, &["File "]));
+    let mut pytest = text.lines().rev().filter(|l| l.contains(".py:"));
+    js.find_map(|l| find(&JS_FRAME, l))
+        .or_else(|| python.find_map(|l| find(&PY_FRAME, l)))
+        .or_else(|| pytest.find_map(|l| find(&PYTEST_FRAME, l)))
 }
 
 /// `text` without the long rows of JavaScript frames in dependencies and the runtime. The first of

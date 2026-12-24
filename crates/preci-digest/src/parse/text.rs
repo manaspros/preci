@@ -14,7 +14,6 @@ use super::{prettier, pytest, runners, tsc, unittest};
 /// A tool's own output. `lines[i]` is line `i + 1`.
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let mut all = Report::default();
-    let mut known = HashSet::new();
     let mut warnings = true;
     for part in runners::split(cx, log) {
         let text = part.text();
@@ -33,35 +32,52 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             for f in &mut found.failures {
                 part.place(f);
             }
-            for f in found.failures {
-                let about = (f.test_id.clone(), f.file.clone(), f.line, f.message.clone());
-                if known.insert(about) {
-                    all.failures.push(f);
-                }
-            }
+            all.failures.append(&mut found.failures);
         }
     }
+    let mut known = HashSet::new();
+    let first: Vec<bool> = all
+        .failures
+        .iter()
+        .map(|f| known.insert((&f.test_id, &f.file, f.line, &f.message)))
+        .collect();
+    drop(known);
+    let mut first = first.into_iter();
+    all.failures.retain(|_| first.next().unwrap_or(true));
     all.failures.sort_by_key(|f| f.log_lines);
     all.only_warnings = warnings && !all.failures.is_empty();
     all
 }
 
+const TOOLS: [fn(&Cx, &str) -> Report; 13] = [
+    js_tests::parse,
+    mocha::parse,
+    node_test::parse,
+    cargo::parse,
+    go,
+    pytest::parse,
+    unittest::parse,
+    mypy::parse,
+    tsc::parse,
+    golangci::parse,
+    biome::parse,
+    prettier::parse,
+    lint_lines::parse,
+];
+
+/// A text longer than this is read for all tools at the same time.
+const LONG: usize = 256 * 1024;
+
 fn tools(cx: &Cx, text: &str) -> Vec<Report> {
-    vec![
-        js_tests::parse(cx, text),
-        mocha::parse(cx, text),
-        node_test::parse(cx, text),
-        cargo::parse(cx, text),
-        go(cx, text),
-        pytest::parse(cx, text),
-        unittest::parse(cx, text),
-        mypy::parse(cx, text),
-        tsc::parse(cx, text),
-        golangci::parse(cx, text),
-        biome::parse(cx, text),
-        prettier::parse(cx, text),
-        lint_lines::parse(cx, text),
-    ]
+    if text.len() < LONG {
+        return TOOLS.iter().map(|parse| parse(cx, text)).collect();
+    }
+    std::thread::scope(|s| {
+        let running = TOOLS.map(|parse| s.spawn(move || parse(cx, text)));
+        let done = running.into_iter().map(|t| t.join());
+        done.map(|r| r.unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
 }
 
 static GO_PASSED: LazyLock<Regex> =
@@ -99,7 +115,10 @@ fn go(cx: &Cx, text: &str) -> Report {
             ));
         }
     }
-    let passed = lines.iter().filter_map(|l| GO_PASSED.captures(l));
+    let passed = lines
+        .iter()
+        .filter(|l| l.trim_start().starts_with("--- PASS: "))
+        .filter_map(|l| GO_PASSED.captures(l));
     let mut tests: Vec<TestRun> = passed
         .map(|c| TestRun {
             name: c[1].to_string(),

@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use preci_core::report::Failure;
+use regex::{Captures, Regex};
 
 use super::text::{block, wrap_up};
 use super::{Cx, Report, TestRun};
@@ -43,13 +44,14 @@ fn passed(cx: &Cx, lines: &[&str]) -> Vec<TestRun> {
     let mut file: Option<String> = None;
     let mut suites: Vec<(usize, &str)> = Vec::new();
     for line in lines {
-        if let Some(c) = VITEST_PASSED.captures(line) {
+        let mark = line.trim_start().starts_with(['✓', '√']);
+        if mark && let Some(c) = VITEST_PASSED.captures(line) {
             tests.push(TestRun {
                 name: c[2].replace(" > ", " › "),
                 file: Some(cx.path(&c[1])),
                 ..TestRun::default()
             });
-        } else if let Some(c) = JEST_FILE.captures(line) {
+        } else if let Some(c) = jest_file(line) {
             file = Some(cx.path(&c[1]));
             suites.clear();
         } else if let Some(in_file) = &file {
@@ -78,15 +80,53 @@ fn passed(cx: &Cx, lines: &[&str]) -> Vec<TestRun> {
     tests
 }
 
+/// So many tests with one message get all of it. The others have its first line.
+const MAX_OF_ONE_MESSAGE: usize = 100;
+
+/// What stands under the names of failed tests.
+struct Said {
+    from: usize,
+    last: u64,
+    place: Option<(String, u32)>,
+    failure: Failure,
+    tests: usize,
+}
+
+// Most lines are none of these, and a look at the first word is quicker than a pattern.
+fn has_word(line: &str, word: &str) -> bool {
+    let rest = line.trim_start().strip_prefix(word);
+    rest.is_some_and(|r| r.starts_with(char::is_whitespace))
+}
+
+fn vitest(line: &str) -> Option<Captures<'_>> {
+    let first = has_word(line, "FAIL");
+    first.then(|| VITEST.captures(line)).flatten()
+}
+
+fn is_vitest(line: &str) -> bool {
+    has_word(line, "FAIL") && VITEST.is_match(line)
+}
+
+fn jest_file(line: &str) -> Option<Captures<'_>> {
+    let first = has_word(line, "FAIL") || has_word(line, "PASS");
+    first.then(|| JEST_FILE.captures(line)).flatten()
+}
+
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !["FAIL", "PASS", "Tests", "✓", "√"]
+        .iter()
+        .any(|w| log.contains(w))
+    {
+        return Report::default();
+    }
     let lines: Vec<&str> = log.lines().collect();
-    let mut failures: Vec<preci_core::report::Failure> = Vec::new();
+    let mut failures: Vec<Failure> = Vec::new();
     let mut tests_run = None;
     let mut file: Option<&str> = None;
     let ends = |l: &str| {
-        VITEST.is_match(l)
-            || JEST.is_match(l)
-            || JEST_FILE.is_match(l)
+        is_vitest(l)
+            || (l.starts_with("  ● ") && JEST.is_match(l))
+            || jest_file(l).is_some()
             || l.trim_start().starts_with("⎯⎯")
             || l.starts_with("Test Suites:")
             || l.starts_with("Summary of all failing tests")
@@ -96,7 +136,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let mut next_end = vec![lines.len(); lines.len() + 1];
     let mut next_other = next_end.clone();
     for i in (0..lines.len()).rev() {
-        let named = VITEST.is_match(lines[i]);
+        let named = is_vitest(lines[i]);
         next_end[i] = if named || ends(lines[i]) {
             i
         } else {
@@ -105,9 +145,11 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         next_other[i] = if named { next_other[i + 1] } else { i };
     }
     let mut known = HashSet::new();
+    let mut said: Option<Said> = None;
+    let mut no_words = None;
     let mut tests = Vec::new();
     for (at, line) in lines.iter().enumerate() {
-        if TESTS.is_match(line) {
+        if line.trim_start().starts_with("Tests") && TESTS.is_match(line) {
             let n: u32 = COUNT
                 .captures_iter(line)
                 .filter_map(|c| c[1].parse::<u32>().ok())
@@ -115,14 +157,16 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             tests_run = Some(tests_run.unwrap_or(0) + n);
             continue;
         }
-        if let Some(c) = JEST_FILE.captures(line) {
+        if let Some(c) = jest_file(line) {
             file = c.get(1).map(|m| m.as_str());
             continue;
         }
-        let (test, in_file) = if let Some(c) = VITEST.captures(line) {
+        let (test, in_file) = if let Some(c) = vitest(line) {
             let test = c.get(2).map(|m| m.as_str().replace(" > ", " › "));
             (test, c.get(1).map(|m| m.as_str()))
-        } else if let Some(c) = JEST.captures(line).filter(|_| file.is_some()) {
+        } else if file.is_some()
+            && let Some(c) = JEST.captures(line)
+        {
             if &c[1] == "Console" {
                 continue;
             }
@@ -133,35 +177,55 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         };
         // vitest names every test that failed in the same way above one message.
         let from = next_other[at + 1];
-        let (text, last) = block(&lines, from, next_end[from]);
-        if text.trim().is_empty() {
+        if no_words == Some(from)
+            || lines[from..next_end[from]]
+                .iter()
+                .all(|l| l.trim().is_empty())
+        {
+            no_words = Some(from);
             continue;
         }
         // jest repeats long lists under a summary.
         if !known.insert((test.clone(), in_file)) {
             continue;
         }
+        let own_file = in_file.map(|p| cx.path(p));
         if let Some(name) = &test {
             tests.push(TestRun {
                 name: name.clone(),
-                file: in_file.map(|p| cx.path(p)),
+                file: own_file.clone(),
                 failed: test.clone(),
                 ..TestRun::default()
             });
         }
-        let place = own_frame(&text);
-        let in_test = place
+        // One message can stand under many names, and be long.
+        if said.as_ref().is_none_or(|s| s.from != from) {
+            let (text, last) = block(&lines, from, next_end[from]);
+            said = Some(Said {
+                from,
+                last,
+                place: own_frame(&text).map(|(file, line)| (cx.path(&file), line)),
+                failure: cx.failure(None, None, None, &text, None, None),
+                tests: 0,
+            });
+        }
+        let Some(said) = &mut said else { continue };
+        said.tests += 1;
+        if said.tests > MAX_OF_ONE_MESSAGE {
+            said.failure.detail = None;
+        }
+        let in_test = said
+            .place
             .as_ref()
-            .filter(|(file, _)| in_file.map(|p| cx.path(p)) == Some(cx.path(file)))
+            .filter(|(file, _)| own_file.as_ref() == Some(file))
             .map(|(_, line)| *line);
-        failures.push(cx.failure(
-            test,
-            in_file.map(|p| cx.path(p)),
-            in_test,
-            &text,
-            None,
-            Some((at as u64 + 1, last)),
-        ));
+        failures.push(Failure {
+            test_id: test,
+            file: own_file,
+            line: in_test,
+            log_lines: Some((at as u64 + 1, said.last)),
+            ..said.failure.clone()
+        });
     }
     Report {
         failures,

@@ -3,6 +3,8 @@
 //! nx can also print one package after the other, under a line `> nx run @m/api:test`, and lerna,
 //! which uses nx, under `> @m/api:test`.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -10,7 +12,7 @@ use std::sync::LazyLock;
 use preci_core::report::Failure;
 use regex::Regex;
 
-use super::Cx;
+use super::{Cx, MAX_LOOKS};
 
 /// How deep in the repo a package is looked for.
 const DEPTH: usize = 3;
@@ -31,19 +33,42 @@ pub(super) struct Part<'a> {
     /// The package's folder, seen from the folder the check ran in.
     dir: Option<String>,
     root: Option<&'a Path>,
+    /// Files that were looked for in the folder, and whether they are there.
+    files: RefCell<HashMap<String, bool>>,
+    /// All of the log, when no line belongs to a package.
+    all: Option<&'a str>,
     /// Each line with its number in the log.
     lines: Vec<(u64, &'a str)>,
 }
 
 impl Part<'_> {
-    pub(super) fn text(&self) -> String {
+    fn has(&self, dir: &str, file: &str) -> bool {
+        let mut files = self.files.borrow_mut();
+        if let Some(there) = files.get(file) {
+            return *there;
+        }
+        if files.len() >= MAX_LOOKS {
+            return false;
+        }
+        let there = self.root.is_some_and(|r| r.join(dir).join(file).exists());
+        files.insert(file.to_string(), there);
+        there
+    }
+
+    pub(super) fn text(&self) -> Cow<'_, str> {
+        if let Some(all) = self.all {
+            return Cow::Borrowed(all);
+        }
         let lines: Vec<&str> = self.lines.iter().map(|(_, l)| *l).collect();
-        lines.join("\n")
+        Cow::Owned(lines.join("\n"))
     }
 
     /// Turns the lines and the file of `f`, found in [`Part::text`], into those of the whole log
     /// and repo.
     pub(super) fn place(&self, f: &mut Failure) {
+        if self.all.is_some() {
+            return;
+        }
         let number = |n: u64| {
             let i = usize::try_from(n).unwrap_or(1).saturating_sub(1);
             self.lines.get(i).or(self.lines.last()).map(|(n, _)| *n)
@@ -54,7 +79,7 @@ impl Part<'_> {
         if let (Some(dir), Some(file)) = (&self.dir, &mut f.file)
             && !file.starts_with(&format!("{dir}/"))
             && !Path::new(file.as_str()).is_absolute()
-            && self.root.is_some_and(|r| r.join(dir).join(&*file).exists())
+            && self.has(dir, file)
         {
             *file = format!("{dir}/{file}");
         }
@@ -67,6 +92,16 @@ pub(super) fn split<'a>(cx: &Cx<'a>, log: &'a str) -> Vec<Part<'a>> {
     let pnpm = has(&["Scope: "]);
     let nx = has(&[" NX  ", "> nx run ", " Lerna (powered by Nx) "]);
     let lerna = has(&["lerna notice ", "lerna info "]);
+    if !turbo && !pnpm && !nx && !lerna {
+        return vec![Part {
+            name: "",
+            dir: None,
+            root: cx.root,
+            files: RefCell::default(),
+            all: Some(log),
+            lines: Vec::new(),
+        }];
+    }
     let mut dirs = Dirs {
         root: cx.root,
         known: HashMap::new(),
@@ -77,6 +112,8 @@ pub(super) fn split<'a>(cx: &Cx<'a>, log: &'a str) -> Vec<Part<'a>> {
         name: "",
         dir: None,
         root: cx.root,
+        files: RefCell::default(),
+        all: None,
         lines: Vec::new(),
     }];
     let mut section = 0;
@@ -88,6 +125,8 @@ pub(super) fn split<'a>(cx: &Cx<'a>, log: &'a str) -> Vec<Part<'a>> {
                     name,
                     dir,
                     root: cx.root,
+                    files: RefCell::default(),
+                    all: None,
                     lines: Vec::new(),
                 });
                 parts.len() - 1

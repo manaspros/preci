@@ -17,8 +17,10 @@
 //!   type checks (`no-unused-vars`, `TS2322`, `return-value`).
 //! - `tests_run` counts tests that actually ran (skipped ones are not counted).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use preci_core::config::{CheckKind, ParserKind, ReportFormat, ReportSpec};
 use preci_core::report::{Failure, Novelty};
@@ -109,11 +111,7 @@ pub fn parse(input: &ParseInput) -> Parsed {
 
 /// Like [`parse`], with the folder the check ran in given.
 pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
-    let cx = Cx {
-        check: input.check,
-        kind: input.kind,
-        root,
-    };
+    let cx = Cx::new(input.check, input.kind, root);
     if let Some((format, body)) = input.report
         && let Some(r) = parse_report(&cx, *format, body)
     {
@@ -225,6 +223,25 @@ pub(crate) struct Cx<'a> {
     check: &'a str,
     kind: CheckKind,
     root: Option<&'a Path>,
+    /// The root as it stands in front of the check's own files in a text.
+    own: Vec<String>,
+    /// Absolute paths that were asked for before. Finding out about one can take a look at the disk.
+    paths: Mutex<HashMap<String, String>>,
+}
+
+/// For more absolute paths than this the disk isn't asked whether they lead into the root by a link.
+const MAX_LOOKS: usize = 500;
+
+impl<'a> Cx<'a> {
+    fn new(check: &'a str, kind: CheckKind, root: Option<&'a Path>) -> Cx<'a> {
+        Cx {
+            check,
+            kind,
+            root,
+            own: root.map(own_prefixes).unwrap_or_default(),
+            paths: Mutex::default(),
+        }
+    }
 }
 
 impl Cx<'_> {
@@ -239,9 +256,9 @@ impl Cx<'_> {
         log_lines: Option<(u64, u64)>,
     ) -> Failure {
         let (message, rest) = split_message(raw_message);
-        let extra_detail = extra_detail.map(|d| own_paths(d, self.root));
+        let extra_detail = extra_detail.map(|d| own_paths(d, &self.own));
         let extra_detail = extra_detail.as_deref();
-        let rest = rest.map(|r| own_paths(&r, self.root));
+        let rest = rest.map(|r| own_paths(&r, &self.own).into_owned());
         let detail = match (rest, extra_detail) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
             (Some(a), None) => Some(a),
@@ -271,13 +288,34 @@ impl Cx<'_> {
     /// `/`-separated form of a path (or `file://` URI) a tool printed, relative to the check's
     /// folder when it is in it.
     pub(crate) fn path(&self, raw: &str) -> String {
-        relative_path(raw, self.root)
+        let raw = tidy_path(raw);
+        let absolute = raw.starts_with('/') || raw.as_bytes().get(1) == Some(&b':');
+        let Some(root) = self.root.filter(|_| absolute) else {
+            return raw;
+        };
+        if let Some(own) = preci_core::paths::strip_root_as_written(&raw, root) {
+            return own;
+        }
+        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = paths.get(&raw) {
+            return known.clone();
+        }
+        if paths.len() >= MAX_LOOKS {
+            return raw;
+        }
+        let path = preci_core::paths::strip_root(&raw, root).unwrap_or_else(|| raw.clone());
+        paths.insert(raw, path.clone());
+        path
     }
 }
 
 /// Remove colour codes and other control sequences, and trim trailing whitespace on every line.
 fn clean(s: &str) -> String {
-    let s = crate::fallback::ANSI.replace_all(s, "");
+    let coded = s.contains('\x1b') || s.contains("#x1B");
+    let s = match coded {
+        true => crate::fallback::ANSI.replace_all(s, ""),
+        false => Cow::Borrowed(s),
+    };
     s.lines()
         .map(str::trim_end)
         .collect::<Vec<_>>()
@@ -293,22 +331,36 @@ fn cap(s: &str) -> String {
 }
 
 /// `text` with the paths of the check's own files as seen from its folder.
-fn own_paths(text: &str, root: Option<&Path>) -> String {
-    let Some(root) = root.map(|r| r.to_string_lossy().replace('\\', "/")) else {
-        return text.to_string();
-    };
+fn own_paths<'t>(text: &'t str, prefixes: &[String]) -> Cow<'t, str> {
+    let mut text = Cow::Borrowed(text);
+    for prefix in prefixes {
+        if text.contains(prefix.as_str()) {
+            text = Cow::Owned(text.replace(prefix.as_str(), ""));
+        }
+    }
+    text
+}
+
+/// The ways to write `root` in front of a file in it.
+fn own_prefixes(root: &Path) -> Vec<String> {
+    let root = root.to_string_lossy().replace('\\', "/");
     let root = root.trim_end_matches('/');
     if root.len() < 4 {
-        return text.to_string();
+        return Vec::new();
     }
     let slash = if root.starts_with('/') { "" } else { "/" };
-    text.replace(&format!("file://{slash}{root}/"), "")
-        .replace(&format!("{root}/"), "")
-        .replace(&format!("{}\\", root.replace('/', "\\")), "")
+    vec![
+        format!("file://{slash}{root}/"),
+        format!("{root}/"),
+        format!("{}\\", root.replace('/', "\\")),
+    ]
 }
 
 /// First non-empty line, and the remaining text if there is any.
 fn split_message(raw: &str) -> (String, Option<String>) {
+    if !raw.contains(['\n', '\x1b']) && !raw.contains("#x1B") {
+        return (raw.trim().to_string(), None);
+    }
     let cleaned = clean(raw);
     let mut lines = cleaned.lines().skip_while(|l| l.trim().is_empty());
     let first = lines.next().unwrap_or("").trim().to_string();
@@ -350,6 +402,13 @@ fn percent_decode(s: &str) -> String {
 
 /// Make `raw` relative to `root` when it is absolute and lives under it.
 pub(crate) fn relative_path(raw: &str, root: Option<&Path>) -> String {
+    let path = tidy_path(raw);
+    root.and_then(|root| preci_core::paths::strip_root(&path, root))
+        .unwrap_or(path)
+}
+
+/// A path or `file://` URI with `/` and without `./` in front.
+fn tidy_path(raw: &str) -> String {
     let mut p = raw.trim().to_string();
     if let Some(rest) = p.strip_prefix("file://") {
         p = percent_decode(rest);
@@ -363,8 +422,7 @@ pub(crate) fn relative_path(raw: &str, root: Option<&Path>) -> String {
     while let Some(rest) = p.strip_prefix("./") {
         p = rest.to_string();
     }
-    root.and_then(|root| preci_core::paths::strip_root(&p, root))
-        .unwrap_or(p)
+    p
 }
 
 pub(crate) fn to_u32(n: u64) -> Option<u32> {

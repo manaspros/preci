@@ -53,6 +53,9 @@ static ANY_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^ +\d+\) ").expect("valid regex"));
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !log.contains(" passing") && !log.contains(" failing") {
+        return Report::default();
+    }
     let lines: Vec<&str> = log.lines().collect();
     let mut failures = Vec::new();
     let mut tests_run = None;

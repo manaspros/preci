@@ -56,6 +56,9 @@ fn rule(line: &str, of: char) -> bool {
 }
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !log.contains("Ran ") && !log.contains(&"=".repeat(60)) {
+        return Report::default();
+    }
     let lines: Vec<&str> = log.lines().collect();
     let ran = lines.iter().filter_map(|l| RAN.captures(l));
     let ran: Vec<u32> = ran.filter_map(|c| c[1].parse().ok()).collect();

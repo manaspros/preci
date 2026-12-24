@@ -34,6 +34,19 @@ static TOOK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r" \([\d.]+ms\)$").expect("valid regex"));
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if ![
+        "TAP version ",
+        "✖ failing tests:",
+        "# pass ",
+        "# fail ",
+        "ℹ pass ",
+        "ℹ fail ",
+    ]
+    .iter()
+    .any(|w| log.contains(w))
+    {
+        return Report::default();
+    }
     let lines: Vec<&str> = log.lines().collect();
     let counts = lines.iter().filter_map(|l| COUNT.captures(l));
     let counts: Vec<u32> = counts.filter_map(|c| c[1].parse().ok()).collect();
@@ -95,6 +108,10 @@ fn tap(cx: &Cx, lines: &[&str], tests: &mut Vec<TestRun>) -> Vec<preci_core::rep
     // The open suites and tests, each with its indentation.
     let mut open: Vec<(usize, &str)> = Vec::new();
     for (at, line) in lines.iter().enumerate() {
+        // Most lines are none of these.
+        if !line.trim_start().starts_with(['#', 'o', 'n']) {
+            continue;
+        }
         if let Some(c) = SUBTEST.captures(line) {
             let depth = c[1].len();
             open.retain(|(d, _)| *d < depth);

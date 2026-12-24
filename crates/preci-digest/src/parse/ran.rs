@@ -3,6 +3,7 @@
 //! other tests.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash};
 
 /// One test that ran.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,25 +35,49 @@ const MAX_OF_ONE_NAME: usize = 200;
 #[derive(Debug, Clone, Default)]
 pub struct RanTests {
     tests: Vec<TestRun>,
-    by_name: HashMap<(String, String), Vec<usize>>,
-    by_id: HashMap<String, Vec<usize>>,
+    by_name: Index,
+    by_id: Index,
+}
+
+/// Where the tests with one key are, by the hash of the key: the first one, and behind each the next
+/// one. Two keys can have the same hash, so who follows it compares the key too.
+#[derive(Debug, Clone, Default)]
+struct Index {
+    hash: std::hash::RandomState,
+    first: HashMap<u64, usize>,
+    next: Vec<Option<usize>>,
+}
+
+impl Index {
+    fn new<K: Hash>(keys: impl DoubleEndedIterator<Item = Option<K>> + ExactSizeIterator) -> Index {
+        let mut index = Index {
+            next: vec![None; keys.len()],
+            ..Index::default()
+        };
+        for (i, key) in keys.enumerate().rev() {
+            if let Some(key) = key {
+                let key = index.hash.hash_one(key);
+                index.next[i] = index.first.insert(key, i);
+            }
+        }
+        index
+    }
+
+    fn of(&self, key: impl Hash) -> impl Iterator<Item = usize> {
+        let first = self.first.get(&self.hash.hash_one(key)).copied();
+        std::iter::successors(first, |i| self.next[*i])
+    }
 }
 
 impl RanTests {
     pub fn new(tests: Vec<TestRun>) -> RanTests {
-        let mut by_name: HashMap<_, Vec<usize>> = HashMap::new();
-        let mut by_id: HashMap<_, Vec<usize>> = HashMap::new();
-        for (i, t) in tests.iter().enumerate() {
-            let key = (t.suite.clone(), t.name.clone());
-            by_name.entry(key).or_default().push(i);
-            if let Some(id) = &t.failed {
-                by_id.entry(id.clone()).or_default().push(i);
-            }
-        }
+        let names = tests
+            .iter()
+            .map(|t| Some((t.suite.as_str(), t.name.as_str())));
         RanTests {
+            by_name: Index::new(names),
+            by_id: Index::new(tests.iter().map(|t| t.failed.as_deref())),
             tests,
-            by_name,
-            by_id,
         }
     }
 
@@ -75,15 +100,15 @@ impl RanTests {
         &self.tests
     }
 
-    fn failed(&self, id: &str) -> impl Iterator<Item = &TestRun> {
-        let of = self.by_id.get(id).map_or(&[][..], Vec::as_slice);
-        of.iter().map(|&i| &self.tests[i])
+    fn failed<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a TestRun> {
+        let of = self.by_id.of(id).map(|i| &self.tests[i]);
+        of.filter(move |t| t.failed.as_deref() == Some(id))
     }
 
-    fn named(&self, of: &TestRun) -> impl Iterator<Item = &TestRun> {
-        let key = (of.suite.clone(), of.name.clone());
-        let of = self.by_name.get(&key).map_or(&[][..], Vec::as_slice);
-        of.iter().map(|&i| &self.tests[i])
+    fn named<'a>(&'a self, of: &TestRun) -> impl Iterator<Item = &'a TestRun> {
+        let key = (of.suite.as_str(), of.name.as_str());
+        let same = self.by_name.of(key).map(|i| &self.tests[i]);
+        same.filter(move |t| t.suite == of.suite && t.name == of.name)
     }
 
     /// The file of the test that failed as `id`. `None` when there is none, or more than one.
@@ -98,7 +123,7 @@ impl RanTests {
     /// several there have the same name, all of them have to have passed: nobody can tell which one
     /// is which.
     pub fn seen(&self, id: &str, file: Option<&str>, first: &RanTests) -> Seen {
-        let many = |of: &RanTests| of.by_id.get(id).is_some_and(|l| l.len() > MAX_OF_ONE_NAME);
+        let many = |of: &RanTests| of.failed(id).nth(MAX_OF_ONE_NAME).is_some();
         if many(self) || many(first) {
             return Seen::No;
         }
@@ -120,7 +145,7 @@ impl RanTests {
         }
         let mut files: HashSet<(&str, &str, Option<&str>)> = HashSet::new();
         for t in &of {
-            if !files.insert((&t.suite, &t.name, t.file.as_deref())) {
+            if of.len() > 1 && !files.insert((&t.suite, &t.name, t.file.as_deref())) {
                 continue;
             }
             if [self, first]

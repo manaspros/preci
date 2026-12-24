@@ -35,6 +35,26 @@ static COUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d+) (failed|passed|errors?|xfailed|xpassed)").expect("valid regex")
 });
 
+/// The test and the message of a line in the summary.
+fn summary(line: &str) -> Option<(&str, Option<&str>)> {
+    let rest = ["FAILED ", "ERROR "]
+        .iter()
+        .find_map(|w| line.strip_prefix(w))?;
+    if !rest.contains('[') && !rest.starts_with(' ') && !rest.is_empty() {
+        return Some(match rest.split_once(" - ") {
+            Some((name, said)) => (name, Some(said)),
+            None => (rest, None),
+        });
+    }
+    let c = SUMMARY_LINE.captures(line)?;
+    Some((c.get(2)?.as_str(), c.get(3).map(|m| m.as_str())))
+}
+
+fn rule(line: &str) -> Option<regex::Captures<'_>> {
+    let first = line.starts_with("===");
+    first.then(|| RULE.captures(line)).flatten()
+}
+
 struct Section<'a> {
     header: &'a str,
     /// 1-based, inclusive.
@@ -60,15 +80,12 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let mut summaries = Vec::new();
     let mut in_summary = false;
     for l in &lines {
-        if let Some(c) = RULE.captures(l) {
+        if let Some(c) = rule(l) {
             in_summary = c[1].starts_with("short test summary");
             continue;
         }
-        if in_summary && let Some(c) = SUMMARY_LINE.captures(l) {
-            summaries.push((
-                c[2].replace('\\', "/"),
-                c.get(3).map(|m| m.as_str().to_string()),
-            ));
+        if in_summary && let Some((name, said)) = summary(l) {
+            summaries.push((name.replace('\\', "/"), said.map(str::to_string)));
         }
     }
 
@@ -85,8 +102,10 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     }
     for (nodeid, summary_msg) in &summaries {
         // The header has no file, and two files can have a test of the same name.
-        let found: Vec<&Section> = headers(nodeid)
+        let names = (!by_header.is_empty()).then(|| headers(nodeid));
+        let found: Vec<&Section> = names
             .iter()
+            .flatten()
             .filter_map(|h| by_header.get(h.as_str()))
             .flatten()
             .copied()
@@ -104,6 +123,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
 
     let passed: HashSet<String> = lines
         .iter()
+        .filter(|l| l.contains("PASSED"))
         .filter_map(|l| PASSED.captures(l))
         .filter_map(|c| Some(c.get(1).or(c.get(2))?.as_str().replace('\\', "/")))
         .collect();
@@ -132,7 +152,7 @@ fn sections<'a>(lines: &[&'a str]) -> Vec<Section<'a>> {
     let mut in_failures = false;
     for (i, l) in lines.iter().enumerate() {
         let n = i as u64 + 1;
-        if let Some(c) = RULE.captures(l) {
+        if let Some(c) = rule(l) {
             if let Some(mut s) = open.take() {
                 s.last = n - 1;
                 out.push(s);
@@ -143,7 +163,9 @@ fn sections<'a>(lines: &[&'a str]) -> Vec<Section<'a>> {
         if !in_failures {
             continue;
         }
-        if let Some(c) = SECTION.captures(l) {
+        if l.starts_with("___")
+            && let Some(c) = SECTION.captures(l)
+        {
             if let Some(mut s) = open.take() {
                 s.last = n - 1;
                 out.push(s);

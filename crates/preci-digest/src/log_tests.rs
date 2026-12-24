@@ -29,12 +29,18 @@ static PLACE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("place pattern")
 });
 
+/// Most lines name nothing, and a look at the first word is quicker than the pattern.
+fn can_name(line: &str) -> bool {
+    let line = line.trim_start();
+    ["---", "●", "FAIL"].iter().any(|w| line.starts_with(w))
+}
+
 /// The failed tests named in `log`, in order. Empty when none of the known shapes is there.
 pub fn log_tests(check: &str, log: &str) -> Vec<Failure> {
     let lines: Vec<&str> = log.lines().collect();
     let mut found = Vec::new();
     for (at, line) in lines.iter().enumerate() {
-        let Some(named) = NAMES.captures(line) else {
+        let Some(named) = can_name(line).then(|| NAMES.captures(line)).flatten() else {
             continue;
         };
         let (kind, name) = ["cargo", "jest", "vitest", "go"]
@@ -44,7 +50,7 @@ pub fn log_tests(check: &str, log: &str) -> Vec<Failure> {
         let block: Vec<&str> = lines[at + 1..]
             .iter()
             .take(BLOCK)
-            .take_while(|l| !NAMES.is_match(l))
+            .take_while(|l| !(can_name(l) && NAMES.is_match(l)))
             .copied()
             .collect();
         let Some((offset, place)) = block

@@ -560,9 +560,12 @@ fn layout<'a>(
     let mut dropped = 0usize;
     let mut keep = n;
     loop {
-        let footer = footer_line(report, &units, &order, keep, dropped);
-        // head + units + "\n" + footer
-        if head_len + used + 1 + footer.chars().count() <= max || keep == 0 {
+        // head + units + "\n" + footer. The footer is made only when it could fit.
+        let fits = head_len + used < max && {
+            let footer = footer_line(report, &units, &order, keep, dropped);
+            head_len + used + 1 + footer.chars().count() <= max
+        };
+        if fits || keep == 0 {
             break;
         }
         keep -= 1;
@@ -1306,13 +1309,61 @@ fn quote_unit<'a>(c: &'a CheckResult, quote: &'a Quote) -> Unit<'a> {
     }
 }
 
+/// More failures of one check than this never fit into an answer: each takes a line.
+const MAX_UNITS: usize = 2000;
+
+/// For a check with very many failures, which of them can get room, by the rule of
+/// [`keeping_order`]. `None` when all can.
+fn first_to_show(c: &CheckResult) -> Option<Vec<bool>> {
+    if c.failures.len() <= MAX_UNITS {
+        return None;
+    }
+    let mut seen: HashMap<(u8, &str), usize> = HashMap::new();
+    let mut order: Vec<(u8, usize, usize)> = Vec::new();
+    for (at, f) in open_failures(c).enumerate() {
+        let rank = novelty_rank(f.novelty);
+        let nth = f.file.as_deref().map_or(0, |file| {
+            let n = seen.entry((rank, file)).or_default();
+            *n += 1;
+            *n - 1
+        });
+        order.push((rank, nth, at));
+    }
+    let mut first = vec![false; order.len()];
+    order.sort_unstable();
+    for (_, _, at) in order.iter().take(MAX_UNITS) {
+        first[*at] = true;
+    }
+    Some(first)
+}
+
+/// A failure that is only counted.
+fn counted_unit<'a>(c: &'a CheckResult, f: &'a Failure) -> Unit<'a> {
+    Unit {
+        rank: novelty_rank(f.novelty),
+        check: &c.name,
+        file: f.file.as_deref(),
+        label: String::new(),
+        body: String::new(),
+        extra: Vec::new(),
+        full: None,
+        more: More::Nothing,
+        count: 1,
+        query: String::new(),
+        log_lines: f.log_lines,
+        not_started: false,
+        short: false,
+    }
+}
+
 fn units_for<'a>(c: &'a CheckResult, report: &RunReport) -> Vec<Unit<'a>> {
     let label = clip(&c.name, MAX_CHECK_CHARS);
     let mut units: Vec<Unit<'a>> = Vec::new();
     // Lint failures with the same rule in the same file become one unit.
     let mut merged: Vec<LintGroup> = Vec::new();
     let mut index: HashMap<(String, Option<String>, u8), usize> = HashMap::new();
-    for f in open_failures(c) {
+    let first = first_to_show(c);
+    for (at, f) in open_failures(c).enumerate() {
         // A compiler error shows its own line of source, so it is not merged with others.
         if f.kind == CheckKind::Lint && compiler_block(f).is_none() {
             let rule = f
@@ -1353,7 +1404,10 @@ fn units_for<'a>(c: &'a CheckResult, report: &RunReport) -> Vec<Unit<'a>> {
             }
             continue;
         }
-        units.push(failure_unit(c, &label, f, report));
+        units.push(match first.as_ref().is_none_or(|first| first[at]) {
+            true => failure_unit(c, &label, f, report),
+            false => counted_unit(c, f),
+        });
     }
     for g in merged {
         let mut body = tag(g.novelty).to_string();

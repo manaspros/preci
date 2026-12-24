@@ -39,6 +39,10 @@ impl Output {
 
 /// Colours and overwritten progress removed. Each line stays the line it was.
 pub(crate) fn clean(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if !text.contains(['\r', '\x1b']) && !text.contains("#x1B") {
+        return text.into_owned();
+    }
     let lines: Vec<String> = bytes.split(|b| *b == b'\n').map(clean_line).collect();
     lines.join("\n")
 }
@@ -214,7 +218,7 @@ fn with_failures(failures: &mut [Failure], last: u64) -> String {
         let text_len = text.trim_end().len();
         text.truncate(text_len);
         text.push('\n');
-        let detail = short_stacks(f.detail.as_deref().unwrap_or(""));
+        let detail = f.detail.as_deref().map(short_stacks).unwrap_or_default();
         if !detail.contains(f.message.as_str()) {
             text.push_str(&f.message);
             text.push('\n');
