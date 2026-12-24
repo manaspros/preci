@@ -307,7 +307,7 @@ fn a_hosted_check_that_init_found_holds_the_mark_back() {
     let w = World::new(0);
     w.fx.write(
         ".github/workflows/ci.yml",
-        "on: push\njobs:\n  a:\n    strategy: { matrix: { toxenv: [py312, lint] } }\n    steps:\n      - run: git config --global a.b c\n      - run: npm test\n      - run: tox -e ${{ matrix.toxenv }}\n",
+        "on: push\njobs:\n  a:\n    strategy: { matrix: { toxenv: [py311, py312] } }\n    steps:\n      - run: git config --global a.b c\n      - run: npm test\n      - run: tox -e ${{ matrix.toxenv }}\n",
     );
     w.fx.write(
         "package.json",

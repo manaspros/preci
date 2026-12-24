@@ -55,6 +55,25 @@ fn it_lists_what_was_found_every_part_and_one_next_command() {
 }
 
 #[test]
+fn an_agent_learns_what_was_not_taken_and_why() {
+    let fx = fixture("empty");
+    fx.write(
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  j:\n    services: { db: { image: 'postgres:16' } }\n    steps:\n      - run: npm publish\n      - run: npm test\n",
+    );
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    let found = &v["found"];
+    assert_eq!(found["checks"], serde_json::json!([]));
+    assert_eq!(found["can_pick"][0]["command"], "npm test", "{found}");
+    assert_eq!(found["not_taken"][0]["name"], "j/npm-publish", "{found}");
+    for step in [&found["can_pick"][0], &found["not_taken"][0]] {
+        assert!(!step["reason"].as_str().unwrap().is_empty(), "{step}");
+    }
+    let person = v["person_must"].to_string();
+    assert!(person.contains("When the person agrees"), "{person}");
+}
+
+#[test]
 fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     let fx = fixture("empty");
     let dir = fx.dir.path();

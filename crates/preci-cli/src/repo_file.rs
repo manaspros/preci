@@ -22,6 +22,29 @@ pub(crate) fn with_shared(text: &str, name: &str) -> String {
     }
 }
 
+/// `text` with the check `name`, whose lines are `block`, as the first one below `checks:` and in
+/// place of an entry with that name.
+pub(crate) fn with_check(text: &str, name: &str, block: &str) -> String {
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let block = block.replace('\n', end);
+    let mut out = String::new();
+    let mut there = false;
+    for line in without(text, Some("checks"), name).split_inclusive('\n') {
+        out.push_str(line);
+        if !there && line.trim_end() == "checks:" && line.ends_with('\n') {
+            out.push_str(&block);
+            there = true;
+        }
+    }
+    if !there {
+        if !out.ends_with('\n') {
+            out.push_str(end);
+        }
+        out.push_str(&format!("checks:{end}{block}"));
+    }
+    out
+}
+
 /// `text` without the entry `key`, at the top level or right below the entry `within`. An entry
 /// ends where the next one starts, and comments above it stay.
 pub(crate) fn without(text: &str, within: Option<&str>, key: &str) -> String {
@@ -138,6 +161,25 @@ mod tests {
         ] {
             assert_eq!(gone(within, key), FILE);
         }
+    }
+
+    #[test]
+    fn a_check_is_added_and_the_rest_stays() {
+        let block = "  unit:\n    run: [u]\n";
+        let more = with_check(FILE, "unit", block);
+        assert_eq!(
+            more,
+            FILE.replace("checks:\n", &format!("checks:\n{block}"))
+        );
+        let other = with_check(FILE, "score", "  score:\n    run: [s]\n");
+        assert!(!other.contains("run: [b]") && other.contains("run: [s]"));
+        assert!(other.contains("  # Quick\n  lint:"), "{other}");
+        assert_eq!(
+            with_check("version: 1", "unit", block),
+            format!("version: 1\nchecks:\n{block}")
+        );
+        let windows = with_check("version: 1\r\nchecks:\r\n", "unit", block);
+        assert!(!windows.replace("\r\n", "").contains('\n'), "{windows:?}");
     }
 
     #[test]

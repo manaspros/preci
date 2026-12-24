@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use preci_cli::cmd::setup::{Detection, render_screen, screen_defaults};
-use preci_core::config::parse_config;
+use preci_core::config::{Where, parse_config};
 use preci_testkit::{FixtureRepo, fixture};
 
 const AGENT_ENV: [&str; 5] = [
@@ -359,13 +359,17 @@ fn many_steps_make_a_short_list_and_a_short_file() {
     assert!(saved.contains("1 check") && saved.contains("40"), "{saved}");
     let written = fs::read_to_string(fx.dir.path().join(".preci.yml")).unwrap();
     let config = parse_config(&written).unwrap();
-    assert_eq!(config.checks.len(), 41, "{written}");
+    // One of them runs here. The others are one entry.
+    assert_eq!(config.checks.len(), 2, "{written}");
+    assert!(written.contains("40 steps that only hosted CI runs"));
+    assert!(written.lines().count() < 30, "{written}");
     assert!(!written.contains("npm publish") && !written.contains("git config"));
-    // Also when the screen had no room for it.
-    assert!(written.contains("pytest t19\n"), "{written}");
+    // What a person could pick is named in the file, too.
+    assert!(written.contains("pytest t0 "), "{written}");
+    // It counts the entries of the file.
     let setup = text_of(&env.preci(fx.dir.path(), &["setup"]));
     assert!(
-        setup.contains("1 check (a/npm-test), 40 more only in hosted CI"),
+        setup.contains("1 check (a/npm-test), 1 more only in hosted CI"),
         "{setup}"
     );
 }
@@ -497,6 +501,66 @@ fn init_outside_a_repo_says_what_to_do() {
     assert!(text(&out.stderr).contains("`git init`"), "{out:?}");
 }
 
+/// A test that needs a database on hosted CI is offered, and runs only when somebody picks it.
+#[test]
+fn a_check_runs_here_when_a_person_picks_it() {
+    let env = Env::new();
+    let fx = fixture("empty");
+    let dir = fx.dir.path();
+    fx.write(
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  j:\n    services: { db: { image: 'postgres:16' } }\n    steps:\n      - run: npm run lint\n      - run: npm test\n",
+    );
+    let file = || fs::read_to_string(dir.join(".preci.yml")).unwrap();
+    let here = |name: &str| {
+        let config = parse_config(&file()).unwrap();
+        config.checks.get(name).map(|c| c.r#where) == Some(Where::Local)
+    };
+    let shown = text_of(&env.preci(dir, &["init", "--yes"]));
+    assert!(
+        shown.contains("preci init --yes --pick j/npm-test"),
+        "{shown}"
+    );
+    assert!(!here("j/npm-test"), "{}", file());
+
+    let wrong = env.preci(dir, &["init", "--yes", "--pick", "nope"]);
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(
+        text_of(&wrong).contains("--pick j/npm-test"),
+        "{}",
+        text_of(&wrong)
+    );
+
+    // What somebody wrote into the file stays.
+    let own = format!("# Ours\n{}", file());
+    fx.write(".preci.yml", &own);
+    let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text_of(&out));
+    assert!(here("j/npm-test"), "{}", file());
+    assert!(file().starts_with("# Ours\n"), "{}", file());
+
+    fs::remove_file(dir.join(".preci.yml")).unwrap();
+    let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text_of(&out));
+    assert!(here("j/npm-test"), "{}", file());
+}
+
+#[test]
+fn doctor_does_not_say_that_hosted_checks_hold_a_push() {
+    let env = Env::new();
+    let fx = fixture("empty");
+    fx.write(
+        ".preci.yml",
+        "version: 1\nchecks:\n  a:\n    run: [\"x\"]\n    where: remote\n",
+    );
+    let shown = text_of(&env.preci(fx.dir.path(), &["doctor"]));
+    assert!(shown.contains("pushes are not checked"), "{shown}");
+    assert!(
+        !shown.contains("a failing check blocks the push"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn init_with_nothing_detected_says_so() {
     let env = Env::new();
@@ -505,6 +569,7 @@ fn init_with_nothing_detected_says_so() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = text(&out.stderr);
     assert!(err.contains("no checks"), "{err}");
+    assert!(err.contains("is not checked"), "{err}");
     assert!(
         err.trim_end().lines().last().unwrap().contains('`'),
         "{err}"

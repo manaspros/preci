@@ -408,7 +408,7 @@ fn home_of(repo: &Repo) -> Result<Option<(Config, String)>> {
 }
 
 /// Precedence without an org: `.preci.yml` on the base branch, then the repo's CI entry point,
-/// then workflow `run:` steps, then scripts and conventions (the last three come from
+/// then workflow `run:` steps, with the scripts of the repo for what these lack (both come from
 /// `preci_discover`).
 ///
 /// A working-copy `.preci.yml` that differs from the base one runs instead, marked
@@ -1068,7 +1068,7 @@ fn read_working_copy(repo: &Repo) -> Result<Option<String>> {
 }
 
 fn discovered(repo: &Repo) -> Result<Config> {
-    let found = preci_discover::discover(repo)?;
+    let found = preci_discover::grouped(preci_discover::discover(repo)?);
     // As in the file that `preci init` writes.
     let checks = found.into_iter().filter(|c| c.is_check());
     let checks: IndexMap<_, _> = checks.map(|c| (c.name, c.def)).collect();

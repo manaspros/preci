@@ -10,15 +10,18 @@ Checks preci found:
 
 test/test runs without DATABASE_URL: only GitHub has or needs the value.
 
+These can run here too, if you pick them:
+
+  NAME         COMMAND              WHY NOT YET
+  test/python  python -m pytest -q  installs software on the computer
+
+To run one on each push: `preci init --yes --pick test/python`.
+
 Only hosted CI runs these:
 
   NAME             COMMAND                                    WHY
   test/python      python -m pip install -r requirements.txt  installs software on the computer
   test/containers  docker compose up --detach                 not clearly a check
-
-Of these, preci can run a part or another form here. Add the command as a check of its own:
-
-  test/python: python -m pytest -q
 
 If one of them can run here, delete its `where: remote` line in .preci.yml.
 
