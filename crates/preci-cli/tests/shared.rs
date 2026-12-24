@@ -807,12 +807,17 @@ fn they_can_hold_a_push_that_a_full_disk_left_unchecked() {
 /// that repo's rule.
 #[test]
 fn an_old_failure_of_a_required_shared_check_holds_the_push() {
+    // Stands for TypeScript, which finds the same on both sides.
+    let shim = "#!/bin/sh\nexec node \"$(dirname \"$0\")/../typescript/bin/tsc\" \"$@\"\n";
+    let tsc = r#"
+const args = process.argv.slice(2);
+if (args.includes("--showConfig")) console.log("{\"compilerOptions\": {\"noEmit\": true}}");
+else if (args.includes("--listFilesOnly")) console.log(require("path").resolve("src/work.txt"));
+else { console.log("src/a.ts(4,5): error TS2304: Cannot find name 'x'."); process.exitCode = 2; }
+"#;
     let broken = |more: &str| {
-        let error = "error[E0425]: no such name\\n --> src/a.rs:4:5";
-        format!(
-            "checks:\n  lint: {{ run: [{}, \"--say\", \"{error}\", \"--exit\", \"1\"]{more} }}\n",
-            tool()
-        )
+        let run = "[node_modules/.bin/tsc, --noEmit], kind: typecheck, parser: tsc";
+        format!("checks:\n  types: {{ run: {run}{more} }}\n")
     };
     for (own, theirs, held) in [
         (broken(""), String::new(), false),
@@ -820,7 +825,25 @@ fn an_old_failure_of_a_required_shared_check_holds_the_push() {
         (String::new(), broken(", required: false"), false),
     ] {
         let own = format!("shared: acme/ci\n{own}");
-        let w = World::new(&own, &[("org.yml", &org_yml(&theirs))]);
+        let org = format!("name: acme\nallow: [[node_modules/.bin/tsc]]\n{theirs}");
+        let w = World::new(&own, &[("org.yml", &org)]);
+        w.write(".gitignore", "node_modules/\n");
+        w.write("tsconfig.json", "{}\n");
+        w.commit_on_main();
+        for (file, text) in [
+            (".package-lock.json", "{}"),
+            ("typescript/package.json", "{\"version\": \"5.9.3\"}"),
+            ("typescript/bin/tsc", tsc),
+            (".bin/tsc", shim),
+        ] {
+            w.write(&format!("node_modules/{file}"), text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shim = w.app().join("node_modules/.bin/tsc");
+            fs::set_permissions(shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         w.commit_on_a_branch();
         w.approved();
         let out = w.git_push();

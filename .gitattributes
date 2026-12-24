@@ -1,3 +1,4 @@
+crates/preci-cli/tests/known_tools/** text eol=lf
 examples/fixtures/** text eol=lf
 install/install.sh text eol=lf
 packages/npm/** text eol=lf

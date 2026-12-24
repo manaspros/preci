@@ -1058,16 +1058,20 @@
 - Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
 - Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.
 
-## What was already broken on the base warns, and doesn't hold a push
+## Old lint, formatting and type errors warn, and don't hold a push
 
 - Date: 2026-12-24
-- Decision, by the owner: when everything that fails in a push is proven to fail in the same way on the base, the push goes ahead with a warning. The check stays failed, `preci run` exits 1, no pass is saved and the commit gets no mark.
-- Proof: the whole check runs on the base commit. Each finding (file, rule or test, message, and what a test got) has to be there at least as often. Only places in a file may differ. The exit code has to be the same, and an output without a report file may have no other line that looks like an error.
-- No proof means that the push is held as before, and the reason is said: no result on the base in five minutes, no findings that can be compared, a check with `depends_on`, a run on a build host, or a change to a manifest or lockfile. The last one because the base worktree links the installed `node_modules`, so a package that the change removed would be missing on both sides.
-- What an old failure hides: a build that stops at an old error says nothing about what comes after it. preci decides by what is proven, so the push goes ahead, and the warning says what was not checked. Holding it would bring back what this decision removes: one broken build on `main` that stops everybody. Hosted CI still runs, because there is no mark.
-- Central rules: a check that an org policy or a central repo defines and requires holds the push as before. The server's `decide` counts only checks that passed, and that did not change.
-- Cost: only a failed run asks the base, and only when the answer can still let the push go. It is kept for 24 hours per base commit and command.
-- Affects: `RunReport::lets_push_through`, `OnBase` in `report.rs`, `pipeline/on_base.rs`, `preci-digest/src/compare.rs`, `tests/old_failures.rs`.
+- Decision, by the owner: lint that was already broken doesn't stop a push, it warns. The check stays failed, `preci run` exits 1, no pass is saved and the commit gets no mark.
+- Scope: only static checks, and only a check that is one known tool. The table is `TOOLS` in `pipeline/known_tool.rs`: eslint, prettier, tsc, ruff check, ruff format. Tests, builds, evals and scripts with several commands hold the push as before, and `BASE-FAILING` is only information there.
+- Reason: a test or a build that fails says little about what it didn't get to, and a line that looks like an error is not all errors. An earlier version of this decision covered them, and its review found several ways to push something new behind something old.
+- Not in the table: golangci-lint (it stops at 50 findings of a linter and 3 of the same text), mypy (its packages can come from any Python), clippy and other compilers (they stop at the first broken crate).
+- Proof: the check runs on the base commit, in a clean worktree. Each finding (file, rule, whole message) has to be there at least as often, and the exit code has to be the same. Only the line and column of the finding itself may differ.
+- "Can't tell" holds the push and names the reason: an unknown flag or output line, `--max-warnings`, a tool that stopped early, a rule or type error that can depend on a file that is not in the commit, a changed manifest, lockfile or settings file, an installed package that is a folder of the repo, a flag that writes into `node_modules`, a check that needs files of another one, a build host, five minutes without a result.
+- tsc: `--showConfig` and `--listFilesOnly` run first. With `declaration` tsc hides declaration errors behind type errors, and it can read files that git ignores.
+- Saved answers: only a proven failure, for one hour, with the versions of preci and of the tool, the command, the base commit and the state of the installed packages in the key.
+- Later steps: a failed static check doesn't stop the checks that need it, because in a workflow "needs" is often only the order. This also holds for a `depends_on` that somebody wrote. A push never goes ahead because of an old failure while a check was skipped for a failed one.
+- Central rules: a check that an org policy or a central repo defines and requires holds the push as before.
+- Affects: `RunReport::lets_push_through`, `OnBase` in `report.rs`, `pipeline/known_tool.rs`, `pipeline/on_base.rs`, `RunOptions::blocks_nothing`, `tests/old_failures.rs`, `tests/known_tools/`.
 
 ## A required central check that did not run holds the push
 
@@ -1077,3 +1081,28 @@
 - Not changed: a new check from the repo's own `.preci.yml`, or a central one with `required: false`, waits and the push goes ahead. A central check that is limited to other files or another system is not needed for this push, so it holds nothing.
 - The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
 - Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.
+
+## The path filter of a workflow becomes `when`, not `paths`
+
+- Date: 2026-12-24
+- Decision: `on.push.paths` decides only whether the checks of the workflow run here.
+- Reason: `paths` also says which files a saved pass depends on. A filter says nothing about what a test reads, so a change of another file would have found an old pass.
+- Sharing: a condition that asks only about the changed files no longer keeps two pushes of one commit from sharing a run. One with `branch` or `repo` still does.
+- Affects: `path_filter.rs` in `preci-discover`, `key_of` in `pipeline/shared.rs`, `tests/workflow_filter.rs`.
+
+## At the time limit, what is known to fail holds the push
+
+- Date: 2026-12-24
+- Decision: after 25 minutes a push goes ahead with what is not finished, but not when a check has already failed. That counts too when only another run of the same commit knows it, or when there was no time for a report.
+- How: a run writes each finished check to `finished.txt` in its folder. Whoever stops waiting reads it.
+- Affects: `pipeline/progress.rs`, `pipeline/shared.rs`, `no_report` in `cmd/hook.rs`, `tests/hook.rs`.
+
+## Shared settings call `preci` by its bare name on Windows too
+
+- Date: 2026-12-24
+- Question: can a `preci.exe` that somebody commits to the repo folder be started by the hooks or the MCP server of the shared settings?
+- Tried on Windows with Claude Code 2.1.358 and 2.1.139, with a planted `preci.exe` in the repo folder. With another one on the `PATH`, that one started for hooks with `args`, and in 2.1.358 also for bash hooks, PowerShell hooks and the MCP server. Without another one, nothing started: hooks with `args` said `Executable not found in $PATH`, and 2.1.358 refused the MCP server.
+- The docs say the same of hooks with `args`: Claude Code "resolves `command` as an executable on `PATH` and spawns it directly".
+- Decision: the bare name stays. `preci doctor` names a `preci` program in the repo folder, because cmd starts that one when somebody types `preci` there.
+- Limit: other versions were not tried.
+- Affects: `check_other_preci` in `cmd/doctor.rs`.

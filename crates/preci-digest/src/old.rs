@@ -1,12 +1,20 @@
 //! What both views say about a failed check that was compared with the base.
 
 use preci_core::config::Mode;
-use preci_core::report::{CheckResult, CheckStatus, OnBase, RunReport, SkipReason};
+use preci_core::report::{CheckResult, CheckStatus, Novelty, OnBase, RunReport, SkipReason};
 
 use crate::command;
 
 /// Before the counts, for a run whose only failures the base has too.
-pub(crate) const HEADLINE: &str = "nothing new found";
+pub(crate) fn headline(report: &RunReport) -> &'static str {
+    let all = report.checks.iter().all(|c| {
+        c.not_checked().is_none() && c.status != CheckStatus::Skipped(SkipReason::NotApproved)
+    });
+    match all {
+        true => "nothing new found",
+        false => "nothing new found in what was checked",
+    }
+}
 
 /// The branch in `origin/main@a1b9c8d`.
 pub(crate) fn base_name(report: &RunReport) -> &str {
@@ -17,25 +25,17 @@ pub(crate) fn base_name(report: &RunReport) -> &str {
 /// What the base says about `c`, in whole sentences.
 pub fn about(c: &CheckResult, report: &RunReport) -> Option<String> {
     let base = base_name(report);
-    let mut text = match c.on_base.as_ref()? {
-        OnBase::Same { .. } => format!(
+    Some(match c.on_base.as_ref()? {
+        OnBase::Same => format!(
             "already broken on {base}, not by this change. Leave it, unless you are asked to repair it."
         ),
-        OnBase::Unclear { why } => {
-            return Some(format!(
-                "preci can't tell whether {base} fails in the same way, so this counts as new: {why}."
-            ));
-        }
+        OnBase::Unclear { why } => format!(
+            "preci can't tell whether {base} fails in the same way, so this counts as new: {why}."
+        ),
         OnBase::Required => {
-            return Some(format!(
-                "the shared rules require this check, so it counts even if {base} fails too."
-            ));
+            format!("the shared rules require this check, so it counts even if {base} fails too.")
         }
-    };
-    if let Some(OnBase::Same { unseen: Some(why) }) = &c.on_base {
-        text.push_str(&format!(" Not everything was checked: {why}."));
-    }
-    Some(text)
+    })
 }
 
 fn explain(check: &str) -> String {
@@ -54,7 +54,7 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
             continue;
         };
         let mut line = format!("⚠ {}: {text}", c.name);
-        if matches!(c.on_base, Some(OnBase::Same { .. })) {
+        if c.on_base == Some(OnBase::Same) {
             old = true;
             line.push_str(&format!(" To see it: `{}`.", explain(&c.name)));
             if c.fixable {
@@ -82,9 +82,13 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
 /// Whether the push goes ahead, for a run with checks that failed on the base too, or that wait for a
 /// person. Nobody should have to work that out.
 pub(crate) fn push_line(report: &RunReport) -> Option<String> {
+    let old = |c: &CheckResult| {
+        let labelled = c.failures.iter().any(|f| f.novelty == Novelty::BaseFailing);
+        c.on_base.is_some() || labelled
+    };
     let says = report.waiting().next().is_some()
         || report.missing_central().next().is_some()
-        || report.checks.iter().any(|c| c.on_base.is_some());
+        || report.checks.iter().any(old);
     if !says || !matches!(report.mode, None | Some(Mode::Block)) {
         return None;
     }

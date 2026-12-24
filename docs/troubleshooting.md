@@ -24,8 +24,9 @@ hooks of Claude Code and Codex have no such switch: push from your own terminal.
 A required check failed. The last line of the report names the next command. Fix what it shows, commit,
 push again.
 
-- `NEW` is yours. `BASE-FAILING` was broken before you. If nothing else fails, it only warns. If the push is held all
-  the same, the report says why: [Old failures](concepts.md#old-failures)
+- `NEW` is yours. `BASE-FAILING` was broken before you. Lint, formatting and type errors of that kind only warn. Tests
+  and builds still hold the push. The line `The push goes ahead.` or `The push is held.` says what happens:
+  [Old failures](concepts.md#old-failures)
 - To let failing pushes through for everyone, set `mode: warn`. See [Modes](concepts.md#modes).
 
 ### `blocked by <n> guard flag`

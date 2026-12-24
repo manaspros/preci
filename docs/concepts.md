@@ -23,12 +23,12 @@ Workflow steps are written for a machine that is thrown away. preci runs a step 
 command in it, and each one is a check or does no harm. All others get `where: remote`: only hosted CI runs them.
 [Which steps run here, and why](guides/github-actions.md#why-a-step-stays-on-github)
 
-A workflow that only starts for some files (`on.push.paths`) gives that list to its checks here. This
-happens only if GitHub skips the workflow in the same cases: every trigger for a push or a pull
-request must have the same plain list. With `paths-ignore`, with a `!` or another special sign, or
-with different lists, the checks have no `paths` and always run. `*` also matches a `/` here, so a
-check can run more often than on GitHub. A saved pass then depends only on those files, too. If a
-check also reads others, add them to its `paths` in `.preci.yml`.
+A workflow that only starts for some files (`on.push.paths`) gives that list to its checks here, as
+their `when`. This happens only if GitHub skips the workflow in the same cases: every trigger for a push
+or a pull request must have the same plain list. With `paths-ignore`, with a `!` or another special
+sign, or with different lists, the checks always run. `*` also matches a `/` here, so a check can run
+more often than on GitHub. The list only says whether a check runs. A saved pass still depends on all
+files, because a test can read others than those in the list.
 
 ### Shell commands
 
@@ -216,7 +216,9 @@ then flaky tests. Its last line says how to get more.
 - `NEW`: caused by your change, as far as preci knows. The check or the test passed on base, or
   there is no base to compare with.
 - No label: preci has not seen how base does, so the failure may be older than your change.
-- `BASE-FAILING`: the same failure was seen on the base branch. See [Old failures](#old-failures).
+- `BASE-FAILING`: the same failure was seen on the base branch. The label alone doesn't let a push
+  through: the line `The push goes ahead.` or `The push is held.` says what happens. See
+  [Old failures](#old-failures).
 - `FLAKY`: the test has both passed and failed on the same inputs. preci reruns failed tests to
   find this out. [What that means for the push](guides/flaky-tests.md)
 
@@ -231,32 +233,51 @@ branch to learn about them.
 
 ## Old failures
 
-If all that fails was already broken on the base branch, the push goes ahead with a warning. It names
-the check, and the commands to look at it and to repair it. Agents are told to leave it alone unless
-someone asks. This holds for lint, types, tests and builds, in every agent's hook and in the git hook.
+Lint, formatting and type errors that were already there on the base branch only warn. The push goes
+ahead if nothing else fails. The warning names the check, and the commands to look at it and to repair
+it. Agents are told to leave it alone unless someone asks. This holds in every agent's hook and in the
+git hook.
 
-It is still no pass. The check stays failed, `preci run` exits with 1, and the commit isn't marked as
-checked, so hosted CI runs.
+A failed test or build always holds the push, also when it fails on the base too. `BASE-FAILING` then
+tells you that it is not from your change, and nothing more.
 
-preci runs the failed check on the base commit to find out, in a temporary worktree. It compares
-finding by finding: the file, the rule or the test, and the message. Only the line may differ. One
-finding that is not on the base holds the push, and so does a second one of the same kind.
+An old failure is still no pass. The check stays failed, `preci run` exits with 1, and the commit isn't
+marked as checked, so hosted CI runs.
 
-The push is also held when preci can't tell, and it says why:
+preci has to prove that all the check found is old. It runs the check on the base commit, in a temporary
+worktree, and compares finding by finding: the file, the rule and the whole message. Only the line may
+differ. One finding that is not on the base holds the push, and so does a second one of the same kind.
+That works for a check that runs one of these tools and nothing else:
 
-- The check does not finish on the base. All checks together get five minutes there. A build starts
-  from nothing in the worktree, so a large one can take longer.
-- The output can't be compared. preci needs a report file, a `parser`, or errors as cargo and rustc
-  print them.
-- The check needs another check (`depends_on`), or it ran on a build host.
-- The change edits a file such as `package.json`. The worktree uses the packages that are installed now.
-- The check prints another error, or ends with another exit code.
+| Tool | Command | It also needs |
+| --- | --- | --- |
+| ESLint | `eslint` | rules that look at one file only |
+| Prettier | `prettier --check` | |
+| TypeScript | `tsc --noEmit` | no `declaration`, no `--build` |
+| Ruff | `ruff check`, `ruff format --check` | |
 
-A build that stops at an old error can hide a new one behind it. The push goes ahead then, and the
-warning says what was not checked.
+For ESLint, Prettier and TypeScript, the program has to be in the `node_modules` of the repo's main
+folder. An npm script such as `npm run lint` is fine if it has no `prelint` or `postlint`.
 
-A passing run never waits for this, nor does one that fails for something known to be new. The answer
-for a base commit is kept for a day. `preci run --fresh` asks again.
+With any doubt the push is held, and the report says why:
+
+- The check runs another tool, a script with several commands, or a flag that preci doesn't know.
+- Warnings count toward the result (`--max-warnings`).
+- The tool stopped early, for example at a syntax error, or printed a line that preci doesn't know.
+- A finding depends on other files that may be missing on the base, such as `import/no-unresolved`, a rule
+  with type information, or a module that TypeScript can't find.
+- The change edits the settings of the tool, or a file such as `package.json` or a lockfile. The base uses
+  the packages that are installed now.
+- An installed package is really a folder of this repo, as in a workspace. The base would read the code of
+  your change.
+- The check needs another check that makes files for it, or it ran on a build host.
+- It doesn't finish on the base. All checks together get five minutes there.
+
+A passing run never waits for this, nor does one that fails for something known to be new. A proven
+answer for a base commit is kept for an hour. `preci run --fresh` asks again.
+
+When lint, formatting or types fail, the checks that need them (`depends_on`) still run. After any other
+failure they are skipped, and then the push is held.
 
 A check that an org's or a central repo's rules require counts as before: it holds the push, even if
 the base fails too.

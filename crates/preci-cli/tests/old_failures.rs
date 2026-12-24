@@ -1,5 +1,6 @@
-//! What was already broken on the base warns and doesn't hold a push. Everything else that fails
-//! still does: something new, and whatever preci can't prove to be old.
+//! Lint, formatting and type errors that were already there on the base warn and don't hold a push.
+//! Everything else that fails still does: something new, a test or a build, and whatever preci can't
+//! prove to be old.
 
 use std::io::Write;
 use std::path::Path;
@@ -15,9 +16,28 @@ const AGENT_ENV: [&str; 5] = [
     "COPILOT_AGENT",
     "PRECI_HUMAN",
 ];
-/// Prints the findings that a file of the repo holds, and fails when there are any. It counts its
-/// runs outside the repo.
-const TYPES: &str = "  types:\n    run: [\"echo run >> $COUNT; cat tsc.txt; test ! -s tsc.txt\"]\n    shell: true\n    kind: typecheck\n    parser: tsc\n";
+const TYPES: &str =
+    "  types: { run: [node_modules/.bin/tsc, --noEmit], kind: typecheck, parser: tsc }\n";
+/// Stands for TypeScript: it prints what `<project>.txt` holds. `COUNT` counts its runs.
+const TSC: &str = r#"
+const fs = require("fs"), path = require("path"), args = process.argv.slice(2);
+const at = args.indexOf("-p"), project = at < 0 ? "tsconfig.json" : args[at + 1];
+const list = (file) => fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+if (args.includes("--showConfig")) {
+  console.log(fs.readFileSync(project, "utf8"));
+} else if (args.includes("--listFilesOnly")) {
+  for (const file of ["work.txt", ...list("reads.txt")]) console.log(path.resolve(file));
+} else {
+  fs.appendFileSync(process.env.COUNT, "run\n");
+  const onBase = path.basename(process.cwd()).startsWith("base-");
+  if (onBase && fs.existsSync("slow")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000);
+  if (onBase && fs.existsSync("writes")) fs.writeFileSync("writes", "changed");
+  const found = fs.readFileSync(project.replace(".json", ".txt"), "utf8");
+  process.stdout.write(found);
+  process.exitCode = found ? 2 : 0;
+}
+"#;
+const CONFIG: &str = "{\"compilerOptions\": {\"noEmit\": true}}";
 const OLD: &str =
     "src/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
 const GOES: i32 = 0;
@@ -47,14 +67,37 @@ impl World {
             ".preci.yml",
             &format!("version: 1\nmode: block\nguard: warn\nchecks:\n{checks}"),
         );
+        w.fx.write(".gitignore", "node_modules/\ngen/\n");
+        for config in ["tsconfig.json", "other.json"] {
+            w.fx.write(config, CONFIG);
+        }
         for (name, text) in files {
             w.fx.write(name, text);
         }
         w.commit("base");
+        w.install();
         w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         w.git(&["checkout", "-q", "-b", "feature"]);
         w.change("work.txt", "work\n");
         w
+    }
+
+    fn install(&self) {
+        let shim = "#!/bin/sh\nexec node \"$(dirname \"$0\")/../typescript/bin/tsc\" \"$@\"\n";
+        for (file, text) in [
+            (".package-lock.json", "{}"),
+            ("typescript/package.json", "{\"version\": \"5.9.3\"}"),
+            ("typescript/bin/tsc", TSC),
+            (".bin/tsc", shim),
+        ] {
+            self.fx.write(&format!("node_modules/{file}"), text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shim = self.dir().join("node_modules/.bin/tsc");
+            std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     fn dir(&self) -> &Path {
@@ -131,6 +174,14 @@ impl World {
         assert_eq!(out.status.code(), Some(expected), "{said}");
         assert!(!said.contains('✓'), "never green: {said}");
         assert!(!said.contains("internal error"), "{said}");
+        // Nobody has to guess it from the labels.
+        // The answer is JSON, or plain text when the push is held.
+        let plain = said.replace("\\n", "\n");
+        let line = |text: &str| plain.lines().any(|l| l.trim() == text);
+        if said.contains("BASE-FAILING") || said.contains("can't tell") {
+            assert_eq!(line("The push goes ahead."), expected == GOES, "{said}");
+            assert_eq!(line("The push is held."), expected == HELD, "{said}");
+        }
         said
     }
 
@@ -148,8 +199,8 @@ impl World {
 #[test]
 fn what_the_base_has_too_warns_and_never_counts_as_passed() {
     // The line moved, and that makes it no other finding.
-    let w = World::new(TYPES, &[("tsc.txt", OLD)]);
-    w.change("tsc.txt", &OLD.replace("(3,5)", "(40,9)"));
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD)]);
+    w.change("tsconfig.txt", &OLD.replace("(3,5)", "(40,9)"));
     let said = w.push(GOES);
     assert!(said.contains("already broken on origin/main"), "{said}");
     assert!(said.contains("not by this change"), "{said}");
@@ -201,149 +252,229 @@ fn one_new_finding_holds_the_push() {
         OLD.replace("TS2322", "TS2345"),
         OLD.replace("'number'", "'boolean'"),
         OLD.replace("(3,5)", "(9,5)"),
+        // Only the second line says what is wrong.
+        format!(
+            "{}  Property 'x' is missing.\n",
+            OLD.replace("(3,5)", "(9,5)")
+        ),
     ];
-    let w = World::new(TYPES, &[("tsc.txt", OLD)]);
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD)]);
     for new in new {
-        w.change("tsc.txt", &format!("{OLD}{new}"));
+        w.change("tsconfig.txt", &format!("{OLD}{new}"));
         let said = w.push(HELD);
         assert!(said.contains("NEW"), "{new}: {said}");
         assert!(!said.contains("not by this change"), "{new}: {said}");
     }
     // Without it, the old one is only old again.
-    w.change("tsc.txt", OLD);
+    w.change("tsconfig.txt", OLD);
     w.push(GOES);
-    // Numbers in a message mean something: this is another failure of the same line.
-    let w = World::new(
-        TYPES,
-        &[(
-            "tsc.txt",
-            "a.ts(1,1): error TS2554: Expected 2 arguments, but got 1.\n",
-        )],
-    );
-    w.change(
-        "tsc.txt",
-        "a.ts(1,1): error TS2554: Expected 3 arguments, but got 1.\n",
-    );
+}
+
+/// Only the place of the finding itself may differ. Numbers in its text mean something.
+#[test]
+fn the_text_of_a_finding_is_compared_to_the_letter() {
+    for (old, new) in [
+        (
+            "Expected 2 arguments, but got 1.",
+            "Expected 3 arguments, but got 1.",
+        ),
+        ("Type '(1,2)' is wrong.", "Type '(1,3)' is wrong."),
+        (
+            "No overload on line 3 matches.",
+            "No overload on line 4 matches.",
+        ),
+        (
+            "Type '\"db:5432\"' is wrong.",
+            "Type '\"db:5433\"' is wrong.",
+        ),
+        ("Type '\"a.ts:1\"' is wrong.", "Type '\"a.ts:2\"' is wrong."),
+        ("Type '0x10' is wrong.", "Type '0x11' is wrong."),
+    ] {
+        let line = |text: &str| format!("a.ts(1,1): error TS2554: {text}\n");
+        let w = World::new(TYPES, &[("tsconfig.txt", &line(old))]);
+        w.change("tsconfig.txt", &line(new));
+        let said = w.push(HELD);
+        assert!(!said.contains("BASE-FAILING"), "{new}: {said}");
+    }
+}
+
+/// `World` with an old failure where one thing makes the proof impossible.
+#[track_caller]
+fn proves_nothing(w: &World, why: &str) {
     let said = w.push(HELD);
-    assert!(!said.contains("BASE-FAILING"), "{said}");
+    assert!(said.contains("can't tell") && said.contains(why), "{said}");
 }
 
 #[test]
-fn an_error_that_the_parser_does_not_know_holds_the_push() {
-    let w = World::new(TYPES, &[("tsc.txt", OLD)]);
+fn whatever_can_hide_a_finding_holds_the_push() {
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD)]);
     w.change(
-        "tsc.txt",
-        &format!("{OLD}\nFatal error: the compiler crashed\n"),
+        "tsconfig.txt",
+        &format!("{OLD}Fatal error: the compiler crashed\n"),
     );
-    let said = w.push(HELD);
-    assert!(said.contains("can't tell"), "{said}");
-    assert!(said.contains("the compiler crashed"), "{said}");
+    proves_nothing(&w, "the compiler crashed");
+    // A syntax error: tsc looks at no types then.
+    w.change(
+        "tsconfig.txt",
+        "src/a.ts(3,5): error TS1109: Expression expected.\n",
+    );
+    proves_nothing(&w, "stopped early");
+
+    let config = CONFIG.replace("true", "true, \"declaration\": true");
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD), ("tsconfig.json", &config)]);
+    proves_nothing(&w, "declarations");
+    let config = CONFIG.replace("true", "true, \"tsBuildInfoFile\": \"./node_modules/x\"");
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD), ("tsconfig.json", &config)]);
+    proves_nothing(&w, "tsBuildInfoFile");
+}
+
+#[test]
+fn whatever_differs_on_the_base_holds_the_push() {
+    // Both sides use the packages of this folder, so one that the change removed is missing on both.
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD), ("package.json", "{}")]);
+    w.change("package.json", "{\"name\": \"x\"}");
+    proves_nothing(&w, "package.json");
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD)]);
+    w.change(
+        "tsconfig.json",
+        &CONFIG.replace("true", "true, \"strict\": true"),
+    );
+    proves_nothing(&w, "tsconfig.json changed");
+
+    // Generated, and nothing makes it on the base.
+    let w = World::new(
+        TYPES,
+        &[("tsconfig.txt", OLD), ("reads.txt", "gen/types.ts\n")],
+    );
+    w.fx.write("gen/types.ts", "");
+    proves_nothing(&w, "gen/types.ts");
+
+    let first = "  gen:\n    run: [\"true\"]\n    shell: true\n";
+    let after = TYPES.replace(" }", ", depends_on: [gen] }");
+    let w = World::new(&format!("{first}{after}"), &[("tsconfig.txt", OLD)]);
+    proves_nothing(&w, "`gen`");
+}
+
+/// The base would read the package as this change has it.
+#[test]
+fn a_package_of_the_repo_itself_proves_nothing() {
+    let w = World::new(
+        TYPES,
+        &[("tsconfig.txt", OLD), ("packages/lib/index.ts", "")],
+    );
+    let link = w.dir().join("node_modules/@me/lib");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let target = w.dir().join("packages/lib");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let native = |p: &Path| -> std::path::PathBuf { p.components().collect() };
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([native(&link), native(&target)])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    proves_nothing(&w, "@me/lib");
+}
+
+#[test]
+fn a_base_that_does_not_finish_proves_nothing() {
+    let checks = TYPES.replace(" }", ", timeout: 25s }");
+    let w = World::new(&checks, &[("tsconfig.txt", OLD), ("slow", "")]);
+    proves_nothing(&w, "in time");
+}
+
+/// A reason not to know can be gone the next time.
+#[test]
+fn only_a_proven_failure_of_the_base_is_saved() {
+    let missing = "src/b.ts(1,8): error TS2307: Cannot find module 'left-pad'.\n";
+    let w = World::new(TYPES, &[("tsconfig.txt", &format!("{OLD}{missing}"))]);
+    w.change("tsconfig.txt", OLD);
+    for runs in [2, 4] {
+        proves_nothing(&w, "on the base, it can't find a module");
+        assert_eq!(w.runs(), runs);
+    }
+}
+
+/// The second one would look at what the first one wrote.
+#[test]
+fn a_base_that_a_check_changed_proves_nothing() {
+    let other = TYPES
+        .replace("types:", "other:")
+        .replace("--noEmit", "--noEmit, -p, other.json");
+    let w = World::new(
+        &format!("{TYPES}{other}"),
+        &[("tsconfig.txt", OLD), ("other.txt", OLD), ("writes", "")],
+    );
+    proves_nothing(&w, "changed by another check");
 }
 
 #[test]
 fn a_new_failure_in_another_check_holds_the_push() {
     let other = TYPES
         .replace("types:", "other:")
-        .replace("tsc.txt", "other.txt");
+        .replace("--noEmit", "--noEmit, -p, other.json");
     let w = World::new(
         &format!("{TYPES}{other}"),
-        &[("tsc.txt", OLD), ("other.txt", "")],
+        &[("tsconfig.txt", OLD), ("other.txt", "")],
     );
+    w.push(GOES);
     w.change("other.txt", OLD);
     w.push(HELD);
 }
 
+/// Any other command, and a test or a build with any tool. They say too little about what they
+/// didn't get to.
 #[test]
-fn output_that_nobody_can_compare_holds_the_push() {
+fn what_is_no_known_tool_holds_the_push_as_before() {
+    let same = "cat tsconfig.txt; test ! -s tsconfig.txt";
+    for kind in ["test", "build", "other"] {
+        let checks =
+            format!("  c: {{ run: [\"{same}\"], shell: true, kind: {kind}, parser: tsc }}\n");
+        let w = World::new(&checks, &[("tsconfig.txt", OLD)]);
+        let said = w.push(HELD);
+        assert!(!said.contains("already broken"), "{kind}: {said}");
+    }
+    let checks = format!("  c: {{ run: [\"{same}\"], shell: true, kind: lint, parser: tsc }}\n");
+    let w = World::new(&checks, &[("tsconfig.txt", OLD)]);
+    proves_nothing(&w, "eslint, prettier, tsc and ruff");
     let w = World::new(
-        "  ci:\n    run: [\"echo 'error: boom'; exit 1\"]\n    shell: true\n",
-        &[],
+        &TYPES.replace("typecheck", "build"),
+        &[("tsconfig.txt", OLD)],
     );
-    let said = w.push(HELD);
-    assert!(
-        said.contains("can't tell") && said.contains("compare"),
-        "{said}"
-    );
-}
-
-#[test]
-fn a_base_that_does_not_finish_proves_nothing() {
-    let slow = "  types:\n    run: [\"cat tsc.txt; test -f work.txt || sleep 120; exit 1\"]\n    shell: true\n    parser: tsc\n    timeout: 25s\n";
-    let w = World::new(slow, &[("tsc.txt", OLD)]);
-    let said = w.push(HELD);
-    assert!(
-        said.contains("can't tell") && said.contains("in time"),
-        "{said}"
-    );
-}
-
-/// Both sides use the packages of this folder, so a package that the change removed is missing on
-/// both.
-#[test]
-fn a_change_of_the_packages_proves_nothing() {
-    let w = World::new(TYPES, &[("tsc.txt", OLD), ("package.json", "{}")]);
-    w.change("package.json", "{\"name\": \"x\"}");
-    let said = w.push(HELD);
-    assert!(
-        said.contains("can't tell") && said.contains("package.json"),
-        "{said}"
-    );
-}
-
-/// On the base nothing made what it needs.
-#[test]
-fn a_check_that_needs_another_one_proves_nothing() {
-    let first = "  gen:\n    run: [\"true\"]\n    shell: true\n";
-    let w = World::new(
-        &format!("{first}{TYPES}    depends_on: [gen]\n"),
-        &[("tsc.txt", OLD)],
-    );
-    let said = w.push(HELD);
-    assert!(
-        said.contains("can't tell") && said.contains("gen"),
-        "{said}"
-    );
-}
-
-/// A build stops at its first errors, and what needs it doesn't run at all.
-#[test]
-fn the_warning_names_what_could_not_be_checked() {
-    let build = "  build:\n    run: [\"cat build.txt; test ! -s build.txt\"]\n    shell: true\n    kind: build\n";
-    let after = "  smoke:\n    run: [\"true\"]\n    shell: true\n    depends_on: [build]\n";
-    let error = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:4:5\n  |\n4 |     x\n  |     ^ not found in this scope\n\nerror: could not compile `app` (lib) due to 1 previous error\n";
-    let w = World::new(&format!("{build}{after}"), &[("build.txt", error)]);
-    let said = w.push(GOES);
-    assert!(said.contains("already broken on origin/main"), "{said}");
-    assert!(
-        said.contains("not checked") && said.contains("smoke"),
-        "{said}"
-    );
-    w.change("build.txt", &error.replace("`x`", "`y`"));
     w.push(HELD);
 }
 
+/// The steps of a workflow need each other only because one comes after the other.
 #[test]
-fn a_test_that_already_failed_warns_and_another_one_holds() {
-    let checks = "  unit:\n    run: [\"mkdir -p .preci/out; cp junit.xml .preci/out/j.xml; exit 1\"]\n    shell: true\n    kind: test\n    report: { format: junit, path: .preci/out/j.xml }\n";
-    let case = |name: &str| {
-        format!(
-            "<testcase classname=\"billing\" name=\"{name}\"><failure message=\"expected 1 to be 2\">t</failure></testcase>"
-        )
-    };
-    let suite = |cases: &str| {
-        format!("<testsuites><testsuite name=\"s\">{cases}</testsuite></testsuites>\n")
-    };
-    let w = World::new(checks, &[("junit.xml", &suite(&case("rounds")))]);
-    let said = w.push(GOES);
-    assert!(said.contains("already broken on origin/main"), "{said}");
-    w.change("junit.xml", &suite(&(case("rounds") + &case("adds"))));
-    let said = w.push(HELD);
-    assert!(said.contains("NEW") && said.contains("adds"), "{said}");
+fn an_old_lint_error_does_not_switch_off_what_comes_after_it() {
+    let after = "  unit: { run: [\"echo ran >> $COUNT.unit; cat unit.txt; test ! -s unit.txt\"], shell: true, kind: test, depends_on: [types] }\n";
+    let w = World::new(
+        &format!("{TYPES}{after}"),
+        &[("tsconfig.txt", OLD), ("unit.txt", "")],
+    );
+    w.push(GOES);
+    let ran = w.outside.path().join("count.unit");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1);
+    w.change("unit.txt", "FAILED\n");
+    w.push(HELD);
+
+    // What needs a build that failed has nothing to run with.
+    let build = "  build: { run: [\"exit 1\"], shell: true, kind: build }\n";
+    let w = World::new(
+        &format!("{build}{}", after.replace("types", "build")),
+        &[("unit.txt", "")],
+    );
+    w.push(HELD);
+    assert!(!w.outside.path().join("count.unit").exists());
 }
 
 #[test]
 fn a_passing_push_never_asks_the_base() {
-    let w = World::new(TYPES, &[("tsc.txt", "")]);
+    let w = World::new(TYPES, &[("tsconfig.txt", "")]);
     let out = w.run(&["run", "--agent"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert_eq!(w.runs(), 1);
@@ -352,11 +483,11 @@ fn a_passing_push_never_asks_the_base() {
 /// A failure that is known to be new settles it.
 #[test]
 fn the_base_is_not_asked_when_it_would_change_nothing() {
-    let w = World::new(TYPES, &[("tsc.txt", "")]);
+    let w = World::new(TYPES, &[("tsconfig.txt", "")]);
     w.git(&["checkout", "-q", "main"]);
     assert_eq!(w.run(&["run"]).status.code(), Some(0));
     w.git(&["checkout", "-q", "feature"]);
-    w.change("tsc.txt", OLD);
+    w.change("tsconfig.txt", OLD);
     assert_eq!(w.runs(), 1);
     w.push(HELD);
     assert_eq!(w.runs(), 2);

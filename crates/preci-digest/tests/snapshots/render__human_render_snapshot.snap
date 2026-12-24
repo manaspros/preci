@@ -3,6 +3,7 @@ source: crates/preci-digest/tests/render.rs
 expression: out
 ---
 preci ✗ 2 of 4 checks failed (run r_8f2c, 41s, base main@a1b9)
+The push is held.
 
 ⚠ Test-integrity guard
   • test count 212 → 207 vs base

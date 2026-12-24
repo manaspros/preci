@@ -11,7 +11,7 @@ preci runs this repo's checks on your machine and tells you what would fail in C
 
 1. Run `preci run --agent`. It prints a short digest (at most about 400 tokens).
 2. Fix every line marked `NEW`. Those failures are caused by your change.
-3. Lines marked `BASE-FAILING` already fail on the base branch. If a check has nothing else, it is a warning and the push goes ahead. Tell the user, and fix them only if asked.
+3. Lines marked `BASE-FAILING` already fail on the base branch. That is only information. The digest says what happens: `The push goes ahead.` or `The push is held.` Old lint, formatting and type errors let it go ahead, old tests and builds don't. Tell the user, and fix them only if asked.
 4. Lines marked `FLAKY` pass and fail without code changes. Re-run once; do not chase them.
 5. `could not start` means a program the check needs is missing, not that the code is wrong. Install what it names, or ask the user to.
 6. Run `preci run --agent` again until it reports no failures, then push.

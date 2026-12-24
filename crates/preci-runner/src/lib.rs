@@ -22,7 +22,7 @@ mod watch;
 #[cfg(windows)]
 mod win32;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,8 @@ pub struct RunOptions {
     /// When the caller stops waiting. A check that isn't done by then is stopped and has no
     /// result: see [`CheckExecution::unfinished`].
     pub deadline: Option<Deadline>,
+    /// The checks whose failure keeps no other check from running.
+    pub blocks_nothing: HashSet<String>,
 }
 
 /// The end of the time that a push waits.
@@ -152,6 +154,7 @@ impl Default for RunOptions {
             governed: None,
             findings: None,
             deadline: None,
+            blocks_nothing: HashSet::new(),
         }
     }
 }
@@ -254,7 +257,8 @@ pub async fn execute(
         let Some(Some(done)) = Deadline::bound(opts.deadline, running.next()).await else {
             break;
         };
-        let blocks = matches!(done.status, CheckStatus::Failed | CheckStatus::TimedOut);
+        let blocks = matches!(done.status, CheckStatus::Failed | CheckStatus::TimedOut)
+            && !opts.blocks_nothing.contains(&done.name);
         let settled = dag.settle(&done.name, blocks);
         results.insert(done.name.clone(), done);
         ready.extend(settled.ready);

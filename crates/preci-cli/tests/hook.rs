@@ -596,6 +596,52 @@ fn over_the_limit_a_check_that_failed_holds_the_push() {
     );
 }
 
+/// Two agents push the same commit: the second one waits for the run of the first.
+#[cfg(debug_assertions)]
+#[test]
+fn over_the_limit_a_failure_that_the_other_run_knows_holds_the_push() {
+    let (fx, _remote) = repo_with(
+        "",
+        &[
+            ("broken", ", \"--say\", \"boom-4711\", \"--exit\", \"1\""),
+            ("slow", ", \"--sleep-ms\", \"240000\""),
+        ],
+    );
+    let payload = json!({
+        "tool_name": "Bash", "tool_input": {"command": "git push"},
+        "cwd": fx.dir.path().to_string_lossy(),
+    });
+    let mut first = preci_testkit::preci_command()
+        .args(["hook", "claude", "pre-tool-use"])
+        .current_dir(fx.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut pipe = first.stdin.take().unwrap();
+    std::io::Write::write_all(&mut pipe, payload.to_string().as_bytes()).unwrap();
+    drop(pipe);
+    let runs = fx.dir.path().join(".git/preci/runs");
+    let knows = || {
+        let dirs = std::fs::read_dir(&runs).into_iter().flatten().flatten();
+        dirs.map(|d| std::fs::read_to_string(d.path().join("finished.txt")).unwrap_or_default())
+            .any(|text| text.contains("failed\tbroken"))
+    };
+    let start = Instant::now();
+    while !knows() && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let known = knows();
+    let out = push(&fx, &[SHORT_LIMIT]);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(known, "the first run never said that the check failed");
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("boom-4711"), "{}", out.stderr);
+    assert!(out.stderr.contains("Not finished: slow."), "{}", out.stderr);
+}
+
 /// A run that is killed, as an agent does after its own time limit, keeps what was done by then.
 #[test]
 fn a_pass_is_saved_the_moment_the_check_is_done() {

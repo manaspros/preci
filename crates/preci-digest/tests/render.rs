@@ -138,6 +138,7 @@ fn spec_report() -> RunReport {
 
 const SPEC_BLOCK: &str = "\
 preci ✗ 2 of 4 checks failed (run r_8f2c, 41s, base main@a1b9)
+The push is held.
 ⚠ guard: test count 212 → 207 vs base; new `.skip` in src/auth/login.test.ts:44
 test  ✗ NEW  auth › rejects expired token   src/auth/login.test.ts:58
         expected 401, received 200

@@ -156,11 +156,7 @@ pub struct CheckResult {
 #[serde(rename_all = "snake_case")]
 pub enum OnBase {
     /// All that it found is there too, so none of it is from this change. It doesn't hold a push.
-    Same {
-        /// What the failure may hide, in words without a full stop.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unseen: Option<String>,
-    },
+    Same,
     /// preci can't tell, for this reason. The failure counts like a new one.
     Unclear { why: String },
     /// The rules of an org or a central repo require the check, so it counts whatever the base does.
@@ -560,7 +556,7 @@ impl RunReport {
     /// So does one that only fails like the base: see [`OnBase::Same`].
     pub fn lets_push_through(&self) -> bool {
         let goes = |c: &CheckResult| match (&c.on_base, c.not_checked()) {
-            (Some(OnBase::Same { .. }), _) => c.status == CheckStatus::Failed,
+            (Some(OnBase::Same), _) => c.status == CheckStatus::Failed,
             (_, Some(short)) => {
                 short.computer && (self.on_no_resources.is_push() || c.unfinished())
             }
@@ -571,6 +567,12 @@ impl RunReport {
         let mut bad = self.checks.iter().filter(bad).peekable();
         // In the other modes nothing holds a push, so this doesn't either.
         let holds = matches!(self.mode, None | Some(Mode::Block));
+        let old = self.checks.iter().any(|c| c.on_base == Some(OnBase::Same));
+        let not_run = CheckStatus::Skipped(SkipReason::DependencyFailed);
+        // "Nothing new" can't be said while something didn't run.
+        if old && self.checks.iter().any(|c| c.status == not_run) {
+            return false;
+        }
         (bad.peek().is_some() || self.waiting().next().is_some())
             && bad.all(goes)
             && (self.missing_central().next().is_none() || !holds)
@@ -580,7 +582,7 @@ impl RunReport {
 
     /// True when a push goes ahead although checks failed, because the base fails in the same way.
     pub fn only_old(&self) -> bool {
-        let old = |c: &CheckResult| matches!(c.on_base, Some(OnBase::Same { .. }));
+        let old = |c: &CheckResult| c.on_base == Some(OnBase::Same);
         self.checks.iter().any(old) && self.lets_push_through()
     }
 

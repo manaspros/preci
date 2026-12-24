@@ -304,7 +304,8 @@ impl Repo {
     /// `git` in this repo, without the caller's variables. Every git call of preci starts here.
     pub fn command(&self) -> Command {
         let mut git = in_dir(command("git"), &self.root);
-        git.args(NO_UPKEEP);
+        // preci looks while checks run, and one of them may want to write the index.
+        git.arg("--no-optional-locks").args(NO_UPKEEP);
         if let Some(dir) = &self.git_dir {
             git.arg("--git-dir").arg(dir);
             git.arg("--work-tree").arg(&self.root);

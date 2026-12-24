@@ -165,7 +165,7 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
     } else if report.only_old() {
         format!(
             "preci ⚠ {}: {checks} (run {id}, {secs}s)",
-            crate::old::HEADLINE
+            crate::old::headline(report)
         )
     } else if report.lets_push_through() {
         format!(

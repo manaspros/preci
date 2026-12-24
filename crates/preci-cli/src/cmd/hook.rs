@@ -21,6 +21,7 @@ use preci_runner::Deadline;
 
 use crate::fix::state::key;
 use crate::output::{OutputMode, render};
+use crate::pipeline::progress::Finished;
 use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full};
 use crate::resolve::{Blocked, Resolved, has_approved, resolve_for_push};
 use crate::trust::Admission;
@@ -135,24 +136,41 @@ fn push_limit() -> Duration {
 /// After the limit: time to stop the checks, look at the files once more and save the report.
 const WRAP_UP: Duration = Duration::from_secs(40);
 
-/// Said when not even the checks that were done could be reported, for example because `setup` took
-/// all the time. The push goes ahead.
-fn nothing_finished(repo: &Repo, deadline: Deadline) -> RunSummary {
-    let names = resolve_for_push(repo).map_or_else(
-        |_| "all checks".to_string(),
-        |r| {
-            let names: Vec<String> = r.config.checks.into_keys().collect();
+/// Said when there is no report in time, for example because `setup` took all of it.
+fn no_report(repo: &Repo, run_id: &str, deadline: Deadline) -> RunSummary {
+    let names = resolve_for_push(repo).map(|r| r.config.checks.into_keys().collect());
+    let run_dir = PreciPaths::for_repo(repo).runs.join(run_id);
+    let finished = crate::pipeline::progress::finished(&run_dir);
+    without_report(names.ok(), &finished, &deadline.shortage().why)
+}
+
+/// The push goes ahead, unless a check is known to have failed.
+fn without_report(names: Option<Vec<String>>, finished: &Finished, why: &str) -> RunSummary {
+    let open = names.map_or_else(
+        || "all checks".to_string(),
+        |mut names| {
+            names.retain(|name| !finished.all.contains(name));
             names.join(", ")
         },
     );
+    let open = match open.is_empty() {
+        true => String::new(),
+        false => format!(" Not finished: {open}."),
+    };
+    let failed = finished.failed.join(", ");
+    let digest = match failed.is_empty() {
+        true => format!(
+            "preci ⚠ not checked: {why}.{open}\nThe push goes ahead, and hosted CI checks it. To see what takes so long, run `preci run`.\n"
+        ),
+        false => format!(
+            "preci ✗ failed: {failed}. There was no time for a report ({why}).{open}\nThe push is held. Run `preci run`, fix what it finds, then push again.\n"
+        ),
+    };
     RunSummary {
         exit_code: 1,
-        digest: format!(
-            "preci ⚠ not checked: {}. Not finished: {names}.\nThe push goes ahead, and hosted CI checks it. To see what takes so long, run `preci run`.\n",
-            deadline.shortage().why
-        ),
+        digest,
         warned: false,
-        unchecked: true,
+        unchecked: finished.failed.is_empty(),
     }
 }
 
@@ -661,16 +679,18 @@ impl CliBackend {
             });
         };
         let deadline = Deadline::after(push_limit());
+        let run_id = new_run_id();
         let opts = PipelineOpts {
             only: Vec::new(),
             trigger: Some(trigger),
             agent: out == OutputMode::Agent,
-            run_id: None,
+            run_id: Some(run_id.clone()),
             on_event: None,
             at: None,
             approved: true,
             fresh: false,
             deadline: Some(deadline),
+            failed_there: None,
         };
         let approved = has_approved(&repo);
         let verified = signs(&repo)?;
@@ -697,7 +717,7 @@ impl CliBackend {
             .await
         });
         let Ok(run) = run else {
-            return Ok(nothing_finished(&repo, deadline));
+            return Ok(no_report(&repo, &run_id, deadline));
         };
         // Both triggers hold a push or a pull request back.
         if let Ok(checked) = &run {
@@ -1056,7 +1076,36 @@ fn run_with(runs: &Path, file: &str, text: &str, cutoff: SystemTime) -> Option<P
 
 #[cfg(test)]
 mod tests {
-    use super::append_capped;
+    use super::{Finished, append_capped, without_report};
+
+    #[test]
+    fn without_a_report_a_known_failure_holds_the_push() {
+        let names = |all: &[&str]| all.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let checks = || Some(names(&["lint", "unit", "e2e"]));
+        let nothing = without_report(checks(), &Finished::default(), "over 25 minutes");
+        assert!(nothing.unchecked, "{}", nothing.digest);
+        assert!(nothing.digest.contains("Not finished: lint, unit, e2e."));
+        assert!(nothing.digest.contains("The push goes ahead"));
+
+        let mut finished = Finished {
+            all: names(&["lint"]),
+            failed: vec![],
+        };
+        let some = without_report(checks(), &finished, "over 25 minutes");
+        assert!(some.unchecked && some.digest.contains("Not finished: unit, e2e."));
+
+        finished.all.push("unit".into());
+        finished.failed.push("unit".into());
+        let held = without_report(checks(), &finished, "over 25 minutes");
+        assert!(!held.unchecked, "{}", held.digest);
+        assert!(held.digest.contains("failed: unit."), "{}", held.digest);
+        assert!(
+            held.digest.contains("Not finished: e2e."),
+            "{}",
+            held.digest
+        );
+        assert!(held.digest.contains("The push is held."), "{}", held.digest);
+    }
 
     #[test]
     fn the_error_log_drops_its_oldest_half_at_the_cap() {

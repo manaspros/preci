@@ -68,7 +68,7 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
         p.yellow(&format!("⚠ {}", report.checks_summary()))
     } else if report.only_old() {
         let checks = report.checks_summary();
-        p.yellow(&format!("⚠ {}: {checks}", crate::old::HEADLINE))
+        p.yellow(&format!("⚠ {}: {checks}", crate::old::headline(report)))
     } else if report.lets_push_through() {
         p.yellow(&format!(
             "⚠ {}: {}",
