@@ -7,7 +7,7 @@ prints; `<…>` stands for a name or a number.
 
 **In a hurry?** These three commands answer most questions:
 
-<!-- run contains="preci" -->
+<!-- run exit=1 contains="git version" contains="last run" contains="no runs" -->
 ```sh
 preci doctor    # is preci itself set up right, and what is the fix?
 preci status    # what is on here, what runs now, how did the last run go?

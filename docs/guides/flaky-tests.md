@@ -20,12 +20,22 @@ is no pass. If the test fails now, and again when it is tried once more, the pus
 
 ## Look at the history of a test
 
-<!-- run -->
+The report of a failed run names the test:
+
+<!-- apply: break -->
+<!-- run exit=1 contains="tests/test_text.py::test_slugify" -->
+```sh
+preci run
+```
+
+Take the name from there:
+
+<!-- run contains="test_slugify" -->
 ```sh
 preci history "tests/test_text.py::test_slugify"
 ```
 
-Use the name as the report shows it. It lists the runs in which the test failed, and how each was labelled.
+It lists the runs in which the test failed, and how each was labelled. preci keeps the last 50 runs of a repo.
 
 ## Try more than once
 
