@@ -26,11 +26,13 @@ use preci_core::config::{CheckKind, Where};
 use serde::Deserialize;
 use serde_norway::Value;
 
-use crate::condition::{Runs, runs};
+use crate::condition::{Facts, Runs, runs};
 use crate::{
     DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
     package, slugify, values, verdict,
 };
+
+mod plan;
 
 /// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
 /// Matched case-insensitively against the part of `uses:` before `@`.
@@ -136,6 +138,8 @@ struct Job {
     #[serde(default)]
     container: Option<Value>,
     #[serde(default)]
+    strategy: Option<Value>,
+    #[serde(default)]
     needs: Option<Value>,
     #[serde(default, rename = "if")]
     condition: Option<Value>,
@@ -163,7 +167,7 @@ struct RunDefaults {
     working_directory: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct Step {
     #[serde(default, rename = "if")]
     condition: Option<Value>,
@@ -173,6 +177,8 @@ struct Step {
     run: Option<String>,
     #[serde(default)]
     uses: Option<String>,
+    #[serde(default)]
+    with: BTreeMap<String, Value>,
     #[serde(default)]
     env: BTreeMap<String, Value>,
     #[serde(default, rename = "working-directory")]
@@ -269,7 +275,7 @@ fn job_checks(
     used: &mut HashSet<String>,
     out: &mut Vec<DiscoveredCheck>,
 ) -> (Option<usize>, Option<String>) {
-    let job_runs = runs(job.condition.as_ref());
+    let job_runs = runs(job.condition.as_ref(), &Facts::default());
     if job_runs == Runs::No {
         return (None, None);
     }
@@ -324,11 +330,15 @@ fn job_checks(
     }
 
     let mut started = None;
-    for (index, step) in job.steps.iter().enumerate() {
-        let step_runs = runs(step.condition.as_ref());
-        if step_runs == Runs::No {
-            continue;
-        }
+    let around = (job_runs == Runs::Maybe).then(|| {
+        let text = job.condition.as_ref().and_then(Value::as_str);
+        text.unwrap_or("if:").to_string()
+    });
+    for (index, planned) in plan::steps(&job, None, &outer.env, outer.dir.as_ref())
+        .iter()
+        .enumerate()
+    {
+        let step = &planned.step;
         // What an earlier step starts is as empty as a database in `services:`.
         let starts = match (&step.run, &step.uses) {
             (Some(run), _) => verdict::starts_a_service(run),
@@ -339,16 +349,10 @@ fn job_checks(
             services = started.take();
         }
         started = starts.map(|line| reason(Why::Services, &line)).or(started);
-        let condition = [
-            (job_runs, job.condition.as_ref()),
-            (step_runs, step.condition.as_ref()),
-        ]
-        .into_iter()
-        .find(|(answer, _)| *answer == Runs::Maybe)
-        .map(|(_, condition)| {
-            let text = condition.and_then(Value::as_str).unwrap_or("if:");
-            reason(Why::Condition, text)
-        });
+        let condition = around
+            .as_ref()
+            .or(planned.condition.as_ref())
+            .map(|text| reason(Why::Condition, text));
         let fallback = format!("step-{}", index + 1);
         if let Some(run) = &step.run {
             let text = run.trim_end().to_string();
@@ -362,7 +366,7 @@ fn job_checks(
             let slug = non_empty(slugify(&label), &fallback);
             let mut env = outer.env.clone();
             env.extend(stringify_env(&step.env));
-            let dir = step.working_directory.clone().or_else(|| outer.dir.clone());
+            let dir = step.working_directory.clone();
             let shell = step.shell.as_ref().or(outer.shell.as_ref());
             let other_shell = shell.filter(|s| !is_posix(s));
 
