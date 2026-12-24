@@ -56,6 +56,9 @@ Codex's own documentation calls hooks a guardrail, not a complete boundary. Add 
 such as `&` or `~`. Install preci in a folder without them. With the install script, set
 `PRECI_INSTALL_DIR` first.
 
+Codex runs commands in PowerShell there and calls them `Bash`. preci reads them as PowerShell, so a
+path such as `cd "C:\work\"` leads to the right repo.
+
 ## Next
 
 - Codex gives a command only 10 seconds unless the model asks for more:
