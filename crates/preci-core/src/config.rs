@@ -522,14 +522,16 @@ pub(crate) struct RawCheck {
     /// Extra environment variables.
     #[serde(default, deserialize_with = "unique_keys")]
     pub(crate) env: BTreeMap<String, String>,
-    /// Time limit such as `90s` or `15m`.
+    /// Time limit such as `90s` or `15m`. Without one it is 30 minutes. In a hook, all checks
+    /// together get 25.
     #[serde(default, deserialize_with = "deserialize_timeout")]
     #[schemars(with = "Option<String>")]
     pub(crate) timeout: Option<Duration>,
     /// Names of checks that must pass first.
     #[serde(default)]
     pub(crate) depends_on: Vec<String>,
-    /// Globs; the check is skipped when none of them match a changed file.
+    /// Globs, counted from the repo root, in which `*` also matches `/`. The check is skipped when
+    /// none of them match a changed file.
     #[serde(default)]
     pub(crate) paths: Vec<String>,
     /// A structured report the check writes.
