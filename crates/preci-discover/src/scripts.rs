@@ -53,6 +53,17 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
         return Ok(out);
     }
 
+    // What a target of these runs is read like a script.
+    let judged = |mut out: Vec<DiscoveredCheck>| {
+        for check in &mut out {
+            let command = check.def.run.join(" ");
+            if let Some(reason) = crate::package::held_back(root, None, &command) {
+                check.def.r#where = Where::Remote;
+                check.note = Some(Note::NotHere(reason));
+            }
+        }
+        Ok(out)
+    };
     for makefile in ["Makefile", "makefile", "GNUmakefile"] {
         let Some(text) = read_optional(root, makefile)? else {
             continue;
@@ -71,12 +82,12 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
         break;
     }
     if !out.is_empty() {
-        return Ok(out);
+        return judged(out);
     }
 
     taskfile(root, &mut out)?;
     if !out.is_empty() {
-        return Ok(out);
+        return judged(out);
     }
     lefthook(root, &mut out)?;
     if !out.is_empty() {

@@ -40,7 +40,8 @@ pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), 
         let own = matches!(check.source, Source::Scripts | Source::Convention);
         let script = check.origin.rsplit(['#', '.']).next().unwrap_or("");
         if own && check.def.kind == CheckKind::Test && check.def.r#where == Where::Local {
-            hold(check, script_needs(&database, script));
+            let reason = script_needs(&database, script);
+            hold(check, reason);
         }
     }
 
@@ -56,25 +57,49 @@ pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), 
     let at_root = candidates(root, "")?;
     let mut projects = vec![];
     for folder in subfolders(root, &[]) {
-        let own = candidates(root, &folder)?;
+        // A file below the root that can't be read may be a test's own.
+        let own = candidates(root, &folder).unwrap_or_default();
         if !own.is_empty() && projects.len() < MOST_PROJECTS {
             projects.push((folder, own));
         }
     }
+    let mut filled: Vec<CheckKind> = vec![];
     for kind in &missing {
-        found.extend(best(root, "", *kind, &at_root, &database, &mut used));
+        let better = best(root, "", *kind, &at_root, &database, &mut used);
+        let runs = |c: &DiscoveredCheck| c.def.r#where == Where::Local;
+        if better.as_ref().is_some_and(runs) {
+            filled.push(*kind);
+        }
+        found_too(found, better);
     }
-    // A project below the root counts only for what the root has no command for.
-    let below = missing
-        .iter()
-        .filter(|kind| !at_root.iter().any(|c| c.kind == **kind));
-    let below: Vec<CheckKind> = below.copied().collect();
+    // A project below the root counts only for what the root has no command for that runs here.
     for (folder, own) in &projects {
-        for kind in &below {
-            found.extend(best(root, folder, *kind, own, &database, &mut used));
+        for kind in missing.iter().filter(|kind| !filled.contains(kind)) {
+            let offered = at_root.iter().any(|c| c.kind == *kind);
+            let better = best(root, folder, *kind, own, &database, &mut used);
+            found_too(
+                found,
+                better.filter(|c| !offered || c.def.r#where == Where::Local),
+            );
         }
     }
     Ok(())
+}
+
+/// Adds the check. When the same script was found before and held back, only one of the two stays.
+fn found_too(found: &mut Vec<DiscoveredCheck>, check: Option<DiscoveredCheck>) {
+    let Some(mut check) = check else { return };
+    let same = found.iter_mut().find(|c| {
+        c.source == Source::Scripts && c.def.r#where == Where::Remote && c.origin == check.origin
+    });
+    match same {
+        Some(held) if check.def.r#where == Where::Local => {
+            check.name.clone_from(&held.name);
+            *held = check;
+        }
+        Some(_) => {}
+        None => found.push(check),
+    }
 }
 
 /// The first command of this kind that can run here, or the first one to offer.
@@ -139,6 +164,7 @@ fn best(
             check: Some(form),
             ..
         })) = &check.note
+        && kinds(form).contains(&kind)
     {
         let form = form.clone();
         check.def.run = vec![form];
@@ -275,13 +301,40 @@ pub(crate) fn kinds(command: &str) -> Vec<CheckKind> {
             continue;
         }
         let words = verdict::without_keywords(&words);
-        let said = words.iter().filter(|w| !w.starts_with('-'));
-        let said: Vec<&str> = said.take(5).copied().collect();
+        // `test -f x` is no test, and a file can be called like one.
+        let no_tool = "test [ [[ jq yq curl wget cat docker docker-compose podman";
+        if words.first().is_some_and(|w| listed(no_tool, w))
+            || matches!(words, [_, "--help" | "--version"])
+        {
+            continue;
+        }
+        let packed = |w: &str| {
+            [".exe", ".zip", ".gz", ".whl"]
+                .iter()
+                .any(|e| w.ends_with(e))
+        };
+        let said = crate::without_names(words).into_iter();
+        let said = said.filter(|w| !w.starts_with('-') && !packed(w));
+        let said: Vec<&str> = said.take(5).collect();
         let all = said.join(" ");
         let jvm = ["gradlew", "gradle", "mvn", "mvnw"]
             .iter()
             .any(|t| words.first().is_some_and(|w| verdict::tool_name(w) == *t))
             && has(&all, "check build verify package install");
+        // `tox -e lint`, but not `tox -e py312`.
+        let tox = words.iter().position(|w| listed("tox nox", w));
+        let rest = tox.map_or(&[][..], |i| &words[i..]);
+        let at = rest.iter().position(|w| listed("-e -s --session", w));
+        if let Some(name) = at.and_then(|i| rest.get(i + 1)) {
+            let kind = match () {
+                _ if has(name, TYPES) || has(name, "typing") => Some(CheckKind::Typecheck),
+                _ if has(name, LINTS) || has(name, "style format") => Some(CheckKind::Lint),
+                _ if has(name, "docs doc build") => None,
+                _ => Some(CheckKind::Test),
+            };
+            out.extend(kind);
+            continue;
+        }
         if (has(&all, TESTS) || jvm) && !said.iter().any(|w| needs::names_the_app(w)) {
             out.push(CheckKind::Test);
         }
@@ -310,9 +363,12 @@ fn candidates(root: &Path, folder: &str) -> Result<Vec<Candidate>, DiscoverError
         all: vec![],
     };
     out.package_json()?;
+    for file in ["deno.json", "deno.jsonc"] {
+        out.deno(file)?;
+    }
     out.recipes()?;
-    out.python()?;
     out.others()?;
+    out.python()?;
     Ok(out.all)
 }
 
@@ -453,9 +509,6 @@ impl Found<'_> {
                 self.add(kind, run, script, "package.json#workspaces");
             }
         }
-        for file in ["deno.json", "deno.jsonc"] {
-            self.deno(file)?;
-        }
         Ok(())
     }
 
@@ -518,8 +571,11 @@ impl Found<'_> {
 
     fn python(&mut self) -> Result<(), DiscoverError> {
         let project = self.read("pyproject.toml")?.unwrap_or_default();
+        // The projects of a workspace share the file at its root.
+        let locked =
+            |file: &str| self.has(file) || (!project.is_empty() && is_file(self.root, file));
         let runner: &[&str] = match () {
-            _ if self.has("uv.lock") => &["uv", "run"],
+            _ if locked("uv.lock") => &["uv", "run"],
             _ if self.has("poetry.lock") => &["poetry", "run"],
             _ if self.has("pdm.lock") => &["pdm", "run"],
             _ if self.has("Pipfile.lock") => &["pipenv", "run"],

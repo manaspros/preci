@@ -8,7 +8,7 @@ use std::path::Path;
 use preci_core::config::{CheckKind, Where};
 
 use crate::{
-    DiscoverError, DiscoveredCheck, NotHere, Note, Source, argv, defines_target, infer_kind,
+    DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, defines_target, infer_kind,
     is_file, make_def, package, package_manager, read_optional, slugify, verdict,
 };
 
@@ -32,6 +32,9 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
 
 /// The check as it is, or only offered when something in it can't run here.
 fn judged(root: &Path, mut check: DiscoveredCheck) -> DiscoveredCheck {
+    if check.note.is_some() {
+        return check;
+    }
     let command = check.def.run.join(" ");
     let held = package::held_back(root, None, &command).or_else(|| {
         // The name of the entry point says enough. A step has to be known.
@@ -59,28 +62,65 @@ fn rails_steps(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let Some(text) = read_optional(root, FILE)? else {
         return Ok(vec![]);
     };
-    let steps = text.lines().map(str::trim);
-    let steps = steps.filter_map(|line| {
-        let texts: Vec<&str> = line
-            .strip_prefix("step ")?
-            .split('"')
-            .skip(1)
-            .step_by(2)
-            .collect();
+    let quoted = |line: &str| -> Vec<String> {
+        let texts = line.split('"').skip(1).step_by(2);
+        texts.map(str::to_string).collect()
+    };
+    let mut constants: Vec<(String, String)> = vec![];
+    // How many `if`s the line stands in.
+    let mut depth = 0;
+    let mut steps = vec![];
+    for line in text.lines().map(str::trim) {
+        let word = line.split_whitespace().next().unwrap_or("");
+        match word {
+            "if" | "unless" | "case" => depth += 1,
+            "end" if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        // `RAILS = "RAILS_ENV=test"`
+        if let Some((name, value)) = line.split_once(" = ")
+            && name.starts_with(|c: char| c.is_ascii_uppercase())
+            && let [value] = &quoted(value)[..]
+        {
+            constants.push((format!("#{{{name}}}"), value.clone()));
+        }
+        let texts = line.strip_prefix("step ").map(quoted).unwrap_or_default();
         let [title, command @ ..] = &texts[..] else {
-            return None;
+            continue;
         };
-        let command = command.join(" ");
+        let mut command = command.join(" ");
+        for (name, value) in &constants {
+            command = command.replace(name, value);
+        }
+        if command.is_empty() {
+            continue;
+        }
         let kind = infer_kind(&format!("{title} {command}"));
-        (!command.is_empty()).then(|| DiscoveredCheck {
+        let mut check = DiscoveredCheck {
             name: slugify(title),
-            def: make_def(vec![command], true, kind),
+            def: make_def(vec![command.clone()], true, kind),
             source: Source::CiEntry,
             note: None,
             origin: FILE.to_string(),
-        })
-    });
-    Ok(steps.collect())
+        };
+        // What Ruby works out isn't known here, and to a shell the rest of the line is a comment.
+        let why = match () {
+            _ if command.contains("#{") => Some(Why::Unclear),
+            _ if depth > 0 => Some(Why::Condition),
+            _ => None,
+        };
+        if let Some(why) = why {
+            check.def.r#where = Where::Remote;
+            check.note = Some(Note::NotHere(NotHere {
+                why,
+                line: command,
+                check: None,
+                is_check: false,
+            }));
+        }
+        steps.push(check);
+    }
+    Ok(steps)
 }
 
 fn find(root: &Path) -> Result<Option<DiscoveredCheck>, DiscoverError> {

@@ -513,6 +513,7 @@ fn rewrites(name: &str, args: &[&str]) -> Option<Rewrites> {
             "fmt" => add("fmt", "--check"),
             _ => add("format", "--check"),
         },
+        ("oxfmt", _) if missing(&["--check", "--list-different"]) => add("oxfmt", "--check"),
         ("dprint", "fmt") => Some(Rewrites {
             drop: &["fmt"],
             add: Some(("dprint", "check")),
@@ -758,11 +759,44 @@ pub(crate) fn says_only(text: &str) -> bool {
             let words: Vec<&str> = c.words.iter().map(String::as_str).collect();
             let words = without_keywords(&words);
             c.writes.is_empty()
-                && words
-                    .first()
-                    .is_none_or(|w| listed("echo printf true : set", w))
+                && match words {
+                    [] | ["git", "status", ..] => true,
+                    [first, ..] => listed("echo printf true : set", first),
+                }
         })
     })
+}
+
+/// `echo "add a changelog"; exit 1`: its condition is all that it knows.
+pub(crate) fn only_fails(text: &str) -> bool {
+    let commands = shell::commands(text).unwrap_or_default();
+    let words = commands
+        .iter()
+        .filter_map(|c| c.words.first())
+        .map(String::as_str);
+    let words: Vec<&str> = words.collect();
+    words
+        .iter()
+        .all(|w| listed("echo printf set exit false", w))
+        && words.iter().any(|w| listed("exit false", w))
+}
+
+/// `test -f dist/index.html`, `test "$(uname -m)" = x86_64`: it looks at files or at the computer
+/// with the words of the shell, and starts nothing that knows the project.
+pub(crate) fn only_looks(text: &str) -> bool {
+    const LOOKS: &str = "\
+        test [ [[ echo printf true false : set exit find grep ls cat head tail wc sort uniq jq seq for \
+        uname arch";
+    let commands = shell::commands(text).unwrap_or_default();
+    !commands.is_empty()
+        && commands.iter().all(|c| {
+            let words: Vec<&str> = c.words.iter().map(String::as_str).collect();
+            match without_keywords(&words) {
+                [] => true,
+                ["git", what, ..] => listed("status diff", what),
+                [first, ..] => listed(LOOKS, first),
+            }
+        })
 }
 
 fn prepares_or_publishes(words: &[&str]) -> bool {

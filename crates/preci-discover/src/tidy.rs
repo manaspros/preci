@@ -15,17 +15,23 @@ fn here(check: &DiscoveredCheck) -> bool {
     check.def.r#where == Where::Local
 }
 
-/// The same command in two jobs runs once. In one job it may be meant: before and after a build.
+/// The same command in two jobs runs once, also when two workflows call the same one. Twice in one
+/// job may be meant: before and after a build. It isn't when the step in between stays hosted.
 fn once(mut checks: Vec<DiscoveredCheck>) -> Vec<DiscoveredCheck> {
     let mut i = 0;
     while i < checks.len() {
+        // The last step before this one that runs here, with a hosted one in between.
+        let last = (0..i).rfind(|&k| here(&checks[k]));
+        let last = last.filter(|k| k + 1 < i).map(|k| checks[k].name.as_str());
         let same = |a: &DiscoveredCheck, b: &DiscoveredCheck| {
             here(a)
-                && a.origin != b.origin
                 && a.def.run == b.def.run
                 && a.def.shell == b.def.shell
                 && a.def.cwd == b.def.cwd
                 && a.def.env == b.def.env
+                && (a.origin != b.origin
+                    || last == Some(a.name.as_str())
+                    || !waits_for(&checks, &b.name, &a.name))
         };
         let first = (0..i).find(|&k| here(&checks[i]) && same(&checks[k], &checks[i]));
         match first {
@@ -81,14 +87,15 @@ fn without_idle(mut checks: Vec<DiscoveredCheck>) -> Vec<DiscoveredCheck> {
     // From the end: what the last one needed may be idle without it.
     for i in (0..checks.len()).rev() {
         let text = checks[i].def.run.join(" ");
-        if !here(&checks[i]) || !verdict::surely_no_check(&text) {
+        let says = verdict::says_only(&text);
+        if !here(&checks[i]) || !(says || verdict::surely_no_check(&text)) {
             continue;
         }
         let name = checks[i].name.as_str();
         let used = checks
             .iter()
             .any(|c| here(c) && c.name != name && c.def.depends_on.iter().any(|d| d == name));
-        if !used || verdict::says_only(&text) {
+        if !used || says {
             remove(&mut checks, i, None);
         }
     }

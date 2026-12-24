@@ -1,22 +1,23 @@
 //! Zero-config check discovery.
 //!
-//! [`discover`] looks for checks in four places, from most to least specific, and uses the
-//! first one that yields at least one check. Sources are never merged (spec §6.3):
+//! [`discover`] looks for checks in this order. The later places only fill what is missing:
 //!
-//! 1. `.preci.yml` ([`Source::PreciYml`]). Read from the working tree here; resolving it from
-//!    the base branch is the caller's job.
+//! 1. `.preci.yml` ([`Source::PreciYml`]), which is never mixed with anything else. Read from the
+//!    working tree here; resolving it from the base branch is the caller's job.
 //! 2. The repo's own CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci`, `mise run ci`
-//!    ([`Source::CiEntry`]).
-//! 3. The `run:` steps of `.github/workflows/*.yml` ([`Source::Workflow`]). Setup `uses:` steps
-//!    are dropped and known wrapper actions become their CLI. Whatever isn't clearly a check, and
-//!    any other action, becomes a [`Where::Remote`] check, which doesn't run here.
-//! 4. Scripts and conventions: `package.json` scripts and Makefile targets
-//!    ([`Source::Scripts`]), then `cargo test`, `go test ./...` and `pytest`
-//!    ([`Source::Convention`]).
+//!    ([`Source::CiEntry`]), if all that it runs can run here.
+//! 3. The `run:` steps of `.github/workflows/*.yml`, also in reusable workflows and composite
+//!    actions of the repo ([`Source::Workflow`]). Setup `uses:` steps are dropped and known
+//!    wrapper actions become their CLI. Whatever isn't clearly a check, and any other action,
+//!    becomes a [`Where::Remote`] check, which doesn't run here.
+//! 4. For lint, types and unit tests of which nothing runs here yet: the scripts of the repo
+//!    ([`Source::Scripts`]), then the usual commands of its language ([`Source::Convention`]).
+//!
+//! What looks like a check but may need a database, a browser or the running app is only offered
+//! ([`offers`]).
 
 mod ci_entry;
 mod condition;
-mod conventions;
 mod gaps;
 mod needs;
 mod offers;
@@ -243,6 +244,7 @@ pub fn discover_detected(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverEr
 
 fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let root = repo.root.as_path();
+    package::forget();
     if with_config {
         let found = preci_yml(root)?;
         if !found.is_empty() {
@@ -261,9 +263,6 @@ fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, D
     };
     if found.is_empty() {
         found = scripts::discover(root)?;
-    }
-    if found.is_empty() {
-        found = conventions::discover(root)?;
     }
     gaps::fill(root, &mut found)?;
     found.extend(entry);
@@ -339,10 +338,32 @@ pub(crate) fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| (*p).to_string()).collect()
 }
 
+/// The words of a command without the names of packages, and without the `test` of the shell.
+/// `yarn workspace @acme/eslint-plugin build` is no lint, and `test -z "$(gofmt -l .)"` no test.
+pub(crate) fn without_names<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    const BEFORE: &str = "workspace --filter -F --package -p --bin --project --projects";
+    let is_name = |i: usize| {
+        let word = words[i];
+        let before = i.checked_sub(1).map_or("", |i| words[i]);
+        let after = words.get(i + 1).copied().unwrap_or("");
+        (word.starts_with('@') && word.contains('/'))
+            || word.starts_with("--filter=")
+            || word.starts_with("--project")
+            || verdict::listed(BEFORE, before)
+            || (word == "test"
+                && verdict::listed("-z -n -f -d -e -s -x !", after)
+                && !verdict::listed("npm pnpm yarn bun go cargo", before))
+    };
+    let kept = (0..words.len()).filter(|i| !is_name(*i));
+    kept.map(|i| words[i]).collect()
+}
+
 /// Guess what a check does from its name and command, using whole words only so that
 /// `latest` is not a test and `typecheck` is not a test.
 pub(crate) fn infer_kind(text: &str) -> CheckKind {
     let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let lower = without_names(&words).join(" ");
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -354,6 +375,7 @@ pub(crate) fn infer_kind(text: &str) -> CheckKind {
         CheckKind::Typecheck
     } else if has(&[
         "lint", "linter", "eslint", "clippy", "ruff", "golangci", "flake8", "rubocop", "fmt",
+        "gofmt",
     ]) {
         CheckKind::Lint
     } else if has(&[
@@ -408,7 +430,7 @@ pub(crate) fn package_manager_in(root: &Path, folder: &str) -> &'static str {
         let names = ["pnpm", "yarn", "bun", "npm"];
         names
             .into_iter()
-            .find(|n| name.split('@').next() == Some(n))
+            .find(|n| name.split('@').next() == Some(*n))
     };
     by_lockfile(&folder)
         .or_else(|| by_field(&folder))

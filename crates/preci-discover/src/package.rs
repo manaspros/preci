@@ -5,8 +5,11 @@
 //! the user's files. So the text of a script is read for commands that change files, publish, or need
 //! more than the source. Any other command is fine: most scripts start a program that no list knows.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde_norway::Value;
 
@@ -25,26 +28,34 @@ type Folder = Vec<String>;
 /// person. `None` also when there is no such script: then only its name counts. `dir` is the folder
 /// that the step starts in.
 pub(crate) fn held_back(root: &Path, dir: Option<&str>, step: &str) -> Option<NotHere> {
-    let start = enter(&vec![], dir.unwrap_or("."))?;
-    let mut reader = Reader::new(root);
-    let (mut reason, folder) = reader.text(&start, step, None)?;
-    // The command would run in another folder than the step.
-    reason.check = reason.check.filter(|_| folder == start);
-    Some(reason)
+    let find = || {
+        let start = enter(&vec![], dir.unwrap_or("."))?;
+        let mut reader = Reader::new(root);
+        let (mut reason, folder) = reader.text(&start, step, None)?;
+        // The command would run in another folder than the step.
+        reason.check = reason.check.filter(|_| folder == start);
+        Some(reason)
+    };
+    let key = (dir.unwrap_or(".").to_string(), step.to_string());
+    known(root, |k| &mut k.held, key, find)
 }
 
 /// Every command that a step runs, also in the scripts that it starts.
 pub(crate) fn commands_of(root: &Path, dir: Option<&str>, step: &str) -> Vec<String> {
-    let mut reader = Reader::new(root);
-    if let Some(start) = enter(&vec![], dir.unwrap_or(".")) {
-        reader.text(&start, step, None);
-    }
-    reader.commands
+    let find = || {
+        let mut reader = Reader::new(root);
+        if let Some(start) = enter(&vec![], dir.unwrap_or(".")) {
+            reader.text(&start, step, None);
+        }
+        reader.commands
+    };
+    let key = (dir.unwrap_or(".").to_string(), step.to_string());
+    known(root, |k| &mut k.commands, key, find)
 }
 
 /// Whether a package of the workspace has this script.
 pub(crate) fn a_package_has(root: &Path, script: &str) -> bool {
-    let all = packages(root);
+    let all = all_packages(root);
     all.iter()
         .any(|p| p.scripts.iter().any(|(s, _)| s == script))
 }
@@ -82,6 +93,58 @@ struct Inside<'a> {
     manager: &'a str,
 }
 
+/// What one discovery has read and judged. The workflows of a big workspace have hundreds of steps,
+/// and each `turbo run test` reads the scripts of hundreds of packages.
+#[derive(Default)]
+struct Known {
+    root: PathBuf,
+    packages: HashMap<(), Rc<Vec<Package>>>,
+    scripts: HashMap<Folder, Option<Rc<Scripts>>>,
+    /// Why a command stays in hosted CI, by whether a script runs it, and its words.
+    reasons: HashMap<(bool, String), Option<Why>>,
+    /// The answers of `held_back` and `commands_of`, by folder and step.
+    held: HashMap<(String, String), Option<NotHere>>,
+    commands: HashMap<(String, String), Vec<String>>,
+}
+
+thread_local! {
+    static KNOWN: RefCell<Known> = RefCell::default();
+}
+
+/// Has to be called before files that may have changed are read again.
+pub(crate) fn forget() {
+    KNOWN.take();
+}
+
+/// The answer that `of` keeps for `key`, or the one that `find` gives now. `find` may ask for others.
+fn known<K: Eq + Hash, V: Clone>(
+    root: &Path,
+    of: fn(&mut Known) -> &mut HashMap<K, V>,
+    key: K,
+    find: impl FnOnce() -> V,
+) -> V {
+    let there = KNOWN.with_borrow_mut(|known| {
+        if known.root != root {
+            *known = Known {
+                root: root.to_path_buf(),
+                ..Known::default()
+            };
+        }
+        of(known).get(&key).cloned()
+    });
+    there.unwrap_or_else(|| {
+        let value = find();
+        KNOWN.with_borrow_mut(|known| of(known).insert(key, value.clone()));
+        value
+    })
+}
+
+fn all_packages(root: &Path) -> Rc<Vec<Package>> {
+    known(root, |k| &mut k.packages, (), || Rc::new(packages(root)))
+}
+
+type Scripts = Vec<(String, String)>;
+
 type Found = Option<(NotHere, Folder)>;
 
 struct Package {
@@ -93,7 +156,7 @@ struct Package {
 struct Reader<'r> {
     root: &'r Path,
     seen: HashSet<String>,
-    packages: Option<Vec<Package>>,
+    packages: Option<Rc<Vec<Package>>>,
     /// Those that were read.
     commands: Vec<String>,
 }
@@ -142,12 +205,18 @@ impl<'r> Reader<'r> {
         let nowhere = vec![];
         self.commands.push(words.join(" "));
         // The words of the step itself are judged in `verdict`.
-        let harm = inside.and_then(|_| verdict::script_harm(words));
+        let judge = || {
+            let harm = inside.and_then(|_| verdict::script_harm(words));
+            harm.or_else(|| needs::of(words))
+        };
+        // Words can hold spaces, so they are not joined with one.
+        let key = (inside.is_some(), words.join("\0"));
+        let reason = known(self.root, |k| &mut k.reasons, key, judge);
         let line = || match inside {
             Some(inside) => format!("{}: {}", inside.name, words.join(" ")),
             None => words.join(" "),
         };
-        if let Some(why) = harm.or_else(|| needs::of(words)) {
+        if let Some(why) = reason {
             let form = (why == Why::Rewrites)
                 .then(|| verdict::checking_form(verdict::started(words)))
                 .flatten();
@@ -243,8 +312,8 @@ impl<'r> Reader<'r> {
             None => vec![pattern.to_string()],
             Some((start, _)) => {
                 let scripts = self.scripts(folder)?;
-                let names = scripts.into_iter().map(|(name, _)| name);
-                names.filter(|name| name.starts_with(start)).collect()
+                let names = scripts.iter().map(|(name, _)| name);
+                names.filter(|n| n.starts_with(start)).cloned().collect()
             }
         };
         names
@@ -252,11 +321,15 @@ impl<'r> Reader<'r> {
             .find_map(|name| self.script(folder, name, manager))
     }
 
-    fn scripts(&self, folder: &Folder) -> Option<Vec<(String, String)>> {
+    fn scripts(&self, folder: &Folder) -> Option<Rc<Scripts>> {
         // A file that can't be read says nothing, so the name has to do.
-        let file = path_in(folder, "package.json");
-        let text = read_optional(self.root, &file).ok()??;
-        crate::scripts::package_scripts(&text, &file).ok()
+        let find = || {
+            let file = path_in(folder, "package.json");
+            let text = read_optional(self.root, &file).ok()??;
+            let scripts = crate::scripts::package_scripts(&text, &file).ok()?;
+            Some(Rc::new(scripts))
+        };
+        known(self.root, |k| &mut k.scripts, folder.clone(), find)
     }
 
     /// Whether this is read for the first time.
@@ -317,22 +390,20 @@ impl<'r> Reader<'r> {
     /// The scripts that `turbo run test` or `pnpm -r test` starts.
     fn in_packages(&mut self, names: &[&str], pick: &[String], manager: &str) -> Found {
         if self.packages.is_none() {
-            self.packages = Some(packages(self.root));
+            self.packages = Some(all_packages(self.root));
         }
-        let all = self.packages.as_deref().unwrap_or_default();
+        let all = self.packages.as_ref().map_or(&[][..], |all| &all[..]);
         let picked = |p: &&Package| pick.iter().any(|pick| p.is(pick));
         let mut chosen: Vec<&Package> = all.iter().filter(picked).collect();
         if chosen.is_empty() {
             chosen = all.iter().collect();
         }
-        let calls: Vec<(Folder, String)> = chosen
-            .into_iter()
-            .flat_map(|p| {
-                let has = |name: &&&str| p.scripts.iter().any(|(s, _)| s == **name);
-                let names = names.iter().filter(has);
-                names.map(|name| (p.folder.clone(), (*name).to_string()))
-            })
-            .collect();
+        let mut calls: Vec<(Folder, &str)> = vec![];
+        for package in chosen {
+            let has = |name: &str| package.scripts.iter().any(|(s, _)| s == name);
+            let names = names.iter().copied().filter(|name| has(name));
+            calls.extend(names.map(|name| (package.folder.clone(), name)));
+        }
         let found = calls
             .iter()
             .find_map(|(folder, name)| self.script(folder, name, manager));
@@ -485,17 +556,15 @@ fn packages(root: &Path) -> Vec<Package> {
     };
     let yaml = |file: &str| read(file).and_then(|t| serde_norway::from_str::<Value>(&t).ok());
     let mut globs = vec![];
-    for (file, keys) in [
-        ("package.json", &["workspaces"][..]),
-        ("pnpm-workspace.yaml", &["packages"]),
-        ("lerna.json", &["packages"]),
+    for (file, key) in [
+        ("package.json", "workspaces"),
+        ("pnpm-workspace.yaml", "packages"),
+        ("lerna.json", "packages"),
     ] {
-        let Some(value) = yaml(file) else { continue };
-        for key in keys {
-            let value = value.get(key);
-            globs.extend(list(value));
-            globs.extend(list(value.and_then(|v| v.get("packages"))));
-        }
+        let value = yaml(file);
+        let value = value.as_ref().and_then(|v| v.get(key));
+        globs.extend(list(value));
+        globs.extend(list(value.and_then(|v| v.get("packages"))));
     }
     let mut folders: Vec<Folder> = vec![];
     for glob in globs.iter().filter(|g| !g.starts_with('!')) {

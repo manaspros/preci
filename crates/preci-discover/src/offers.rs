@@ -33,6 +33,14 @@ pub fn offers(found: &[DiscoveredCheck]) -> Vec<Offer> {
         let Some((offer, kind)) = offer_of(check) else {
             continue;
         };
+        let runs = |c: &DiscoveredCheck| {
+            c.def.r#where == Where::Local
+                && c.def.cwd == offer.cwd
+                && c.def.run.join(" ") == offer.command
+        };
+        if found.iter().any(runs) {
+            continue;
+        }
         if !all
             .iter()
             .any(|(_, o)| (&o.command, &o.cwd) == (&offer.command, &offer.cwd))

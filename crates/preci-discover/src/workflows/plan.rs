@@ -168,7 +168,7 @@ fn filled(step: &Step, legs: &[&Facts], env: &BTreeMap<String, String>) -> Vec<S
         for (name, value) in &mut only.env {
             let differs = legs
                 .iter()
-                .any(|facts| with(facts).env.get(name) != Some(value));
+                .any(|facts| with(facts).env.get(name) != Some(&*value));
             if differs {
                 value.clone_from(&step.env[name]);
             }
@@ -201,17 +201,43 @@ fn filled(step: &Step, legs: &[&Facts], env: &BTreeMap<String, String>) -> Vec<S
         }];
     }
     // A version or a part of the tests is a number. Each of the others is a command of its own.
-    let commands = differing.iter().all(|name| {
-        legs.iter().all(|facts| {
-            let value = value(facts, name).unwrap_or_default();
-            value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '.')
-                && !verdict::names_a_release(&value)
-        })
-    });
-    match commands && all.len() <= MOST_COMMANDS {
-        true => all,
-        false => vec![step.clone()],
+    let mut commands: Vec<Step> = vec![];
+    let mut others = false;
+    for facts in legs {
+        let own = differing
+            .iter()
+            .all(|name| is_a_command(&value(facts, name).unwrap_or_default()));
+        let filled = with(facts);
+        match own {
+            true if commands.iter().any(|s| key(s) == key(&filled)) => {}
+            true => commands.push(filled),
+            false => others = true,
+        }
     }
+    // `task: [test, deploy]`: the same step does both, so nobody can tell what else it does.
+    let releases = legs.iter().any(|facts| {
+        let mut values = differing.iter().filter_map(|name| value(facts, name));
+        values.any(|value| verdict::names_a_release(&value))
+    });
+    if commands.is_empty() || commands.len() > MOST_COMMANDS || releases {
+        return vec![step.clone()];
+    }
+    commands.extend(others.then(|| step.clone()));
+    commands
+}
+
+/// `lint` and `test:unit`, but not `3.12`, `py312` or `node-20`.
+fn is_a_command(value: &str) -> bool {
+    const TOOLS: [&str; 10] = [
+        "python", "pypy", "py", "node", "ruby", "php", "java", "jdk", "go", "rust",
+    ];
+    let lower = value.to_ascii_lowercase();
+    let version = TOOLS.iter().any(|tool| {
+        let rest = lower.strip_prefix(tool).unwrap_or("");
+        let rest = rest.trim_start_matches(['-', '_', '@', ':']);
+        rest.starts_with(|c: char| c.is_ascii_digit())
+    });
+    value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '.') && !version
 }
 
 /// The names inside of `${{ }}`.
@@ -278,6 +304,8 @@ fn legs(matrix: Option<&Value>) -> (Vec<Leg>, Vec<Leg>) {
         });
         all = each.take(MOST_LEGS).collect();
     }
+    // Without lists, each `include` is a leg of its own.
+    let combined = all.len();
     let base: BTreeSet<String> = all.iter().flat_map(|l| l.keys().cloned()).collect();
     match matrix.get("include") {
         None => {}
@@ -288,9 +316,9 @@ fn legs(matrix: Option<&Value>) -> (Vec<Leg>, Vec<Leg>) {
                     let mut own = more.iter().filter(|(key, _)| base.contains(*key));
                     own.all(|(key, value)| leg.get(key) == Some(value))
                 };
-                match all.iter().any(fits) {
+                match all[..combined].iter().any(fits) {
                     true => {
-                        for leg in all.iter_mut().filter(|leg| fits(leg)) {
+                        for leg in all[..combined].iter_mut().filter(|leg| fits(leg)) {
                             leg.extend(more.clone());
                         }
                     }

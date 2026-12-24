@@ -25,7 +25,19 @@ pub(crate) struct Facts {
 
 impl Facts {
     /// The value of `matrix.x` or `inputs.x`. Empty, as on GitHub, when there is no such one.
+    /// Of `matrix.x || 'y'` it is the first that is not empty. `None` for anything longer.
     pub fn value(&self, path: &str) -> Option<String> {
+        if let Some((first, rest)) = path.split_once("||") {
+            let first = self.value(first.trim())?;
+            let rest = rest.trim();
+            return match ["", "false", "0"].contains(&&*first) {
+                true => literal(rest).or_else(|| self.value(rest)),
+                false => Some(first),
+            };
+        }
+        if path.contains(|c: char| !c.is_ascii_alphanumeric() && !"._-".contains(c)) {
+            return None;
+        }
         let (from, name) = match path.split_once('.')? {
             ("matrix", name) => (self.matrix.as_ref()?, name),
             ("inputs", name) => (self.inputs.as_ref()?, name),
@@ -151,7 +163,7 @@ fn simple(text: &str, facts: &Facts) -> Option<Runs> {
                     name.eq_ignore_ascii_case("contains") && filters_files(first),
                 ));
             }
-            maybe(filters_files(text))
+            maybe(filters_files(text) && !skips(text))
         }
     })
 }
@@ -223,6 +235,7 @@ fn comparison(left: &str, equal: bool, right: &str, facts: &Facts) -> Runs {
         }),
         // Without a cache the step has something to do.
         ["steps", _, "outputs", "cache-hit"] => maybe(equal != is(&["true"])),
+        _ if skips(left) => maybe(equal == is(&["false", ""])),
         _ if filters_files(left) => maybe(match equal {
             true => is(&["true"]),
             false => is(&["false", "", "[]"]),
@@ -234,12 +247,12 @@ fn comparison(left: &str, equal: bool, right: &str, facts: &Facts) -> Runs {
 /// The result of a step or job that looks which files changed: `needs.changes.outputs.web`. Here the
 /// change is the one that is pushed, and a check too many does no harm.
 fn filters_files(path: &str) -> bool {
-    const WORDS: [&str; 9] = [
-        "changes", "changed", "change", "filter", "filters", "paths", "affected", "diff",
+    const WORDS: [&str; 10] = [
+        "files", "changes", "changed", "change", "filter", "filters", "paths", "affected", "diff",
         "modified",
     ];
     let parts: Vec<&str> = path.split('.').collect();
-    let (["needs" | "steps", id, "outputs", name]) = parts[..] else {
+    let ["needs" | "steps", id, "outputs", name] = parts[..] else {
         return false;
     };
     let mut words = [id, name]
@@ -248,19 +261,31 @@ fn filters_files(path: &str) -> bool {
     words.any(|w| WORDS.contains(&w.to_ascii_lowercase().as_str()))
 }
 
+/// The result of a job that looks whether this was checked before: `needs.pre.outputs.should_skip`.
+fn skips(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('.').collect();
+    let ["needs" | "steps", _, "outputs", name] = parts[..] else {
+        return false;
+    };
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
+    words.any(|w| ["skip", "skipped"].contains(&w.to_ascii_lowercase().as_str()))
+}
+
 /// True for few pushes only, so its opposite holds: `contains(..., '[skip ci]')`, a draft, a job
 /// that failed.
 fn rarely(text: &str) -> bool {
-    if text.ends_with(".pull_request.draft") || text.ends_with(".head.repo.fork") {
+    if skips(text) || text.ends_with(".pull_request.draft") || text.ends_with(".head.repo.fork") {
         return true;
     }
     let Some((name, first, second)) = call(text) else {
         return false;
     };
     let said = literal(second).unwrap_or_default().to_ascii_lowercase();
+    // `!contains(github.event.pull_request.labels.*.name, 'no-tests')`
+    let label = first.contains(".labels.");
     let message = first.starts_with("github.event.") && said.contains("skip");
     let failed = first == "needs.*.result" && ["failure", "cancelled"].contains(&said.as_str());
-    name.eq_ignore_ascii_case("contains") && (message || failed)
+    name.eq_ignore_ascii_case("contains") && (label || message || failed)
 }
 
 fn eat(rest: &mut &str, token: &str) -> bool {

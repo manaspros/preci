@@ -195,6 +195,8 @@ struct Step {
 struct Outer {
     writes: bool,
     env: BTreeMap<String, String>,
+    /// Those of `env` that stand above all jobs.
+    wide: HashSet<String>,
     shell: Option<String>,
     dir: Option<String>,
     /// Why nothing of the job that calls this workflow runs here.
@@ -289,6 +291,8 @@ fn jobs(
         let permissions = job.permissions.as_ref().or(workflow.permissions.as_ref());
         let mut outer = outer.clone();
         outer.writes |= may_write(permissions);
+        outer.wide.extend(workflow.env.keys().cloned());
+        outer.wide.retain(|name| !job.env.contains_key(name));
         let outer = outer
             .with(&workflow.env, workflow.defaults.as_ref())
             .with(&job.env, job.defaults.as_ref());
@@ -434,6 +438,8 @@ fn job_checks(
     }
 
     let mut started = None;
+    // Whether an earlier step of the job doesn't run here.
+    let mut gap = false;
     let around = (job_runs == Runs::Maybe).then(|| {
         let text = job.condition.as_ref().and_then(Value::as_str);
         text.unwrap_or("if:").to_string()
@@ -449,6 +455,7 @@ fn job_checks(
         if services.is_none() {
             services = started.take();
         }
+        let is_the_start = starts.is_some();
         started = starts.map(|line| reason(Why::Services, &line)).or(started);
         let condition = around
             .as_ref()
@@ -490,8 +497,14 @@ fn job_checks(
                 });
             }
 
+            // A linter needs no secret either.
+            let reads = verdict::only_reads(&text);
             env.retain(|name, value| {
-                let secret = value.contains("${{") && values::only_helps(name);
+                // What stands above all jobs is often for one of them. A database is for the tests.
+                let wide = outer.wide.contains(name)
+                    && !step.env.contains_key(name)
+                    && !verdict::names_a_service(name, value);
+                let secret = value.contains("${{") && (reads || wide || values::only_helps(name));
                 let spare = (secret || verdict::only_odd(name, value)) && !text.contains(&**name);
                 if spare {
                     without.push(name.clone());
@@ -512,12 +525,32 @@ fn job_checks(
             let not_here = harmful
                 .or_else(|| verdict::production(&text, &env))
                 .or_else(|| package::held_back(root, dir.as_deref(), &text))
+                .map(|n| match n.why {
+                    // It is the step that brings the service, and needs none.
+                    Why::Services if is_the_start => NotHere {
+                        why: Why::Unclear,
+                        ..n
+                    },
+                    _ => n,
+                })
                 .or_else(|| release.clone())
                 .or_else(|| other_shell.map(|s| reason(Why::Shell, &format!("shell: {s}"))))
+                // The other tests of the repo need the same, so this says more than the rest.
+                .or(services)
                 .or_else(|| needs_github(&text, dir.as_deref(), &env))
                 .or(condition)
-                .or(services)
                 .or(unclear)
+                .or_else(|| {
+                    // It looks at what a step made that doesn't run here, or at GitHub's computer.
+                    let looks = verdict::only_looks(&text) && (gap || text.contains("uname"));
+                    // One part of tests that are too many for one computer.
+                    let part = env.keys().any(|name| verdict::has(name, "shard shards"));
+                    let warms = verdict::has(step.name.as_deref().unwrap_or(""), "warm prewarm");
+                    // Its toolchain comes from a step that installs it.
+                    let cross = gap && text.contains("cargo ") && text.contains("--target ");
+                    let held = looks || part || warms || cross || verdict::only_fails(&text);
+                    held.then(|| reason(Why::Unclear, first_line(&text)))
+                })
                 .map(|n| {
                     let title = step.name.as_deref().unwrap_or("");
                     let is_check = n.check.is_some()
@@ -549,10 +582,12 @@ fn job_checks(
                 note: (!without.is_empty()).then_some(Note::Without(without)),
                 origin: String::new(),
             };
+            gap |= not_here.is_some();
             push(slug, check, not_here);
         } else if let Some(uses) = &step.uses {
             let name = uses.split('@').next().unwrap_or(uses).to_lowercase();
             if is_setup(&name) {
+                gap |= name.contains("artifact");
                 continue;
             }
             let slug = non_empty(slugify(name.rsplit('/').next().unwrap_or(&name)), &fallback);
@@ -573,6 +608,7 @@ fn job_checks(
                 }
                 None => {
                     let (check, reason) = action(uses);
+                    gap = true;
                     push(slug, check, Some(reason));
                 }
             }

@@ -6,7 +6,7 @@ use crate::verdict::{self, has, listed, started, tool_name};
 
 /// Whether the name of a script says that it tests the whole app: `test:e2e`.
 pub(crate) fn names_the_app(name: &str) -> bool {
-    has(name, "e2e") || name.to_ascii_lowercase().contains("end-to-end")
+    has(name, "e2e playwright cypress") || name.to_ascii_lowercase().contains("end-to-end")
 }
 
 /// `None` when nothing says that the command needs more than the source.
@@ -37,12 +37,31 @@ pub(crate) fn of(words: &[&str]) -> Option<Why> {
     if a_database(name, first, &said) {
         return Some(Why::Services);
     }
+    // Those that nobody runs without asking for them, and the results of other computers.
+    let extra = args
+        .iter()
+        .any(|a| ["--ignored", "--run-ignored"].contains(a));
+    let merges = first == "merge-reports" || args.iter().any(|a| a.starts_with("--merge-reports"));
+    // It pulls an image, and what runs in it isn't read.
+    let container = listed("docker podman nerdctl", name)
+        && listed("run exec build buildx compose create", first);
+    if (name == "cargo" && extra) || merges || container {
+        return Some(Why::Unclear);
+    }
     endless(name, first, &said, args).then_some(Why::Unclear)
 }
 
 /// The command behind `npx`, `uv run`, `bundle exec` and the like.
 fn through<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
     match started(words) {
+        // `yarn cypress run`, but not `yarn test`, which is a script.
+        ["yarn" | "pnpm" | "bun", rest @ ..]
+            if rest.first().is_some_and(|w| {
+                listed("playwright cypress detox wdio testcafe nightwatch", w)
+            }) =>
+        {
+            rest
+        }
         [
             "uv" | "poetry" | "pdm" | "pipenv" | "rye" | "hatch",
             "run",
@@ -78,7 +97,8 @@ fn the_app(name: &str, first: &str, said: &[&str], args: &[&str]) -> bool {
         "playwright" => first.starts_with("test"),
         "cypress" => listed("run open", first),
         "detox" => first == "test",
-        "vitest" | "vite" => browser,
+        "vitest" | "jest" | "mocha" => browser || picks_the_app(args),
+        "vite" => browser,
         "ng" => first == "e2e",
         "artisan" => first == "dusk",
         "rails" | "rake" => said
@@ -89,6 +109,15 @@ fn the_app(name: &str, first: &str, said: &[&str], args: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// `vitest run -c vitest.config.e2e.ts`, but not `--exclude tests/e2e`.
+fn picks_the_app(args: &[&str]) -> bool {
+    let leaves_out = |a: &str| a.contains("exclude") || a.to_lowercase().contains("ignore");
+    args.iter().enumerate().any(|(i, a)| {
+        let before = i.checked_sub(1).map_or("", |i| args[i]);
+        names_the_app(a) && !leaves_out(a) && !leaves_out(before)
+    })
 }
 
 fn a_database(name: &str, first: &str, said: &[&str]) -> bool {
