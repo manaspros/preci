@@ -267,14 +267,11 @@ fn stub_claude(dir: &Path) {
     .unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("claude");
-        fs::write(
+        preci_testkit::write_program(
             &path,
             "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/claude-calls.txt\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 }
 

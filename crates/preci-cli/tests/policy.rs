@@ -589,7 +589,7 @@ impl Desk {
             &["init", "-q", "--bare", "-b", "main", "remote.git"],
         );
         let name = format!("gh{}", std::env::consts::EXE_SUFFIX);
-        fs::copy(gh, dir.path().join("bin").join(name)).unwrap();
+        preci_testkit::install_program(gh, dir.path().join("bin").join(name));
         Desk { dir }
     }
 

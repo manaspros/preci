@@ -104,11 +104,8 @@ impl World {
         .unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let text = "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/gh-calls.txt\"\n";
-            std::fs::write(bin.join("gh"), text).unwrap();
-            let mode = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(bin.join("gh"), mode).unwrap();
+            preci_testkit::write_program(bin.join("gh"), text);
         }
         let old = std::env::var_os("PATH").unwrap_or_default();
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old))).unwrap()

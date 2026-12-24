@@ -26,7 +26,7 @@ use preci_server::settings::Urls;
 use preci_server::store::{Val, open_sqlite};
 use preci_server::testutil::{device_session, host_session};
 use preci_server::{App, router, vals};
-use preci_testkit::{fake_tool_path, preci_command, sandboxed};
+use preci_testkit::{fake_tool_path, preci_command, sandboxed, write_program};
 use serde_json::{Value, json};
 use support::{bundle_for, bundle_until};
 use tempfile::TempDir;
@@ -960,12 +960,7 @@ fn hostile_commit_runs_nothing_outside_its_check() {
         "post-index-change",
     ] {
         let path = hooks.join(hook);
-        std::fs::write(&path, format!("#!/bin/sh\n{}\n", mark("ran-hook"))).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&path, format!("#!/bin/sh\n{}\n", mark("ran-hook")));
     }
     let config = home.path().join(".gitconfig");
     for (key, value) in [
@@ -1124,10 +1119,7 @@ fn host_keeps_its_job_while_a_tool_is_slow() {
             go.display()
         );
         let node = bin.path().join("node");
-        std::fs::write(&node, script).unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&node, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        write_program(&node, script);
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path));
@@ -1345,16 +1337,10 @@ fn push_does_not_run_the_hook() {
     w.trusted(&[]);
     let hook = w.clone.path().join(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(
+    write_program(
         &hook,
         format!("#!/bin/sh\ntouch '{}'\n", slashes(&w.sign("hook"))),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     git(w.clone.path(), &["tag", "-a", "v1", "-m", "v1"]);
     git(w.clone.path(), &["config", "push.followTags", "true"]);
     let _host = w.start_host();
@@ -1559,7 +1545,7 @@ fn a_job_cancelled_while_its_seat_is_made_leaves_nothing() {
     let mut folders = std::env::split_paths(&path);
     let real = folders.find_map(|d| Some(d.join(&name)).filter(|p| p.is_file()));
     std::fs::write(stub.path().join("real-git"), slashes(&real.unwrap())).unwrap();
-    std::fs::copy(preci_stubs::git_path(), stub.path().join(&name)).unwrap();
+    preci_testkit::install_program(preci_stubs::git_path(), stub.path().join(&name));
     std::fs::write(stub.path().join("hold"), "").unwrap();
     let first = std::iter::once(stub.path().to_path_buf()).chain(std::env::split_paths(&path));
     let mut cmd = w.run_command(&[]);

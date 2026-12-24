@@ -5,7 +5,7 @@ use std::process::Command;
 
 use assert_cmd::Command as Cmd;
 use preci_digest::estimate_tokens;
-use preci_testkit::{FixtureRepo, fake_tool_path, fixture};
+use preci_testkit::{FixtureRepo, fake_tool_path, fixture, write_program};
 use serde_json::Value;
 
 /// Environment variables that switch preci into agent output, removed so tests control the mode.
@@ -335,13 +335,10 @@ fn base_probe_fake_tool_marks_base_failing() {
 }
 
 fn write_ci(fx: &FixtureRepo, script: &str) {
-    fx.write("bin/ci", &format!("#!/bin/sh\n{script}\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let path = fx.dir.path().join("bin/ci");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(
+        fx.dir.path().join("bin/ci"),
+        format!("#!/bin/sh\n{script}\n"),
+    );
 }
 
 /// A repo whose check passes on the first commit of `main`. The change that breaks it is made

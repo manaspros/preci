@@ -140,9 +140,7 @@ impl Env {
         fs::write(&stub, STUB.replace('\n', "\r\n")).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(&stub, STUB).unwrap();
-            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+            preci_testkit::write_program(&stub, STUB);
         }
         Env {
             tmp,
@@ -185,7 +183,7 @@ impl Env {
         let to = self.tmp.path().join(dir).join(from.file_name().unwrap());
         fs::create_dir_all(to.parent().unwrap()).unwrap();
         if fs::hard_link(&from, &to).is_err() {
-            fs::copy(&from, &to).unwrap();
+            preci_testkit::install_program(&from, &to);
         }
         to
     }

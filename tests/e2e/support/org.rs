@@ -26,6 +26,7 @@ use preci_testkit::{built_server, sandboxed};
 use serde_json::{Value, json};
 
 use crate::machine::Machine;
+use preci_testkit::install_program;
 
 /// The setup link of a server that runs already. Without it the test starts its own.
 const SERVER: &str = "PRECI_E2E_SERVER";
@@ -288,7 +289,7 @@ impl Org {
         };
         let bin = org.root().join("bin");
         let gh_name = format!("gh{}", std::env::consts::EXE_SUFFIX);
-        fs::copy(gh_path(), bin.join(gh_name)).expect("install the gh stub");
+        install_program(gh_path(), bin.join(gh_name));
         let url = org.gh.url();
         org.machine
             .env
@@ -689,9 +690,9 @@ impl Org {
     pub fn make_executable(&self, repo: &Repo, path: &str) {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let may_run = fs::Permissions::from_mode(0o755);
-            fs::set_permissions(repo.dir.join(path), may_run).expect("make it executable");
+            // The test runs it from this folder too.
+            let text = repo.read(path);
+            preci_testkit::write_program(repo.dir.join(path), text);
         }
         self.git(&repo.dir, &["add", "--chmod=+x", path]);
     }

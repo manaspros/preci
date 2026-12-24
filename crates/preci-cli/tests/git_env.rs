@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use preci_agents::githook::script;
+use preci_testkit::write_program;
 use serde_json::json;
 
 const AGENT_ENV: [&str; 5] = [
@@ -43,16 +44,6 @@ fn slashed(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-fn write_script(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
-
 /// A repo in `<tmp>/work` whose only check is the shell script `body`, with preci's pre-push
 /// hook and a bare `origin` in `<tmp>/remote`.
 struct Case {
@@ -81,15 +72,15 @@ impl Case {
     fn fill(&self, dir: &Path, mode: &str, body: &str) {
         let config = format!("version: 1\nmode: {mode}\nchecks:\n  ci:\n    run: [bin/ci]\n");
         std::fs::write(dir.join(".preci.yml"), config).unwrap();
-        write_script(&dir.join("bin/ci"), &format!("#!/bin/sh\n{body}\n"));
+        write_program(dir.join("bin/ci"), format!("#!/bin/sh\n{body}\n"));
         git_ok(dir, &["add", "-A"]);
         git_ok(dir, &["commit", "-q", "-m", "checks"]);
     }
 
     fn install_hook(&self, git_dir: &Path) {
-        write_script(
-            &git_dir.join("hooks/pre-push"),
-            &script(&preci_testkit::preci_exe()),
+        write_program(
+            git_dir.join("hooks/pre-push"),
+            script(&preci_testkit::preci_exe()),
         );
     }
 
