@@ -33,7 +33,8 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
   run below.
 - **Hosted failures, just as short**, with `preci ci`.
 - **Search in the full logs** instead of reading them, with `mcp`.
-- **No hunting for old bugs.** `NEW` is yours. `BASE-FAILING` was broken before you: old lint, formatting and type errors only warn. `FLAKY` passes and fails on the same code.
+- **No hunting for old bugs.** `NEW` is yours. `BASE-FAILING` was broken before you, and still stops the
+  push. `FLAKY` passes and fails on the same code.
 
 **Build faster**
 
