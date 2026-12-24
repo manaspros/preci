@@ -138,7 +138,8 @@ pub(crate) fn facts(f: &Failure) -> Vec<String> {
 /// Expected and received values, with a diff cut down to the lines that differ. Without those that
 /// the message has already, and `None` when the tool names no values.
 fn values(detail: &str, message: &str) -> Option<Vec<String>> {
-    let mut found: Vec<(&str, String)> = Vec::new();
+    let mut found: Vec<Value> = Vec::new();
+    let mut part = DiffPart::default();
     let mut signs = None;
     let mut in_diff = false;
     for line in detail.lines() {
@@ -168,11 +169,10 @@ fn values(detail: &str, message: &str) -> Option<Vec<String>> {
             let of = |sign: char, label| Some((label, text.strip_prefix(sign)?.trim()));
             if let Some((label, value)) = of('-', minus).or_else(|| of('+', plus)) {
                 in_diff = true;
-                if !value.is_empty() {
-                    found.push((label, value.trim_end_matches(',').to_string()));
-                }
+                part.add(label, value.trim_end_matches(','), &mut found);
                 continue;
             }
+            part.end(&mut found);
         }
         if let Some(c) = PYTEST_ERROR.captures(line) {
             let said = c[1].trim();
@@ -181,7 +181,7 @@ fn values(detail: &str, message: &str) -> Option<Vec<String>> {
             }
             let noise = ["Use -v", "Omitting ", "Skipping "];
             if !message.contains(said) && !noise.iter().any(|n| said.starts_with(n)) {
-                found.push(("", said.to_string()));
+                found.push(Value::new("", said));
             }
         } else if let Some(c) = VALUE.captures(line)
             && !c[2].contains("[Object]")
@@ -193,24 +193,91 @@ fn values(detail: &str, message: &str) -> Option<Vec<String>> {
                 "left" => "left",
                 _ => "right",
             };
-            found.push((label, c[2].to_string()));
+            found.push(Value::new(label, &c[2]));
         } else if text.contains(" !== ") && !message.contains(text) && !in_diff {
-            found.push(("", text.trim_end().to_string()));
+            found.push(Value::new("", text.trim_end()));
         }
     }
+    part.end(&mut found);
     found.dedup();
     // `253 !== 750` says it all.
     if found
         .iter()
-        .any(|(label, said)| label.is_empty() && said.contains(" !== "))
+        .any(|v| v.label.is_empty() && v.said.contains(" !== "))
     {
-        found.retain(|(label, _)| label.is_empty());
+        found.retain(|v| v.label.is_empty());
     }
     (!found.is_empty()).then(|| pairs(&found, message))
 }
 
+#[derive(PartialEq)]
+struct Value {
+    label: &'static str,
+    said: String,
+    /// It belongs to no other value.
+    alone: bool,
+}
+
+impl Value {
+    fn new(label: &'static str, said: &str) -> Value {
+        Value {
+            label,
+            said: said.to_string(),
+            alone: false,
+        }
+    }
+}
+
+/// The lines of a diff that differ in one place: first those of one side, then those of the other.
+#[derive(Default)]
+struct DiffPart {
+    sides: Vec<(&'static str, Vec<String>)>,
+}
+
+impl DiffPart {
+    fn add(&mut self, label: &'static str, said: &str, found: &mut Vec<Value>) {
+        if self.sides.last().is_none_or(|(last, _)| *last != label) {
+            if self.sides.len() == 2 {
+                self.end(found);
+            }
+            self.sides.push((label, Vec::new()));
+        }
+        if let Some((_, lines)) = self.sides.last_mut() {
+            lines.push(said.to_string());
+        }
+    }
+
+    /// Lines belong together by their position when both sides have the same number of them.
+    /// Otherwise nobody knows which ones do.
+    fn end(&mut self, found: &mut Vec<Value>) {
+        let sides = std::mem::take(&mut self.sides);
+        let value = |label, said: &String, alone| Value {
+            label,
+            said: said.clone(),
+            alone,
+        };
+        let both = match &sides[..] {
+            [(a, first), (b, second)] if first.len() == second.len() => {
+                for (x, y) in first.iter().zip(second) {
+                    let alone = x.is_empty() || y.is_empty();
+                    found.extend([value(*a, x, alone), value(*b, y, alone)]);
+                }
+                true
+            }
+            _ => false,
+        };
+        if !both {
+            for (label, lines) in &sides {
+                found.extend(lines.iter().map(|said| value(*label, said, true)));
+            }
+        }
+        // A blank line that differs says nothing by itself.
+        found.retain(|v| !v.said.is_empty());
+    }
+}
+
 /// Two values that belong together on one line.
-fn pairs(found: &[(&str, String)], message: &str) -> Vec<String> {
+fn pairs(found: &[Value], message: &str) -> Vec<String> {
     let in_message = |value: &str| {
         let bare = |c: char| c.is_alphanumeric() || c == '_';
         message.match_indices(value).any(|(at, _)| {
@@ -220,12 +287,17 @@ fn pairs(found: &[(&str, String)], message: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < found.len() {
-        let (label, value) = &found[i];
-        let pair = found
-            .get(i + 1)
-            .filter(|(next, _)| next != label && !next.is_empty() && !label.is_empty());
+        let Value { label, said, alone } = &found[i];
+        let value = said;
+        let pair = found.get(i + 1).filter(|next| {
+            !alone
+                && !next.alone
+                && next.label != *label
+                && !next.label.is_empty()
+                && !label.is_empty()
+        });
         i += 1 + usize::from(pair.is_some());
-        let text = match pair {
+        let text = match pair.map(|v| (v.label, &v.said)) {
             Some((_, other)) if in_message(value) && in_message(other) => continue,
             Some((next, other)) => {
                 // Always in this order, whatever the tool does.
@@ -341,6 +413,35 @@ mod tests {
             of("x", mocha),
             ["expected \"currency\": \"EUR\", received \"currency\": \"USD\""]
         );
+    }
+
+    #[test]
+    fn a_diff_of_several_lines_is_paired_line_by_line() {
+        let jest = |diff: &str| {
+            of(
+                "x",
+                &format!("- Expected\n+ Received\n\n  {{\n{diff}  }}\n"),
+            )
+        };
+        let two = "-   \"currency\": \"EUR\",\n-   \"total\": 350,\n+   \"currency\": \"USD\",\n+   \"total\": 400,\n";
+        assert_eq!(
+            jest(two),
+            [
+                "expected \"currency\": \"EUR\", received \"currency\": \"USD\"",
+                "expected \"total\": 350, received \"total\": 400",
+            ]
+        );
+        // One line more on one side: which belong together, nobody knows.
+        let odd = "-   \"a\": 1,\n-   \"b\": 2,\n+   \"b\": 3,\n";
+        let want = [
+            "expected \"a\": 1",
+            "expected \"b\": 2",
+            "received \"b\": 3",
+        ];
+        assert_eq!(jest(odd), want);
+        // Two places that differ.
+        let apart = "-   \"a\": 1,\n    \"same\": 0,\n+   \"b\": 3,\n";
+        assert_eq!(jest(apart), ["expected \"a\": 1", "received \"b\": 3"]);
     }
 
     #[test]
