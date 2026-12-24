@@ -24,6 +24,7 @@ use serde_json::Value;
 use super::store::fail;
 use super::{NOT_A_REPO, open_repo, policy};
 use crate::ci_change::is_ci_file;
+use crate::trust::commands_of;
 use crate::worktree_record;
 
 const CONFIG: &str = ".preci.yml";
@@ -68,6 +69,24 @@ struct Edit {
     left_out: Vec<String>,
 }
 
+impl Edit {
+    /// That others have to approve what is new in here, so that nobody is surprised after the merge.
+    /// The first `.preci.yml` of a repo asks nobody.
+    fn approval_note(&self, repo: &Repo) -> Option<String> {
+        const THEN: &str = "each person who uses it is asked once to approve them in a terminal: `preci approve policy`. Until then the new checks don't run on that computer, and the others do.";
+        if self.policy {
+            return Some(format!("If it has new commands, {THEN}"));
+        }
+        let new = parse_config(self.files.get(CONFIG)?.as_ref()?).ok()?;
+        let old = repo.show(&self.base.tip, CONFIG).ok().flatten()?;
+        let old = parse_config(&old)
+            .map(|c| commands_of(&c))
+            .unwrap_or_default();
+        let added = commands_of(&new).iter().any(|c| !old.contains(c));
+        added.then(|| format!("It has new commands. After the merge {THEN}"))
+    }
+}
+
 fn run(args: &ProposeArgs) -> Outcome {
     let repo = open_repo()
         .map_err(|e| format!("{e:#}. To see why, run `git status`."))?
@@ -104,6 +123,9 @@ fn run(args: &ProposeArgs) -> Outcome {
             edit.base.branch
         );
         print_left_out(&edit.left_out);
+        if let Some(note) = edit.approval_note(&repo) {
+            println!("{note}");
+        }
         return Ok(());
     }
 
@@ -113,6 +135,9 @@ fn run(args: &ProposeArgs) -> Outcome {
     println!("Opened {url}\n\n{changes}");
     print_left_out(&edit.left_out);
     println!("Clients get this on their next run after it is merged.");
+    if let Some(note) = edit.approval_note(&repo) {
+        println!("{note}");
+    }
     Ok(())
 }
 

@@ -701,12 +701,14 @@ fn approvals_and_notes(repo: &Repo, check: &'static str) -> Vec<Finding> {
     let mut out = Vec::new();
     if let Ok(r) = crate::resolve::resolve(repo) {
         if let Ok(Some(waiting)) = crate::trust::pending(repo, &r) {
+            let until = crate::trust::admission(repo, &r).map(|a| a.until_then());
             out.push(Finding::bad(
                 "approval",
                 format!(
-                    "{} from {} wait for a person, so nothing runs",
+                    "{} from {} wait for a person. {}",
                     preci_core::report::count_of(waiting.count(), "command"),
-                    waiting.from()
+                    waiting.from(),
+                    until.unwrap_or_default().trim_end_matches('.')
                 ),
                 "preci approve policy",
             ));

@@ -329,7 +329,7 @@ async fn run_on_copy(
             odd: tree.odd.clone(),
             env: run.env,
         });
-        let outcome = pipeline::run_resolved(repo, resolved, opts).await?;
+        let outcome = pipeline::run_resolved(repo, resolved, Default::default(), opts).await?;
         predicate.tree = worktree::tree_of(worktree::git(&tree.dir), commit)?;
         let result = result_of(&outcome.report, &checks, &may_skip);
         (outcome, result)

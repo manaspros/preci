@@ -23,6 +23,7 @@ use crate::fix::state::key;
 use crate::output::{OutputMode, render};
 use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full};
 use crate::resolve::{Blocked, Resolved, has_approved, resolve_for_push};
+use crate::trust::Admission;
 
 mod agents;
 
@@ -523,9 +524,9 @@ fn resolve_as(
     repo: &Repo,
     how: impl Fn(&Repo) -> anyhow::Result<Resolved>,
 ) -> Result<Resolved, BackendError> {
-    let resolved = how(repo).and_then(|r| match crate::trust::gate(repo, &r)? {
-        Some(waiting) => Err(Blocked(waiting.message()).into()),
-        None => Ok(r),
+    let resolved = how(repo).and_then(|r| match crate::trust::admit(repo, &r)? {
+        Admission::Nothing(waiting) => Err(Blocked(waiting.message()).into()),
+        Admission::All | Admission::Without(_) => Ok(r),
     });
     resolved.map_err(|e| {
         let unreadable = std::fs::read_to_string(repo.root.join(".preci.yml"))
@@ -537,6 +538,17 @@ fn resolve_as(
             BackendError::Internal(message)
         }
     })
+}
+
+/// Whether a push runs its checks for a signed result. That one speaks for all approved checks, so
+/// while one of them waits for a person, the others run without it, and hosted CI does the rest.
+fn signs(repo: &Repo) -> Result<bool, String> {
+    let wanted = crate::verify::wanted(repo).map_err(|e| format!("{e:#}"))?;
+    let waits = || {
+        let admission = resolve_for_push(repo).and_then(|r| crate::trust::admission(repo, &r));
+        matches!(admission, Ok(Admission::Without(_)))
+    };
+    Ok(wanted && !waits())
 }
 
 /// What to say when `HEAD` changes only CI files, compared to the default branch.
@@ -661,7 +673,7 @@ impl CliBackend {
             deadline: Some(deadline),
         };
         let approved = has_approved(&repo);
-        let verified = crate::verify::wanted(&repo).map_err(|e| format!("{e:#}"))?;
+        let verified = signs(&repo)?;
         let head = repo.head().unwrap_or_default();
         // The pipeline ends by itself at the deadline. This is for what it can't cut short, such as
         // `setup`. Dropping the pipeline future on timeout kills every check's process tree (the runner
@@ -760,7 +772,7 @@ impl CliBackend {
         remote: Option<&str>,
     ) -> Result<String, String> {
         let repo = repo_at(cwd)?.ok_or("not a git repository")?;
-        let verified = crate::verify::wanted(&repo).map_err(|e| format!("{e:#}"))?;
+        let verified = signs(&repo)?;
         let id = new_run_id();
         let dir = PreciPaths::for_repo(&repo).runs.join(&id);
         std::fs::create_dir_all(&dir)
@@ -918,11 +930,15 @@ fn checked_and_green(runs: &Path, config: &Config) -> Vec<RunReport> {
         .filter_map(|e| {
             let dir = e.path();
             let code = std::fs::read_to_string(dir.join("done")).ok()?;
-            if code.trim() != "0" || dir.join("error.txt").exists() {
+            if !matches!(code.trim(), "0" | "2") || dir.join("error.txt").exists() {
                 return None;
             }
             let report: RunReport =
                 serde_json::from_slice(&std::fs::read(dir.join("report.json")).ok()?).ok()?;
+            // Only a person can do something about what waits, so another run would not help.
+            if code.trim() != "0" && !report.only_waits() {
+                return None;
+            }
             missing_checks(&report, config).is_empty().then_some(report)
         })
         .collect()

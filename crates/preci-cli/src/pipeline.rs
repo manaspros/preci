@@ -32,6 +32,7 @@ use crate::hint::{WRITABLE, hinted};
 use crate::prep::{self, Prepared};
 use crate::probe::BaseWorktree;
 use crate::resolve::{OrgContext, Remarks, Resolved, label_base, resolve, resolve_for_push};
+use crate::trust::{Admission, Waiting};
 
 mod condition;
 mod evals;
@@ -150,21 +151,26 @@ pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<Ru
         false => resolve(repo)?,
     };
     // Before anything can run, whatever `--only` and the trigger select below.
-    if let Some(waiting) = crate::trust::gate(repo, &resolved)? {
-        return Err(PipelineError::NotApproved(waiting.message()).into());
-    }
+    let waiting = match crate::trust::admit(repo, &resolved)? {
+        Admission::All => Waiting::default(),
+        Admission::Without(waiting) => waiting,
+        Admission::Nothing(all) => {
+            return Err(PipelineError::NotApproved(all.message()).into());
+        }
+    };
     // Held until the report is saved.
     let _lead = match shared::join(repo, &resolved, &mut opts).await {
         shared::Shared::Took(outcome) => return Ok(*outcome),
         shared::Shared::Run(lead) => lead,
     };
-    run_resolved(repo, resolved, opts).await
+    run_resolved(repo, resolved, waiting, opts).await
 }
 
-/// Run the checks of `resolved`, whose commands a person has approved.
+/// Run the checks of `resolved` without those that wait for a person. All others are approved.
 pub(crate) async fn run_resolved(
     repo: &Repo,
     resolved: Resolved,
+    waiting: Waiting,
     opts: PipelineOpts,
 ) -> Result<RunOutcome> {
     let head = match &opts.at {
@@ -278,6 +284,7 @@ pub(crate) async fn run_resolved(
         guard_mode: config.guard,
         on_no_resources,
         selected,
+        waiting,
         facts,
         setup: config.setup,
         all_checks: config.checks,
@@ -325,6 +332,7 @@ struct Ctx<'a> {
     guard_mode: GuardMode,
     on_no_resources: OnNoResources,
     selected: IndexMap<String, CheckDef>,
+    waiting: Waiting,
     /// What a check's `when` is asked about.
     facts: Facts,
     /// The config's `setup` commands.
@@ -526,6 +534,9 @@ impl Ctx<'_> {
                 Some(SkipReason::RemoteOnly)
             } else if !on_host && !def.os.is_empty() && !def.os.contains(&current_os()) {
                 Some(SkipReason::OsMismatch)
+            } else if self.waiting.checks.contains_key(name) {
+                // Before anything that says that it isn't needed, and also with an old pass.
+                Some(SkipReason::NotApproved)
             } else if changed.as_ref().is_some_and(|c| !affected(def, c)) {
                 Some(SkipReason::PathsUnaffected)
             } else {
@@ -702,6 +713,9 @@ impl Ctx<'_> {
                 status,
                 ..Ran::new(exec)
             };
+            if status == CheckStatus::Skipped(SkipReason::NotApproved) {
+                entry.not_started = self.waiting.checks.get(&name).cloned();
+            }
             if let Some(p) = prepared.get(&name)
                 && matches!(
                     status,
@@ -962,6 +976,7 @@ impl Ctx<'_> {
             })
             .map(|mut c| {
                 c.fixable = settings.fix
+                    && self.waiting.allows_fix(&c.name)
                     && crate::fix::has_findings(&c)
                     && crate::fix::fixable(&self.repo.root, &self.all_checks[&c.name]);
                 c
@@ -976,6 +991,7 @@ impl Ctx<'_> {
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             checks_notes: {
                 let mut lines = self.remarks.lines(&checks);
+                lines.extend(self.waiting.note());
                 if tree.is_none() {
                     lines.insert(0, NO_FILES_ID.to_string());
                 }

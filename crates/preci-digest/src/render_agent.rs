@@ -158,6 +158,8 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         )
     } else if failed == 0 && changed.is_some() {
         format!("preci ✗ {CHANGED_HEADLINE}, {checks} (run {id}, {secs}s)")
+    } else if report.only_waits() {
+        format!("preci ⚠ {checks} (run {id}, {secs}s)")
     } else if report.lets_push_through() {
         format!(
             "preci ⚠ {}: {checks} (run {id}, {secs}s)",
@@ -281,6 +283,9 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
 /// name.
 fn not_run_lines(report: &RunReport) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(line) = crate::shortage::waiting_line(report, MAX_UNFINISHED_CHARS) {
+        lines.push(format!("⚠ {line}"));
+    }
     if let Some(line) = crate::shortage::unfinished_line(report, MAX_UNFINISHED_CHARS) {
         lines.push(format!("⚠ {line}"));
         let cut = report.checks.iter().find(|c| c.unfinished());
@@ -740,6 +745,10 @@ fn search_query(f: &Failure) -> String {
 }
 
 fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
+    // What waits for a person has one line for all of it: `shortage::waiting_line`.
+    if matches!(c.status, CheckStatus::Skipped(_)) {
+        return Vec::new();
+    }
     let label = clip(&c.name, MAX_CHECK_CHARS);
     let mut units: Vec<Unit> = Vec::new();
     // Lint failures with the same rule in the same file become one unit.

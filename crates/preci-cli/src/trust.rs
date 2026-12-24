@@ -3,7 +3,8 @@
 //! Commands reach a computer in three ways that nobody on it has looked at: in an org's policy
 //! bundle, in a central repo with shared checks, and in a base-branch `.preci.yml` that changed
 //! with a pull. None of them runs before a person approved that set of commands with
-//! `preci approve policy`. A set that only lost commands needs no new approval.
+//! `preci approve policy`. A set that only lost commands needs no new approval. So while new ones
+//! wait, those of the earlier set can go on: see [`admit`].
 //!
 //! In a repo without an org, the first base `.preci.yml` seen is the baseline: it is recorded
 //! without a question, and only later changes ask. Commands in the working copy, detected ones and
@@ -22,10 +23,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use preci_client::state::{Saved, lock, read_json, state_dir};
-use preci_core::config::{Config, Where};
+use preci_core::config::{CheckDef, Config, Where};
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::repo_name::RepoName;
+use preci_core::report::NotStarted;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -98,13 +100,7 @@ fn quoted(text: &str) -> String {
 /// Every command of `config` that could run on this computer: `setup`, and each check that isn't
 /// left to hosted CI. Sorted, so that only their content counts.
 pub(crate) fn commands_of(config: &Config) -> Vec<Command> {
-    let setup = config.setup.iter().map(|run| Command {
-        run: run.clone(),
-        shell: false,
-        cwd: None,
-        env: BTreeMap::new(),
-        fix: false,
-    });
+    let setup = config.setup.iter().map(|run| setup_command(run));
     let checks = config
         .checks
         .values()
@@ -113,20 +109,34 @@ pub(crate) fn commands_of(config: &Config) -> Vec<Command> {
             let run = std::iter::once((def, &def.run, false));
             run.chain(def.fix.iter().map(move |run| (def, run, true)))
         })
-        .map(|(def, run, fix)| Command {
-            fix,
-            run: run.clone(),
-            shell: def.shell,
-            cwd: def
-                .cwd
-                .as_ref()
-                .map(|dir| dir.to_string_lossy().into_owned()),
-            env: def.env.clone(),
-        });
+        .map(|(def, run, fix)| check_command(def, run, fix));
     let mut all: Vec<Command> = setup.chain(checks).collect();
     all.sort();
     all.dedup();
     all
+}
+
+fn setup_command(run: &[String]) -> Command {
+    Command {
+        run: run.to_vec(),
+        shell: false,
+        cwd: None,
+        env: BTreeMap::new(),
+        fix: false,
+    }
+}
+
+pub(crate) fn check_command(def: &CheckDef, run: &[String], fix: bool) -> Command {
+    Command {
+        fix,
+        run: run.to_vec(),
+        shell: def.shell,
+        cwd: def
+            .cwd
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+        env: def.env.clone(),
+    }
 }
 
 /// Commands that wait for a person.
@@ -144,6 +154,9 @@ pub struct PendingSet {
     pub shared: Option<RepoName>,
     /// For each command, whether an earlier approval already had it.
     known: Vec<bool>,
+    /// For each command, whether it may run now: the one approval that covers most of them has it.
+    /// Commands from two approvals don't add up, because a person saw each set as a whole.
+    allowed: Vec<bool>,
 }
 
 impl PendingSet {
@@ -277,30 +290,40 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     if entries.is_none() && source.baseline && !damaged && !file.lost_entries {
         return Ok(Standing::FirstSight);
     }
-    let valid: Vec<Vec<Command>> = entries
+    let valid: Vec<Entry> = entries
         .into_iter()
         .flatten()
         .filter_map(|(hash, value)| {
             let entry: Entry = serde_json::from_value(value.clone()).ok()?;
-            (canonical_hash(&entry.commands) == *hash).then_some(entry.commands)
+            (canonical_hash(&entry.commands) == *hash).then_some(entry)
         })
         .collect();
     // One set has to have them all: a person saw those together.
     if valid
         .iter()
-        .any(|set| commands.iter().all(|c| set.contains(c)))
+        .any(|set| commands.iter().all(|c| set.commands.contains(c)))
     {
         return Ok(Standing::Approved);
     }
     let known = commands
         .iter()
-        .map(|c| valid.iter().any(|set| set.contains(c)))
+        .map(|c| valid.iter().any(|set| set.commands.contains(c)))
+        .collect();
+    let covered = |set: &&Entry| {
+        let has = commands.iter().filter(|c| set.commands.contains(c));
+        (has.count(), set.at.clone())
+    };
+    let best = valid.iter().max_by_key(covered);
+    let allowed = commands
+        .iter()
+        .map(|c| best.is_some_and(|set| set.commands.contains(c)))
         .collect();
     Ok(Standing::Pending(PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
         shared: source.shared.clone(),
         known,
+        allowed,
     }))
 }
 
@@ -327,6 +350,169 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
         }
     }
     Ok((!waiting.sets.is_empty()).then_some(waiting))
+}
+
+/// What may run while something waits for a person.
+pub enum Admission {
+    /// Nothing waits.
+    All,
+    /// These checks don't run, the others do.
+    Without(Waiting),
+    /// Nothing can run.
+    Nothing(Pending),
+}
+
+/// The checks that wait.
+#[derive(Debug, Clone, Default)]
+pub struct Waiting {
+    /// By name, each with the command that a person has to approve.
+    pub checks: BTreeMap<String, NotStarted>,
+    /// The checks whose `fix` waits. They run themselves, unless they are in `checks` too.
+    pub fixes: Vec<String>,
+}
+
+impl Waiting {
+    /// Whether `preci fix` may repair what `check` finds. It runs the check as well.
+    pub fn allows_fix(&self, check: &str) -> bool {
+        !self.checks.contains_key(check) && !self.fixes.iter().any(|name| name == check)
+    }
+
+    /// For the result of a run, which names the waiting checks itself.
+    pub fn note(&self) -> Option<String> {
+        let only_fix = |name: &&String| !self.checks.contains_key(*name);
+        let names: Vec<&str> = self
+            .fixes
+            .iter()
+            .filter(only_fix)
+            .map(String::as_str)
+            .collect();
+        let names = names.join(", ");
+        (!names.is_empty()).then(|| {
+            format!("the `fix` of {names} waits for a person, who runs in a terminal: {APPROVE}")
+        })
+    }
+}
+
+/// The command that approves what waits.
+pub const APPROVE: &str = "preci approve policy";
+
+/// [`gate`] for a caller that can leave checks out. A check runs only if its command was approved,
+/// together with all the others that run. As long as something waits, that also goes for a command
+/// that only the working copy has.
+pub fn admit(repo: &Repo, r: &Resolved) -> Result<Admission> {
+    match gate(repo, r)? {
+        Some(pending) => Ok(sort_out(r, pending)),
+        None => Ok(Admission::All),
+    }
+}
+
+/// [`admit`] for a caller that only tells. Reads only.
+pub fn admission(repo: &Repo, r: &Resolved) -> Result<Admission> {
+    match pending(repo, r)? {
+        Some(pending) => Ok(sort_out(r, pending)),
+        None => Ok(Admission::All),
+    }
+}
+
+/// What doesn't run before the approval: these checks, or everything (`None`).
+pub fn until_then(checks: Option<&[String]>) -> String {
+    match checks {
+        None => "Until then nothing runs.".to_string(),
+        Some([]) => "The checks run without it.".to_string(),
+        Some([one]) => format!("Until then `{one}` does not run. The other checks do."),
+        Some(some) => {
+            let names: Vec<String> = some.iter().map(|n| format!("`{n}`")).collect();
+            format!(
+                "Until then these do not run: {}. The other checks do.",
+                names.join(", ")
+            )
+        }
+    }
+}
+
+impl Admission {
+    /// See [`until_then`].
+    pub fn until_then(&self) -> String {
+        match self {
+            Admission::All => until_then(Some(&[])),
+            Admission::Nothing(_) => until_then(None),
+            Admission::Without(w) => {
+                let names: Vec<String> = w.checks.keys().cloned().collect();
+                until_then(Some(&names))
+            }
+        }
+    }
+}
+
+fn sort_out(r: &Resolved, pending: Pending) -> Admission {
+    let refused: Vec<&Command> = pending
+        .sets
+        .iter()
+        .flat_map(|set| set.commands.iter().zip(&set.allowed))
+        .filter_map(|(c, allowed)| (!allowed).then_some(c))
+        .collect();
+    let new = |command: &Command| {
+        pending.sets.iter().any(|set| {
+            let mut all = set.commands.iter().zip(&set.known);
+            all.any(|(c, known)| c == command && !known)
+        })
+    };
+    let approved = |command: &Command| {
+        let from_sources = r.sources.iter().any(|s| s.commands.contains(command));
+        from_sources && !refused.contains(&command)
+    };
+    // The checks may need what it does, so without it their results say nothing.
+    if !r
+        .config
+        .setup
+        .iter()
+        .map(|run| setup_command(run))
+        .all(|c| approved(&c))
+    {
+        return Admission::Nothing(pending);
+    }
+    let here = || {
+        let checks = r.config.checks.iter();
+        checks.filter(|(_, def)| def.r#where != Where::Remote)
+    };
+    let mut checks: BTreeMap<String, NotStarted> = BTreeMap::new();
+    for (name, def) in here() {
+        let command = check_command(def, &def.run, false);
+        if !approved(&command) {
+            let mark = if new(&command) { "(new) " } else { "" };
+            checks.insert(
+                name.clone(),
+                NotStarted {
+                    program: format!("{mark}{}", command.describe()),
+                    reason: "a person has not approved its command on this computer yet".into(),
+                    fix: format!("Ask the user to run in a terminal: {APPROVE}"),
+                },
+            );
+        }
+    }
+    // One that needs a check that doesn't run would fail for no reason of the change.
+    loop {
+        let more = here().find_map(|(name, def)| {
+            let needs = def.depends_on.iter().find(|n| checks.contains_key(*n))?;
+            (!checks.contains_key(name)).then(|| (name.clone(), needs.clone()))
+        });
+        let Some((name, needs)) = more else { break };
+        let why = NotStarted {
+            program: format!("needs {needs}"),
+            ..checks[&needs].clone()
+        };
+        checks.insert(name, why);
+    }
+    if here().all(|(name, _)| checks.contains_key(name)) {
+        return Admission::Nothing(pending);
+    }
+    let fix_waits = |def: &CheckDef| {
+        let fix = def.fix.as_ref();
+        fix.is_some_and(|run| !approved(&check_command(def, run, true)))
+    };
+    let fixes = here().filter(|(_, def)| fix_waits(def));
+    let fixes = fixes.map(|(name, _)| name.clone()).collect();
+    Admission::Without(Waiting { checks, fixes })
 }
 
 /// Commands of the checks and of `setup` that nobody has approved in this repo yet, all of them
@@ -474,6 +660,7 @@ mod tests {
                 commands,
                 from: "x".into(),
                 shared: None,
+                allowed: known.clone(),
                 known,
             }],
         };

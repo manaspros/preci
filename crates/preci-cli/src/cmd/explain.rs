@@ -101,6 +101,9 @@ fn status_word(s: CheckStatus) -> &'static str {
         CheckStatus::Skipped(SkipReason::Condition) => {
             "did not run, because its `when` condition is false for this change"
         }
+        CheckStatus::Skipped(SkipReason::NotApproved) => {
+            "did not run, because a person has not approved its command yet (`preci approve policy`)"
+        }
     }
 }
 

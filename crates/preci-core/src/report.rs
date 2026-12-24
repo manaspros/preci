@@ -30,6 +30,9 @@ pub enum SkipReason {
     DependencyFailed,
     /// The check's `when` is false for this change.
     Condition,
+    /// Its command, or that of a check it needs, is new on the default branch and waits for a
+    /// person's approval. It never counts as passed. [`CheckResult::not_started`] names the command.
+    NotApproved,
 }
 
 /// How a failure relates to the base branch and to history.
@@ -464,10 +467,14 @@ impl RunReport {
             .iter()
             .filter(|c| matches!(c.status, CheckStatus::Skipped(_)))
             .count();
-        let suffix = match skipped {
+        let waiting = self.waiting().count();
+        let mut suffix = match skipped - waiting {
             0 => String::new(),
             n => format!(", {n} skipped"),
         };
+        if waiting > 0 {
+            suffix.push_str(&format!(", {waiting} not approved yet"));
+        }
         let total = count_of(self.checks.len(), "check");
         let (unchecked, rest): (Vec<_>, Vec<_>) = self
             .checks
@@ -526,7 +533,23 @@ impl RunReport {
     ///
     /// `on_no_resources` is about memory and disk space. A push never waits longer than the limit.
     pub fn lets_push_through(&self) -> bool {
-        self.only_short() && (self.on_no_resources.is_push() || self.only_unfinished())
+        (self.only_short() && (self.on_no_resources.is_push() || self.only_unfinished()))
+            || self.only_waits()
+    }
+
+    /// The checks that wait for a person's approval.
+    pub fn waiting(&self) -> impl Iterator<Item = &CheckResult> {
+        let waits = CheckStatus::Skipped(SkipReason::NotApproved);
+        self.checks.iter().filter(move |c| c.status == waits)
+    }
+
+    /// True when all that ran is fine, and only a person's approval is missing for the others.
+    pub fn only_waits(&self) -> bool {
+        let bad = |c: &CheckResult| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut);
+        self.waiting().next().is_some()
+            && !self.checks.iter().any(bad)
+            && !self.guard_blocked()
+            && !self.changed_during_run.invalidates()
     }
 
     /// True when every check without a result was cut off by the limit of the push.
@@ -535,7 +558,8 @@ impl RunReport {
         short.clone().next().is_some() && short.all(CheckResult::unfinished)
     }
 
-    /// Process exit code: 0 pass, 1 checks failed, 2 guard block, 3 timeout.
+    /// Process exit code: 0 pass, 1 checks failed, 2 a person has to approve something (a guard flag,
+    /// or the command of a check), 3 timeout.
     ///
     /// Guard flags only produce 2 under [`GuardMode::Block`]; otherwise they are reported but do
     /// not change the code. A failed check outranks a timeout, so 3 means "timed out and
@@ -554,6 +578,9 @@ impl RunReport {
             .any(|c| c.status == CheckStatus::TimedOut)
         {
             return 3;
+        }
+        if self.only_waits() {
+            return 2;
         }
         i32::from(self.changed_during_run.invalidates())
     }

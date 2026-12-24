@@ -38,6 +38,31 @@ pub(crate) fn unfinished_line(report: &RunReport, max: usize) -> Option<String> 
     Some(crate::budget::clip(&format!("{lead}{names}."), max))
 }
 
+/// What waits for a person's approval, on one line that ends with the command.
+pub(crate) fn waiting_line(report: &RunReport, max: usize) -> Option<String> {
+    let waiting: Vec<&CheckResult> = report.waiting().collect();
+    let first = waiting.first()?;
+    let why = first.not_started.as_ref();
+    let end = why.map_or_else(String::new, |why| format!(". {}", why.fix));
+    let lead = "not run, a person has to approve it first: ";
+    let size = |s: &str| s.chars().count();
+    let room = max.saturating_sub(size(lead) + size(&end));
+    let what: Vec<String> = waiting
+        .iter()
+        .map(|c| match &c.not_started {
+            Some(why) => format!("{} ({})", c.name, why.program),
+            None => c.name.clone(),
+        })
+        .collect();
+    let mut what = what.join(", ");
+    if size(&what) > room {
+        // The names say more than one long command.
+        let names: Vec<&str> = waiting.iter().map(|c| c.name.as_str()).collect();
+        what = names.join(", ");
+    }
+    Some(format!("{lead}{}{end}", crate::budget::clip(&what, room)))
+}
+
 /// Where the time went, and the command for a check that always takes so long. It may be one that was
 /// done: the others had to wait for it.
 fn slowest(report: &RunReport) -> Option<String> {
