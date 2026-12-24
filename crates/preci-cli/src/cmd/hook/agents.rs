@@ -9,7 +9,10 @@ use preci_agents::claude::hook::{
     BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, config_block_message,
     guarded, match_pre_tool_use, pre_tool_use, stop, unchecked_message,
 };
-use preci_agents::{copilot, cursor};
+use preci_agents::claude_like::{self, Like, LikePart};
+use preci_agents::cursor::CursorPart;
+use preci_agents::verify::{EditState, edit_state};
+use preci_agents::{Edit, InstallCtx, Part, codex, copilot, cursor};
 use preci_core::config::{Mode, Trigger};
 
 use super::{CliBackend, OutputMode, emit, force_panic_for_tests, log_error, payload_cwd};
@@ -32,7 +35,7 @@ pub enum CodexEvent {
 }
 
 pub fn codex_hook(args: CodexHookArgs) -> i32 {
-    let stdin = read_stdin();
+    let stdin = codex::claude_payload(&read_stdin());
     let event = format!("{:?}", args.event);
     let (response, cwd) = match args.event {
         CodexEvent::PreToolUse => {
@@ -135,12 +138,104 @@ pub struct CursorHookArgs {
 pub enum CursorEvent {
     /// Before a shell command: run the checks when it is a push or PR.
     BeforeShellExecution,
+    /// When the agent has finished: ask for a run if changes are unchecked.
+    Stop,
+}
+
+/// Another agent that loads preci's hooks for Claude Code or for Cursor. Each is told by what only
+/// its payload has.
+#[derive(Clone, Copy)]
+pub(super) enum Guest {
+    /// The app speaks to these hooks as Claude Code does.
+    Cursor,
+    /// One with another payload.
+    Like(&'static Like),
+}
+
+impl Guest {
+    pub(super) fn of(stdin: &str) -> Option<Guest> {
+        let marks = ["hookEventName", "cursor_version", "prompt_id"];
+        if !marks.iter().any(|mark| stdin.contains(mark)) {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+        let has = |key: &str| v.get(key).is_some();
+        if has("hookEventName") {
+            claude_like::by_name("grok").map(Guest::Like)
+        } else if has("cursor_version") {
+            Some(Guest::Cursor)
+        } else if has("prompt_id") && !has("cwd") {
+            // Claude Code always names the folder, Devin never does.
+            claude_like::by_name("devin").map(Guest::Like)
+        } else {
+            None
+        }
+    }
+
+    /// Whether preci has a hook of its own for `event` there, and it can start. In doubt it has
+    /// none: a push that is checked twice is better than one that is not checked.
+    pub(super) fn has_own(self, event: CodexEvent) -> bool {
+        let (Some(home), Ok(preci_exe)) = (preci_agents::home_dir(), std::env::current_exe())
+        else {
+            return false;
+        };
+        let ctx = InstallCtx {
+            home,
+            config_dir: std::path::PathBuf::new(),
+            preci_exe,
+            repo: None,
+        };
+        let (plan, id) = match (self, event) {
+            (Guest::Cursor, CodexEvent::PreToolUse) => {
+                (CursorPart::new().plan(&ctx), "cursor.beforeshell".into())
+            }
+            (Guest::Cursor, CodexEvent::Stop) => {
+                (CursorPart::new().plan(&ctx), "cursor.stop".into())
+            }
+            (Guest::Like(like), event) => {
+                let event = format!("{event:?}").to_lowercase();
+                (
+                    LikePart::new(like).plan(&ctx),
+                    format!("{}.{event}", like.name),
+                )
+            }
+        };
+        let works = |edit: &Edit| edit.preci_id == id && edit_state(edit) == EditState::Present;
+        plan.is_ok_and(|edits| edits.iter().any(works))
+    }
+}
+
+/// `like` started a hook that preci put there for another agent: answer in its own way, unless it
+/// has one of its own.
+pub(super) fn answer_guest(like: &'static Like, raw: String, event: CodexEvent) -> i32 {
+    if (event == CodexEvent::Stop && !like.stop) || Guest::Like(like).has_own(event) {
+        return 0;
+    }
+    answer_like(like, raw, event)
 }
 
 /// Cursor blocks on anything but valid JSON, so every path here prints a permission.
 pub fn cursor_hook(args: CursorHookArgs) -> i32 {
     let event = format!("{:?}", args.event);
-    let stdin = cursor::claude_payload(&read_stdin());
+    let stdin = read_stdin();
+    if args.event == CursorEvent::Stop {
+        let stdin = cursor::claude_stop_payload(&stdin);
+        let cwd = payload_cwd(&stdin);
+        quiet_panics();
+        let response = cursor::finish_stop(guarded(HOOK_TIMEOUT, move || {
+            force_panic_for_tests();
+            stop(&stdin, &CliBackend)
+        }));
+        if let Some(cause) = &response.cause {
+            log_error("cursor", cwd.as_deref(), &event, cause);
+        }
+        return emit(&response);
+    }
+    // Grok Build in the terminal.
+    if let Some(Guest::Like(like)) = Guest::of(&stdin) {
+        return answer_guest(like, stdin, CodexEvent::PreToolUse);
+    }
+    let stdin = cursor::claude_payload(&stdin);
     let Some(m) = match_pre_tool_use(&stdin) else {
         return emit(&cursor::finish(HookResponse::pass()));
     };
@@ -153,6 +248,86 @@ pub fn cursor_hook(args: CursorHookArgs) -> i32 {
         log_error("cursor", m.cwd.as_deref(), &event, cause);
     }
     emit(&response)
+}
+
+#[derive(Args, Debug)]
+pub struct LikeHookArgs {
+    #[arg(value_enum)]
+    pub event: CodexEvent,
+}
+
+/// The agents of [`claude_like::ALL`].
+pub fn like_hook(name: &str, args: LikeHookArgs) -> i32 {
+    let like = claude_like::by_name(name).expect("every one of these commands is in the table");
+    answer_like(like, read_stdin(), args.event)
+}
+
+fn answer_like(like: &'static Like, raw: String, event: CodexEvent) -> i32 {
+    let stdin = like.claude_payload(&raw, &|name| std::env::var(name).ok());
+    let (response, cwd) = match event {
+        CodexEvent::PreToolUse => {
+            let Some(m) = match_pre_tool_use(&stdin) else {
+                return 0;
+            };
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                pre_tool_use(&stdin, &CliBackend)
+            });
+            (like.finish(response), m.cwd)
+        }
+        CodexEvent::Stop => {
+            let cwd = payload_cwd(&stdin);
+            let folder = cwd.clone();
+            quiet_panics();
+            let response = guarded(HOOK_TIMEOUT, move || {
+                force_panic_for_tests();
+                let response = stop(&stdin, &CliBackend);
+                let speaks = response.exit_code != 0 || !response.stdout.is_empty();
+                if speaks && !may_speak(like, &raw, folder.as_deref()) {
+                    return HookResponse::pass();
+                }
+                response
+            });
+            (stop_json(response), cwd)
+        }
+    };
+    if let Some(cause) = &response.cause {
+        log_error(like.name, cwd.as_deref(), &format!("{event:?}"), cause);
+    }
+    emit(&response)
+}
+
+/// Where the agent gives no sure end to a chain of blocked stops, preci speaks once in a turn. It
+/// remembers the turn as an empty file, and in doubt it stays quiet.
+fn may_speak(like: &Like, stdin: &str, cwd: Option<&std::path::Path>) -> bool {
+    let Some(turn) = like.turn(stdin) else {
+        return true;
+    };
+    let Ok(Some(repo)) = super::repo_at(cwd) else {
+        return false;
+    };
+    let dir = preci_core::paths::PreciPaths::for_repo(&repo)
+        .state
+        .join("stops");
+    if turn.is_empty() || std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let age = old.metadata().and_then(|m| m.modified()).ok();
+        if age
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|a| a > day)
+        {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let name: String = preci_core::hash::canonical_hash(&turn)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    std::fs::File::create_new(dir.join(name)).is_ok()
 }
 
 #[derive(Args, Debug)]

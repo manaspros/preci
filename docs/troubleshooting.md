@@ -51,7 +51,9 @@ preci approve policy
 
 It lists the commands. If you trust them, type the code that it shows, then push again.
 
-An agent gets `needs a human at a terminal` and has to ask you.
+An agent gets `needs a human at a terminal` and has to ask you. If you get it yourself, a variable that
+coding agents set, such as `AGENT`, is set in your terminal. The message names it. Open a terminal that no
+agent started, or unset the variable there.
 
 ### `the checks take longer than your tool may wait`
 

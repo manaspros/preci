@@ -521,6 +521,7 @@ fn describe_push(config: &Config, now: Option<&Installed>) -> (String, bool) {
     let guard_on = now.is_none_or(|n| n.part("guard").on);
     let agents = ["claude", "codex", "copilot", "cursor"]
         .into_iter()
+        .chain(preci_agents::claude_like::ALL.iter().map(|like| like.name))
         .any(works);
     let on = |t: Trigger| config.triggers.contains(&t);
     let push = on(Trigger::Push) && (agents || works("git-hook"));

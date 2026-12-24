@@ -22,6 +22,7 @@ CI run, and your coding agent gets a few lines that say what to fix.
 - [Copilot CLI (beta)](agents/copilot.md): built from GitHub's documentation, not tried in a real session
 - [Cursor (beta)](agents/cursor.md): built from Cursor's documentation, not tried in a real session
 - [Git hook](agents/git-hook.md): every push from a repo is checked, whoever types it
+- [Any other agent](agents/any-agent.md): what works with an agent that has no page of its own
 - [VS Code](editors/vscode.md): failures in the Problems panel, built from the source
 
 ## Guides

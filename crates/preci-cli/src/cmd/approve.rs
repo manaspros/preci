@@ -207,15 +207,16 @@ fn approve_replaced(repo: &preci_core::git::Repo) -> Result<bool, i32> {
     Ok(true)
 }
 
-/// An environment variable of a coding agent is set. The other two reasons for agent output
-/// (a flag, a pipe) are ruled out here.
+/// An environment variable of a coding agent is set, also where `CI` is.
 pub(super) fn agent_started_this() -> bool {
-    use crate::output::{OutputMode, detect_mode};
-    detect_mode(false, &|name| std::env::var(name).ok(), true) == OutputMode::Agent
+    preci_core::agent::detect_now().is_some()
 }
 
 /// Show `prompt` and have a person type the code in it. `Err` is the exit code, after a message.
 pub(super) fn person_agrees(asks: &Asks, prompt: &dyn Fn(&str) -> String) -> Result<(), i32> {
+    if agent_started_this() {
+        return Err(asks.refuse());
+    }
     let agreed = match test_code() {
         Some(code) => {
             println!("{}", prompt(&code));
@@ -252,10 +253,17 @@ impl<'a> Asks<'a> {
     }
 
     pub fn refuse(&self) -> i32 {
-        eprintln!(
-            "{} needs a human at a terminal — ask the user to run: {self}",
-            self.command
-        );
+        match preci_core::agent::variable_now() {
+            // It can also be a person who has the variable set for another reason.
+            Some(name) => eprintln!(
+                "{} needs a human at a terminal, and {name} is set, so a coding agent may have started this. An agent has to ask the user. If you are the user, open a terminal that no agent started, or unset {name} in yours, and run there: {self}",
+                self.command
+            ),
+            None => eprintln!(
+                "{} needs a human at a terminal — ask the user to run: {self}",
+                self.command
+            ),
+        }
         1
     }
 }

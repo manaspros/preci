@@ -305,7 +305,7 @@ Add a part of preci: a coding agent, a git hook, shared checks and more
 
 ###### **Arguments:**
 
-* `<PART>` — What to add: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server. Without it, preci lists them and says which are on
+* `<PART>` — What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server. Without it, preci lists them and says which are on
 * `<VALUE>` — For `shared`: the repo with the shared checks, as `owner/name` or `host/owner/name`
 
 ###### **Options:**
@@ -321,7 +321,7 @@ Undo `preci add`
 
 ###### **Arguments:**
 
-* `<PART>` — What to remove: claude, codex, copilot, cursor, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server
+* `<PART>` — What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server
 
 ###### **Options:**
 
