@@ -9,7 +9,7 @@ preci runs this repo's checks on your machine and tells you what would fail in C
 
 ## Before you push
 
-1. Run `preci run --agent`. It prints a short digest (at most about 400 tokens).
+1. Run `preci run --agent`. It prints a short digest (at most about 400 tokens). When it says that the run goes on in the background (exit code 3, or 1 in some PowerShell tools), use the `preci wait` command it prints, and don't start the checks again.
 2. Fix every line marked `NEW`. Those failures are caused by your change.
 3. Lines marked `BASE-FAILING` already fail on the base branch. If a check has nothing else, it is a warning and the push goes ahead. Tell the user, and fix them only if asked.
 4. Lines marked `FLAKY` pass and fail without code changes. Re-run once; do not chase them.

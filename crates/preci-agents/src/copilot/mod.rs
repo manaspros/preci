@@ -1,6 +1,6 @@
 //! The GitHub Copilot CLI adapter (beta): hooks and MCP server.
 //!
-//! # Copilot CLI facts this adapter relies on (checked 2026-12-22)
+//! # Copilot CLI facts this adapter relies on (checked 2026-12-24)
 //!
 //! From <https://docs.github.com/en/copilot/reference/hooks-reference> and
 //! <https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-hooks>:
@@ -9,9 +9,8 @@
 //! - A command entry may use `exec` + `args`, which starts the program with no shell, so a preci
 //!   path with spaces needs no quoting. `timeoutSec` is in seconds (default 30).
 //! - The PascalCase names `PreToolUse` and `Stop` get Claude-shaped, snake_case payloads; the
-//!   shell tool is reported as `Bash` on every platform, PowerShell included. preci sets no
-//!   matcher (none is documented for `exec` entries), so it sees every tool call and leaves at
-//!   once unless it is a push or PR.
+//!   shell tool is reported as `Bash` on every platform, PowerShell included, and the `matcher`
+//!   `Bash` of a PascalCase `PreToolUse` covers both. So preci isn't started for other tools.
 //! - PreToolUse: exit 0 with `{"permissionDecision":"deny","permissionDecisionReason":...}`
 //!   denies. **Any other non-zero exit denies too**, so preci always exits 0. A timeout does not
 //!   deny. There is no way to add context to an allowed call.
@@ -29,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::claude::hook::HookResponse;
+use crate::claude::hook::{ANY_SHELL, HookResponse};
 use crate::claude::on_path;
 use crate::{Edit, EditKind, InstallCtx, Part, Result};
 
@@ -110,11 +109,13 @@ impl Part for CopilotPart {
         if !crate::has_version(&hooks) {
             edits.push(insert(&hooks, "/version", "copilot.version", json!(1)));
         }
+        let mut push = entry("pre-tool-use");
+        push["matcher"] = "Bash".into();
         edits.push(insert(
             &hooks,
             "/hooks/PreToolUse/-",
             "copilot.pretooluse",
-            entry("pre-tool-use"),
+            push,
         ));
         edits.push(insert(
             &hooks,
@@ -127,7 +128,7 @@ impl Part for CopilotPart {
 }
 
 /// Copilot's stdin as the shared decision code reads it. Copilot calls every shell `Bash`, so on
-/// Windows the command is read as PowerShell, and `tool_input` may arrive as a JSON string.
+/// Windows the command can be PowerShell or bash, and `tool_input` may arrive as a JSON string.
 /// Input preci cannot read is passed on unchanged and matches nothing.
 pub fn claude_payload(stdin: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(stdin) else {
@@ -139,7 +140,7 @@ pub fn claude_payload(stdin: &str) -> String {
         v["tool_input"] = parsed;
     }
     if cfg!(windows) && v.get("tool_name").and_then(Value::as_str) == Some("Bash") {
-        v["tool_name"] = "PowerShell".into();
+        v["tool_name"] = ANY_SHELL.into();
     }
     v.to_string()
 }

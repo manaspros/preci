@@ -37,7 +37,8 @@ pub fn preci_command() -> Command {
 
 /// A command for `program` whose home, and preci's, Claude Code's, Codex's and Copilot's config folders,
 /// are
-/// throwaway folders. None of them exists yet, except the home itself.
+/// throwaway folders. None of them exists yet, except the home itself. It doesn't look like a
+/// command of a coding agent, also when an agent runs the tests.
 pub fn sandboxed(program: impl AsRef<OsStr>) -> Command {
     // Release builds do not know PRECI_HOME, and on Windows HOME does not move the home folder.
     if cfg!(all(windows, not(debug_assertions))) {
@@ -52,6 +53,13 @@ pub fn sandboxed(program: impl AsRef<OsStr>) -> Command {
 }
 
 fn point_at(cmd: &mut Command, home: &Path) {
+    for name in preci_core::agent::variables() {
+        cmd.env_remove(name);
+    }
+    // Without them, these agents have their folders in the home folder.
+    for name in ["GROK_HOME", "QWEN_HOME"] {
+        cmd.env_remove(name);
+    }
     cmd.env("PRECI_TEST_ROOT", std::env::temp_dir())
         .env("PRECI_HOME", home)
         .env("HOME", home)

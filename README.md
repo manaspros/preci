@@ -163,7 +163,7 @@ Optional: many repos can use the checks of one git repo. [Set up a team](docs/ge
   [for an agent](docs/agents/install.md)
 - **Agents:** [Claude Code](docs/agents/claude-code.md), [Codex](docs/agents/codex.md),
   [Copilot CLI](docs/agents/copilot.md) and [Cursor](docs/agents/cursor.md) (both beta),
-  [git hook](docs/agents/git-hook.md)
+  [any other agent](docs/agents/any-agent.md), [git hook](docs/agents/git-hook.md)
 - **Reference:** [command line](docs/reference/cli.md), [`.preci.yml`](docs/reference/config.md),
   [MCP tools](docs/reference/mcp.md)
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)

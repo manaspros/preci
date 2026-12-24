@@ -23,6 +23,8 @@ pub(crate) fn check() {
         ("config folder", preci_agents::config_dir()),
         ("CLAUDE_CONFIG_DIR", config_dir_var().map(PathBuf::from)),
         ("CODEX_HOME", set("CODEX_HOME")),
+        ("GROK_HOME", set("GROK_HOME")),
+        ("QWEN_HOME", set("QWEN_HOME")),
     ];
     for (what, folder) in folders {
         let Some(folder) = folder else { continue };

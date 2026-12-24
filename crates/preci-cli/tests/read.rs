@@ -366,6 +366,7 @@ fn fake_manifest(config: &Path) {
                 before_sha256: None,
                 original_bytes_path: None,
                 after_sha256: None,
+                made_folders: None,
             },
             ManifestEntry {
                 part: "codex-mcp".into(),
@@ -379,6 +380,7 @@ fn fake_manifest(config: &Path) {
                 before_sha256: None,
                 original_bytes_path: None,
                 after_sha256: None,
+                made_folders: None,
             },
         ],
     };

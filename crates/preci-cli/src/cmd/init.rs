@@ -6,7 +6,7 @@ use preci_core::config::{CheckDef, CheckKind, Config, Trigger, Where, parse_conf
 use preci_discover::{DiscoveredCheck, NotHere, Note, Why};
 use serde::Serialize;
 
-use super::setup::interactive_now;
+use super::setup::cannot_ask_now;
 use super::store::fail;
 use crate::resolve::{DEFAULT_GUARD, DEFAULT_MODE};
 use crate::shared::shown;
@@ -67,9 +67,11 @@ pub fn init(args: InitArgs) -> i32 {
     }
 
     if !args.yes {
-        if !interactive_now() {
+        if let Some(why) = cannot_ask_now() {
+            let way_out = why.way_out("preci init").map(|text| format!(" {text}"));
             println!(
-                "preci did not save anything because there is no terminal to ask in. Run `preci init --yes` to save these as .preci.yml."
+                "preci did not save anything because {why}. Run `preci init --yes` to save these as .preci.yml.{}",
+                way_out.unwrap_or_default()
             );
             return 0;
         }
