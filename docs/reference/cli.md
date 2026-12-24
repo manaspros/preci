@@ -48,11 +48,11 @@ This document contains the help content for the `preci` command-line program.
 
 Local CI for coding agents: run your checks before you push.
 
-**Usage:** `preci [COMMAND]`
+**Usage:** `preci [-- <COMMAND>...] [COMMAND]`
 
 ###### **Subcommands:**
 
-* `run` — Run the checks for this repo, or one command of your own after `--`
+* `run` — Run the checks for this repo
 * `wait` — Wait for a run to finish and print its digest
 * `mcp` — Serve preci to coding agents over MCP (stdio). Started by the agent, not by hand
 * `ci` — Show why a hosted GitHub Actions run failed (the part `ci`)
@@ -80,15 +80,19 @@ Local CI for coding agents: run your checks before you push.
 * `host` — Run checks for other computers of your org
 * `quarantine` — Excuse a flaky test in the org's policy, for at most 30 days
 
+###### **Arguments:**
+
+* `<COMMAND>` — Run one command of your own, and keep it from running the computer out of memory: `preci -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there is no result, for example because there was not enough memory
+
 ## `preci run`
 
-Run the checks for this repo, or one command of your own after `--`
+Run the checks for this repo
 
-**Usage:** `preci run [OPTIONS] [-- <COMMAND>...]`
+**Usage:** `preci run [OPTIONS]`
 
 ###### **Arguments:**
 
-* `<COMMAND>` — Run this command instead of the checks, and keep it from running the computer out of memory: `preci run -- npm test`, or `preci -- npm test` for short. Its output and exit code stay as they are. Exit code 3 means that there was not enough memory for a result
+* `<COMMAND>` — Not taken: see [`super::Cli::typed`]. Here only to say so
 
 ###### **Options:**
 

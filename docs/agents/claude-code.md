@@ -93,11 +93,35 @@ only, so the hook works around that:
 
 - When Claude Code asks about a changed command, you can choose not to be asked again. It then allows exactly
   this command, `Bash(preci -- npm test)`, and the hook goes on changing it.
-- Don't allow `Bash(preci -- *)` or `Bash(preci run *)`: that allows every command, because any can stand
-  behind it. Claude Code offers the second one by itself for the long form `preci run -- npm test`, so
-  the hook and preci's messages use the short one.
+- In PowerShell the hook leaves a command with `--` in it alone, such as `npm test -- --watch=false`. `npm` is a
+  script there, and PowerShell takes the first `--` out. Behind `preci --` it would stay.
+- In WSL the hook changes nothing. An organization can keep rules in the registry of Windows, where preci
+  can't look.
 - The hook doesn't see functions and aliases of your shell, or rules that you allowed for one session only.
 - If another hook changes the same command, Claude Code takes one of the two changes.
+
+## Rules and `preci --`
+
+Claude Code compares its rules with the command as it is typed. So `Bash(npm test)` as a `deny` rule doesn't stop
+`preci -- npm test`. The hooks of `preci add claude` and `preci add memory` both look at the command behind
+`preci --`, also when preci is written with its path, in quotes or inside of `bash -c`:
+
+| Your settings | What happens to `preci -- npm test` |
+|---|---|
+| A `deny` rule could be about `npm test` | it is denied |
+| An `ask` rule could be about it | Claude Code asks you |
+| preci can't read all rules, or some came with `--settings` or `--disallowedTools` | Claude Code asks you |
+| No such rule | nothing; Claude Code goes on as always |
+
+- The hooks only make this stricter. They never allow anything.
+- They look at the start of a rule and would rather stop too much. The message names the command without preci:
+  started that way, your rules decide about it.
+- Without either hook nothing looks behind `preci --`. Then add rules for that form too, such as
+  `Bash(preci -- npm test *)`, or deny `Bash(preci -- *)`.
+- Don't allow `Bash(preci -- *)` or `Bash(preci *)`: that allows every command, because any can stand behind it.
+  `Bash(preci run *)` is fine. `preci run` runs the checks of the repo and takes no command.
+- In Bash, Claude Code takes `npm.cmd test` for another command than `npm test`. In PowerShell a `deny` rule for
+  `npm test` also stops `npm.cmd test`, but an `allow` rule doesn't allow it.
 
 ## Try the hook without Claude
 

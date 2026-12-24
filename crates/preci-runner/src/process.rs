@@ -117,19 +117,11 @@ pub(crate) fn spawn(
 /// Start a command with preci's own stdin, stdout and stderr, and with the environment that preci
 /// got, so that it can't tell the difference.
 pub(crate) fn spawn_same(def: &CheckDef, share: &Share) -> io::Result<Tree> {
-    use std::io::IsTerminal;
     let dir = def.cwd.as_deref().unwrap_or(Path::new("."));
     let env = std::env::vars_os().collect();
-    let terminal = std::io::stdin().is_terminal()
-        || std::io::stdout().is_terminal()
-        || std::io::stderr().is_terminal();
-    let group = match terminal {
-        true => Group::Session,
-        false => Group::Own,
-    };
     let start = shell::start_as_typed(&def.run, dir)?;
     let run = |start: &Start| {
-        start_tree(start, def, dir, Some(&env), share, group, |cmd| {
+        start_tree(start, def, dir, Some(&env), share, Group::Session, |cmd| {
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
@@ -151,8 +143,8 @@ enum Group {
     /// A process group of its own.
     Own,
     /// A session of its own. In the session of a terminal, a group in the background that reads from
-    /// the terminal is stopped. From another session it can read and write.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// the terminal is stopped, and stays so for ever. From another session it can read and write what
+    /// it got, and opening `/dev/tty` fails at once.
     Session,
 }
 

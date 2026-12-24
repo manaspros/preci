@@ -209,7 +209,13 @@ impl Parser<'_> {
                 '"' => return Some(()),
                 '\\' => match self.chars.next()? {
                     '\n' => {}
-                    c => now.push(c.encode_utf8(&mut [0; 4])),
+                    c => {
+                        // In front of any other letter it stays, as in `"C:\tools"`.
+                        if !['$', '`', '"', '\\'].contains(&c) {
+                            now.push("\\");
+                        }
+                        now.push(c.encode_utf8(&mut [0; 4]));
+                    }
                 },
                 '`' => self.backticks(now)?,
                 '$' => self.dollar(now)?,
@@ -316,7 +322,8 @@ mod tests {
 
     #[test]
     fn commands_are_split_as_a_shell_does() {
-        let cases: [(&str, &[&str]); 12] = [
+        let cases: [(&str, &[&str]); 13] = [
+            (r#""C:\a b\c.exe" "x\"\$y""#, &[r#"C:\a b\c.exe|x"$y"#]),
             (
                 "npm ci\nnpm test -- 'a b' # no; not this",
                 &["npm|ci", "npm|test|--|a b"],

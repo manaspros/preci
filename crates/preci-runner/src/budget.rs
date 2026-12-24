@@ -69,7 +69,7 @@ pub enum Ends {
     No,
 }
 
-/// What is special about a command that somebody typed (`preci run --`).
+/// What is special about a command that somebody typed (`preci --`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Typed {

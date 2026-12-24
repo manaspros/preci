@@ -71,16 +71,28 @@ impl Starter {
         self.chain.iter().filter(shell).map(|p| p.id).collect()
     }
 
-    /// Whether the command is to go on without whoever started it, as `nohup` says.
-    pub fn is_let_go(&self) -> bool {
-        let nohup = |p: &Process| {
-            let line = p.command_line.as_deref().unwrap_or_default();
-            program_of(line) == "nohup"
-        };
-        self.chain.iter().any(nohup) || ignores_hangup()
+    /// The shell that the command was typed into, such as `bash` or `powershell`.
+    pub fn shell(&self) -> Option<String> {
+        const PASS_ON: [&str; 6] = ["env", "nice", "nohup", "time", "timeout", "winpty"];
+        let lines = self.chain.iter().filter_map(|p| p.command_line.as_deref());
+        let mut names = lines.map(program_of);
+        names.find(|n| SHELLS.contains(&n.as_str()) && !PASS_ON.contains(&n.as_str()))
     }
 
-    /// Whether one of them has ended. Then nobody reads the output any more.
+    /// Whether the command is to go on without whoever started it, as `nohup` says. `nohup` starts a
+    /// program with SIGHUP ignored, and on Unix nothing else is left of it. But when the program
+    /// behind the shells ignores the signal too, the command only got that from there.
+    pub fn is_let_go(&self) -> bool {
+        const HANGUP: u128 = 1;
+        let nohup =
+            |p: &Process| p.command_line.as_deref().map(program_of).as_deref() == Some("nohup");
+        let ignores = |id| ignored_signals(id).is_some_and(|mask| mask & HANGUP != 0);
+        self.chain.iter().any(nohup)
+            || (ignores(std::process::id()) && !self.program().is_some_and(|p| ignores(p.id)))
+    }
+
+    /// Whether one of them has ended. Then nobody reads the output any more. Asked all the time, so it
+    /// starts no program. In doubt it is `false`.
     pub fn is_gone(&self) -> bool {
         #[cfg(windows)]
         return self
@@ -93,9 +105,30 @@ impl Starter {
                 return false;
             };
             std::os::unix::process::parent_id() != first.id
-                || self.chain[1..].iter().any(|p| status(p.id).is_none())
+                || self.chain[1..].iter().any(|p| has_ended(p.id))
         }
     }
+}
+
+/// Only when the system says that there is no such process, or that only its exit code is left.
+#[cfg(unix)]
+fn has_ended(id: u32) -> bool {
+    let id_there = i32::try_from(id)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    let gone = id_there
+        .is_some_and(|id| rustix::process::test_kill_process(id) == Err(rustix::io::Errno::SRCH));
+    #[cfg(target_os = "linux")]
+    let gone = gone
+        || std::fs::read_to_string(format!("/proc/{id}/stat"))
+            .is_ok_and(|stat| state_of(&stat).is_some_and(|s| ["Z", "X"].contains(&s)));
+    gone
+}
+
+/// What comes after the name, which may hold spaces and brackets.
+#[cfg(target_os = "linux")]
+fn state_of(stat: &str) -> Option<&str> {
+    stat[stat.rfind(')')? + 1..].split_whitespace().next()
 }
 
 /// `bash` for `/usr/bin/bash -c "npm test"`, `"C:\Program Files\Git\bin\bash.exe" -c x` and `-zsh`.
@@ -115,31 +148,30 @@ fn program_of(command_line: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(name).to_string()
 }
 
-/// `nohup` starts a program with SIGHUP ignored.
-fn ignores_hangup() -> bool {
+/// The signals that a process ignores, signal 1 in the lowest bit. `None` when nobody says, and on
+/// Windows, which has no such thing.
+pub fn ignored_signals(id: u32) -> Option<u128> {
     #[cfg(target_os = "linux")]
-    let mask = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|text| {
-            let line = text.lines().find_map(|l| l.strip_prefix("SigIgn:"));
-            Some(line?.trim().to_string())
-        });
+    let mask = {
+        let text = std::fs::read_to_string(format!("/proc/{id}/status")).ok()?;
+        let line = text.lines().find_map(|l| l.strip_prefix("SigIgn:"));
+        line?.to_string()
+    };
     #[cfg(all(unix, not(target_os = "linux")))]
     let mask = {
         let mut cmd = crate::proc::command("ps");
-        cmd.args(["-o", "sigignore=", "-p", &std::process::id().to_string()]);
-        let out = cmd.stdin(std::process::Stdio::null()).output().ok();
-        out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        crate::proc::told_by(cmd.args(["-o", "sigignore=", "-p", &id.to_string()]))?
     };
     #[cfg(windows)]
-    let mask: Option<String> = None;
-    mask.is_some_and(|mask| has_hangup(&mask))
+    let mask = {
+        let _ = id;
+        String::new()
+    };
+    read_mask(&mask)
 }
 
-/// SIGHUP is signal 1, the lowest bit.
-fn has_hangup(mask: &str) -> bool {
-    let digits = mask.trim_start_matches("0x");
-    u128::from_str_radix(digits, 16).is_ok_and(|bits| bits & 1 == 1)
+fn read_mask(mask: &str) -> Option<u128> {
+    u128::from_str_radix(mask.trim().trim_start_matches("0x"), 16).ok()
 }
 
 #[cfg(windows)]
@@ -206,8 +238,7 @@ fn status(id: u32) -> Option<(u32, Option<String>)> {
 fn status(id: u32) -> Option<(u32, Option<String>)> {
     let mut cmd = crate::proc::command("ps");
     cmd.args(["-ww", "-o", "stat=,ppid=,command=", "-p", &id.to_string()]);
-    let said = cmd.stdin(std::process::Stdio::null()).output().ok()?.stdout;
-    let said = String::from_utf8_lossy(&said);
+    let said = crate::proc::told_by(&mut cmd)?;
     let (stat, rest) = said.trim().split_once(char::is_whitespace)?;
     let rest = rest.trim_start();
     let (parent, line) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -240,8 +271,30 @@ mod tests {
 
     #[test]
     fn reads_the_mask_of_ignored_signals() {
-        assert!(has_hangup("0000000000000001") && has_hangup("0x1001"));
-        assert!(!has_hangup("0000000000001006") && !has_hangup("") && !has_hangup("-"));
+        assert_eq!(read_mask("\t0000000000000003\n"), Some(3));
+        assert_eq!(read_mask("0x1001"), Some(0x1001));
+        assert_eq!((read_mask(""), read_mask("-")), (None, None));
+    }
+
+    /// A `ps` that fails or hangs says nothing, and then the command must live on.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_process_that_is_not_there_has_ended() {
+        let mut child = crate::proc::command("sleep").arg("60").spawn().unwrap();
+        assert!(!has_ended(child.id()));
+        assert!(!has_ended(1), "of another user");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(has_ended(child.id()));
+        assert!(!has_ended(u32::MAX), "no number of a process");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sees_what_this_process_ignores() {
+        // Rust has SIGPIPE ignored, which is signal 13.
+        let mask = ignored_signals(std::process::id()).unwrap();
+        assert_eq!(mask >> 12 & 1, 1, "{mask:x}");
     }
 
     #[test]

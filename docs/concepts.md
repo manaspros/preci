@@ -207,8 +207,7 @@ when the push goes ahead.
 
 ### Your own commands
 
-`preci -- <command>` runs any one command with the same protection, also outside a git repo. It is short for
-`preci run -- <command>`:
+`preci -- <command>` runs any one command with the same protection, also outside a git repo:
 
 ```sh
 preci -- cargo test --workspace
@@ -221,14 +220,15 @@ preci -- cargo test --workspace
 - When memory runs out, preci stops the command and ends with exit code 3. It says that this is no
   failure of the code, what used most of the memory, and what to run next. That is never a pass.
 - A build, test or lint that preci knows then runs once more, alone and with fewer workers. That happens only
-  if the first try can't change the second: no input from a pipe or a file, and no output yet in a file. If
-  stdout is a pipe, preci can't tell, so there is no second try. Any other command can have changed something,
-  so it never runs twice. Without a second try the next run gets fewer workers.
+  if the first try can't change the second: no input from a pipe or a file, and nothing written yet to a file.
+  If stdout or stderr is a pipe, preci can't tell, so there is no second try. Any other command can have
+  changed something, so it never runs twice. Without a second try the next run gets fewer workers.
 - If the command fails by itself while little memory was left, its own exit code stays, with a hint.
 - It is no run of the checks: it isn't in `preci status`, and doesn't count for a push, a saved pass
   or a signoff.
 - The command ends when the shell or the agent that started it does. preci says so, with exit code 3. With
-  `nohup` in front the command goes on.
+  `nohup` in front the command goes on. If you started the agent itself with `nohup`, preci can't see
+  another `nohup` on macOS and Linux, and stops the command when the agent ends.
 - When the command has ended by itself, preci leaves alone what it left running, such as the servers of Gradle,
   MSBuild or sccache.
 - Both ends of a pipe may use preci: `preci -- a | preci -- b` don't wait for each other.
@@ -236,8 +236,15 @@ preci -- cargo test --workspace
   server, so start servers without it. If something waits for one, the line says so at once.
 - The time in the line, up to 10 minutes, counts for the time limit of an agent's shell tool. If the agent
   gives up, the command ends too.
-- On macOS and Linux a command that is started from a terminal gets a session of its own. It can read
-  what you type, and Ctrl C reaches it. It can't open `/dev/tty`, and Ctrl Z doesn't pause it.
+- On macOS and Linux the command gets a session of its own. It can read what you type, and Ctrl C reaches
+  it. It can't open `/dev/tty`, so a program that asks for a password there fails at once, and Ctrl Z
+  doesn't pause it.
+- `preci run` never takes a command. It runs the checks of the repo and nothing else.
+
+The permission rules of an agent are about the command as it is typed. A rule for `npm test` says nothing
+about `preci -- npm test`. For Claude Code, preci's hooks
+[look at the command behind it](agents/claude-code.md#rules-and-preci). Other agents have no such hook, so there allow
+only whole commands behind `preci --`.
 
 `preci add memory` lets [Claude Code](agents/claude-code.md#safe-builds) do this by itself.
 

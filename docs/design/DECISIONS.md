@@ -1057,29 +1057,42 @@
 - Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
 - Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.
 
-## `preci run -- <command>` and the part `memory`
+## `preci -- <command>` and the part `memory`
 
 - Date: 2026-12-24
 - Problem: builds and tests that an agent starts by itself were outside of the shared budget, and could still run the computer out of memory.
-- Decision: `preci run -- <command>` puts one command under the protection of a check. Its streams are preci's own, so preci doesn't read the output. Only what preci measured makes a shortage, never the words of the command.
+- Decision: `preci -- <command>` puts one command under the protection of a check. Its streams are preci's own, so preci doesn't read the output. Only what preci measured makes a shortage, never the words of the command.
 - Decision: a shortage ends with exit code 3 and is no pass. Only a command that the rule for workflow steps knows as a check or a build runs a second time.
 - Decision: it stops the command when a shell or agent above it has ended. A killed agent leaves its shells behind, so looking at the parent alone isn't enough.
 - Decision: the part `memory` is a hook of its own and off by default, because it changes what the agent runs.
 - Decision: the hook never returns a permission decision. Claude Code checks its rules for the changed command only (tried with 2.1.358: a deny rule for the old command no longer worked). So the hook changes a command only after it has read all settings files and found no rule that could be about it. In doubt it does nothing.
 - Decision: no hook for Codex. It takes a changed command only together with `allow`, which would skip the person's approval.
 - Limit: rules that a person allowed for one session, aliases and functions of the shell, and changes by other hooks are not visible to the hook.
-- Limit: on macOS and Linux a command from a terminal runs in its own session, without `/dev/tty` and Ctrl Z.
+- Limit: on macOS and Linux a command runs in its own session, without `/dev/tty` and Ctrl Z.
 - Affects: `preci_runner::command`, `preci_discover::typed`, `preci_core::starter`, `preci hook claude memory`.
 
 ## A typed command never passes by its second try alone
 
 - Date: 2026-12-24
-- Problem: after a stop for memory, the second try got an empty input, because the first one had read the pipe. `echo "bad code" | preci run -- node test.js` passed. The output of both tries also ended up in one report.
-- Decision: a second try only when stdin is a terminal, the null device or closed, and when stdout is one of these or a file that has not changed since the start. A pipe on stdout counts as written, because nobody can tell. Otherwise exit code 3, and the next run gets a quarter of the workers.
+- Problem: after a stop for memory, the second try got an empty input, because the first one had read the pipe. `echo "bad code" | preci -- node test.js` passed. The output of both tries also ended up in one report.
+- Decision: a second try only when stdin is a terminal, the null device or closed, and when stdout and stderr are each one of these or a file that has not changed since the start. A pipe counts as written, because nobody can tell. Otherwise exit code 3, and the next run gets a quarter of the workers.
 - Decision: after a normal end preci releases what the command left behind. Only a stop for memory or a lost starter kills the whole tree.
 - Decision: two commands in one pipeline don't wait for each other. preci knows them by a shell above both, a pipe on stdout of one and on stdin of the other. Commands that only share the pipes of their shell do wait. Both together may take too much, and then the watching stops one.
 - Decision: nothing waits for a command that is known as a server or a watcher. Its memory still counts. For a command that nobody knows, the waiting line says what to do if it is a server.
-- Decision: a command whose starter has ended says so and ends with 3. `nohup`, or SIGHUP ignored, turns that watching off.
-- Decision: `preci -- <command>` is short for `preci run -- <command>`, and the only form that preci suggests. Asked not to ask again, Claude Code 2.1.358 allows `preci run *` for the long form, which is every command, and exactly the one command for the short form (tried).
+- Decision: a command whose starter has ended says so and ends with 3. `nohup`, or SIGHUP ignored, turns that watching off. If the agent itself ignores SIGHUP, the command only got it from there, and the watching stays on.
 - Limit: agents often connect stdout to a pipe or a file, so a second try is rare there.
 - Affects: `preci_runner::command`, `streams`, `budget::Typed`, `Tree::release`, `preci_core::starter`, `preci hook claude memory`.
+
+## `preci run` takes no command, and preci is no way around a rule
+
+- Date: 2026-12-24
+- Problem: `preci run -- <command>` made every permission rule for `preci run` a rule for every command. Who had allowed `Bash(preci run *)` for the checks would have allowed `preci run -- rm -rf ~`.
+- Decision: `preci -- <command>` is the only form. `preci run` with a command says so and ends with 1.
+- Tried with Claude Code 2.1.358, what it offers for "don't ask again": `preci run *` for `preci run --agent`, which now is only about checks, and exactly the one command for `preci -- npm test` and for the form with preci's whole path.
+- Problem: a deny or ask rule for `npm test` is not about `preci -- npm test` for Claude Code.
+- Decision: the hooks of the parts `claude` and `memory` look for the command behind `preci --` and deny or ask when a rule could be about it. They never allow. This changes "the hook never returns a permission decision" of the part `memory`: it may now return the two strict ones.
+- Decision: in doubt a rule matches. When the rules can't be read, the hook asks, and names the command without preci, for which Claude Code applies its rules itself.
+- Decision: a question about a command that also pushes is a denial, because the checks of the push would not run.
+- Decision: in WSL the part `memory` changes nothing, because rules can be in the registry of Windows. The look behind `preci --` uses the rules that it can read there.
+- Limit: without one of the two hooks, and with other agents, nothing looks behind `preci --`. The skill and the MCP text tell the agent not to use it for a command that is denied or needs a question.
+- Affects: `preci_cli::cmd::Cli::typed`, `cmd/hook/rules.rs`, `preci_discover::typed::behind_preci`, the skill, the MCP instructions.

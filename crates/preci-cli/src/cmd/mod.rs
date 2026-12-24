@@ -1,7 +1,6 @@
 //! One file per subcommand. A new command adds a variant to [`Commands`], an arm to
 //! [`dispatch`], and its own module here.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -49,21 +48,18 @@ pub struct Cli {
     /// With no command, preci opens a guided setup.
     #[command(subcommand)]
     pub command: Option<Commands>,
-}
-
-/// `preci -- npm test` is short for `preci run -- npm test`. Claude Code, asked not to ask again about a
-/// command, allows all that starts with `preci run`, but only this one with `preci --`.
-pub fn spelled_out<T: Into<OsString>>(args: impl IntoIterator<Item = T>) -> Vec<OsString> {
-    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    if args.get(1).is_some_and(|arg| arg == "--") {
-        args.insert(1, "run".into());
-    }
-    args
+    /// Run one command of your own, and keep it from running the computer out of memory:
+    /// `preci -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there is
+    /// no result, for example because there was not enough memory.
+    // Not behind `preci run`: a permission rule for `preci run` allows the checks of the repo, and must
+    // not allow every command.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub typed: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Run the checks for this repo, or one command of your own after `--`.
+    /// Run the checks for this repo.
     Run(run::RunArgs),
     /// Wait for a run to finish and print its digest.
     Wait(wait::WaitArgs),
@@ -134,6 +130,7 @@ pub fn run_cli(cli: Cli) -> i32 {
     crate::machine::enable();
     match cli.command {
         Some(command) => dispatch(command),
+        None if !cli.typed.is_empty() => run_command::run_command(cli.typed),
         None => setup::setup(),
     }
 }

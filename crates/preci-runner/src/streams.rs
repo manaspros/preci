@@ -1,7 +1,7 @@
-//! What preci's own stdin and stdout are, which a typed command gets as they are.
+//! What preci's own stdin, stdout and stderr are, which a typed command gets as they are.
 
 use std::fs::File;
-use std::io::{IsTerminal, Seek, stdin, stdout};
+use std::io::{IsTerminal, Seek, stderr, stdin, stdout};
 
 #[cfg(unix)]
 use std::os::fd::AsFd as AsStream;
@@ -14,8 +14,8 @@ pub(crate) fn input_can_be_read_again() -> bool {
     stdin().is_terminal() || is_closed(&stdin()) || is_null(&stdin())
 }
 
-/// stdout before a try.
-pub(crate) struct Output(Kind);
+/// stdout and stderr before a try.
+pub(crate) struct Output([Kind; 2]);
 
 #[derive(PartialEq)]
 enum Kind {
@@ -27,26 +27,31 @@ enum Kind {
     Unknown,
 }
 
-impl Output {
-    pub(crate) fn now() -> Output {
-        let out = stdout();
-        if out.is_terminal() || is_closed(&out) || is_null(&out) {
-            return Output(Kind::Shown);
+impl Kind {
+    fn of(stream: &(impl AsStream + IsTerminal)) -> Kind {
+        if stream.is_terminal() || is_closed(stream) || is_null(stream) {
+            return Kind::Shown;
         }
         // Windows describes a pipe as if it were an empty file.
-        if pipe_of(&out).is_some() {
-            return Output(Kind::Unknown);
+        if pipe_of(stream).is_some() {
+            return Kind::Unknown;
         }
         // The copy shares its place in the file with the original.
-        let file = copy(&out).filter(|f| f.metadata().is_ok_and(|m| m.is_file()));
+        let file = copy(stream).filter(|f| f.metadata().is_ok_and(|m| m.is_file()));
         let state =
             file.and_then(|mut f| Some((f.metadata().ok()?.len(), f.stream_position().ok()?)));
-        Output(state.map_or(Kind::Unknown, |(length, place)| Kind::File(length, place)))
+        state.map_or(Kind::Unknown, |(length, place)| Kind::File(length, place))
+    }
+}
+
+impl Output {
+    pub(crate) fn now() -> Output {
+        Output([Kind::of(&stdout()), Kind::of(&stderr())])
     }
 
-    /// Whether nothing of a try can be left in it.
+    /// Whether nothing of a try can be left in either.
     pub(crate) fn is_untouched(&self) -> bool {
-        self.0 != Kind::Unknown && Output::now().0 == self.0
+        !self.0.contains(&Kind::Unknown) && Output::now().0 == self.0
     }
 }
 

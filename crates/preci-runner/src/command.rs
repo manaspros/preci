@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use preci_core::config::CheckDef;
 use preci_core::report::{Resource, Shortage, size_of};
-use preci_core::starter::Starter;
+use preci_core::starter::{Starter, ignored_signals};
 
 pub use crate::budget::Ends;
 use crate::budget::Typed;
@@ -52,6 +52,8 @@ pub enum Ending {
     Exited { code: i32, hint: Option<String> },
     /// As shells number it: 127 for a program that isn't there, 126 for one that can't be run.
     NotStarted { code: i32, why: String },
+    /// Nobody can tell how it ended.
+    Lost { why: String },
     /// There is no result.
     NoMemory { shortage: Shortage, tries: Tries },
     /// Whoever started preci has ended, so nobody reads the output. There is no result either.
@@ -75,7 +77,7 @@ pub enum Tries {
 pub async fn run(command: &Command, by: &Governed, tell: impl Fn(String)) -> Ending {
     let def = &command.def;
     let get = |name: &str| std::env::var(name).ok();
-    let mut signals = Signals::listen();
+    let mut signals = Signals::listen(ignored_signals(std::process::id()).unwrap_or(0));
     let starter = Starter::find();
     let (input, output) = streams::pipes();
     let typed = Typed {
@@ -140,9 +142,11 @@ pub async fn run(command: &Command, by: &Governed, tell: impl Fn(String)) -> End
         let (code, signal) = match outcome {
             Outcome::Exited { code, signal, .. } => (code, signal),
             Outcome::WaitFailed(e) => {
-                return Ending::NotStarted {
-                    code: 1,
-                    why: format!("lost track of it: {e}"),
+                return Ending::Lost {
+                    why: format!(
+                        "lost track of `{}` ({e}), so there is no result",
+                        command.name
+                    ),
                 };
             }
             Outcome::Stopped | Outcome::TimedOut => (None, None),
@@ -264,22 +268,25 @@ struct Signals {
 }
 
 impl Signals {
+    /// `ignored`: the signals that this preci was told to ignore, as in the background of a script. A
+    /// handler here would undo that for the command. That is why SIGHUP has none at all.
     #[cfg(unix)]
-    fn listen() -> Signals {
+    fn listen(ignored: u128) -> Signals {
         use tokio::signal::unix::{SignalKind, signal};
-        // Not SIGHUP: `nohup` has it ignored, and a handler here would undo that for the command.
         let kinds = [
             SignalKind::interrupt(),
             SignalKind::terminate(),
             SignalKind::quit(),
         ];
-        let all = kinds.into_iter();
+        let all = kinds
+            .into_iter()
+            .filter(|kind| ignored >> (kind.as_raw_value() - 1) & 1 == 0);
         let all = all.filter_map(|kind| Some((kind.as_raw_value(), signal(kind).ok()?)));
         Signals { all: all.collect() }
     }
 
     #[cfg(windows)]
-    fn listen() -> Signals {
+    fn listen(_ignored: u128) -> Signals {
         Signals {
             ctrl_c: tokio::signal::windows::ctrl_c().ok(),
             ctrl_break: tokio::signal::windows::ctrl_break().ok(),

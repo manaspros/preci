@@ -239,8 +239,17 @@ pub(crate) fn endless(words: &[&str]) -> bool {
     let name = name.split('@').next().unwrap_or(name);
     let said = plain(args, &[]);
     let first = said.first().copied().unwrap_or("");
+    // For most tools that check, the first word is a file or a folder: `pytest server`.
+    let modes = match name {
+        "vitest" => "dev watch",
+        "webpack" => "serve server s watch w",
+        "karma" | "storybook" => "start dev",
+        "ruff" => "server",
+        _ if listed(CHECK_TOOLS, name) || listed(HARMLESS, name) => "",
+        _ => "dev start serve server watch preview develop",
+    };
     listed(SERVERS, name)
-        || listed("dev start serve server watch preview develop", first)
+        || listed(modes, first)
         || (name == "vite" && !listed("build optimize", first))
         || args.iter().any(|arg| {
             let (option, value) = arg.split_once('=').unwrap_or((arg, ""));
@@ -1247,7 +1256,7 @@ pub(crate) fn is_check_tool(name: &str) -> bool {
     listed(CHECK_TOOLS, name)
 }
 
-fn listed(list: &str, word: &str) -> bool {
+pub(crate) fn listed(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
 }
 

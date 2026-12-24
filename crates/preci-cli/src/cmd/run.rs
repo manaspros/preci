@@ -34,16 +34,8 @@ pub struct RunArgs {
     /// Print the run report as JSON.
     #[arg(long)]
     pub json: bool,
-    /// Run this command instead of the checks, and keep it from running the computer out of memory:
-    /// `preci run -- npm test`, or `preci -- npm test` for short. Its output and exit code stay as they are. Exit code 3 means that
-    /// there was not enough memory for a result.
-    #[arg(
-        last = true,
-        value_name = "COMMAND",
-        conflicts_with_all = [
-            "only", "fresh", "detach", "agent", "json", "run_id", "leashed", "for_push", "approved"
-        ]
-    )]
+    /// Not taken: see [`super::Cli::typed`]. Here only to say so.
+    #[arg(hide = true, trailing_var_arg = true)]
     pub command: Vec<String>,
     /// Used by `--detach` to give the background run its id.
     #[arg(long, hide = true)]
@@ -61,7 +53,7 @@ pub struct RunArgs {
 
 pub fn run(args: RunArgs) -> i32 {
     if !args.command.is_empty() {
-        return super::run_command::run_command(args.command);
+        return super::run_command::not_with_run(&args.command);
     }
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,

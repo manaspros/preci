@@ -14,6 +14,7 @@
 //! --write-file PATH --from F  copy file F to PATH
 //! --bytes N                 emit N bytes of noise (includes invalid UTF-8) on stdout
 //! --echo-args               print each argument on its own line (`arg: ...`) to stdout
+//! --echo-rest ARGS          the same, and nothing behind it is an option
 //! --touch-file PATH         create PATH (empty) once started: a "I am running" signal
 //! --wait-for-file PATH      block until PATH exists. Lets a test hold a check open, or make
 //!                           two checks wait for each other, without guessing durations
@@ -161,6 +162,10 @@ fn parse(args: &[String]) -> Opts {
             "--from" => o.from = Some(text(a, it.next())),
             "--bytes" => o.bytes = num(a, it.next()),
             "--echo-args" => o.echo_args = true,
+            "--echo-rest" => {
+                o.echo_args = true;
+                break;
+            }
             "--spin" => o.spin = true,
             "--echo-stdin" => o.echo_stdin = true,
             "--leave-beating" => o.leave_beating = Some(text(a, it.next())),

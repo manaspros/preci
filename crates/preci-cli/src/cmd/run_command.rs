@@ -1,4 +1,4 @@
-//! `preci -- <command>`, short for `preci run -- <command>`: any one command, protected like a check.
+//! `preci -- <command>`: any one command, protected like a check.
 //! It is no run of the checks: nothing of it is in the index, the pass cache or a signoff.
 //!
 //! stdout belongs to the command. What preci has to say goes to stderr, and only when there is
@@ -8,16 +8,33 @@ use std::path::{Path, PathBuf};
 
 use preci_core::git::Repo;
 use preci_core::report::Shortage;
+use preci_core::starter::Starter;
 use preci_discover::typed;
 use preci_runner::Governed;
 use preci_runner::command::{Command, Ending, Ends, Tries, run};
+
+/// `preci run` never takes a command. Whoever allowed it allowed the checks of the repo.
+pub(super) fn not_with_run(words: &[String]) -> i32 {
+    say(&format!(
+        "`preci run` only runs the checks and takes no command. To run one of your own: {}",
+        again(words)
+    ));
+    1
+}
+
+/// How to start `words` once more, to be pasted into the shell that started this preci.
+fn again(words: &[String]) -> String {
+    let shell = Starter::find().shell();
+    format!("preci -- {}", line_of(words, Paste::into(shell.as_deref())))
+}
 
 pub(super) fn run_command(words: Vec<String>) -> i32 {
     let dir = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(e) => {
             say(&format!(
-                "the folder you are in can't be read ({e}). Go to another one, then run it again."
+                "the folder you are in can't be read ({e}). Go to another one, then run: {}",
+                again(&words)
             ));
             return 1;
         }
@@ -27,7 +44,7 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
     let root = repo.as_ref().and_then(|r| root_above(&dir, &r.root));
     let root = root.unwrap_or_else(|| dir.clone());
     let kind = typed::known(&root, &dir, &words);
-    let again = format!("preci -- {}", line_of(&words));
+    let typed = words.clone();
     let command = Command {
         name: name_of(&words),
         repeatable: kind.is_some(),
@@ -45,17 +62,22 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
         Ending::Exited { code, hint } => {
             if let Some(hint) = hint {
                 say(&format!(
-                    "{hint}. If the error above is about memory, run it again: {again}"
+                    "{hint}. If the error above is about memory, run it again: {}",
+                    again(&typed)
                 ));
             }
             code
         }
         Ending::NotStarted { code, why } => {
-            say(&format!("{why}. Correct that, then run: {again}"));
+            say(&format!("{why}. Correct that, then run: {}", again(&typed)));
             code
         }
+        Ending::Lost { why } => {
+            say(&format!("{why}. Run it again: {}", again(&typed)));
+            3
+        }
         Ending::NoMemory { shortage, tries } => {
-            for line in no_memory(&command.name, &shortage, tries, &again) {
+            for line in no_memory(&command.name, &shortage, tries, &again(&typed)) {
                 say(&line);
             }
             3
@@ -63,8 +85,9 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
         Ending::Abandoned { ran } => {
             let what = if ran { "was stopped" } else { "did not start" };
             say(&format!(
-                "`{}` {what}, because the shell or the agent that started it has ended. There is no result. With `nohup` in front it goes on without them. Run it again: {again}",
-                command.name
+                "`{}` {what}, because the shell or the agent that started it has ended. There is no result. With `nohup` in front it goes on without them. Run it again: {}",
+                command.name,
+                again(&typed)
             ));
             3
         }
@@ -152,20 +175,60 @@ fn name_of(words: &[String]) -> String {
     }
 }
 
+/// The shell that a line is pasted into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paste {
+    Posix,
+    /// The one that comes with Windows, which takes `"` out of an argument, and the newer `pwsh`.
+    PowerShell {
+        old: bool,
+    },
+    Cmd,
+}
+
+impl Paste {
+    fn into(shell: Option<&str>) -> Paste {
+        match shell {
+            Some("powershell") => Paste::PowerShell { old: true },
+            Some("pwsh") => Paste::PowerShell { old: false },
+            Some("cmd") => Paste::Cmd,
+            None if cfg!(windows) => Paste::PowerShell { old: true },
+            _ => Paste::Posix,
+        }
+    }
+}
+
 /// The words as they can be typed again.
-fn line_of(words: &[String]) -> String {
-    let safe = |c: char| c.is_alphanumeric() || "-_./:=,+@%\\".contains(c);
-    let quoted = words.iter().map(|word| {
-        let backslash = !cfg!(windows) && word.contains('\\');
-        if !word.is_empty() && word.chars().all(safe) && !backslash {
-            word.clone()
-        } else if word.contains('\'') {
-            format!("\"{word}\"")
-        } else {
+fn line_of(words: &[String], shell: Paste) -> String {
+    let words: Vec<String> = words.iter().map(|w| quoted(w, shell)).collect();
+    words.join(" ")
+}
+
+fn quoted(word: &str, shell: Paste) -> String {
+    // PowerShell cuts `-a.b` and `-a:b` in two.
+    let option = matches!(shell, Paste::PowerShell { .. }) && word.starts_with('-');
+    let safe = |c: char| {
+        c.is_ascii_alphanumeric()
+            || "-_/=+".contains(c)
+            || (".:".contains(c) && !option)
+            || (c == '\\' && shell == Paste::Cmd)
+    };
+    if !word.is_empty() && word.chars().all(safe) {
+        return word.to_string();
+    }
+    match shell {
+        Paste::Posix => format!("'{}'", word.replace('\'', "'\\''")),
+        Paste::PowerShell { old: false } => format!("'{}'", word.replace('\'', "''")),
+        Paste::PowerShell { old: true } if word.is_empty() => "'\"\"'".into(),
+        Paste::PowerShell { old: true } => {
+            let mut word = word.replace('"', "\\\"").replace('\'', "''");
+            if word.ends_with('\\') && word.contains(' ') {
+                word.push('\\');
+            }
             format!("'{word}'")
         }
-    });
-    quoted.collect::<Vec<_>>().join(" ")
+        Paste::Cmd => format!("\"{}\"", word.replace('"', "\\\"")),
+    }
 }
 
 #[cfg(test)]
@@ -182,8 +245,34 @@ mod tests {
         assert_eq!(name_of(&words(&["tool", "--token=abc"])), "tool");
         assert_eq!(name_of(&words(&["tool"])), "tool");
         assert_eq!(
-            line_of(&words(&["pytest", "-k", "a or b", "", "src/x.py"])),
+            line_of(
+                &words(&["pytest", "-k", "a or b", "", "src/x.py"]),
+                Paste::Posix
+            ),
             "pytest -k 'a or b' '' src/x.py"
         );
+    }
+
+    #[test]
+    fn a_line_is_quoted_for_the_shell_it_goes_to() {
+        const NEW: Paste = Paste::PowerShell { old: false };
+        const OLD: Paste = Paste::PowerShell { old: true };
+        for (word, posix, new, old, cmd) in [
+            (
+                "it's $(x)",
+                r"'it'\''s $(x)'",
+                "'it''s $(x)'",
+                "'it''s $(x)'",
+                "\"it's $(x)\"",
+            ),
+            (r"C:\a\b", r"'C:\a\b'", r"'C:\a\b'", r"'C:\a\b'", r"C:\a\b"),
+            ("a\"b", "'a\"b'", "'a\"b'", "'a\\\"b'", "\"a\\\"b\""),
+            ("-a.b", "-a.b", "'-a.b'", "'-a.b'", "-a.b"),
+            ("", "''", "''", "'\"\"'", "\"\""),
+            ("--x=1", "--x=1", "--x=1", "--x=1", "--x=1"),
+        ] {
+            let got = [Paste::Posix, NEW, OLD, Paste::Cmd].map(|shell| quoted(word, shell));
+            assert_eq!(got, [posix, new, old, cmd], "{word}");
+        }
     }
 }

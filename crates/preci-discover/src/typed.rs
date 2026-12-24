@@ -54,7 +54,7 @@ pub fn is_endless(root: &Path, dir: &Path, words: &[String]) -> bool {
         || place.is_some_and(|dir| package::is_server(root, &dir.replace('\\', "/"), &all))
 }
 
-/// The words of `text`, if it is one plain command that means the same behind `preci run --`. `None`
+/// The words of `text`, if it is one plain command that means the same behind `preci --`. `None`
 /// for anything that a shell does more with than split it at the spaces: a pipe, a variable, a
 /// pattern for file names.
 pub fn one_command(text: &str, syntax: Syntax) -> Option<Vec<String>> {
@@ -100,6 +100,122 @@ pub fn one_command(text: &str, syntax: Syntax) -> Option<Vec<String>> {
     (whole && plain).then_some(command.words)
 }
 
+/// A command that preci is to start.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Behind {
+    /// As it would be typed without preci.
+    pub text: String,
+    /// What a permission rule can be about: this command, and the ones inside of it, in the ways
+    /// they can be written.
+    pub forms: Vec<String>,
+}
+
+/// These run a command that is in their arguments.
+const CARRIERS: &str = "\
+    sh bash zsh dash ash ksh fish cmd powershell pwsh eval iex invoke-expression env nohup nice time \
+    timeout stdbuf xargs command exec builtin sudo doas winpty setsid busybox script start";
+
+/// Every command behind a `preci --` in `text`, in whatever way that is written. A text that can't be
+/// read to its end is looked at word by word. It may find too many, but no such command is hidden by
+/// quotes, a path or a shell inside of the shell.
+pub fn behind_preci(text: &str, syntax: Syntax) -> Vec<Behind> {
+    let mut found = Vec::new();
+    look_for_preci(text, syntax, 0, &mut found);
+    found
+}
+
+fn look_for_preci(text: &str, syntax: Syntax, depth: usize, found: &mut Vec<Behind>) {
+    let commands = match syntax {
+        Syntax::Posix => shell::commands(text),
+        Syntax::PowerShell => None,
+    };
+    let Some(commands) = commands else {
+        // `\` is a part of a path, or it hides the letter after it.
+        for backslash in ["/", ""] {
+            let words = loose_words(&text.replace("\\\n", " ").replace('\\', backslash));
+            for part in words.split(|w| w == "\n") {
+                take_behind(part, found);
+            }
+        }
+        return;
+    };
+    for command in commands {
+        let words = command.words;
+        let carries = words.iter().any(|w| listed_program(w));
+        for word in words
+            .iter()
+            .filter(|w| carries && w.contains(char::is_whitespace))
+        {
+            if depth < 4 {
+                look_for_preci(word, syntax, depth + 1, found);
+            }
+        }
+        take_behind(&words, found);
+    }
+}
+
+fn take_behind(words: &[String], found: &mut Vec<Behind>) {
+    for (i, pair) in words.windows(2).enumerate() {
+        // What is in a variable can be preci as well.
+        if pair[1] == "--" && (program_of(&pair[0]) == "preci" || pair[0].contains('$')) {
+            let rest = &words[i + 2..];
+            found.push(Behind {
+                text: rest.join(" "),
+                forms: forms_of(rest),
+            });
+        }
+    }
+}
+
+fn forms_of(words: &[String]) -> Vec<String> {
+    let flat: Vec<String> = words.iter().flat_map(|w| loose_words(w)).collect();
+    let flat: Vec<String> = flat.into_iter().filter(|w| w != "\n").collect();
+    let Some(first) = flat.first() else {
+        return Vec::new();
+    };
+    let inside = listed_program(first) || first.contains('=') || program_of(first) == "preci";
+    let starts = if inside { flat.len() } else { 1 };
+    let mut forms = vec![format!("preci -- {}", flat.join(" "))];
+    for start in 0..starts {
+        let mut command = flat[start..].to_vec();
+        forms.push(command.join(" "));
+        command[0] = program_of(&command[0]);
+        forms.push(command.join(" "));
+    }
+    forms.dedup();
+    forms
+}
+
+fn listed_program(word: &str) -> bool {
+    verdict::listed(CARRIERS, &program_of(word))
+}
+
+/// `npm` for `C:\tools\npm.cmd`.
+fn program_of(word: &str) -> String {
+    let name = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_lowercase();
+    let ends = [".exe", ".cmd", ".bat", ".com", ".ps1"];
+    let short = ends.iter().find_map(|end| name.strip_suffix(end));
+    short.unwrap_or(&name).to_string()
+}
+
+/// Words without their quotes, and a line break between commands.
+fn loose_words(text: &str) -> Vec<String> {
+    let text: String = text
+        .chars()
+        .filter(|c| !['\'', '"'].contains(c))
+        .flat_map(|c| match c {
+            ';' | '|' | '&' | '(' | ')' | '{' | '}' | '\n' | '`' => vec![' ', '\n', ' '],
+            c => vec![c],
+        })
+        .collect();
+    let words = text.split([' ', '\t', '\r']).filter(|w| !w.is_empty());
+    words.map(String::from).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +241,30 @@ mod tests {
     }
 
     #[test]
+    fn finds_what_preci_is_to_start() {
+        let texts = |text, syntax| -> Vec<String> {
+            let all = behind_preci(text, syntax).into_iter();
+            all.map(|b| b.text).collect()
+        };
+        let posix = |text| texts(text, Syntax::Posix);
+        assert_eq!(posix("preci -- npm test"), ["npm test"]);
+        assert_eq!(posix("a && 'x y/preci.exe' '--' npm 't' | b"), ["npm t"]);
+        for text in [
+            "preci run",
+            "git log -- preci",
+            "git commit -m 'preci -- x'",
+        ] {
+            assert_eq!(posix(text), Vec::<String>::new(), "{text}");
+        }
+        assert!(
+            texts("& 'C:\\a b\\preci.exe' -- npm test; x", Syntax::PowerShell)
+                .contains(&"npm test".to_string())
+        );
+        let forms = &behind_preci("preci -- CI=1 /bin/npm.cmd test", Syntax::Posix)[0].forms;
+        assert!(forms.contains(&"npm test".to_string()), "{forms:?}");
+    }
+
+    #[test]
     fn knows_servers_and_watchers() {
         let dir = tempfile::tempdir().unwrap();
         let scripts = r#"{"scripts": {"dev": "node x.js", "site": "vite", "up": "npm run site",
@@ -142,6 +282,9 @@ mod tests {
             "npx vite",
             "nodemon x.js",
             "npx vitest --watch",
+            "npx vitest watch",
+            "webpack serve",
+            "next dev",
         ] {
             assert!(endless(text), "{text}");
         }
@@ -152,6 +295,11 @@ mod tests {
             "node server.js",
             "cargo test",
             "make",
+            "pytest server",
+            "eslint server src",
+            "npx eslint server",
+            "npx vitest server",
+            "ls server",
         ] {
             assert!(!endless(text), "{text}");
         }
@@ -190,6 +338,8 @@ mod tests {
             "go build ./...",
             "go vet ./...",
             "pytest -q tests",
+            "pytest server",
+            "eslint server src",
             "python -m pytest",
             "make test",
             "mvn verify",

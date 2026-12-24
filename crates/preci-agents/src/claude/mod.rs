@@ -154,7 +154,7 @@ impl ClaudePart {
     }
 }
 
-/// The hook that starts builds and tests through `preci run --`. A part of its own, because it
+/// The hook that starts builds and tests through `preci --`. A part of its own, because it
 /// changes commands, which the checks before a push never do.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryPart {
@@ -175,7 +175,7 @@ impl Part for MemoryPart {
     }
 
     fn describe(&self) -> &'static str {
-        "Adds a hook to Claude Code that starts builds and tests through `preci run --`."
+        "Adds a hook to Claude Code that starts builds and tests through `preci --`."
     }
 
     fn detect(&self) -> bool {

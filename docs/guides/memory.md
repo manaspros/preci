@@ -6,7 +6,8 @@ Several agents can work on one computer without their checks using up its memory
 out, preci never calls that a pass, and tells you that your code is not the problem.
 
 You don't have to turn anything on. It covers the checks that **preci** starts. It does not cover a
-command that an agent starts by itself, such as a plain `npm test`.
+command that an agent starts by itself, such as a plain `npm test`. Start that with
+[`preci -- npm test`](../concepts.md#your-own-commands).
 
 ## See what is going on
 

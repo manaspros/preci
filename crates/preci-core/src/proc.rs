@@ -108,6 +108,32 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
+/// What a small program of the system prints. `None` after 2 seconds: when memory is short even
+/// such a program can hang, and nothing here may wait for it.
+#[cfg(unix)]
+pub fn told_by(cmd: &mut std::process::Command) -> Option<String> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = out.read_to_end(&mut bytes);
+        let _ = tell.send(bytes);
+    });
+    let bytes = told.recv_timeout(std::time::Duration::from_secs(2));
+    if bytes.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    Some(String::from_utf8_lossy(&bytes.ok()?).into_owned())
+}
+
 /// A few Win32 calls: for [`spawn_detached`], see the module docs of [`super`], and to look at other
 /// processes for [`crate::starter`]. The only other `unsafe` is `preci_runner::win32`.
 #[cfg(windows)]

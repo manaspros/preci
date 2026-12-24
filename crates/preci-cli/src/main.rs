@@ -1,7 +1,7 @@
 use clap::Parser;
-use preci_cli::cmd::{Cli, run_cli, spelled_out};
+use preci_cli::cmd::{Cli, run_cli};
 
 fn main() {
-    let cli = Cli::parse_from(spelled_out(std::env::args_os()));
+    let cli = Cli::parse();
     std::process::exit(run_cli(cli));
 }
