@@ -191,6 +191,11 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         header
     };
 
+    let header = match crate::old::push_line(report) {
+        Some(line) => format!("{header}\n{}", clip(&line, MAX_OLD_CHARS)),
+        None => header,
+    };
+
     // The advice is the same for all of them.
     let mut advised = false;
     for u in units.iter_mut().filter(|u| u.short) {

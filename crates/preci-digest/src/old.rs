@@ -1,5 +1,6 @@
 //! What both views say about a failed check that was compared with the base.
 
+use preci_core::config::Mode;
 use preci_core::report::{CheckResult, CheckStatus, OnBase, RunReport, SkipReason};
 
 use crate::command;
@@ -75,8 +76,25 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
             names.join(", ")
         ));
     }
-    if report.only_old() {
-        lines.push("The push goes ahead.".into());
-    }
     lines
+}
+
+/// Whether the push goes ahead, for a run with checks that failed on the base too, or that wait for a
+/// person. Nobody should have to work that out.
+pub(crate) fn push_line(report: &RunReport) -> Option<String> {
+    let says = report.waiting().next().is_some()
+        || report.missing_central().next().is_some()
+        || report.checks.iter().any(|c| c.on_base.is_some());
+    if !says || !matches!(report.mode, None | Some(Mode::Block)) {
+        return None;
+    }
+    let missing: Vec<&str> = report.missing_central().map(|c| c.name.as_str()).collect();
+    Some(if report.lets_push_through() {
+        "The push goes ahead.".into()
+    } else if missing.is_empty() {
+        "The push is held.".into()
+    } else {
+        let names = missing.join(", ");
+        format!("The push is held: the shared rules require {names}.")
+    })
 }

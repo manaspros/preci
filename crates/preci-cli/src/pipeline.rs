@@ -984,6 +984,7 @@ impl Ctx<'_> {
                 eval: r.eval,
                 quarantined: r.quarantined.keys().cloned().collect(),
                 on_base: r.on_base,
+                central: self.required_centrally(&r.name),
                 quarantine_ends: r.quarantined,
                 fixable: false,
                 name: r.name,
@@ -1052,6 +1053,12 @@ impl Ctx<'_> {
             exit_code,
             host_runs: from_hosts.statements,
         })
+    }
+
+    /// Whether the rules of an org or a central repo define `check` and require it.
+    fn required_centrally(&self, check: &str) -> bool {
+        let central = |rules: &Effective| rules.from_policy.contains(check);
+        self.selected[check].required && self.approved.as_ref().is_some_and(central)
     }
 
     /// Failures nobody asked the base about are new after all when their whole check is known to
@@ -1838,6 +1845,7 @@ mod tests {
             eval: None,
             quarantined: vec![],
             on_base: None,
+            central: false,
             quarantine_ends: Default::default(),
             ran_on: None,
             fixable: false,

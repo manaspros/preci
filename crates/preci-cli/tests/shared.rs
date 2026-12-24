@@ -833,6 +833,79 @@ fn an_old_failure_of_a_required_shared_check_holds_the_push() {
     }
 }
 
+/// The central repo says that the push needs it, and nobody has looked at it yet.
+#[test]
+fn a_new_shared_check_holds_the_push_until_a_person_approved_it() {
+    let own = format!("shared: acme/ci\n{}", checks(&[("unit", 0)]));
+    let new = |more: &str, mode: &str| {
+        // Not the command of `lint`, which is approved.
+        let more = check("more", 0)
+            .replace("\"--exit\"", "\"--say\", \"more\", \"--exit\"")
+            .replace(" }", &format!("{more} }}"));
+        org_yml(&format!("{mode}{}{more}", checks(&[("lint", 0)])))
+    };
+    for (more, mode, held) in [
+        ("", "", true),
+        (", required: false", "", false),
+        ("", "mode: warn\n", false),
+    ] {
+        let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("lint", 0)])))]);
+        w.approved();
+        assert!(w.run().status.success());
+        w.merge(&new(more, mode));
+        w.later(3600);
+        w.commit_on_a_branch();
+        let says = match held {
+            true => "The push is held: the shared rules require more.",
+            false => "The push goes ahead",
+        };
+        for out in [w.agent_push(), w.git_push()] {
+            assert_eq!(!out.status.success(), held, "{}", text(&out));
+            // In `mode: warn` nothing is held, so nothing has to be said about it.
+            assert!(
+                !mode.is_empty() || notes(&out).contains(says),
+                "{}",
+                text(&out)
+            );
+            assert!(
+                text(&out).contains("preci approve policy"),
+                "{}",
+                text(&out)
+            );
+        }
+        w.approved();
+        assert!(w.agent_push().status.success());
+    }
+}
+
+/// It says nothing about the change, whatever kept it from running.
+#[test]
+fn a_required_shared_check_that_was_skipped_holds_the_push() {
+    let full = format!(
+        "checks:\n  unit: {{ run: [{}, \"--say\", \"No space left on device\", \"--exit\", \"1\"], required: false }}\n",
+        tool()
+    );
+    for (more, held) in [("", true), (", required: false", false)] {
+        let after = check("e2e", 0).replace(" }", &format!(", depends_on: [unit]{more} }}"));
+        let w = World::new(
+            "shared: acme/ci\n",
+            &[("org.yml", &org_yml(&format!("{full}{after}")))],
+        );
+        w.approved();
+        w.commit_on_a_branch();
+        let head = git(&w.app(), &["rev-parse", "HEAD"]);
+        let refs = format!(
+            "refs/heads/work {head} refs/heads/work {}\n",
+            "0".repeat(40)
+        );
+        let args = ["git", "pre-push", "origin", "x"];
+        let out = w.hook_with(&args, &refs, &[("PRECI_TEST_DISK_MB", "10")]);
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = "The push is held: the shared rules require e2e.";
+        assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
+    }
+}
+
 #[test]
 fn a_repo_cannot_turn_off_a_shared_check() {
     let own = format!("shared: acme/ci\n{E2E_OFF}");
