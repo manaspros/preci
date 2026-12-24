@@ -254,7 +254,7 @@ fn spring_database(root: &Path, folder: &str, command: &str) -> Option<NotHere> 
 }
 
 /// What a command checks, as far as its words tell.
-fn kinds(command: &str) -> Vec<CheckKind> {
+pub(crate) fn kinds(command: &str) -> Vec<CheckKind> {
     const TESTS: &str = "\
         test tests testing spec rspec jest vitest mocha ava tap pytest phpunit pest nextest ctest \
         tox nox unittest unit coverage gotestsum";

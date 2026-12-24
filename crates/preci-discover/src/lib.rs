@@ -19,6 +19,7 @@ mod condition;
 mod conventions;
 mod gaps;
 mod needs;
+mod offers;
 mod package;
 mod scripts;
 mod shell;
@@ -33,6 +34,8 @@ use std::time::Duration;
 
 use preci_core::config::{CheckDef, CheckKind, ConfigError, Where, parse_config};
 use preci_core::git::Repo;
+
+pub use offers::{Offer, grouped, offers, pick};
 
 /// Where a discovered check came from. Variants are in precedence order, highest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,6 +73,8 @@ pub enum Note {
     NotHere(NotHere),
     /// It runs without these variables, because only GitHub can work out their values.
     Without(Vec<String>),
+    /// It stands for this many steps of a workflow. Its `where` is [`Where::Remote`].
+    Steps(usize),
 }
 
 /// Why a step doesn't run on this computer.
