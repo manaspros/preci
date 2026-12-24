@@ -88,6 +88,7 @@ impl Desk {
         cmd.env("CLAUDE_CONFIG_DIR", self.path("home/.claude"))
             .env("PRECI_TEST_MANAGED_DIR", self.path("managed"))
             .env("PATH", std::env::join_paths(bin).unwrap())
+            .env("PRECI_TEST_WSL", "0")
             .env_remove("CLAUDE_PROJECT_DIR")
             .current_dir(self.path("work"));
         cmd
@@ -530,6 +531,27 @@ fn in_powershell_two_dashes_leave_the_command_alone() {
     assert_eq!(desk.did(&payload), safe("npm test -- --reporter=dot"));
     payload["tool_name"] = json!("PowerShell");
     assert_eq!(desk.did(&payload), Did::Nothing);
+}
+
+/// In WSL an organization's rules can be in the registry of Windows, where preci can't look. The
+/// rules that it can read still count.
+#[test]
+fn in_wsl_the_command_stays_as_it_is() {
+    let desk = Desk::new();
+    let did = |command: &str, wsl: &str| {
+        let payload = desk.payload(command, "default");
+        let mut cmd = desk.command();
+        cmd.env("PRECI_TEST_WSL", wsl);
+        read(&desk.send(cmd, &payload.to_string()), &payload)
+    };
+    assert_eq!(did("npm test", "0"), safe("npm test"));
+    assert_eq!(did("npm test", "1"), Did::Nothing);
+    desk.write(
+        "home/.claude/settings.json",
+        &rules("deny", "Bash(npm test)"),
+    );
+    let behind = did("preci -- npm test", "1");
+    assert!(matches!(behind, Did::Denied(..)), "{behind:?}");
 }
 
 /// The local settings of a worktree are those of the main checkout.
