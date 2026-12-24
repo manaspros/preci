@@ -265,7 +265,7 @@ Another program has taken the name. Run the command in the message that removes 
 You started the guided setup in a pipe or from an agent. Copy the commands, or use
 [the setup for agents](agents/install.md).
 
-### `preci found no checks to run here`
+### `found no checks to run here`
 
 There is no script, workflow or test that preci recognises. Write the check yourself:
 [Choose your checks](guides/checks.md#start-from-nothing).

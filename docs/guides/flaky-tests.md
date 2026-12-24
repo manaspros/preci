@@ -71,8 +71,7 @@ can: a reviewed change there lets one test fail for at most 30 days, with a reas
 central repo:
 
 ```sh
-preci quarantine add "tests/test_pay.py::test_refund" \
-  --check test --repo acme/web --days 14 --reason "Race in the payment stub"
+preci quarantine add "tests/test_pay.py::test_refund" --check test --repo acme/web --days 14 --reason "Race in the payment stub"
 preci propose
 ```
 
