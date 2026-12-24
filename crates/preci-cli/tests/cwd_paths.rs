@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use preci_testkit::{FixtureRepo, fixture};
+use preci_testkit::{FixtureRepo, fixture, write_program};
 use serde_json::{Value, json};
 
 struct Env {
@@ -64,13 +64,7 @@ impl Env {
     }
 
     fn script(&self, rel: &str, body: &str) {
-        self.fx.write(rel, &format!("#!/bin/sh\n{body}\n"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(self.dir().join(rel), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
+        write_program(self.dir().join(rel), format!("#!/bin/sh\n{body}\n"));
     }
 
     fn commit(&self, message: &str) {
@@ -232,7 +226,7 @@ fn fake_vitest(env: &Env, file: &str, fails: &str) {
     let tools = env.outside("tools");
     std::fs::create_dir_all(&tools).unwrap();
     let script = tools.join("vitest");
-    std::fs::write(
+    write_program(
         &script,
         format!(
             "#!/bin/sh\n{HERE}\necho \"$*\" >> '{}'\nfor a; do case \"$a\" in --outputFile=*) out=${{a#*=}} ;; esac; done\nif {fails}; then\ncat > \"$out\" <<EOF\n{}\nEOF\nexit 1\nfi\n\
@@ -240,13 +234,7 @@ fn fake_vitest(env: &Env, file: &str, fails: &str) {
             slashed(&env.outside("args")),
             junit(file)
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     #[cfg(windows)]
     {
         let out = preci_testkit::sandboxed("git")

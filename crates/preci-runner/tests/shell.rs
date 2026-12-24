@@ -145,12 +145,7 @@ async fn one_line_in_the_language_of_a_shell_runs_in_one() {
     ];
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("say.sh");
-    std::fs::write(&script, "#!/bin/sh\necho said\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    preci_testkit::write_program(&script, "#!/bin/sh\necho said\n");
     let checks = cases.iter().map(|(text, _)| check(text)).collect();
     for ((text, want), (got, log)) in cases.iter().zip(run_all(dir.path(), checks).await) {
         assert_eq!((got.status, log.trim()), (Passed, *want), "{text}");

@@ -194,14 +194,11 @@ fn stub_gh(dir: &Path) -> std::path::PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("gh");
-        fs::write(
+        preci_testkit::write_program(
             &path,
             "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path
     }
 }
@@ -382,14 +379,11 @@ fn failing_gh(dir: &Path) -> std::path::PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("gh");
-        fs::write(
+        preci_testkit::write_program(
             &path,
             "#!/bin/sh\necho 'HTTP 422: No commit found for SHA' >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path
     }
 }

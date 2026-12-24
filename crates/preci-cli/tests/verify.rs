@@ -20,7 +20,7 @@ use preci_attest::keys::{PublicKey, SecretKey};
 use preci_attest::statement::{Outcome, RunResult, RunStatement, open_run};
 use preci_client::{Client, ClientError};
 use preci_core::report::Compliance;
-use preci_testkit::{fake_tool_path, preci_command, preci_exe, sandboxed};
+use preci_testkit::{fake_tool_path, preci_command, preci_exe, sandboxed, write_program};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use support::{DEVICE_ID, Fake, NONCE, bundle, bundle_for};
@@ -1294,12 +1294,7 @@ fn hook_returns_before_submission_ends() {
 fn install_hook(c: &Clone) {
     let hook = c.path().join(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, preci_agents::githook::script(&preci_exe())).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&hook, preci_agents::githook::script(&preci_exe()));
 }
 
 /// git sets `GIT_DIR` for the hooks of a linked worktree.
@@ -2129,11 +2124,9 @@ fn toolchain_is_the_one_each_check_ran_with() {
     .unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let node = bin.path().join("node");
         let script = "#!/bin/sh\nif [ -n \"$USE16\" ]; then echo v16.0.0\nelif [ -e .use18 ]; then echo v18.0.0\nelse echo v20.0.0; fi\n";
-        std::fs::write(&node, script).unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&node, script);
     }
     let (org, c) = repo_with(
         "checks: { top: { run: [node, --version] }, web: { run: [node, --version], cwd: web }, old: { run: [node, --version], env: { USE16: \"1\" } }, own: { run: [node, --version], env: { PATH: x } } }\n",

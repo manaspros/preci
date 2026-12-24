@@ -9,7 +9,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use preci_stubs::{StubGithub, gh_path};
-use preci_testkit::{preci_command, sandboxed};
+use preci_testkit::{preci_command, sandboxed, write_program};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -87,7 +87,7 @@ impl World {
         git(&work, &["push", "-q", "-u", "origin", "main"]);
         world.stub.add_repo(slug, &world.bare());
         let gh = if cfg!(windows) { "gh.exe" } else { "gh" };
-        fs::copy(gh_path(), world.tmp.path().join("bin").join(gh)).unwrap();
+        preci_testkit::install_program(gh_path(), world.tmp.path().join("bin").join(gh));
         world
     }
 
@@ -224,12 +224,7 @@ impl World {
 
     fn remote_hook(&self, script: &str) {
         let path = self.bare().join("hooks/pre-receive");
-        write(
-            &self.bare(),
-            "hooks/pre-receive",
-            &format!("#!/bin/sh\n{script}\n"),
-        );
-        executable(&path);
+        write_program(&path, format!("#!/bin/sh\n{script}\n"));
     }
 }
 
@@ -239,16 +234,6 @@ struct Pr {
     body: String,
     base: String,
     head: String,
-}
-
-fn executable(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// The files of the working copy, `.git` left out.
@@ -641,12 +626,10 @@ fn push_does_not_run_the_hook() {
         "post-checkout",
     ] {
         let path = format!(".git/hooks/{name}");
-        write(
-            &world.work(),
-            &path,
-            &format!("#!/bin/sh\necho {name} >> '{marker}'\nexit 0\n"),
+        write_program(
+            world.work().join(path),
+            format!("#!/bin/sh\necho {name} >> '{marker}'\nexit 0\n"),
         );
-        executable(&world.work().join(path));
     }
     write(&world.work(), ".preci.yml", EDITED);
     world.proposed();

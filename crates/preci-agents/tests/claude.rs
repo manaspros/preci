@@ -128,10 +128,8 @@ fn fake_claude(bin: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn fake_claude(bin: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = bin.join("claude");
-    fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    preci_testkit::write_program(&p, "#!/bin/sh\nexit 0\n");
     p
 }
 
