@@ -115,6 +115,10 @@ pub enum Commands {
     /// Fail with a message. preci starts this in place of a check it could not set up.
     #[command(hide = true)]
     InternalFail { message: String },
+    /// Ask the remote for its default branch, however long it takes. preci starts this in the
+    /// background when a push could not wait for the answer.
+    #[command(hide = true)]
+    InternalLook,
 }
 
 /// Run what the command line asked for and return the process exit code. No command means the
@@ -161,6 +165,12 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Policy(args) => policy::policy(args),
         Commands::Host(args) => host::host(args),
         Commands::Quarantine(args) => quarantine::quarantine(args),
+        Commands::InternalLook => {
+            if let Ok(Some(repo)) = open_repo() {
+                crate::main_branch::look_patiently(&repo);
+            }
+            0
+        }
         Commands::InternalFail { message } => {
             eprintln!("{message}");
             1

@@ -11,7 +11,7 @@ No. It is free and open source, under Apache-2.0. There is no account and no pai
 ### Does my code leave my computer?
 
 Not with what is on from the start. preci has no telemetry and doesn't look for updates. Before a push it fetches your
-default branch from your own remote, and sends nothing of yours. Some parts that you turn on talk to GitHub or to a
+default branch from your own remote, and sends nothing of yours. In a fork, `gh` may ask GitHub which repo it is a fork of. Some parts that you turn on talk to GitHub or to a
 server of your own: [What leaves your computer](how-it-works.md#what-leaves-your-computer).
 
 ### Does it replace GitHub Actions?

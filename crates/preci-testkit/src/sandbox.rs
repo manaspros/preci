@@ -5,6 +5,9 @@
 //! folder preci uses at a throwaway one, and set `PRECI_TEST_ROOT`, which makes a debug `preci`
 //! refuse to start when one of those folders is not under the temp folder. A test may still
 //! point them at temp folders of its own.
+//!
+//! git reaches no server but one on this computer: preci asks the remote of a repo for its default
+//! branch, and many fixtures have an address on github.com.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -57,5 +60,6 @@ fn point_at(cmd: &mut Command, home: &Path) {
         .env("PRECI_CONFIG_DIR", home.join("preci-config"))
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("CODEX_HOME", home.join(".codex"))
-        .env("COPILOT_HOME", home.join(".copilot"));
+        .env("COPILOT_HOME", home.join(".copilot"))
+        .env("GIT_ALLOW_PROTOCOL", "file:git:http");
 }

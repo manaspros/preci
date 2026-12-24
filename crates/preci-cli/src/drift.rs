@@ -10,29 +10,39 @@ use std::path::{Component, Path};
 use anyhow::{Result, anyhow};
 use preci_core::config::{CheckDef, Config, Where, parse_config};
 use preci_core::git::Repo;
+use preci_core::policy::Effective;
 use preci_core::report::name_some;
 use preci_discover::{DiscoveredCheck, discover_workflows};
 
-use crate::cmd::init::render_check;
+use crate::cmd::init::{flow, render_check};
 use crate::{main_branch, repo_file, resolve, shared};
 
 const REPO_CONFIG: &str = ".preci.yml";
 const WORKFLOWS: &str = ".github/workflows";
 /// Most files that are read to find the checks of one commit, and their size.
-const MAX_FILES: usize = 500;
+pub(crate) const MAX_FILES: usize = 500;
 
 /// What `.preci.yml` lacks.
 #[derive(Debug, Default)]
 pub(crate) struct Drift {
     pub new: Vec<DiscoveredCheck>,
     /// Checks whose step has another command by now. `.preci.yml` has the one from before.
-    pub changed: Vec<DiscoveredCheck>,
+    pub changed: Vec<Changed>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Changed {
+    before: CheckDef,
+    now: DiscoveredCheck,
 }
 
 impl Drift {
+    fn all(&self) -> impl Iterator<Item = &DiscoveredCheck> {
+        self.new.iter().chain(self.changed.iter().map(|c| &c.now))
+    }
+
     pub fn names(&self) -> Vec<String> {
-        let all = self.new.iter().chain(&self.changed);
-        all.map(|c| c.name.clone()).collect()
+        self.all().map(|c| c.name.clone()).collect()
     }
 
     fn is_empty(&self) -> bool {
@@ -41,31 +51,37 @@ impl Drift {
 
     /// The same for the same checks and commands, whatever else is merged.
     fn key(&self) -> String {
-        let all = self.new.iter().chain(&self.changed);
-        let all: BTreeMap<&str, String> = all.map(|c| (&*c.name, command(&c.def))).collect();
+        let all: BTreeMap<&str, String> = self.all().map(|c| (&*c.name, command(&c.def))).collect();
         preci_core::hash::canonical_hash(&all)
     }
 }
 
-/// One line about what the workflows on the default branch have and `known` lacks, the first time
-/// that there is such a check. `known`: the checks of this run and those that are off.
+/// One line about what the workflows on the default branch have and neither its `.preci.yml` nor
+/// `known` has, until someone saw it: see [`main_branch::shown`].
 pub(crate) fn note(repo: &Repo, known: &Known) -> Option<String> {
+    let repo = &repo.offline();
     let tip = resolve::tip(repo)?;
-    if main_branch::is_compared(repo, &tip) {
-        return None;
-    }
-    // After a failure, the next run compares them again.
-    let drift = find(repo, &tip, known).ok()?;
-    let drift = drift.filter(|drift| !drift.is_empty());
-    let news = main_branch::compared(repo, &tip, drift.as_ref().map(Drift::key).as_deref());
-    let names = drift.filter(|_| news)?.names();
-    Some(format!(
-        "hosted CI has checks that .preci.yml does not have, or has in an older form: {}. To open a pull request that adds them, run `preci propose --update`",
-        name_some(&names)
-    ))
+    let news = match main_branch::news(repo, &tip) {
+        Some(news) => news,
+        None => {
+            // After a failure, the next run compares them again.
+            let drift = find(repo, &tip, known).ok()?;
+            let drift = drift.filter(|drift| !drift.is_empty());
+            let news = drift.map(|drift| main_branch::News {
+                key: drift.key(),
+                text: format!(
+                    "hosted CI has checks that .preci.yml does not have, or has in an older form: {}. To open a pull request that adds them, run `preci propose --update`",
+                    name_some(&drift.names())
+                ),
+            });
+            main_branch::compared(repo, &tip, news)
+        }
+    };
+    news.map(|news| news.text)
 }
 
-/// The checks that nobody has to be told about.
+/// The checks that nobody has to be told about, besides those of `.preci.yml` on the default branch:
+/// what the shared checks have. An edit that is only here is nothing that the others know.
 #[derive(Default)]
 pub(crate) struct Known {
     checks: Vec<(String, String)>,
@@ -73,16 +89,21 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    pub fn add(&mut self, config: &Config) {
+    pub fn of(approved: Option<&Effective>) -> Known {
+        let mut known = Known::default();
+        if let Some(approved) = approved {
+            known.add(&approved.config);
+            known.off.extend(approved.off.keys().cloned());
+        }
+        known
+    }
+
+    fn add(&mut self, config: &Config) {
         let checks = config.checks.iter();
         self.checks
             .extend(checks.map(|(name, def)| (name.clone(), command(def))));
         self.off
             .extend(config.disabled.iter().map(|off| off.check.clone()));
-    }
-
-    pub fn add_off(&mut self, names: impl Iterator<Item = String>) {
-        self.off.extend(names);
     }
 }
 
@@ -130,24 +151,30 @@ fn find(repo: &Repo, tip: &str, known: &Known) -> Result<Option<Drift>> {
     all.add(&config);
     all.checks.extend(known.checks.iter().cloned());
     all.off.extend(known.off.iter().cloned());
-    let before: Vec<(String, String)> = before
+    let before: Vec<(String, String, CheckDef)> = before
         .into_iter()
-        .map(|c| (c.name.clone(), command(&c.def)))
+        .map(|c| (c.name, command(&c.def), c.def))
         .collect();
     let mut drift = Drift::default();
     for check in now.into_iter().filter(DiscoveredCheck::is_check) {
         let run = command(&check.def);
-        let has = |list: &[(String, String)]| list.iter().any(|(_, r)| *r == run);
-        if has(&before) || has(&all.checks) || all.off.contains(&check.name) {
+        let had = before.iter().any(|(_, r, _)| *r == run);
+        let has = all.checks.iter().any(|(_, r)| *r == run);
+        if had || has || all.off.contains(&check.name) {
             continue;
         }
-        let old = before.iter().find(|(name, _)| *name == check.name);
+        let old = before.iter().find(|(name, ..)| *name == check.name);
         let here = all.checks.iter().filter(|(name, _)| *name == check.name);
         let here: Vec<&String> = here.map(|(_, run)| run).collect();
         match old {
             // Someone wrote another command there, or left the check out.
-            Some((_, old)) if !here.contains(&old) => {}
-            Some(_) => drift.changed.push(check),
+            Some((_, old, _)) if !here.contains(&old) => {}
+            // The shared checks have it, so there is nothing to change here.
+            Some(_) if !config.checks.contains_key(&check.name) => {}
+            Some((.., before)) => drift.changed.push(Changed {
+                before: before.clone(),
+                now: check,
+            }),
             None if here.is_empty() => drift.new.push(check),
             None => {}
         }
@@ -174,18 +201,79 @@ fn same_workflows(repo: &Repo, a: &str, b: &str) -> Result<bool> {
     Ok(id(a)? == id(b)?)
 }
 
-/// The checks in the workflows of `tip`, when this branch changes none of them and `tip` has others
-/// than the branch began with. `None` in every other case.
-pub(crate) fn newer_workflows(repo: &Repo, base: &str, tip: &str) -> Option<Vec<DiscoveredCheck>> {
-    if same_workflows(repo, base, tip).unwrap_or(true) {
-        return None;
+/// What the default branch has as workflows now, compared to where this branch began.
+pub(crate) enum Newer {
+    /// The same.
+    No,
+    /// Others, and this branch changes them as well.
+    Edited,
+    /// Their text by file name. None at all is an answer, too.
+    These(BTreeMap<String, String>),
+    /// Others, and why they can't be read.
+    Unknown(String),
+}
+
+/// `base` is where the branch began, and `tip` the default branch now.
+pub(crate) fn newer_workflows(repo: &Repo, base: &str, tip: &str) -> Newer {
+    let quiet = &repo.offline();
+    let texts = || -> Result<_> {
+        // Both are kept after the first time, so this needs no git.
+        let (before, now) = (workflow_texts(quiet, base)?, workflow_texts(quiet, tip)?);
+        Ok((before != now).then_some((before, now)))
+    };
+    match texts() {
+        Ok(None) => Newer::No,
+        Ok(Some((before, _))) if before != workflows_here(repo) => Newer::Edited,
+        Ok(Some((_, now))) => Newer::These(now),
+        Err(e) => Newer::Unknown(format!("{e:#}")),
     }
-    let edited = repo.changed(base).ok()?;
-    if edited.files.iter().any(|path| path.starts_with(WORKFLOWS)) {
-        return None;
+}
+
+/// The workflows in the files here, as [`workflow_texts`] gives those of a commit.
+fn workflows_here(repo: &Repo) -> BTreeMap<String, String> {
+    let files = std::fs::read_dir(repo.root.join(WORKFLOWS));
+    let files = files.into_iter().flatten().flatten();
+    files
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let text = std::fs::read(file.path()).ok().filter(|_| is_yaml(&name))?;
+            Some((name, plain(&text)))
+        })
+        .collect()
+}
+
+fn is_yaml(name: &str) -> bool {
+    name.ends_with(".yml") || name.ends_with(".yaml")
+}
+
+/// A checkout can have other line ends than the commit.
+fn plain(text: &[u8]) -> String {
+    String::from_utf8_lossy(text).replace("\r\n", "\n")
+}
+
+/// The workflows of a commit, by file name. They are kept, because the Stop hook of an agent wants
+/// them at the end of each of its turns.
+fn workflow_texts(repo: &Repo, rev: &str) -> Result<BTreeMap<String, String>> {
+    if let Some(kept) = main_branch::kept_workflows(repo, rev) {
+        return Ok(kept);
     }
-    let found = workflows_of(repo, tip).ok()?;
-    (!found.is_empty()).then_some(found)
+    let spec = format!("{rev}:{WORKFLOWS}");
+    let mut texts = BTreeMap::new();
+    if repo.has_file(rev, WORKFLOWS)? {
+        let entries = repo.tree_entries(&spec)?;
+        let wanted: Vec<_> = entries
+            .into_iter()
+            .filter(|e| e.mode.starts_with("100") && is_yaml(&e.path) && !e.path.contains('/'))
+            .collect();
+        let ids: Vec<&str> = wanted.iter().map(|e| e.id.as_str()).collect();
+        for (entry, text) in wanted.iter().zip(repo.objects(&ids)?) {
+            let text =
+                text.ok_or_else(|| anyhow!("{WORKFLOWS}/{} is not on this computer", entry.path))?;
+            texts.insert(entry.path.clone(), plain(&text.content));
+        }
+    }
+    main_branch::keep_workflows(repo, rev, &texts);
+    Ok(texts)
 }
 
 /// The checks in the workflows of a commit. The files go to a temporary folder.
@@ -209,7 +297,7 @@ fn workflows_of(repo: &Repo, rev: &str) -> Result<Vec<DiscoveredCheck>> {
 
 /// Whether the search for checks reads `path`. The name comes from a commit, so it has to be a plain
 /// one that stays in the folder.
-fn is_read(path: &str) -> bool {
+pub(crate) fn is_read(path: &str) -> bool {
     let workflow = path
         .strip_prefix(WORKFLOWS)
         .is_some_and(|rest| rest.ends_with(".yml") || rest.ends_with(".yaml"));
@@ -243,24 +331,62 @@ pub(crate) fn update(repo: &Repo, tip: &str) -> Result<Option<String>> {
     Ok(Some(new))
 }
 
+/// Only what the workflow says of a check that changed is changed: its command, and the folder, the
+/// variables and the place if those are others than before. All else in its entry is the person's.
 fn with_checks(text: &str, config: &Config, drift: &Drift) -> Option<String> {
     let mut wanted = config.checks.clone();
     let mut kept = text.to_string();
-    for check in &drift.changed {
-        wanted.shift_remove(&check.name);
-        kept = repo_file::without(&kept, Some("checks"), &check.name);
+    for Changed { before, now } in &drift.changed {
+        let name = &now.name;
+        let def = wanted.get_mut(name)?;
+        let old = def.clone();
+        def.run.clone_from(&now.def.run);
+        def.shell = now.def.shell;
+        if before.cwd != now.def.cwd {
+            def.cwd.clone_from(&now.def.cwd);
+        }
+        if before.r#where != now.def.r#where {
+            def.r#where = now.def.r#where;
+        }
+        for key in before.env.keys().chain(now.def.env.keys()) {
+            match now.def.env.get(key) {
+                new if new == before.env.get(key) => {}
+                Some(value) => drop(def.env.insert(key.clone(), value.clone())),
+                None => drop(def.env.remove(key)),
+            }
+        }
+        let mut set = |field: &str, value: Option<String>| -> Option<()> {
+            kept = repo_file::with_field(&kept, "checks", name, field, value.as_deref())?;
+            Some(())
+        };
+        set("run", Some(flow(&def.run)))?;
+        if def.shell != old.shell {
+            set("shell", def.shell.then(|| "true".into()))?;
+        }
+        if def.cwd != old.cwd {
+            set("cwd", def.cwd.as_ref().map(flow))?;
+        }
+        if def.env != old.env {
+            set("env", (!def.env.is_empty()).then(|| flow(&def.env)))?;
+        }
+        if def.r#where != old.r#where {
+            let word = flow(&def.r#where);
+            set("where", (def.r#where != Where::Local).then_some(word))?;
+        }
     }
     let mut added = String::new();
-    let all: Vec<&DiscoveredCheck> = drift.changed.iter().chain(&drift.new).collect();
-    let names: Vec<&String> = all.iter().map(|c| &c.name).collect();
-    for check in &all {
+    let names: Vec<&String> = drift.new.iter().map(|c| &c.name).collect();
+    for check in &drift.new {
         let mut def = check.def.clone();
         def.depends_on
             .retain(|name| config.checks.contains_key(name) || names.contains(&name));
         render_check(&mut added, &check.name, &def, check.note.as_ref());
         wanted.insert(check.name.clone(), def);
     }
-    let new = repo_file::with_entries(&kept, "checks", &added);
+    let new = match added.is_empty() {
+        true => kept,
+        false => repo_file::with_entries(&kept, "checks", &added),
+    };
     let read = parse_config(&new).ok()?;
     let rest = Config {
         checks: config.checks.clone(),
@@ -290,14 +416,24 @@ mod tests {
 
     #[test]
     fn a_check_is_added_and_one_is_replaced_and_the_rest_stays() {
-        let text = "# Ours\nversion: 1\nchecks:\n  # Fast\n  \"t/a\":\n    run: \"old\"\n    shell: true\n  unit: { run: [u] }\n\n# Said once\nmode: warn\n";
+        let text = "# Ours\nversion: 1\nchecks:\n  # Fast\n  \"t/a\":\n    run: \"old\" # why\n    shell: true\n    timeout: 5m\n    paths: [src]\n    env: { MINE: \"1\" }\n  unit: { run: [u] }\n\n# Said once\nmode: warn\n";
         let config = parse_config(text).unwrap();
+        let mut now = found("t/a", "new", &[]);
+        now.def.cwd = Some("web".into());
+        now.def.env.insert("CI".into(), "true".into());
         let drift = Drift {
             new: vec![found("t/b", "b", &["t/a", "gone"])],
-            changed: vec![found("t/a", "new", &[])],
+            changed: vec![Changed {
+                before: found("t/a", "old", &[]).def,
+                now,
+            }],
         };
         let new = with_checks(text, &config, &drift).unwrap();
-        assert!(new.starts_with("# Ours\nversion: 1\nchecks:\n  # Fast\n  unit: { run: [u] }\n"));
+        // The comments and settings of a person stay with the check they are about.
+        assert!(
+            new.starts_with("# Ours\nversion: 1\nchecks:\n  # Fast\n  \"t/a\":\n    run: [\"new\"] # why\n    cwd: \"web\"\n    shell: true\n    timeout: 5m\n    paths: [src]\n    env: {\"CI\":\"true\",\"MINE\":\"1\"}\n  unit: { run: [u] }\n"),
+            "{new}"
+        );
         assert!(new.ends_with("\n\n# Said once\nmode: warn\n"), "{new}");
         let read = parse_config(&new).unwrap();
         assert_eq!(read.checks["t/a"].run, ["new"]);

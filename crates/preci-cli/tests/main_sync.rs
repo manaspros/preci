@@ -137,6 +137,52 @@ impl World {
             .unwrap();
     }
 
+    /// A person looks at the new commands and approves them.
+    fn approve(&self) {
+        let mut cmd = self.preci(&["approve", "policy"]);
+        cmd.env("PRECI_TEST_APPROVE_CODE", "amber-fern");
+        let (code, said) = World::feed(cmd, "");
+        assert_eq!(code, 0, "{said}");
+    }
+
+    fn remote(&self) -> PathBuf {
+        self.tmp.path().join("remote.git")
+    }
+
+    fn state(&self) -> Value {
+        let file = self.app().join(".git/preci/main/state.json");
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+
+    /// The names of the checks that ran and passed.
+    fn passed(&self) -> Vec<String> {
+        let report = self.report();
+        let all = report["checks"].as_array().unwrap().iter();
+        all.filter(|c| c["status"] == "passed" || c["status"] == "cached")
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// `app` becomes a clone that has no file but the ones that are checked out.
+    fn partial(&self) {
+        for key in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+            git(&self.remote(), &["config", key, "true"]);
+        }
+        fs::rename(self.app(), self.tmp.path().join("before")).unwrap();
+        let url = format!("file://{}", slashes(&self.remote()));
+        let clone = [
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "-c",
+            "core.autocrlf=false",
+        ];
+        git(self.tmp.path(), &[&clone[..], &[&url, "app"]].concat());
+        git(&self.app(), &["checkout", "-q", "-b", "feat"]);
+        write(&self.app(), "work.txt", "work\n");
+        self.commit("work");
+    }
+
     /// The remote can't be reached any more.
     fn offline(&self) {
         let remote = self.tmp.path().join("remote.git");
@@ -229,6 +275,34 @@ impl World {
     }
 }
 
+fn slashes(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    match path.starts_with('/') {
+        true => path,
+        false => format!("/{path}"),
+    }
+}
+
+/// A check that leaves the folder `<name>` behind, so that nobody can doubt whether it ran.
+fn marks(name: &str) -> String {
+    format!("  {name}: {{ run: [git, init, -q, \"{name}\"] }}\n")
+}
+
+/// The commands of the gits that wrote these logs.
+fn gits(dir: &Path) -> Vec<String> {
+    let mut all = Vec::new();
+    for file in fs::read_dir(dir).unwrap() {
+        let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        for line in text.lines().filter(|l| l.contains(r#""event":"start""#)) {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let words = event["argv"].as_array().unwrap().iter();
+            let words: Vec<&str> = words.map(|w| w.as_str().unwrap()).collect();
+            all.push(words.join(" "));
+        }
+    }
+    all
+}
+
 /// How often git talked to a remote, from the logs that `GIT_TRACE2_EVENT` makes in `dir`.
 fn asked(dir: &Path) -> usize {
     let starts = |text: String| {
@@ -249,6 +323,12 @@ fn a_push_and_a_run_use_the_checks_that_are_on_main_now() {
     w.merged(&[(".preci.yml", &config(&check("now", 1)))]);
     let refs = || git(&w.app(), &["for-each-ref"]);
     let before = refs();
+    // Also the first time that preci sees this repo: nobody here has seen the command.
+    for (code, said) in [w.git_push(), w.agent(), w.run(&["run"])] {
+        assert_ne!(code, 0, "{said}");
+        assert!(said.contains("preci approve policy"), "{said}");
+    }
+    w.approve();
     for (code, said) in [w.git_push(), w.agent(), w.run(&["run"])] {
         assert_ne!(code, 0, "{said}");
         assert!(said.contains("now"), "{said}");
@@ -313,14 +393,378 @@ fn a_mistake_in_the_file_on_main_does_not_stop_everyone() {
     assert!(said.contains("can't be read"), "{said}");
 }
 
+/// What the checkout has runs. What only the fetched commit has waits, at the first use too.
+#[test]
+fn only_the_new_command_on_main_waits_and_the_first_use_is_no_exception() {
+    let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+    w.merged(&[(".preci.yml", &config(&(marks("known") + &marks("fresh"))))]);
+    for (_, said) in [w.git_push(), w.agent(), w.run(&["run"])] {
+        assert!(said.contains("git init -q fresh"), "{said}");
+        assert!(said.contains("preci approve policy"), "{said}");
+        assert!(!w.app().join("fresh").exists(), "{said}");
+        assert_eq!(w.passed(), ["known"], "{said}");
+    }
+    w.approve();
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert!(w.app().join("fresh").exists(), "{said}");
+}
+
+/// The other thing that `main` can have first: a `.preci.yml`, where there was none.
+#[test]
+fn the_first_file_on_main_waits_as_well() {
+    let w = World::new(&[]);
+    w.merged(&[(".preci.yml", &config(&marks("fresh")))]);
+    let (code, said) = w.git_push();
+    assert_ne!(code, 0, "{said}");
+    assert!(said.contains("git init -q fresh"), "{said}");
+    assert!(!w.app().join("fresh").exists());
+}
+
 /// Without a `.preci.yml`, the workflows say what to run.
 #[test]
 fn checks_that_are_detected_come_from_the_workflows_on_main() {
     let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
-    w.merged(&[(WORKFLOW, &workflow(&["git --version", "git --exec-path"]))]);
+    w.merged(&[(
+        WORKFLOW,
+        &workflow(&["git --version", "git --version --build-options"]),
+    )]);
+    for (_, said) in [w.git_push(), w.run(&["run"])] {
+        assert!(said.contains("git --version --build-options"), "{said}");
+        assert!(said.contains("preci approve policy"), "{said}");
+        assert_eq!(w.passed(), ["test/git-version"], "{said}");
+    }
+    w.approve();
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(w.checks(), ["test/git-version", "test/git-exec-path"]);
+    assert_eq!(
+        w.passed(),
+        ["test/git-version", "test/git-version-build-options"]
+    );
+}
+
+#[test]
+fn a_workflow_that_main_removed_does_not_run_on_and_its_first_one_counts() {
+    let w = World::new(&[
+        (WORKFLOW, &workflow(&["git --version --build-options"])),
+        (".github/workflows/b.yml", &workflow(&["git --version"])),
+    ]);
+    fs::remove_file(w.tmp.path().join("other").join(WORKFLOW)).unwrap();
+    w.merged(&[]);
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.checks(), ["test/git-version"], "{said}");
+
+    let w = World::new(&[]);
+    w.merged(&[(WORKFLOW, &workflow(&["git --version --build-options"]))]);
+    let (_, said) = w.git_push();
+    assert!(said.contains("git --version --build-options"), "{said}");
+    assert!(said.contains("preci approve policy"), "{said}");
+    w.approve();
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.passed(), ["test/git-version-build-options"], "{said}");
+}
+
+#[test]
+fn a_branch_that_edits_a_workflow_runs_its_own_and_says_so() {
+    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+    write(&w.app(), WORKFLOW, &workflow(&["git --html-path"]));
+    w.commit("edit");
+    write(&w.app(), "src/a.txt", "two\n");
+    w.commit("more");
+    w.merged(&[(WORKFLOW, &workflow(&["git --exec-path"]))]);
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.checks(), ["test/git-html-path"]);
+    assert!(said.contains("its own workflows"), "{said}");
+}
+
+/// `npm run go` runs what the `package.json` in the checkout says, whatever the one on main has.
+#[test]
+fn a_step_on_main_is_judged_by_the_scripts_that_would_run() {
+    let scripts = |go: &str| format!("{{\"scripts\": {{\"go\": \"{go}\"}}}}\n");
+    let w = World::new(&[
+        ("package.json", &scripts("npm publish")),
+        (WORKFLOW, &workflow(&["git --version"])),
+    ]);
+    w.merged(&[
+        ("package.json", &scripts("echo hi")),
+        (WORKFLOW, &workflow(&["git --version", "npm run go"])),
+    ]);
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.passed(), ["test/git-version"], "{said}");
+    assert!(!said.contains("preci approve policy"), "{said}");
+}
+
+/// Branches from before the file had none, so a mistake in it is no reason to stop them.
+#[test]
+fn a_first_file_with_a_mistake_does_not_stop_older_branches() {
+    let org = "org: { server: \"https://preci.test\", bundle_keys: [\"x\"] }\n";
+    for more in ["", org, "shared: acme/ci\n"] {
+        let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+        w.merged(&[(".preci.yml", &format!("version: 1\n{more}checks: [\n"))]);
+        let (code, said) = w.git_push();
+        assert_eq!(code, 0, "{more}: {said}");
+        assert_eq!(w.passed(), ["test/git-version"], "{more}: {said}");
+        assert!(said.contains("can't be read"), "{said}");
+    }
+}
+
+// ---- when the newest commit can't be read ------------------------------------------------------
+
+/// `git prune` may delete the commit, because no ref holds it.
+#[test]
+fn a_newest_commit_that_was_deleted_here_is_fetched_again_or_said_to_be_gone() {
+    let packs = |w: &World| -> Vec<PathBuf> {
+        let dir = w.app().join(".git/objects/pack");
+        let files = fs::read_dir(dir).unwrap();
+        files.map(|f| f.unwrap().path()).collect()
+    };
+    for offline in [false, true] {
+        let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+        let before = packs(&w);
+        w.merged(&[(".preci.yml", &config(&(marks("known") + &check("now", 0))))]);
+        let (_, said) = w.git_push();
+        assert!(said.contains("now"), "{said}");
+        let new = packs(&w).into_iter().filter(|f| !before.contains(f));
+        for file in new {
+            #[cfg(windows)]
+            sandboxed("attrib").arg("-r").arg(&file).status().unwrap();
+            fs::remove_file(file).unwrap();
+        }
+        let tip = w.state()["tip"].as_str().unwrap().to_string();
+        let there = || {
+            let mut ask = sandboxed("git");
+            ask.arg("-C").arg(w.app()).args(["cat-file", "-e", &tip]);
+            ask.output().unwrap().status.success()
+        };
+        assert!(!there());
+        if offline {
+            w.offline();
+        }
+        let (code, said) = w.git_push();
+        assert_eq!(there(), !offline);
+        assert_eq!(w.passed(), ["known"], "{said}");
+        if offline {
+            assert_eq!(code, 0, "{said}");
+            assert!(said.contains("could not ask `origin`"), "{said}");
+        } else {
+            assert_eq!(w.checks(), ["known", "now"], "{said}");
+        }
+    }
+}
+
+/// A clone without all files gets the few that matter while it asks, and nothing at another time.
+#[test]
+fn a_partial_clone_gets_the_checks_and_never_waits_for_a_file() {
+    let w = World::new(&[
+        (".preci.yml", &config(&marks("known"))),
+        (WORKFLOW, &workflow(&["git --version"])),
+    ]);
+    w.partial();
+    w.merged(&[
+        (".preci.yml", &config(&(marks("known") + &marks("fresh")))),
+        (WORKFLOW, &workflow(&["git --exec-path"])),
+    ]);
+    let (_, said) = w.git_push();
+    assert_eq!(w.checks(), ["known", "fresh"], "{said}");
+
+    // Now the commit is here, and its files are not.
+    w.merged(&[
+        (".preci.yml", &config(&(marks("known") + &marks("later")))),
+        (WORKFLOW, &workflow(&["git --html-path"])),
+    ]);
+    git(&w.app(), &["fetch", "-q", "origin"]);
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("git://{}/app.git", silent.local_addr().unwrap());
+    git(&w.app(), &["remote", "set-url", "origin", &url]);
+    let logs = tempfile::tempdir().unwrap();
+    let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
+    cmd.env("PRECI_TEST_LOOK_MS", "3000")
+        .env("PRECI_TEST_PATIENCE_MS", "1")
+        .env("GIT_TRACE2_EVENT", logs.path());
+    let (code, said) = World::feed(cmd, &w.refs_of_push());
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.checks(), ["known"], "{said}");
+    assert!(said.contains("not on this computer"), "{said}");
+    let fetches = gits(logs.path());
+    let fetches: Vec<_> = fetches.iter().filter(|g| g.contains(" fetch ")).collect();
+    assert!(fetches.is_empty(), "{fetches:?}");
+}
+
+/// A push must not get to choose its own checks because nobody can read the approved ones.
+#[test]
+fn a_file_that_nobody_can_read_is_not_taken_for_none() {
+    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+    w.partial();
+    w.merged(&[(".preci.yml", &config(&check("unit", 1)))]);
+    git(&w.app(), &["fetch", "-q", "origin"]);
+    w.offline();
+    write(&w.app(), ".preci.yml", &config(&marks("mine")));
+    for (code, said) in [w.git_push(), w.agent()] {
+        assert_ne!(code, 0, "{said}");
+        assert!(said.contains(":.preci.yml`"), "{said}");
+        assert!(!w.app().join("mine").exists(), "{said}");
+    }
+}
+
+// ---- who is asked ------------------------------------------------------------------------------
+
+/// What another address said, five minutes ago or now, is no answer about this one.
+#[test]
+fn another_address_or_default_branch_is_asked_at_once() {
+    let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+    assert_eq!(w.git_push().0, 0);
+    let second = w.tmp.path().join("second.git");
+    let url = second.to_string_lossy().into_owned();
+    git(
+        w.tmp.path(),
+        &["clone", "-q", "--bare", &slashes_plain(&w.remote()), &url],
+    );
+    let other = w.tmp.path().join("other");
+    write(
+        &other,
+        ".preci.yml",
+        &config(&(marks("known") + &marks("second"))),
+    );
+    git(&other, &["commit", "-qam", "second"]);
+    git(&other, &["push", "-q", &url, "main"]);
+    git(&w.app(), &["remote", "set-url", "origin", &url]);
+    let (_, said) = w.git_push();
+    assert_eq!(w.checks(), ["known", "second"], "{said}");
+
+    // Its answer doesn't hold for a third one, which can't be asked.
+    git(&w.app(), &["remote", "set-url", "origin", &(url + ".gone")]);
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.checks(), ["known"], "{said}");
+    assert!(matches!(has_main(&w), HasMain::Unknown(_)));
+
+    let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+    assert_eq!(w.git_push().0, 0);
+    let other = w.tmp.path().join("other");
+    git(&other, &["checkout", "-q", "-b", "trunk"]);
+    write(
+        &other,
+        ".preci.yml",
+        &config(&(marks("known") + &marks("trunk"))),
+    );
+    git(&other, &["commit", "-qam", "trunk"]);
+    git(&other, &["push", "-q", "origin", "trunk"]);
+    git(&w.remote(), &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    git(&w.app(), &["fetch", "-q", "origin"]);
+    git(&w.app(), &["remote", "set-head", "origin", "trunk"]);
+    let (_, said) = w.git_push();
+    assert_eq!(w.checks(), ["known", "trunk"], "{said}");
+}
+
+fn slashes_plain(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn commits_that_were_taken_back_from_main_count_no_more() {
+    let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+    let old = git(&w.remote(), &["rev-parse", "main"]);
+    w.merged(&[(".preci.yml", &config(&(marks("known") + &marks("dropped"))))]);
+    let (_, said) = w.git_push();
+    assert!(said.contains("dropped"), "{said}");
+    let dropped = git(&w.remote(), &["rev-parse", "main"]);
+    // The person even has it in the own copy of the branch.
+    git(&w.app(), &["fetch", "-q", "origin"]);
+    git(&w.remote(), &["update-ref", "refs/heads/main", &old]);
+    w.later();
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.checks(), ["known"], "{said}");
+    assert_eq!(has_main(&w), HasMain::Yes { tip: old.clone() });
+
+    // Somebody replaced it: the commit with the old one doesn't have the new one.
+    git(&w.app(), &["merge", "-q", "--no-edit", &dropped]);
+    let other = w.tmp.path().join("other");
+    git(&other, &["reset", "-q", "--hard", &old]);
+    write(&other, "instead.txt", "x\n");
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-q", "-m", "instead"]);
+    git(&other, &["push", "-q", "--force", "origin", "main"]);
+    let now = git(&other, &["rev-parse", "HEAD"]);
+    let said = has_main(&w);
+    assert!(
+        matches!(&said, HasMain::No { tip, .. } if *tip == now),
+        "{said:?}"
+    );
+}
+
+/// In a fork, the pull request goes to the parent, so its default branch counts.
+#[test]
+fn in_a_fork_the_parent_is_asked_as_propose_does() {
+    let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+    let parent = w.tmp.path().join("parent.git");
+    let plain = slashes_plain(&parent);
+    git(
+        w.tmp.path(),
+        &["clone", "-q", "--bare", &slashes_plain(&w.remote()), &plain],
+    );
+    let app = w.app();
+    let mine = "https://github.com/me/app";
+    let theirs = "https://github.com/acme/app";
+    git(&app, &["remote", "set-url", "origin", mine]);
+    git(&app, &["remote", "add", "upstream", theirs]);
+    let lead = |url: &str, to: &str| git(&app, &["config", &format!("url.{to}.insteadOf"), url]);
+    lead(mine, &slashes_plain(&w.remote()));
+    lead(theirs, &plain);
+    let other = w.tmp.path().join("other");
+    write(
+        &other,
+        ".preci.yml",
+        &config(&(marks("known") + &marks("theirs"))),
+    );
+    git(&other, &["commit", "-qam", "theirs"]);
+    git(&other, &["push", "-q", &plain, "main"]);
+
+    let bin = w.tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let gh = if cfg!(windows) { "gh.exe" } else { "gh" };
+    fs::copy(preci_stubs::gh_path(), bin.join(gh)).unwrap();
+    let answers = w.tmp.path().join("answers.json");
+    let push = || {
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&rest));
+        let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
+        cmd.env("PATH", std::env::join_paths(paths).unwrap())
+            .env("PRECI_STUB_GH_ANSWERS", &answers);
+        World::feed(cmd, &w.refs_of_push())
+    };
+    // Without an answer from GitHub it is a repo like any other.
+    let (code, said) = push();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.checks(), ["known"], "{said}");
+    let answer = json!({"api repos/me/app": {"parent": {"full_name": "acme/app"}}});
+    fs::write(&answers, answer.to_string()).unwrap();
+    w.later();
+    for _ in 0..2 {
+        let (_, said) = push();
+        assert_eq!(w.checks(), ["known", "theirs"], "{said}");
+        assert!(
+            said.contains("git pull --no-rebase upstream main"),
+            "{said}"
+        );
+    }
+    let calls = fs::read_to_string(w.tmp.path().join("answers.json.calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    let said = has_main(&w);
+    assert!(
+        matches!(&said, HasMain::No { command, .. } if command.contains("upstream")),
+        "{said:?}"
+    );
+    // Once it was fetched, too.
+    git(&app, &["fetch", "-q", "upstream"]);
+    let (_, said) = push();
+    assert_eq!(w.checks(), ["known", "theirs"], "{said}");
+    let base = w.report()["base"].as_str().unwrap().to_string();
+    assert!(base.starts_with("upstream/main@"), "{base}");
 }
 
 #[test]
@@ -354,6 +798,110 @@ fn the_remote_is_asked_at_most_every_few_minutes() {
     w.later();
     push();
     assert_eq!(asked(logs.path()), 2);
+}
+
+/// Two worktrees push at the same moment: one asks, the other takes its answer.
+#[test]
+fn two_pushes_at_once_ask_once() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    w.merged(&[("other.txt", "x\n")]);
+    let logs = tempfile::tempdir().unwrap();
+    let push = || {
+        let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
+        cmd.env("GIT_TRACE2_EVENT", logs.path());
+        World::feed(cmd, &w.refs_of_push())
+    };
+    std::thread::scope(|s| {
+        for push in [s.spawn(push), s.spawn(push)] {
+            let (code, said) = push.join().unwrap();
+            assert_eq!(code, 0, "{said}");
+            assert!(!said.contains("could not ask"), "{said}");
+        }
+    });
+    assert_eq!(asked(logs.path()), 1);
+}
+
+/// A fetch that takes longer than a push may wait goes on, and the next push has it.
+#[test]
+fn a_long_fetch_ends_in_the_background_and_leaves_nothing_half_done() {
+    let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+    w.merged(&[(".preci.yml", &config(&(marks("known") + &marks("fresh"))))]);
+    // It says where main is, and then sends nothing until `go` is there.
+    let mark = |name: &str| slashes_plain(&w.tmp.path().join(name));
+    let (asked_once, go) = (mark("asked"), mark("go"));
+    let slow = format!(
+        "if test -e '{asked_once}'; then until test -e '{go}'; do sleep 1; done; fi; touch '{asked_once}'; git-upload-pack"
+    );
+    git(&w.app(), &["config", "remote.origin.uploadpack", &slow]);
+    let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
+    cmd.env("PRECI_TEST_LOOK_MS", "15000");
+    let (code, said) = World::feed(cmd, &w.refs_of_push());
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(w.checks(), ["known"], "{said}");
+    assert!(said.contains("could not ask `origin`"), "{said}");
+    assert!(!w.app().join(".git/preci/main/incoming").exists());
+    fs::write(&go, "").unwrap();
+    let tip = git(&w.remote(), &["rev-parse", "main"]);
+    let until = Instant::now() + Duration::from_secs(180);
+    while w.state()["tip"] != tip.as_str() {
+        assert!(Instant::now() < until, "it never came: {}", w.state());
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let logs = tempfile::tempdir().unwrap();
+    let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
+    cmd.env("GIT_TRACE2_EVENT", logs.path());
+    let (_, said) = World::feed(cmd, &w.refs_of_push());
+    assert_eq!(w.checks(), ["known", "fresh"], "{said}");
+    assert_eq!(asked(logs.path()), 0);
+    let mut dirs = vec![
+        w.app().join(".git/objects"),
+        w.app().join(".git/preci/main"),
+    ];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with("tmp_") && name != "incoming", "{name}");
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    git(&w.app(), &["fsck", "--connectivity-only"]);
+}
+
+/// The Stop hook runs at the end of each turn of an agent, so it asks no remote and does not read
+/// the newest workflows again and again.
+#[test]
+fn the_stop_hook_does_not_do_more_because_main_moved() {
+    let count = |moved: bool| {
+        let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+        if moved {
+            w.merged(&[(WORKFLOW, &workflow(&["git --exec-path"]))]);
+        }
+        w.git_push();
+        let stop = || {
+            let logs = tempfile::tempdir().unwrap();
+            let mut cmd = w.preci(&["hook", "claude", "stop"]);
+            cmd.env("GIT_TRACE2_EVENT", logs.path());
+            World::feed(cmd, "{}");
+            gits(logs.path())
+        };
+        stop();
+        stop()
+    };
+    let (still, moved) = (count(false), count(true));
+    for git in &moved {
+        assert!(
+            !git.contains("ls-remote") && !git.contains(" fetch"),
+            "{git}"
+        );
+    }
+    // 27 is what the hook started before preci looked at the remote.
+    assert!(
+        moved.len() <= still.len() + 1 && moved.len() <= 27,
+        "{still:#?}\n{moved:#?}"
+    );
 }
 
 #[test]
@@ -408,14 +956,36 @@ fn a_remote_that_hangs_or_asks_for_a_password_does_not_hold_the_push() {
     for url in [silent_url, locked_url] {
         let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
         git(&w.app(), &["remote", "set-url", "origin", &url]);
-        let started = Instant::now();
+        // The one of the computer can take longer to start than a push waits.
+        git(&w.app(), &["config", "credential.helper", ""]);
+        let logs = tempfile::tempdir().unwrap();
         let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
-        cmd.env_remove("PRECI_TEST_LOOK_MS");
+        cmd.env_remove("PRECI_TEST_LOOK_MS")
+            .env("PRECI_TEST_PATIENCE_MS", "1")
+            .env("GIT_TRACE2_EVENT", logs.path());
         let (code, said) = World::feed(cmd, &w.refs_of_push());
         assert_eq!(code, 0, "{said}");
         assert!(said.contains("could not ask `origin`"), "{said}");
-        // Ten seconds, and what a busy computer needs for the rest of a push.
-        assert!(started.elapsed() < Duration::from_secs(110), "{url}");
+        if url.starts_with("http") {
+            // `git fetch` would ask for the password again, and preci can't answer.
+            assert!(said.contains("credential.helper"), "{said}");
+        }
+        // From the start of the git that asks. The rest of a push can take long on a busy computer.
+        let asking = fs::read_dir(logs.path()).unwrap().find_map(|file| {
+            let file = file.unwrap().path();
+            let text = fs::read_to_string(&file).unwrap();
+            let meta = fs::metadata(&file).unwrap();
+            text.contains("ls-remote")
+                .then(|| meta.created().or(meta.modified()).unwrap())
+        });
+        let asking = asking.unwrap().duration_since(std::time::UNIX_EPOCH);
+        let looked = w.state()["looked_at"].as_u64().unwrap();
+        let took = looked.saturating_sub(asking.unwrap().as_secs());
+        assert!(took <= 15, "{url}: {took} seconds");
+        assert!(
+            url.starts_with("http") || took >= 8,
+            "{url}: {took} seconds"
+        );
         // Not again right away. On a busy computer the push alone may take that long.
         let state = fs::read_to_string(w.app().join(".git/preci/main/state.json")).unwrap();
         let state: Value = serde_json::from_str(&state).unwrap();
@@ -471,6 +1041,36 @@ fn a_new_check_in_a_workflow_is_named_once() {
     w.later();
     let (_, said) = w.git_push();
     assert!(!said.contains(UPDATE), "{said}");
+}
+
+/// An edit that only this person has is nothing that hosted CI and the others know.
+#[test]
+fn a_check_that_only_the_file_here_has_is_still_named() {
+    let w = drifted();
+    let own = "  \"test/git-exec-path\":\n    run: \"git --exec-path\"\n    shell: true\n";
+    write(&w.app(), ".preci.yml", &config(&(check("unit", 0) + own)));
+    let (_, said) = w.run(&["run"]);
+    assert!(about_drift(&said).contains("test/git-exec-path"), "{said}");
+}
+
+/// The result of a background run may never be read, so it doesn't use up the line.
+#[test]
+fn a_new_check_counts_as_named_only_after_somebody_saw_it() {
+    let w = drifted();
+    let (code, id) = w.run(&["run", "--detach"]);
+    assert_eq!(code, 0, "{id}");
+    let done = || {
+        let runs = fs::read_dir(w.app().join(".git/preci/runs"));
+        let mut runs = runs.into_iter().flatten();
+        runs.any(|run| run.unwrap().path().join("done").exists())
+    };
+    let until = Instant::now() + Duration::from_secs(180);
+    while !done() {
+        assert!(Instant::now() < until, "{id}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (_, said) = w.git_push();
+    assert!(about_drift(&said).contains("test/git-exec-path"), "{said}");
 }
 
 #[test]
@@ -529,6 +1129,10 @@ fn commits_that_the_branch_lacks_are_said_in_one_line() {
     let lines: Vec<&str> = said.lines().filter(|l| l.contains("2 commits")).collect();
     assert_eq!(lines.len(), 1, "{said}");
     assert!(lines[0].contains("`main`"), "{said}");
+    assert!(
+        lines[0].contains("`git pull --no-rebase origin main`"),
+        "{said}"
+    );
     assert!(!said.contains("conflict"), "{said}");
 }
 
@@ -592,9 +1196,11 @@ fn a_commit_without_the_newest_main_gets_the_command_that_brings_it() {
         git(&w.app(), &["config", "pull.rebase", "false"]);
         git(&w.app(), &["config", setting.0, setting.1]);
         w.merged(&[("other.txt", "x\n")]);
+        let tip = git(&w.remote(), &["rev-parse", "main"]);
         let expected = HasMain::No {
             branch: "main".into(),
             command: command.into(),
+            tip: tip.clone(),
         };
         assert_eq!(has_main(&w), expected);
         // The command does what it promises.
@@ -603,8 +1209,41 @@ fn a_commit_without_the_newest_main_gets_the_command_that_brings_it() {
             args.insert(1, "--no-edit");
         }
         git(&w.app(), &args);
-        assert_eq!(has_main(&w), HasMain::Yes, "{command}");
+        assert_eq!(has_main(&w), HasMain::Yes { tip }, "{command}");
     }
+}
+
+/// Each answer is about the remote as it is now, however short ago somebody asked.
+#[test]
+fn a_merge_right_after_a_push_is_seen() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    assert!(matches!(has_main(&w), HasMain::Yes { .. }));
+    w.merged(&[("other.txt", "x\n")]);
+    assert!(matches!(has_main(&w), HasMain::No { .. }));
+}
+
+/// A remote that is gone, and an org repo, whose signed run asks for itself.
+#[test]
+fn where_nobody_is_asked_the_reason_is_the_real_one() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    let main = git(&w.app(), &["rev-parse", "origin/main"]);
+    git(&w.app(), &["remote", "remove", "origin"]);
+    git(&w.app(), &["update-ref", "refs/remotes/origin/main", &main]);
+    let said = has_main(&w);
+    assert!(
+        matches!(&said, HasMain::Unknown(why) if why.contains("git remote add origin")),
+        "{said:?}"
+    );
+    let key = preci_attest::keys::SecretKey::generate().public();
+    let org = format!(
+        "version: 1\norg: {{ server: \"https://preci.test\", bundle_keys: [\"{key}\"] }}\n"
+    );
+    let w = World::new(&[(".preci.yml", &org)]);
+    let said = has_main(&w);
+    assert!(
+        matches!(&said, HasMain::Unknown(why) if why.contains("`preci verify`")),
+        "{said:?}"
+    );
 }
 
 #[test]
@@ -623,7 +1262,7 @@ fn a_look_that_failed_says_why_and_a_fetch_ends_it() {
     fs::rename(w.tmp.path().join("gone.git"), remote).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     git(&w.app(), &["fetch", "-q", "origin"]);
-    assert_eq!(has_main(&w), HasMain::Yes);
+    assert!(matches!(has_main(&w), HasMain::Yes { .. }));
 }
 
 #[test]
@@ -655,5 +1294,5 @@ fn a_branch_with_a_history_of_its_own_gets_a_pull_that_works() {
     let mut args: Vec<&str> = command.split(' ').skip(1).collect();
     args.insert(1, "--no-edit");
     git(&w.app(), &args);
-    assert_eq!(has_main(&w), HasMain::Yes);
+    assert!(matches!(has_main(&w), HasMain::Yes { .. }));
 }

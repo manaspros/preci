@@ -1083,15 +1083,29 @@
   so that everybody runs the same. The changed files, the test guard and "already fails on base" stay
   with the merge-base, because they are about what this branch did: what others merged since is
   neither its change nor in its files.
-- Decision: A `.preci.yml` on the default branch that can't be read doesn't stop everyone. The one from
-  the merge-base is used, with a line that says so.
+- Decision: A `.preci.yml` on the default branch with a mistake doesn't stop everyone. The one from the
+  merge-base is used, with a line that says so, also if that means none. A file that isn't on this
+  computer (a pruned commit, a partial clone) is something else than no file: the one from the merge-base
+  is used if there is one, else the push waits. It must not choose its own checks for that reason.
+- Decision: A command runs without a question only if the person's checkout has it (the working copy or the
+  merge-base) or a person approved it. What only the fetched commit has waits, from `.preci.yml` and from a
+  workflow, at the first use too. Before, the first `.preci.yml` seen was the baseline wherever it came from,
+  so a fetch could have brought a command that ran unseen.
+- Decision: An answer belongs to one address and one default branch. The state has a hash of the address,
+  without user and password, and never the address. In a fork the parent is asked, as in `preci propose`.
+- Decision: A fetch writes to a folder of its own, and its packs go to the repo when they are complete. So one
+  that is stopped leaves no `tmp_*` files. After ten seconds a detached preci takes over, for five minutes.
+- Decision: Nothing that reads the fetched commit goes over the network. In a partial clone the look fetches
+  the few files that say which checks there are, within its limits.
 - Decision: Checks that only the workflows have are found by comparing them with how they were at the
   last change of `.preci.yml` on the default branch. Whoever changed it saw those, so a check that is
   missing since then was left out on purpose. That needs no list of decisions, and everybody gets the
   same answer. It is computed once per commit and said once per set of checks.
-  `preci propose --update` adds them in a pull request.
+  `preci propose --update` adds them in a pull request. Of a check that changed it edits only the fields that
+  the workflow sets. "Said" means that a result with the line was shown.
 - Decision: `main_branch::has_main` says whether a commit contains the newest default branch: yes, no
-  with the command that gets there, or unknown with the reason. After a failed look it is never yes.
+  with the command that gets there, or unknown with the reason. It asks the remote each time and gives the
+  commit that it compared with. After a failed look it is never yes.
 - Limit: A command that is new on the default branch waits for `preci approve policy` at the next push,
   not only after a pull. In an org the signed run asks the remote itself, and these lines are left out
   there. Conflicts are named with git 2.38 or later.

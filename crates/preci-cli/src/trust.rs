@@ -6,9 +6,13 @@
 //! `preci approve policy`. A set that only lost commands needs no new approval. So while new ones
 //! wait, those of the earlier set can go on: see [`admit`].
 //!
-//! In a repo without an org, the first base `.preci.yml` seen is the baseline: it is recorded
-//! without a question, and only later changes ask. Commands in the working copy, detected ones and
-//! those in a repo without any remote are the developer's own and need no approval.
+//! In a repo without an org, the `.preci.yml` that the checkout already has when preci first sees the
+//! repo is the baseline: it is recorded without a question, and only later changes ask. Commands in
+//! the working copy, those detected in it and those in a repo without any remote are the developer's
+//! own and need no approval.
+//!
+//! What only the remote's default branch has is in no checkout yet, so it always asks, the first time
+//! too. That holds for its `.preci.yml` and for its workflows.
 //!
 //! What a person approved for a central repo holds in every repo on this computer that shares its
 //! checks, and for no other central repo.
@@ -39,10 +43,20 @@ pub struct Source {
     pub commands: Vec<Command>,
     /// Where it comes from, as shown to the person.
     pub from: String,
-    /// Record the first set seen in this repo without asking.
-    pub baseline: bool,
+    pub own: Own,
     /// The central repo they are from. An approval then counts for all repos that share it.
     pub shared: Option<RepoName>,
+}
+
+/// Which commands of a [`Source`] the person already has in the own checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Own {
+    /// None that would matter: all of them ask.
+    Nothing,
+    /// These need no question as long as nothing was recorded for this repo. They are recorded then.
+    AtFirst(Vec<Command>),
+    /// These never need one.
+    Always(Vec<Command>),
 }
 
 /// One command with everything that decides what it does.
@@ -154,7 +168,8 @@ pub struct PendingSet {
     pub shared: Option<RepoName>,
     /// For each command, whether an earlier approval already had it.
     known: Vec<bool>,
-    /// For each command, whether it may run now: the one approval that covers most of them has it.
+    /// For each command, whether it may run now: the one approval that covers most of them has it,
+    /// or the checkout itself, where that counts (see [`Own`]).
     /// Commands from two approvals don't add up, because a person saw each set as a whole.
     allowed: Vec<bool>,
 }
@@ -242,7 +257,7 @@ struct Entry {
 pub enum How {
     /// A person typed the code.
     Person,
-    /// The first set seen in a repo without an org.
+    /// What the checkout had when preci first saw a repo without an org.
     Baseline,
 }
 
@@ -271,14 +286,21 @@ fn key_of(repo: &Repo, shared: Option<&RepoName>) -> String {
 
 enum Standing {
     Approved,
-    /// Nothing was ever recorded for this repo, and its source allows a baseline.
+    /// Nothing was ever recorded for this repo, and the checkout has all of them.
     FirstSight,
-    Pending(PendingSet),
+    /// The commands to record as the baseline, if this is the first time, so that what waits now
+    /// still asks once it is in the checkout.
+    Pending(PendingSet, Option<Vec<Command>>),
 }
 
 fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     let commands = &source.commands;
-    if commands.is_empty() {
+    let own: &[Command] = match &source.own {
+        Own::Nothing => &[],
+        Own::AtFirst(own) | Own::Always(own) => own,
+    };
+    let always = matches!(source.own, Own::Always(_));
+    if commands.iter().all(|c| always && own.contains(c)) {
         return Ok(Standing::Approved);
     }
     let (file, damaged) = match read_json::<TrustFile>(&trust_file()?) {
@@ -287,9 +309,14 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         Saved::Damaged => (TrustFile::default(), true),
     };
     let entries = file.repos.get(&key_of(repo, source.shared.as_ref()));
-    if entries.is_none() && source.baseline && !damaged && !file.lost_entries {
+    let first = entries.is_none()
+        && matches!(source.own, Own::AtFirst(_))
+        && !damaged
+        && !file.lost_entries;
+    if first && commands.iter().all(|c| own.contains(c)) {
         return Ok(Standing::FirstSight);
     }
+    let is_own = |c: &Command| (always || first) && own.contains(c);
     let valid: Vec<Entry> = entries
         .into_iter()
         .flatten()
@@ -299,15 +326,16 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         })
         .collect();
     // One set has to have them all: a person saw those together.
-    if valid
-        .iter()
-        .any(|set| commands.iter().all(|c| set.commands.contains(c)))
-    {
+    if valid.iter().any(|set| {
+        commands
+            .iter()
+            .all(|c| set.commands.contains(c) || is_own(c))
+    }) {
         return Ok(Standing::Approved);
     }
     let known = commands
         .iter()
-        .map(|c| valid.iter().any(|set| set.commands.contains(c)))
+        .map(|c| is_own(c) || valid.iter().any(|set| set.commands.contains(c)))
         .collect();
     let covered = |set: &&Entry| {
         let has = commands.iter().filter(|c| set.commands.contains(c));
@@ -316,15 +344,16 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     let best = valid.iter().max_by_key(covered);
     let allowed = commands
         .iter()
-        .map(|c| best.is_some_and(|set| set.commands.contains(c)))
+        .map(|c| is_own(c) || best.is_some_and(|set| set.commands.contains(c)))
         .collect();
-    Ok(Standing::Pending(PendingSet {
+    let set = PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
         shared: source.shared.clone(),
         known,
         allowed,
-    }))
+    };
+    Ok(Standing::Pending(set, first.then(|| own.to_vec())))
 }
 
 /// The commands that wait for a person. Reads only.
@@ -341,7 +370,12 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
     let mut waiting = Pending::default();
     for source in &r.sources {
         match standing(repo, source)? {
-            Standing::Pending(set) => waiting.sets.push(set),
+            Standing::Pending(set, baseline) => {
+                waiting.sets.push(set);
+                if let Some(own) = baseline.filter(|_| about_to_run) {
+                    let _ = record(repo, None, own, How::Baseline);
+                }
+            }
             Standing::FirstSight if about_to_run => {
                 // Without a place to write, the next run sees this repo for the first time again.
                 let _ = record(repo, None, source.commands.clone(), How::Baseline);

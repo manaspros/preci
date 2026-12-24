@@ -19,7 +19,8 @@ Without a push, `preci run` does steps 2 to 4 with your own copy of `.preci.yml`
 - **Your checks**, with your permissions and your environment variables, as if you had typed them.
 - **Failed tests a second time**, and a few of them on a clean copy of the base branch, to tell your failures from older
   and flaky ones.
-- **`git`**, always. **`gh`**, only for signoff, `preci ci`, `preci stats`, `preci propose` and `preci policy`.
+- **`git`**, always. **`gh`**, only for signoff, `preci ci`, `preci stats`, `preci propose` and `preci policy`, and in a
+  repo with more than one GitHub remote, to find the one it is a fork of.
   **`claude mcp`**, when you add or remove the part for Claude Code or the search tools.
 
 ### It is not a sandbox
@@ -32,11 +33,11 @@ stranger's pull request: if you check it out and run `preci run`, its commands r
 | The commands come from | preci asks a person |
 |---|---|
 | checks it found, or your own copy of `.preci.yml` | no |
-| `.preci.yml` on the base branch, the first time | no |
-| `.preci.yml` on the base branch, when a command is new | yes, in a repo with a remote |
+| the `.preci.yml` that your checkout has when preci first sees the repo | no |
+| `.preci.yml` or a workflow on the default branch, when a command is new, also the first time | yes, in a repo with a remote |
 | [shared checks](concepts.md#shared-checks) or an org's policy | yes, before the first run and for each new command |
 
-While something waits for an answer, nothing runs. A person agrees with `preci approve policy` in a terminal and types
+Until then the new command doesn't run, and the approved ones [go on without it](concepts.md#new-commands). A person agrees with `preci approve policy` in a terminal and types
 back a code. An agent can't.
 
 ## What it writes
@@ -66,6 +67,7 @@ With what the guided setup ticks for you (the git hook, your coding agent, the s
 
 It does one thing on the network: before a push is checked, and at `preci run`, it fetches the newest commit of your
 default branch from your own remote with `git`, at most every five minutes. That is how everybody runs the same checks.
+With more than one GitHub remote it also asks GitHub with `gh`, once a day, which of them `origin` is a fork of.
 Without a connection it takes what it knows. What your checks do on the network is up to them.
 
 These use the network only when you turn them on or use them:

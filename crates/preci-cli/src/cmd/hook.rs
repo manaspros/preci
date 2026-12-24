@@ -717,6 +717,10 @@ impl CliBackend {
                     warned: worth_a_word(&o.report),
                     digest: render(&o.report, out, &o.notes, false),
                 };
+                // Without a word to say, a green run stays silent.
+                if summary.warned || summary.exit_code != 0 {
+                    crate::main_branch::shown(&repo, &summary.digest);
+                }
                 let failed = o
                     .report
                     .checks

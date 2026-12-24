@@ -91,6 +91,17 @@ pub struct Repo {
     /// Set when git cannot find the repo from `root` by itself, because it was named with
     /// `GIT_DIR` and `GIT_WORK_TREE` (or `git --git-dir=... --work-tree=...`).
     git_dir: Option<PathBuf>,
+    /// See [`Repo::offline`].
+    offline: bool,
+}
+
+/// What [`Repo::objects`] finds for a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub id: String,
+    /// `commit`, `tree`, `blob` or `tag`.
+    pub kind: String,
+    pub content: Vec<u8>,
 }
 
 /// An entry of a commit's file list.
@@ -267,6 +278,7 @@ fn find(git: Command) -> Result<Option<(Repo, PathBuf)>> {
         root,
         common_dir,
         git_dir: None,
+        offline: false,
     };
     Ok(Some((repo, git_dir)))
 }
@@ -305,11 +317,66 @@ impl Repo {
     pub fn command(&self) -> Command {
         let mut git = in_dir(command("git"), &self.root);
         git.args(NO_UPKEEP);
+        if self.offline {
+            // The first needs git 2.45. The second makes an older one fail instead of asking anyone.
+            git.env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "none");
+        }
         if let Some(dir) = &self.git_dir {
             git.arg("--git-dir").arg(dir);
             git.arg("--work-tree").arg(&self.root);
         }
         git
+    }
+
+    /// The same repo for reading only what is on this computer. In a clone without all files git
+    /// would otherwise fetch a missing one on its own, for as long as it takes and with a question
+    /// for a password.
+    pub fn offline(&self) -> Repo {
+        Repo {
+            offline: true,
+            ..self.clone()
+        }
+    }
+
+    /// What each of `names` stands for, such as `<commit>:<path>`, from one git. `None` for one that
+    /// is not there, and also for one that a clone without all files lacks.
+    pub fn objects(&self, names: &[&str]) -> Result<Vec<Option<Object>>> {
+        let args = ["cat-file", "--batch"];
+        let out = run_with(self.command(), &args, &(names.join("\n") + "\n"))?;
+        let mut rest = out.stdout.as_slice();
+        let mut found = Vec::new();
+        for _ in names {
+            let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+                return Err(failed(&args, &out));
+            };
+            let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+            rest = &rest[end + 1..];
+            // `<id> <kind> <size>`, else the name and what is wrong with it.
+            let mut parts = head.split(' ');
+            let (id, kind, size) = (parts.next(), parts.next(), parts.next());
+            let size = size.and_then(|size| size.parse::<usize>().ok());
+            let (Some(id), Some(kind), Some(size), None) = (id, kind, size, parts.next()) else {
+                found.push(None);
+                continue;
+            };
+            if rest.len() < size + 1 {
+                return Err(failed(&args, &out));
+            }
+            found.push(Some(Object {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                content: rest[..size].to_vec(),
+            }));
+            rest = &rest[size + 1..];
+        }
+        Ok(found)
+    }
+
+    /// Whether the commit `rev` has the file `path`, also when its text is not here. An error when
+    /// the list of files isn't here either.
+    pub fn has_file(&self, rev: &str, path: &str) -> Result<bool> {
+        Ok(!self.git_ok(&["ls-tree", "-z", rev, "--", path])?.is_empty())
     }
 
     /// The checkout that `git worktree add` made of this repo in `root`. It has a git folder and an
@@ -319,6 +386,7 @@ impl Repo {
             root,
             common_dir: self.common_dir.clone(),
             git_dir: None,
+            offline: self.offline,
         }
     }
 

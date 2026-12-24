@@ -584,7 +584,7 @@ pub(crate) enum Stopped {
 }
 
 /// Run a fetch into `bare`, and stop it at the limits.
-fn watched(cmd: Command, bare: &Path, until: Instant) -> Result<(), Stopped> {
+fn watched(mut cmd: Command, bare: &Path, until: Instant) -> Result<(), Stopped> {
     let objects = bare.join("objects");
     let before = size_of(&objects);
     let too_large = || {
@@ -595,7 +595,7 @@ fn watched(cmd: Command, bare: &Path, until: Instant) -> Result<(), Stopped> {
             )
         })
     };
-    let done = within(cmd, until, too_large);
+    let done = within(&mut cmd, until, too_large);
     if let Err(Stopped::Limit(_)) = &done {
         // What an unfinished fetch leaves behind.
         for entry in std::fs::read_dir(objects.join("pack"))
@@ -634,7 +634,7 @@ impl Ended {
 
 /// Run `cmd`, and end it with all it started at `until` or once `over` gives a reason.
 pub(crate) fn within(
-    mut cmd: Command,
+    cmd: &mut Command,
     until: Instant,
     over: impl Fn() -> Option<String>,
 ) -> Result<Ended, Stopped> {

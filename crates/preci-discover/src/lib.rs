@@ -222,6 +222,28 @@ pub fn discover(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     discover_in(repo, true)
 }
 
+/// [`discover_detected`] with other workflows than the ones in the repo: their text by file name.
+/// All else is read from the repo, because that is what their steps would run here.
+pub fn discover_with_workflows(
+    repo: &Repo,
+    workflows: &BTreeMap<String, String>,
+) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    let root = repo.root.as_path();
+    let found = ci_entry::discover(root)?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let found = workflows::of_files(root, workflows)?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let found = scripts::discover(root)?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    conventions::discover(root)
+}
+
 /// [`discover`] without looking at `.preci.yml`: what preci would guess for this repo. `preci
 /// init` uses it to write a `.preci.yml`, including when one already exists and is being replaced.
 pub fn discover_detected(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverError> {

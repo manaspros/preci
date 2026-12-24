@@ -273,7 +273,7 @@ pub(crate) async fn run_resolved(
     let checks_change = change_remark(repo, &opts);
     // A signed run says itself whether the branch is behind.
     let main_notes = match opts.at.is_none() && org.is_none() {
-        true => main_notes(repo, &config, off.iter().map(|off| off.name.clone())),
+        true => main_notes(repo, approved.as_ref()),
         false => Vec::new(),
     };
     notes.extend(main_notes.iter().cloned());
@@ -323,15 +323,9 @@ pub(crate) fn change_remark(repo: &Repo, opts: &PipelineOpts) -> Option<String> 
 }
 
 /// How the run relates to the default branch as it is now, one line each.
-fn main_notes(
-    repo: &Repo,
-    config: &preci_core::config::Config,
-    off: impl Iterator<Item = String>,
-) -> Vec<String> {
+fn main_notes(repo: &Repo, approved: Option<&Effective>) -> Vec<String> {
     let mut lines = crate::main_branch::remarks(repo);
-    let mut known = crate::drift::Known::default();
-    known.add(config);
-    known.add_off(off);
+    let known = crate::drift::Known::of(approved);
     lines.extend(crate::drift::note(repo, &known));
     lines
 }
@@ -1182,7 +1176,7 @@ impl Ctx<'_> {
     fn base_display(&self) -> Option<String> {
         let sha = self.label_base.as_deref()?;
         let short = &sha[..sha.len().min(7)];
-        let branch = self.repo.default_branch().ok().flatten()?;
+        let branch = crate::main_branch::known(self.repo).branch?;
         Some(format!("{branch}@{short}"))
     }
 

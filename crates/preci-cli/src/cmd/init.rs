@@ -399,7 +399,7 @@ fn table(head: [&str; 3], rows: impl Iterator<Item = [String; 3]>, width: usize)
 
 /// `value` as a YAML flow value. JSON is valid YAML, so strings, lists and maps are written in
 /// their JSON form, which needs no quoting rules of our own.
-fn flow<T: Serialize + ?Sized>(value: &T) -> String {
+pub(crate) fn flow<T: Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).expect("a check value serializes")
 }
 

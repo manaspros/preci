@@ -817,6 +817,37 @@ fn workflow_files_are_proposed_and_other_files_stay_out() {
     );
 }
 
+/// The workflow says how a check runs. Everything else in its entry is the person's.
+#[test]
+fn update_keeps_what_a_person_set_for_a_check() {
+    let flow = |run: &str| {
+        format!(
+            "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: lint\n        run: {run}\n"
+        )
+    };
+    let file = |run: &str| {
+        format!(
+            "version: 1\nchecks:\n  # Slow on Mondays\n  \"test/lint\":\n    run: {run} # by the team\n    shell: true\n    paths: [\"src/**\"]\n    timeout: 7m # measured\n    required: false\n    fix: [npm, run, fix]\n    memory: 2GB\n  # The other one\n  unit: {{ run: [npm, test] }}\n"
+        )
+    };
+    let world = World::new(
+        "acme/app",
+        &[
+            (".preci.yml", &file("\"npm run lint\"")),
+            (".github/workflows/ci.yml", &flow("npm run lint")),
+        ],
+    );
+    world.advance_main(
+        ".github/workflows/ci.yml",
+        &flow("npm run lint -- --strict"),
+    );
+    let out = world.propose(&["--update"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let pr = &world.prs()[0];
+    let now = world.on_remote(&pr.head, ".preci.yml");
+    assert_eq!(now, file("[\"npm run lint -- --strict\"]").trim_end());
+}
+
 /// The pull request has main's `.preci.yml` with the new check, whatever the person has open.
 #[test]
 fn update_proposes_the_checks_that_the_workflows_got() {

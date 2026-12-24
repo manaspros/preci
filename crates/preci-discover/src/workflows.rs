@@ -206,25 +206,34 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Ok(vec![]);
     };
-    let mut files: Vec<String> = entries
+    let names = entries
         .filter_map(Result::ok)
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
-        .collect();
-    files.sort();
-
-    let mut out = Vec::new();
-    let mut used = HashSet::new();
-    for file in files {
-        let rel = format!(".github/workflows/{file}");
+        .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"));
+    let mut files = BTreeMap::new();
+    for file in names {
         let text =
             std::fs::read_to_string(dir.join(&file)).map_err(|source| DiscoverError::Io {
-                path: rel.clone(),
+                path: format!(".github/workflows/{file}"),
                 source,
             })?;
+        files.insert(file, text);
+    }
+    of_files(root, &files)
+}
+
+/// The checks of these workflows, by file name. `root` has the scripts that their steps run.
+pub(crate) fn of_files(
+    root: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    let mut out = Vec::new();
+    let mut used = HashSet::new();
+    for (file, text) in files {
+        let rel = format!(".github/workflows/{file}");
         let workflow: Workflow =
-            serde_norway::from_str(&text).map_err(|e| DiscoverError::Parse {
+            serde_norway::from_str(text).map_err(|e| DiscoverError::Parse {
                 path: rel.clone(),
                 reason: e.to_string(),
             })?;
@@ -232,7 +241,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
             continue;
         }
         // `release.yml` can build and test too, so its name alone doesn't rule out a job.
-        let releases = verdict::names_a_release(&file)
+        let releases = verdict::names_a_release(file)
             || workflow
                 .name
                 .as_ref()

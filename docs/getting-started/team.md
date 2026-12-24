@@ -24,7 +24,8 @@ git push
 ```
 
 preci reads `.preci.yml` from the newest commit of your default branch. It looks there before it checks
-a push, so a change counts for everyone once its pull request is merged, also on older branches. The [config reference](../reference/config.md) lists every key.
+a push, so a change counts for everyone once its pull request is merged, also on older branches. A new
+command there [waits until a person agreed](../concepts.md#new-commands). The [config reference](../reference/config.md) lists every key.
 
 ## 2. Share checks between repos
 

@@ -9,6 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Instant;
 
 use clap::Args;
 use preci_core::config::{CheckDef, parse_config};
@@ -224,6 +225,41 @@ impl Route {
         }
         route
     }
+}
+
+/// Which of `remotes` is for the repo that `origin` is a fork of. `Some(None)`: none is. `None`:
+/// GitHub gave no answer until `until`. It is asked only if another remote could be the one.
+pub(crate) fn parent_remote<'a>(
+    repo: &Repo,
+    remotes: impl Iterator<Item = &'a str>,
+    until: Instant,
+) -> Option<Option<String>> {
+    let Some(origin) = RepoName::of_remote(repo, "origin") else {
+        return Some(None);
+    };
+    let others: Vec<(&str, RepoName)> = remotes
+        .filter(|name| *name != "origin")
+        .filter_map(|name| Some((name, RepoName::of_remote(repo, name)?)))
+        .filter(|(_, name)| *name != origin && name.host() == origin.host())
+        .collect();
+    if others.is_empty() {
+        return Some(None);
+    }
+    let path = format!("repos/{}", origin.slug());
+    let mut cmd = command("gh");
+    cmd.args(["api", &path]).current_dir(&repo.root);
+    if origin.host() != "github.com" {
+        cmd.args(["--hostname", origin.host()]);
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1");
+    let said = crate::shared::within(&mut cmd, until, || None).ok()?;
+    let about: Value = serde_json::from_slice(&said.said().ok()?).ok()?;
+    let parent = about["parent"]["full_name"].as_str();
+    let parent = parent.and_then(|slug| RepoName::parse(&format!("{}/{slug}", origin.host())));
+    let found = others
+        .iter()
+        .find(|(_, name)| Some(name) == parent.as_ref());
+    Some(found.map(|(remote, _)| remote.to_string()))
 }
 
 fn owner_of(slug: &str) -> String {
