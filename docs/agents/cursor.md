@@ -20,8 +20,8 @@ Then install it with `preci add cursor`. Remove it with `preci remove cursor`.
 In `~/.cursor`:
 
 - `hooks.json`: a `beforeShellExecution` hook.
-- `mcp.json`: the [MCP server](../reference/mcp.md). An existing server named `preci` is
-  overwritten.
+- `mcp.json`: the [MCP server](../reference/mcp.md). If the file already has a server named `preci`
+  that runs something else, preci changes nothing and says so.
 
 ## What happens
 
@@ -37,3 +37,8 @@ reused, but a failing push runs the checks twice and both deny it.
 
 On Windows, `preci add cursor` refuses an install path that would need quoting, such as one with
 spaces.
+
+## Next
+
+- [What each agent gets](compare.md)
+- [Git hook](git-hook.md): also checks a push that the agent's own hook misses

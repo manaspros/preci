@@ -1,11 +1,11 @@
 <!-- fixture: python-pytest -->
 
-# preci for a team
+# Set up a team
 
-Your computers, git and `gh` do everything here. There is no server, no login and no dashboard. One
-person with two repos does the same as a company with two hundred.
+Everyone runs the same checks before a push, and a change to them goes through a pull request. Your computers, git and
+`gh` do it all: there is no server, no login and no dashboard.
 
-You need `preci` on each developer's `PATH` ([install](../../README.md#install)), and a repo cloned
+You need `preci` on each developer's computer ([install](install.md)), and a repo cloned
 from a remote on its default branch. For pull requests with `preci propose` you also need `gh`,
 logged in. The commands run in a POSIX shell (on Windows, Git Bash).
 
@@ -29,15 +29,14 @@ merged. The [config reference](../reference/config.md) lists every key.
 ## 2. Share checks between repos
 
 Checks that several repos need go into a git repo of their own, the central repo. This makes its
-files, in a new folder:
+files in a new folder with the name of the repo, here `ci-checks`:
 
 <!-- run contains="gh repo create acme/ci-checks" -->
 ```sh
 preci policy init acme/ci-checks
 ```
 
-It publishes nothing. It prints the `gh` command that does. The files hold no checks yet, only
-examples in comments. Write yours in `org.yml`:
+The files hold no checks yet, only examples in comments. Write yours in `org.yml` and commit:
 
 ```yaml
 name: acme
@@ -49,9 +48,18 @@ checks:
     kind: test
 ```
 
+Nothing is on GitHub yet. To publish the repo, run the `gh repo create` command that preci printed.
+
 `allow` lists the beginnings of the commands that the central repo may use. `teams/<name>.yml` and
 `repos/<name>.yml` add checks for some repos only. The
 [reference](../reference/policy-files.md) lists every key.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="../assets/central-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="../assets/central-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/central-dark.svg">
+  <img src="../assets/central-light.svg" width="100%" alt="Example of shared CI checks for many repos: the central git repo acme/ci-checks has the checks test and lint on, and e2e off with the reason &#x27;The test account is locked&#x27;. After one merged pull request there, the repos web, api and app all run test and lint, and e2e is off in all three.">
+</picture>
 
 Then name the central repo in each repo that should use it. `--dry-run` shows the line first:
 
@@ -65,13 +73,16 @@ preci add shared acme/ci-checks
 preci propose
 ```
 
+A check that is in both keeps the settings of the central repo, so take it out of the repo's `.preci.yml`.
+
 `preci init` asks for the central repo, too. Once the pull request is merged, everyone who works on
 the repo gets the shared checks:
 
 - preci reads the default branch of the central repo with your own git access. It looks at a run, at
   most every five minutes.
-- The first time, preci shows which repo it is and which commands it would run. A person agrees once,
-  in a terminal, with `preci approve policy`. New commands are asked about again.
+- The first time, preci shows which repo it is and which commands it would run. A person agrees once
+  per computer, in a terminal, with `preci approve policy`. That holds for all repos that share these checks. New
+  commands are asked about again.
 - Without a network, or without access, the last copy is used, and the run says how old it is. If
   there is no copy yet, the repo's own checks run, and the result says that the shared ones did not.
 
@@ -126,48 +137,21 @@ turn off a check of the central repo.
 
 ## Let hosted CI skip passed commits
 
-`preci add signoff` turns signoff on for this computer. After a green run preci adds a
-`Preci-Verified:` trailer to your last unpushed commit, and posts a `preci` commit status after the
-push.
+A commit that passed every required check on a laptop can skip its jobs in GitHub Actions. Each developer turns on
+`signoff`, and one of you adds a condition to the workflow. It is an honor system, so read the rules first:
+[Stop paying twice](../guides/ci-cost.md#stop-paying-twice).
 
-Hosted CI skips such a commit, so preci marks it only when nothing is left for hosted CI to find:
+## What a new colleague does
 
-- Every required check passed, or the change doesn't need it (`paths`, `when`). A check that only
-  runs in hosted CI, is for another operating system or is turned off means no mark. preci names it.
-  If hosted CI should run it for each commit, don't let its job skip, and set `required: false` for
-  the check.
-- The checks ran with exactly the files of the commit. A new file that you forgot to add means no
-  mark. Files that git ignores are not looked at. In a sparse checkout there is no mark while files
-  of the commit are missing on your computer. An edit that you hide from git with
-  `git update-index --skip-worktree` means no mark, too.
-- A check that the change doesn't need counts only if a remote has the commit that the change starts
-  from. For the first push of a repo, push your main branch first.
-- The commit isn't on a remote yet, no tag names it, and git would sign it again if it is signed.
+1. [Install preci](install.md).
+2. Run `preci` in each repo. The git hook is per repo.
+3. With shared checks: run `preci approve policy` once, read the commands, and type the code.
 
-<!-- run contains="nothing was changed" -->
-```sh
-preci add signoff --dry-run
-```
+Someone who does nothing pushes as before. Then only your hosted workflow checks the push. It doesn't know the shared
+checks, so keep the ones that matter in the workflow, too.
 
-This prints the lines to add to your GitHub workflow, so that jobs are skipped for a commit with
-the trailer:
+## Next
 
-<!-- run contains="Preci-Verified" -->
-```sh
-preci signoff
-```
-
-GitHub doesn't start a runner for a skipped job, and it counts the job as passed, also where it is
-required. After a merge CI runs once more on your main branch, unless a squash or rebase merge kept
-the message and has exactly the files that were checked.
-
-The trailer names the run and the tree id, git's id for the files of a commit. An amend, a rebase, a
-squash, a cherry-pick or `git commit -C` can take the message along to other files. The condition in
-the workflow doesn't skip such a commit, and preci takes the old trailer off before a push. If it
-can't, it stops the push and says what to do. To take it off yourself, run `preci signoff --clear`.
-If your workflow still has a condition with only `Preci-Verified:` in it, replace it with the one
-that `preci signoff` prints now. Of several commits in one push, GitHub looks at the last one.
-
-Anyone can write that trailer by hand, also with the right tree id, and preci can't tell. Use signoff only where that is acceptable, and keep CI on
-your main branch for releases and deploys. For results that nobody can make up, an org can run a
-[server](org-self-host.md). It is optional, and nothing above needs it.
+- [Pay less for hosted CI](../guides/ci-cost.md)
+- [Choose your checks](../guides/checks.md)
+- For results that nobody can write by hand: [Run your own server](org-self-host.md)

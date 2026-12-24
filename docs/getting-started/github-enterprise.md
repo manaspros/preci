@@ -1,4 +1,7 @@
-# preci with GitHub Enterprise Server
+# GitHub Enterprise Server
+
+Your org server can post its results on pull requests of your own GitHub Enterprise Server. This page has only what is
+different from github.com.
 
 **Nobody has run preci against a real GitHub Enterprise Server.** It was tested against a stand-in.
 Try one repo first, and check the point about the bot's login below.
@@ -41,3 +44,7 @@ differently, the check says after three starts which login it saw, and asks an a
 check that nobody renamed the GitHub App after it was registered.
 
 Each such start can take up to about 60 seconds.
+
+## Next
+
+[Run your own server](org-self-host.md), from the start to the first green pull request

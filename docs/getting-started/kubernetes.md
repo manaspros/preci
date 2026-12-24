@@ -1,4 +1,4 @@
-# preci on Kubernetes
+# Kubernetes
 
 The Helm chart runs the preci server as one pod, with SQLite on a volume or your own Postgres. It
 needs Kubernetes 1.25 or newer.
@@ -37,3 +37,7 @@ the [self-hosting guide](org-self-host.md).
 
 The [chart's README](../../deploy/helm/preci/README.md) has every value, the Postgres steps and how
 to check an install.
+
+## Next
+
+[Run your own server](org-self-host.md), from the start to the first green pull request
