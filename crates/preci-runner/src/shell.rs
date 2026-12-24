@@ -359,8 +359,70 @@ fn started(text: String, shell: &Shell, bash: Option<PathBuf>) -> io::Result<Sta
         _ => ("sh".into(), vec!["-c"]),
     };
     let mut args: Vec<String> = args.into_iter().map(String::from).collect();
-    args.push(text);
+    args.push(match shell {
+        Shell::Strict if cfg!(target_os = "macos") => for_old_bash(&text),
+        _ => text,
+    });
     Ok(Start::Program(program, args))
+}
+
+/// The bash of macOS is 3.2, and before 4.1 `-e` overlooks `[[ ... ]]` and `(( ... ))`. A line that is
+/// only such a condition gets ` || false`, which `-e` sees. A newer bash does the same with both.
+/// In doubt a line stays as it is.
+#[cfg_attr(windows, allow(dead_code))]
+fn for_old_bash(text: &str) -> String {
+    let mut lines = Vec::new();
+    let mut quote = None;
+    // The line belongs to the one before, or to a text that a program reads.
+    let mut goes_on = false;
+    let mut here = false;
+    for line in text.split('\n') {
+        let starts = quote.is_none() && !goes_on && !here;
+        let mut end = line.len();
+        let mut before = ' ';
+        let mut chars = line.char_indices();
+        while let Some((at, c)) = chars.next() {
+            match (quote, c) {
+                (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+                (Some('"') | None, '\\') => {
+                    chars.next();
+                }
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '#') if before.is_whitespace() => {
+                    end = at;
+                    break;
+                }
+                _ => {}
+            }
+            before = c;
+        }
+        let (code, comment) = line.split_at(end);
+        let code = code.trim_end();
+        let condition = is_a_condition(code.trim_start());
+        if quote.is_none() && !code.is_empty() {
+            goes_on = ["\\", "&&", "|"].iter().any(|e| code.ends_with(e));
+            here |= !condition && code.replace("<<<", "").contains("<<");
+        }
+        lines.push(match starts && quote.is_none() && condition {
+            true => format!("{code} || false {comment}").trim_end().to_string(),
+            false => line.to_string(),
+        });
+    }
+    lines.join("\n")
+}
+
+/// One `[[ ... ]]` or `(( ... ))`, and nothing after it.
+#[cfg_attr(windows, allow(dead_code))]
+fn is_a_condition(code: &str) -> bool {
+    [("[[ ", " ]]"), ("((", "))")].iter().any(|(open, close)| {
+        let inner = code
+            .strip_prefix(open)
+            .and_then(|rest| rest.strip_suffix(close));
+        inner.is_some_and(|inner| {
+            let mut ends = inner.split(close).skip(1);
+            !ends.any(|rest| rest.trim_start().starts_with(['&', '|', ';']))
+        })
+    })
 }
 
 /// The parts of `run` as one text. Lines end as a shell expects it, and the end of a YAML block
@@ -582,6 +644,43 @@ mod tests {
             assert_eq!(windows(text), Shell::System, "{text}");
         }
         assert!(mixed().fix.contains("$NAME"));
+    }
+
+    #[test]
+    fn an_old_bash_stops_at_a_condition() {
+        for (text, wanted) in [
+            ("a\n[[ x == y ]]\nb", "a\n[[ x == y ]] || false\nb"),
+            ("a\n  (( n > 1 ))  # why", "a\n  (( n > 1 )) || false # why"),
+            (
+                "a\n(( 1 << n ))\n((n))",
+                "a\n(( 1 << n )) || false\n((n)) || false",
+            ),
+            (
+                "a\n[[ $x =~ [[:digit:]] ]]",
+                "a\n[[ $x =~ [[:digit:]] ]] || false",
+            ),
+            (
+                "a # it's\n[[ $# == 1 ]]",
+                "a # it's\n[[ $# == 1 ]] || false",
+            ),
+        ] {
+            assert_eq!(for_old_bash(text), wanted);
+        }
+        for text in [
+            // The shell itself doesn't stop here.
+            "a\n[[ x ]] && [[ y ]]",
+            "a\n(( 0 )) || (( 1 ))",
+            "a &&\n[[ x ]]",
+            "a || # or\n\n[[ x ]]",
+            "a \\\n[[ x ]]",
+            "if [[ x ]]; then\nb\nfi",
+            // Text, no command.
+            "cat <<E\n[[ x ]]\nE",
+            "echo 'a\n[[ x ]]\nb'",
+            "echo \"a \\\"\n(( 0 ))\n\"",
+        ] {
+            assert_eq!(for_old_bash(text), text);
+        }
     }
 
     #[test]

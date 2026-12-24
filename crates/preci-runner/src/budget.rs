@@ -306,13 +306,22 @@ struct Shared {
     _alive: File,
 }
 
+/// The time, or a little later: no two calls in this process get the same one, however fast they
+/// follow each other.
+fn own_ms() -> u64 {
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let mut last = lock(&LAST);
+    *last = now_ms().max(*last + 1);
+    *last
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Budget {
     pub(crate) fn open(dir: Option<&Path>) -> Budget {
-        let id = format!("{}-{:x}", std::process::id(), now_ms());
+        let id = format!("{}-{:x}", std::process::id(), own_ms());
         Budget {
             shared: dir.and_then(|dir| Shared::open(dir, &id).ok()),
             id,
@@ -470,7 +479,8 @@ impl Shared {
         // Without this the whole run would plan alone, so it is worth some patience.
         hold_within(dir, TRIES * STUCK, || {
             let alive = open(&dir.join(format!("{id}.alive")))?;
-            alive.lock()?;
+            // Never a wait: every other preci needs the folder that is held here.
+            alive.try_lock()?;
             Ok(Shared {
                 dir: dir.to_path_buf(),
                 _alive: alive,
@@ -958,10 +968,16 @@ mod tests {
     }
 
     #[test]
+    fn two_of_one_process_never_share_an_id() {
+        let ids: std::collections::BTreeSet<String> =
+            (0..1000).map(|_| Budget::open(None).id.clone()).collect();
+        assert_eq!(ids.len(), 1000);
+    }
+
+    #[test]
     fn processes_see_each_other_and_a_dead_owner_is_cleared_away() {
         let dir = tempfile::tempdir().unwrap();
         let one = Arc::new(Budget::open(Some(dir.path())));
-        std::thread::sleep(Duration::from_millis(3));
         let two = Arc::new(Budget::open(Some(dir.path())));
         assert_ne!(one.id, two.id);
         let a = one.join(claim(0, "", 6));

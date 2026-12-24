@@ -86,14 +86,13 @@ impl<'a> CheckDir<'a> {
         }
         // The generic log parser leaves Windows separators in place.
         let slashes = file.replace('\\', "/");
-        let shown = if self.dir.join(&slashes).exists() {
-            self.rel
-                .as_deref()
-                .and_then(|rel| tidy(&format!("{rel}/{slashes}")))
-        } else if self.root.join(&slashes).exists() {
-            tidy(&slashes)
-        } else {
-            None
+        // Without `..` before the look: Linux and macOS find nothing at `dist/../src/x.ts` while
+        // `dist` is missing, and Windows does.
+        let in_repo = |path: &str| tidy(path).filter(|p| self.root.join(p).exists());
+        let shown = match self.rel.as_deref() {
+            Some(rel) => in_repo(&format!("{rel}/{slashes}")).or_else(|| in_repo(&slashes)),
+            None if self.dir.join(&slashes).exists() => None,
+            None => in_repo(&slashes),
         };
         Located {
             shown: shown.unwrap_or_else(|| file.to_string()),
