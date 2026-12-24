@@ -19,4 +19,5 @@ indexmap.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+preci-runner.workspace = true
 preci-testkit.workspace = true

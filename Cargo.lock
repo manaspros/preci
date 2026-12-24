@@ -2541,6 +2541,7 @@ version = "0.1.0"
 dependencies = [
  "indexmap 2.15.0",
  "preci-core",
+ "preci-runner",
  "preci-testkit",
  "serde",
  "serde_json",

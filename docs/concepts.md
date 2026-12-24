@@ -23,6 +23,13 @@ Workflow steps are written for a machine that is thrown away. preci runs a step 
 command in it, and each one is a check or does no harm. All others get `where: remote`: only hosted CI runs them.
 [Which steps run here, and why](guides/github-actions.md#why-a-step-stays-on-github)
 
+A workflow that only starts for some files (`on.push.paths`) gives that list to its checks here. This
+happens only if GitHub skips the workflow in the same cases: every trigger for a push or a pull
+request must have the same plain list. With `paths-ignore`, with a `!` or another special sign, or
+with different lists, the checks have no `paths` and always run. `*` also matches a `/` here, so a
+check can run more often than on GitHub. A saved pass then depends only on those files, too. If a
+check also reads others, add them to its `paths` in `.preci.yml`.
+
 ### Shell commands
 
 A check with `shell: true` is a text for a shell:
