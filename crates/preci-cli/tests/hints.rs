@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, Parser};
-use preci_cli::cmd::Cli;
+use preci_cli::cmd::{Cli, spelled_out};
 use preci_core::config::{CheckKind, GuardMode};
 use preci_core::report::{
     CheckResult, CheckStatus, Compliance, Failure, GuardFlag, GuardRule, NotStarted, Novelty,
@@ -39,7 +39,7 @@ fn shell_split(command: &str) -> Vec<String> {
 }
 
 fn assert_parses(command: &str, context: &str) -> Cli {
-    Cli::try_parse_from(shell_split(command))
+    Cli::try_parse_from(spelled_out(shell_split(command)))
         .unwrap_or_else(|e| panic!("`{command}` does not work: {e}\nfrom: {context}"))
 }
 
@@ -285,7 +285,7 @@ fn every_command_in_a_message_text_works() {
     }
     let bad: Vec<String> = hints
         .iter()
-        .filter(|(h, _)| Cli::try_parse_from(shell_split(&fill(h))).is_err())
+        .filter(|(h, _)| Cli::try_parse_from(spelled_out(shell_split(&fill(h)))).is_err())
         .map(|(h, at)| format!("{h}   ({at})"))
         .collect();
     assert!(bad.is_empty(), "these do not work:\n{}", bad.join("\n"));

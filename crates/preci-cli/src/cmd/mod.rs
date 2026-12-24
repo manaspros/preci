@@ -1,6 +1,7 @@
 //! One file per subcommand. A new command adds a variant to [`Commands`], an arm to
 //! [`dispatch`], and its own module here.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -48,6 +49,16 @@ pub struct Cli {
     /// With no command, preci opens a guided setup.
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+/// `preci -- npm test` is short for `preci run -- npm test`. Claude Code, asked not to ask again about a
+/// command, allows all that starts with `preci run`, but only this one with `preci --`.
+pub fn spelled_out<T: Into<OsString>>(args: impl IntoIterator<Item = T>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if args.get(1).is_some_and(|arg| arg == "--") {
+        args.insert(1, "run".into());
+    }
+    args
 }
 
 #[derive(Subcommand, Debug)]

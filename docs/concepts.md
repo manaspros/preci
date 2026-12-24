@@ -222,8 +222,8 @@ preci -- cargo test --workspace
   failure of the code, what used most of the memory, and what to run next. That is never a pass.
 - A build, test or lint that preci knows then runs once more, alone and with fewer workers. That happens only
   if the first try can't change the second: no input from a pipe or a file, and no output yet in a file. If
-  stdout is a pipe, preci can't tell, so there is no second try. Any other command can have changed something, so it never runs
-  twice. Without a second try the next run gets fewer workers.
+  stdout is a pipe, preci can't tell, so there is no second try. Any other command can have changed something,
+  so it never runs twice. Without a second try the next run gets fewer workers.
 - If the command fails by itself while little memory was left, its own exit code stays, with a hint.
 - It is no run of the checks: it isn't in `preci status`, and doesn't count for a push, a saved pass
   or a signoff.

@@ -654,7 +654,9 @@ mod tests {
             let text = fs::read_to_string(&file).unwrap();
             for (line, words, in_block) in shown_commands(&text) {
                 checked += 1;
-                let Err(e) = preci_cli::cmd::Cli::try_parse_from(&words) else {
+                let Err(e) =
+                    preci_cli::cmd::Cli::try_parse_from(preci_cli::cmd::spelled_out(&words))
+                else {
                     continue;
                 };
                 use clap::error::ErrorKind as Kind;
