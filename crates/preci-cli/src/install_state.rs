@@ -882,6 +882,7 @@ mod tests {
             before_sha256: None,
             original_bytes_path: None,
             after_sha256: None,
+            made_folders: None,
         });
         m.save(&ctx.config_dir).unwrap();
         assert!(on("claude", &ctx));

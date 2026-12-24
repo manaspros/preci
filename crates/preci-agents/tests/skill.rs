@@ -89,3 +89,57 @@ fn the_texts_are_for_any_agent() {
     }
     assert!(AGENTS_MD.lines().count() < 8);
 }
+
+#[test]
+fn folders_that_were_there_before_stay() {
+    for depth in [".agents", ".agents/skills", ".agents/skills/preci"] {
+        let (_dir, ctx, file) = world();
+        let mine = ctx.home.join(depth);
+        fs::create_dir_all(&mine).unwrap();
+        for _ in 0..2 {
+            apply(&[&SkillPart], &ctx, false).unwrap();
+        }
+        remove("skill", &ctx).unwrap();
+        assert!(!file.exists());
+        assert!(mine.is_dir(), "{depth}");
+        assert_eq!(fs::read_dir(&mine).unwrap().count(), 0, "{depth}");
+    }
+}
+
+/// A folder that leads to another one. `None` where this user may not make one.
+fn link(from: &std::path::Path, to: &std::path::Path) -> Option<()> {
+    fs::create_dir_all(from.parent().unwrap()).unwrap();
+    fs::create_dir_all(to).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, from).unwrap();
+    #[cfg(windows)]
+    {
+        // A junction needs no rights.
+        let done = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([from, to].map(|p| p.to_string_lossy().replace('/', "\\")))
+            .output();
+        assert!(done.is_ok_and(|out| out.status.success()));
+    }
+    from.is_dir().then_some(())
+}
+
+#[test]
+fn a_file_that_two_parts_share_through_a_link_stays_for_the_other() {
+    let claude = ClaudePart::new(false).mcp(false);
+    let parts: [(&str, &dyn Part); 2] = [("claude", &claude), ("skill", &SkillPart)];
+    for (first, second) in [(0, 1), (1, 0)] {
+        let (_dir, ctx, file) = world();
+        let theirs = ctx.home.join(".claude/skills");
+        link(&theirs, &ctx.home.join(".agents/skills")).unwrap();
+        for (_, part) in parts {
+            apply(&[part], &ctx, false).unwrap();
+        }
+        remove(parts[first].0, &ctx).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
+        remove(parts[second].0, &ctx).unwrap();
+        assert!(!file.exists());
+        assert!(!file.parent().unwrap().exists(), "preci made this folder");
+        assert!(theirs.is_dir(), "the link is the user's");
+    }
+}

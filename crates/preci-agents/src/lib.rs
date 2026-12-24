@@ -389,6 +389,13 @@ fn is_file_entry(entry: &ManifestEntry, file: &Path) -> bool {
     !is_command(&entry.edit) && entry.edit.file == file
 }
 
+/// Whether `entry` is a whole file that is `file` by another name: a folder on the way is a link.
+/// Agents share their skills like that.
+fn is_twin(entry: &ManifestEntry, file: &Path) -> bool {
+    let same = || matches!((entry.edit.file.canonicalize(), file.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    matches!(entry.edit.kind, EditKind::WriteFile { .. }) && entry.edit.file != file && same()
+}
+
 fn apply_file_edit(edit: &Edit, work: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
     match &edit.kind {
         EditKind::JsonInsert { pointer, value } => {
@@ -779,7 +786,8 @@ fn apply_to_file(
         && bytes != contents.as_bytes()
         && strip(edit, bytes)?.is_none()
     {
-        let old = recorded(manifest, part, edit);
+        let twin = || manifest.entries.iter().find(|e| is_twin(e, file));
+        let old = recorded(manifest, part, edit).or_else(twin);
         had_record = old.is_some();
         let as_recorded = old.is_some_and(|o| {
             matches!(&o.edit.kind, EditKind::WriteFile { contents } if contents.as_bytes() == bytes)
@@ -892,10 +900,23 @@ fn apply_to_file(
     {
         write_atomic(path, bytes)?;
     }
+    let missing = file.ancestors().skip(1).take_while(|dir| !dir.exists());
+    let missing: Vec<PathBuf> = missing.map(Path::to_path_buf).collect();
     if work != current {
         write_user_file(file, work.as_deref())?;
     }
     for (part, edit) in mine {
+        let made_folders = match recorded(manifest, part, edit) {
+            _ if skill_levels(edit).is_none() => None,
+            Some(old) => old.made_folders.clone().map(|mut made| {
+                made.extend(missing.iter().cloned());
+                made
+            }),
+            None => Some(missing.clone()),
+        };
+        for twin in manifest.entries.iter_mut().filter(|e| is_twin(e, file)) {
+            twin.edit.kind = edit.kind.clone();
+        }
         manifest.entries.retain(|e| {
             !(e.part == *part
                 && !is_command(&e.edit)
@@ -909,6 +930,7 @@ fn apply_to_file(
             before_sha256: before_sha.clone(),
             original_bytes_path: original_path.clone(),
             after_sha256: None,
+            made_folders,
         });
     }
     // If the file was edited by someone else since preci last touched it, remember that, so a
@@ -1081,6 +1103,7 @@ fn apply_command(
         before_sha256: None,
         original_bytes_path: None,
         after_sha256: None,
+        made_folders: None,
     });
     manifest.save(&ctx.config_dir)
 }
@@ -1159,6 +1182,7 @@ pub fn remove_in(part: &str, ctx: &InstallCtx, opts: &RemoveOpts) -> Result<Chan
                 .iter()
                 .any(|c| c.edit.preci_id == edit.preci_id && c.edit.file == edit.file)
             || shared_with_other(&manifest, part, edit)
+            || manifest.entries.iter().any(|e| is_twin(e, &edit.file))
         {
             continue;
         }
@@ -1174,7 +1198,7 @@ pub fn remove_in(part: &str, ctx: &InstallCtx, opts: &RemoveOpts) -> Result<Chan
                 .push(FileDiff::files(&edit.file, Some(&bytes), rest.as_deref()));
             if !opts.dry_run {
                 write_user_file(&edit.file, rest.as_deref())?;
-                tidy_folders(edit);
+                tidy_folders(edit, None);
             }
         }
     }
@@ -1250,17 +1274,30 @@ fn undo_command(
     Ok(true)
 }
 
-/// Remove the folders that only held preci's skill, when nothing else is in them.
-fn tidy_folders(edit: &Edit) {
-    let levels = match edit.preci_id.as_str() {
-        "claude.skill" => 2,
-        skill::ID => 3,
-        _ => return,
+/// How many folders above a skill preci may have made for it. `None` for any other file.
+fn skill_levels(edit: &Edit) -> Option<usize> {
+    match edit.preci_id.as_str() {
+        "claude.skill" => Some(2),
+        skill::ID => Some(3),
+        _ => None,
+    }
+}
+
+/// Remove the folders that preci made for its skill, when nothing else is in them. Without a list
+/// of them, those that nobody else needs.
+fn tidy_folders(edit: &Edit, made: Option<&[PathBuf]>) {
+    let Some(levels) = skill_levels(edit) else {
+        return;
     };
     if edit.file.exists() {
         return;
     }
     for dir in edit.file.ancestors().skip(1).take(levels) {
+        // On Windows, removing a link to a folder that isn't empty works.
+        let link = fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink());
+        if link || made.is_some_and(|made| !made.iter().any(|m| m == dir)) {
+            break;
+        }
         // Fails, on purpose, for a folder that is not empty.
         if fs::remove_dir(dir).is_err() {
             break;
@@ -1288,6 +1325,29 @@ fn remove_from_file(
         .iter()
         .any(|e| e.part != part && is_file_entry(e, file));
     let first = &mine[0];
+    let twin = manifest.entries.iter_mut().find(|e| is_twin(e, file));
+    if let Some(twin) = twin.filter(|_| skill_levels(&first.edit).is_some()) {
+        // The other part now has to remove the folders that this one made.
+        let made = first.made_folders.as_deref().unwrap_or_default();
+        let theirs = twin.edit.file.ancestors().zip(file.ancestors()).skip(1);
+        let theirs = theirs.filter(|(_, own)| made.iter().any(|m| m == own));
+        let theirs: Vec<PathBuf> = theirs.map(|(dir, _)| dir.to_path_buf()).collect();
+        if let Some(folders) = &mut twin.made_folders {
+            folders.extend(theirs);
+        }
+        out.notes.push(format!(
+            "preci: {} is also the skill of `{}`, through a link, so it stays.",
+            shown(file),
+            twin.part
+        ));
+        manifest
+            .entries
+            .retain(|e| !(e.part == part && is_file_entry(e, file)));
+        return match dry_run {
+            true => Ok(()),
+            false => manifest.save(&ctx.config_dir),
+        };
+    }
     let original = Original::load(first.original_bytes_path.as_deref());
     // A server that another part still needs keeps what the user set on it.
     let set_by_user = manifest.entries.iter().any(|e| {
@@ -1380,7 +1440,7 @@ fn remove_from_file(
             .push(FileDiff::files(file, current.as_deref(), work.as_deref()));
         if !dry_run {
             write_user_file(file, work.as_deref())?;
-            tidy_folders(&first.edit);
+            tidy_folders(&first.edit, first.made_folders.as_deref());
         }
     }
     manifest

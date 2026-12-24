@@ -56,6 +56,10 @@ pub struct ManifestEntry {
     /// When the file still has this hash on remove, the original bytes are restored verbatim.
     #[serde(default)]
     pub after_sha256: Option<String>,
+    /// The folders preci made for the file. `None` in a record of an older preci, and for files
+    /// whose folders stay in any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_folders: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
