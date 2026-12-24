@@ -325,6 +325,8 @@ impl HookBackend for CliBackend {
         if repo.head().is_err() {
             return Ok(None);
         }
+        // This is a push or a pull request, so it is worth asking what is on the default branch now.
+        crate::main_branch::look(&repo);
         let resolved = resolve_as(&repo, |repo| {
             // Merged, it would stop everyone's checks. The approved ones can't find that.
             crate::ci_change::no_mistake(repo)?;

@@ -1068,3 +1068,33 @@
 - Central rules: a check that an org policy or a central repo defines and requires holds the push as before. The server's `decide` counts only checks that passed, and that did not change.
 - Cost: only a failed run asks the base, and only when the answer can still let the push go. It is kept for 24 hours per base commit and command.
 - Affects: `RunReport::lets_push_through`, `OnBase` in `report.rs`, `pipeline/on_base.rs`, `preci-digest/src/compare.rs`, `tests/old_failures.rs`.
+
+## The checks of a push are the ones on the default branch now
+
+- Date: 2026-12-24
+- Problem: The checks came from the merge-base with the locally known default branch, and nothing
+  fetched it. Two people could run different checks, and a merged check reached a branch only after a
+  merge or rebase.
+- Decision: Before a push is checked, and at `preci run`, preci asks the remote for its default branch.
+  At most every five minutes (one minute after a failure), for at most ten seconds, without a
+  password. The answer is in `<state>/main/state.json`. No ref is written, so nothing of the person
+  moves. A failure holds nothing: the known checks run and the result says how old they are.
+- Decision: Two bases. `.preci.yml`, and the workflows if there is none, are read at the newest commit,
+  so that everybody runs the same. The changed files, the test guard and "already fails on base" stay
+  with the merge-base, because they are about what this branch did: what others merged since is
+  neither its change nor in its files.
+- Decision: A `.preci.yml` on the default branch that can't be read doesn't stop everyone. The one from
+  the merge-base is used, with a line that says so.
+- Decision: Checks that only the workflows have are found by comparing them with how they were at the
+  last change of `.preci.yml` on the default branch. Whoever changed it saw those, so a check that is
+  missing since then was left out on purpose. That needs no list of decisions, and everybody gets the
+  same answer. It is computed once per commit and said once per set of checks.
+  `preci propose --update` adds them in a pull request.
+- Decision: `main_branch::has_main` says whether a commit contains the newest default branch: yes, no
+  with the command that gets there, or unknown with the reason. After a failed look it is never yes.
+- Limit: A command that is new on the default branch waits for `preci approve policy` at the next push,
+  not only after a pull. In an org the signed run asks the remote itself, and these lines are left out
+  there. Conflicts are named with git 2.38 or later.
+- Limit: Any change of `.preci.yml` on the default branch, also of its line endings, counts as having
+  seen the workflows of that time. A check that was named and not added by then isn't named again.
+- Affects: `main_branch.rs`, `drift.rs`, `resolve.rs`, `ci_change.rs`, `pipeline.rs`, `propose.rs`.

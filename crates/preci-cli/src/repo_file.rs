@@ -74,6 +74,63 @@ pub(crate) fn without(text: &str, within: Option<&str>, key: &str) -> String {
     kept + &waiting
 }
 
+/// `text` with `entries` at the end of the top-level entry `key`. They are indented by two spaces, and
+/// get the indent that the others have. Comments below the last entry stay below the new ones.
+pub(crate) fn with_entries(text: &str, key: &str, entries: &str) -> String {
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let head = format!("{key}:");
+    let bare = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let start = lines.iter().position(|line| line.starts_with(&head));
+    let depth = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let below = start.map_or(0, |at| at + 1);
+    let inside = lines[below..]
+        .iter()
+        .take_while(|line| start.is_some() && (bare(line) || depth(line) > 0));
+    let last = inside
+        .enumerate()
+        .filter(|(_, line)| !bare(line))
+        .last()
+        .map(|(n, _)| below + n + 1);
+    let first = lines[below..].iter().find(|line| !bare(line));
+    let indent = match last.and(first) {
+        Some(line) => depth(line),
+        None => 2,
+    };
+    let added: String = entries
+        .lines()
+        .map(|line| {
+            let rest = line.strip_prefix("  ").unwrap_or(line);
+            format!("{}{rest}{end}", " ".repeat(indent))
+        })
+        .collect();
+    let mut out = String::new();
+    match (start, last) {
+        (_, Some(last)) => {
+            out.push_str(&lines[..last].concat());
+            if !out.ends_with('\n') {
+                out.push_str(end);
+            }
+            out.push_str(&added);
+            out.push_str(&lines[last..].concat());
+        }
+        // `checks:` or `checks: {}` without an entry.
+        (Some(at), None) => {
+            out.push_str(&lines[..at].concat());
+            out.push_str(&format!("{head}{end}{added}"));
+            out.push_str(&lines[at + 1..].concat());
+        }
+        (None, None) => {
+            out.push_str(text);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(end);
+            }
+            out.push_str(&format!("{head}{end}{added}"));
+        }
+    }
+    out
+}
+
 /// Whether `text` says nothing but its version. A comment is something that a person wrote.
 pub(crate) fn says_nothing(text: &str) -> bool {
     let mut lines = text.lines().map(str::trim);
@@ -138,6 +195,31 @@ mod tests {
         ] {
             assert_eq!(gone(within, key), FILE);
         }
+    }
+
+    #[test]
+    fn entries_go_below_the_last_one_with_its_indent() {
+        let new = "  new:\n    run: [n]\n";
+        assert_eq!(
+            with_entries(FILE, "checks", new),
+            FILE.replace("    - c\n", "    - c\n  new:\n    run: [n]\n")
+        );
+        assert_eq!(
+            with_entries(
+                "checks:\n    a:\n        run: [a]\n\n# Later\nmode: warn",
+                "checks",
+                new
+            ),
+            "checks:\n    a:\n        run: [a]\n    new:\n      run: [n]\n\n# Later\nmode: warn"
+        );
+        assert_eq!(
+            with_entries("version: 1\r\nchecks: {}\r\nmode: warn\r\n", "checks", new),
+            "version: 1\r\nchecks:\r\n  new:\r\n    run: [n]\r\nmode: warn\r\n"
+        );
+        assert_eq!(
+            with_entries("version: 1", "checks", new),
+            "version: 1\nchecks:\n  new:\n    run: [n]\n"
+        );
     }
 
     #[test]

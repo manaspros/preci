@@ -148,6 +148,9 @@ pub async fn run_pipeline(repo: &Repo, opts: PipelineOpts) -> Result<RunReport> 
 /// Run the pipeline and return the report with its exit code and notes.
 pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<RunOutcome> {
     repo.head().map_err(|_| PipelineError::NoCommits)?;
+    if opts.at.is_none() {
+        crate::main_branch::look(repo);
+    }
     let resolved = match opts.approved {
         true => resolve_for_push(repo)?,
         false => resolve(repo)?,
@@ -191,6 +194,7 @@ pub(crate) async fn run_resolved(
         org,
         shared: _,
         shared_missing,
+        broken: _,
         off: _,
         origins: _,
         mut notes,
@@ -267,8 +271,15 @@ pub(crate) async fn run_resolved(
         None => repo.clone(),
     };
     let checks_change = change_remark(repo, &opts);
+    // A signed run says itself whether the branch is behind.
+    let main_notes = match opts.at.is_none() && org.is_none() {
+        true => main_notes(repo, &config, off.iter().map(|off| off.name.clone())),
+        false => Vec::new(),
+    };
+    notes.extend(main_notes.iter().cloned());
     let ctx = Ctx {
         checks_change,
+        main_notes,
         partial,
         remarks,
         repo: &files,
@@ -311,6 +322,20 @@ pub(crate) fn change_remark(repo: &Repo, opts: &PipelineOpts) -> Option<String> 
         .flatten()
 }
 
+/// How the run relates to the default branch as it is now, one line each.
+fn main_notes(
+    repo: &Repo,
+    config: &preci_core::config::Config,
+    off: impl Iterator<Item = String>,
+) -> Vec<String> {
+    let mut lines = crate::main_branch::remarks(repo);
+    let mut known = crate::drift::Known::default();
+    known.add(config);
+    known.add_off(off);
+    lines.extend(crate::drift::note(repo, &known));
+    lines
+}
+
 struct Ctx<'a> {
     repo: &'a Repo,
     paths: &'a PreciPaths,
@@ -328,6 +353,8 @@ struct Ctx<'a> {
     shared_missing: Option<String>,
     /// See [`RunReport::checks_change`].
     checks_change: Option<String>,
+    /// About the default branch: see [`main_notes`].
+    main_notes: Vec<String>,
     partial: bool,
     remarks: Remarks,
     mode: Mode,
@@ -512,7 +539,9 @@ impl Ctx<'_> {
         let base_pushed = self.base_sha.as_deref().is_some_and(|base| {
             let from = self.repo.merge_base(base).ok().flatten();
             let from = from.as_deref().unwrap_or(base);
+            // The remote's default branch may have it, although no ref here does yet.
             preci_agents::signoff::is_pushed(self.repo, from).unwrap_or(false)
+                || crate::resolve::is_on_main(self.repo, from)
         });
         let env: BTreeMap<String, String> = std::env::vars().collect();
         let before = Snapshot::take(self.repo).map_err(hinted(
@@ -1008,6 +1037,7 @@ impl Ctx<'_> {
             checks_notes: {
                 let mut lines = self.remarks.lines(&checks);
                 lines.extend(self.waiting.note());
+                lines.extend(self.main_notes.iter().cloned());
                 if tree.is_none() {
                     lines.insert(0, NO_FILES_ID.to_string());
                 }

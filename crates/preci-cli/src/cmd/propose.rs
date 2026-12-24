@@ -37,6 +37,10 @@ pub struct ProposeArgs {
     /// Title of the pull request.
     #[arg(long)]
     pub title: Option<String>,
+    /// Propose the checks that the workflows on the default branch got since `.preci.yml` last
+    /// changed there. Your own files stay as they are, and nothing of yours is proposed.
+    #[arg(long)]
+    pub update: bool,
     /// Show what would be proposed and change nothing.
     #[arg(long)]
     pub dry_run: bool,
@@ -92,7 +96,17 @@ fn run(args: &ProposeArgs) -> Outcome {
         .map_err(|e| format!("{e:#}. To see why, run `git status`."))?
         .ok_or_else(|| NOT_A_REPO.trim_start_matches("preci: ").to_string())?;
     let route = Route::of(&repo);
-    let edit = find_edit(&repo, &route.base)?;
+    let edit = match args.update {
+        true => find_update(&repo, &route.base)?,
+        false => find_edit(&repo, &route.base)?,
+    };
+    if args.update && edit.files.is_empty() {
+        println!(
+            "Nothing to propose: since `.preci.yml` last changed on `{}`, its workflows got no check that is missing there.",
+            edit.base.branch
+        );
+        return Ok(());
+    }
     if edit.files.is_empty() {
         let what = if edit.policy {
             "no policy file of yours differs"
@@ -112,6 +126,7 @@ fn run(args: &ProposeArgs) -> Outcome {
     let title = args.title.clone().unwrap_or_else(|| {
         let what = match edit.files.keys().any(|path| path == CONFIG) {
             _ if edit.policy => "preci policy",
+            true if args.update => ".preci.yml with the checks of the workflows",
             true => CONFIG,
             false => "the CI workflows",
         };
@@ -336,6 +351,22 @@ fn find_edit(repo: &Repo, remote: &str) -> Outcome<Edit> {
         base,
         files,
         left_out,
+    })
+}
+
+/// For `--update`: what [`crate::drift`] finds, on top of the remote's newest commit.
+fn find_update(repo: &Repo, remote: &str) -> Outcome<Edit> {
+    let base = remote_base(&repo.root, remote)?;
+    let new = crate::drift::update(repo, &base.tip)
+        .map_err(|why| format!("nothing was proposed: {why:#}"))?;
+    Ok(Edit {
+        policy: false,
+        base,
+        files: new
+            .map(|text| (CONFIG.to_string(), Some(text)))
+            .into_iter()
+            .collect(),
+        left_out: Vec::new(),
     })
 }
 

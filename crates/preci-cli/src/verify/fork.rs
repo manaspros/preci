@@ -28,6 +28,22 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
         ASK_TIMEOUT,
     )
     .ok_or_else(unreadable)?;
+    let Some((branch, tip)) = tip_in(&said) else {
+        return Err(format!(
+            "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
+        ));
+    };
+    if !has_commit(repo, tip) {
+        ask_remote(repo, &fetch_of(remote, branch), FETCH_TIMEOUT)
+            .filter(|_| has_commit(repo, tip))
+            .ok_or_else(unreadable)?;
+    }
+    Ok(tip.to_string())
+}
+
+/// The default branch by its full name and its newest commit, from what
+/// `ls-remote --symref <remote> HEAD` prints. `None` when the remote has none.
+pub(crate) fn tip_in(said: &str) -> Option<(&str, &str)> {
     let (mut branch, mut tip) = (None, None);
     for line in said.lines() {
         if let Some((left, "HEAD")) = line.split_once('\t') {
@@ -37,27 +53,21 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
             }
         }
     }
-    let (Some(branch), Some(tip)) = (branch, tip) else {
-        return Err(format!(
-            "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
-        ));
-    };
-    if !has_commit(repo, tip) {
-        let fetch = [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            "--refmap=",
-            remote,
-            branch,
-        ];
-        ask_remote(repo, &fetch, FETCH_TIMEOUT)
-            .filter(|_| has_commit(repo, tip))
-            .ok_or_else(unreadable)?;
-    }
-    Ok(tip.to_string())
+    Some((branch?, tip?))
+}
+
+/// Gets the commits of `branch` and moves no ref of the user, `FETCH_HEAD` included.
+pub(crate) fn fetch_of<'a>(remote: &'a str, branch: &'a str) -> [&'a str; 8] {
+    [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--refmap=",
+        remote,
+        branch,
+    ]
 }
 
 /// The merge base of `HEAD` and `tip`, which is from [`fetch_tip`]. The error says what to do.
@@ -72,7 +82,7 @@ pub(super) fn point(repo: &Repo, tip: &str) -> Result<String, String> {
     })
 }
 
-fn has_commit(repo: &Repo, id: &str) -> bool {
+pub(crate) fn has_commit(repo: &Repo, id: &str) -> bool {
     let spec = format!("{id}^{{commit}}");
     let mut ask = repo.command();
     let out = ask.args(["cat-file", "-e", &spec]).output();

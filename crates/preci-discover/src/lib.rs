@@ -228,6 +228,12 @@ pub fn discover_detected(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverEr
     discover_in(repo, false)
 }
 
+/// Only the steps of the workflows under `root`, which need not be a repo. The `package.json` files
+/// there say what the scripts do that a step runs.
+pub fn discover_workflows(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    workflows::discover(root)
+}
+
 fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let root = repo.root.as_path();
     let sources: [Finder; 5] = [

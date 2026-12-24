@@ -427,7 +427,7 @@ fn key(name: &str) -> String {
     if plain { name.to_string() } else { flow(name) }
 }
 
-fn render_check(out: &mut String, name: &str, def: &CheckDef, note: Option<&Note>) {
+pub(crate) fn render_check(out: &mut String, name: &str, def: &CheckDef, note: Option<&Note>) {
     // A new field stops this from compiling: write it out below, or say why not.
     let CheckDef {
         run: _,

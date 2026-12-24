@@ -99,6 +99,22 @@ branch is the first of these that exists:
 3. The remote branch your local `main` or `master` follows.
 4. Your local `main` or `master`.
 
+Before a push is checked, and at `preci run`, preci asks the remote where that branch is now. It asks
+at most every five minutes, takes at most ten seconds and never asks for a password. It gets the new
+commits, but moves no branch of yours, `origin/main` included, and changes no file. If the remote
+can't be asked, the push goes on with what is known, and the result says how old that is. With an
+[org server](getting-started/org-self-host.md), the signed run asks the remote itself.
+
+Two commits matter from then on:
+
+| For | preci uses | Because |
+| --- | --- | --- |
+| The checks of a push | the newest commit of the default branch | Everybody then runs the same checks, however old their branch is. |
+| What you changed, the test guard, and "already fails on base" | the merge-base | What others merged since is not your change, and your branch doesn't have it. |
+
+If the default branch has commits that yours lacks, the result says how many. If merging them would
+conflict, it names the files. Neither holds a push.
+
 In a repo without a remote, work on `main` itself has nothing to be compared with. The run then
 reports no base, and no failure is labelled as failing on base. The test guard still compares
 uncommitted changes with the last commit.
@@ -107,8 +123,14 @@ A check with `paths` runs only when your change touches one of them. When the ba
 or there is no base, preci cannot tell what your change is, so every check runs. A skipped check is
 never counted as passed. If every check was skipped, the run says that nothing needed to run.
 
-Your `.preci.yml` is compared with the one on the base. If they differ, `preci run` uses your copy and
-the run is marked `modified`. A push is checked with the one on the base.
+A push is checked with the `.preci.yml` that is on the default branch now. `preci run` uses it too,
+unless you edited the file on your branch: then your copy runs, and the run is marked `modified`. If
+the newest one can't be read, the one from the merge-base is used, and the result says so. In a repo
+without `.preci.yml`, checks that come from workflows are read from the default branch in the same
+way, unless your branch changes a workflow.
+
+A command that is new on the default branch runs only after a person agreed to it with
+`preci approve policy`.
 
 ## Changes to the checks
 
@@ -123,12 +145,22 @@ These are the CI files:
   `repos/`
 
 preci compares the files of your branch with those of the base. A file that is moved counts in both
-places. If anything else changes, or if preci can't tell, the checks of the base branch run. That is
+places. If anything else changes, or if preci can't tell, the checks of the default branch run. That is
 also so when an agent commits and pushes in one command. A push that breaks a good `.preci.yml` is
 held, because once it is merged nobody's checks could run.
 
 The first `.preci.yml` of a repo has nothing on the base to be compared with. Until it is merged,
 pushes with other changes are checked with it as it is written.
+
+## Checks that only hosted CI has
+
+Someone may add a check to a workflow and forget `.preci.yml`, or change its command there. preci
+compares the workflows on the default branch with how they were when `.preci.yml` last changed on that
+branch. It names a check that is new or has another command since then, once. `preci propose --update`
+opens a pull request that adds it to `.preci.yml` and leaves the rest of that file as it is.
+
+A check that was in the workflows when `.preci.yml` last changed, and isn't in it, counts as left out
+on purpose, whatever that change was about. preci doesn't name it, nor one in `disabled`, nor one whose command you wrote yourself.
 
 ## Shared checks
 

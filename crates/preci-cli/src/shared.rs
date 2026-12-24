@@ -31,9 +31,9 @@ use time::OffsetDateTime;
 use crate::foreign::{git, hidden_in, with_settings};
 
 /// How long a look at the central repo is good for.
-const KEEP: Duration = Duration::from_secs(5 * 60);
+pub(crate) const KEEP: Duration = Duration::from_secs(5 * 60);
 /// How long one look may take, whatever it finds.
-const LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const LIMIT: Duration = Duration::from_secs(10);
 /// What one fetch may add to the copy.
 const MAX_FETCH: u64 = 50 * 1024 * 1024;
 const MAX_FILE: u64 = 256 * 1024;
@@ -221,7 +221,7 @@ fn save(dir: &Path, state: &State) -> Result<()> {
     })
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
@@ -363,7 +363,7 @@ fn policy_files(dir: &Path, commit: &str) -> Result<BTreeMap<String, String>> {
         }
         wanted.push((path.to_string(), id.to_string()));
     }
-    let mut blobs = read_blobs(&repo, wanted.iter().map(|(_, id)| id.as_str()))?.into_iter();
+    let mut blobs = read_blobs(git(&repo), wanted.iter().map(|(_, id)| id.as_str()))?.into_iter();
     let mut files = BTreeMap::new();
     for (path, _) in wanted {
         let text = blobs.next().and_then(|blob| String::from_utf8(blob).ok());
@@ -379,12 +379,15 @@ fn policy_files(dir: &Path, commit: &str) -> Result<BTreeMap<String, String>> {
 }
 
 /// The blobs with these ids, in the same order, from one git.
-fn read_blobs<'a>(repo: &Path, ids: impl Iterator<Item = &'a str>) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn read_blobs<'a>(
+    mut git: Command,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<Vec<Vec<u8>>> {
     let ids: Vec<&str> = ids.collect();
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut child = git(repo)
+    let mut child = git
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -531,17 +534,24 @@ fn like_origin(origin: &str, name: &RepoName) -> Option<String> {
 
 /// git that never asks anybody anything, on a terminal or in a window.
 fn quiet_git(bare: &Path) -> Command {
-    let mut cmd = with_settings(command("git"));
-    cmd.args(["-c", "core.askPass=", "-c", "credential.interactive=false"]);
+    let mut cmd = never_asks(with_settings(command("git")), || git(bare));
     cmd.arg("--git-dir").arg(bare);
+    cmd
+}
+
+/// `cmd`, a git without a subcommand yet, so that it can't ask for a password or a key. `reader`
+/// gives a git that reads the settings of the same repo.
+pub(crate) fn never_asks(mut cmd: Command, reader: impl Fn() -> Command) -> Command {
+    cmd.args(["-c", "core.askPass=", "-c", "credential.interactive=false"]);
     cmd.env("GIT_ASKPASS", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env_remove("SSH_ASKPASS");
     // ssh asks on the terminal itself, so it has to be told.
     let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let configured = || {
-        let out = git(bare)
+        let out = reader()
             .args(["config", "--get", "core.sshCommand"])
             .output();
         let text = String::from_utf8(out.ok()?.stdout).ok()?.trim().to_string();
@@ -567,18 +577,69 @@ fn batch_mode(ssh: &str) -> Option<String> {
         .then(|| format!("{ssh} -o BatchMode=yes"))
 }
 
-enum Stopped {
+pub(crate) enum Stopped {
     Failed(String),
     /// Out of time or room, so there is no point in another address.
     Limit(String),
 }
 
 /// Run a fetch into `bare`, and stop it at the limits.
-fn watched(mut cmd: Command, bare: &Path, until: Instant) -> Result<(), Stopped> {
+fn watched(cmd: Command, bare: &Path, until: Instant) -> Result<(), Stopped> {
     let objects = bare.join("objects");
     let before = size_of(&objects);
+    let too_large = || {
+        (size_of(&objects).saturating_sub(before) > MAX_FETCH).then(|| {
+            format!(
+                "it is too large: one update may bring {} MB. Keep the shared checks in a small repo of their own",
+                MAX_FETCH / 1024 / 1024
+            )
+        })
+    };
+    let done = within(cmd, until, too_large);
+    if let Err(Stopped::Limit(_)) = &done {
+        // What an unfinished fetch leaves behind.
+        for entry in std::fs::read_dir(objects.join("pack"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if entry.file_name().to_string_lossy().starts_with("tmp_") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    done?.said().map(drop)
+}
+
+/// How a git command ended by itself.
+pub(crate) struct Ended {
+    pub code: Option<i32>,
+    pub out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+impl Ended {
+    /// What it printed, or git's own reason why it failed.
+    pub fn said(self) -> Result<Vec<u8>, Stopped> {
+        if self.code == Some(0) {
+            return Ok(self.out);
+        }
+        let text = hidden_in(&String::from_utf8_lossy(&self.err));
+        Err(Stopped::Failed(match text.is_empty() {
+            true => "git gave no reason".to_string(),
+            false => text,
+        }))
+    }
+}
+
+/// Run `cmd`, and end it with all it started at `until` or once `over` gives a reason.
+pub(crate) fn within(
+    mut cmd: Command,
+    until: Instant,
+    over: impl Fn() -> Option<String>,
+) -> Result<Ended, Stopped> {
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -591,61 +652,49 @@ fn watched(mut cmd: Command, bare: &Path, until: Instant) -> Result<(), Stopped>
         ))
     };
     let mut child = cmd.spawn().map_err(failed)?;
-    let (send, words) = mpsc::channel();
-    if let Some(mut pipe) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = Read::by_ref(&mut pipe)
-                .take(64 * 1024)
-                .read_to_end(&mut text);
-            let _ = send.send(text);
-        });
-    }
+    let out = child.stdout.take().map(|pipe| read_all(pipe, u64::MAX));
+    let err = child.stderr.take().map(|pipe| read_all(pipe, 64 * 1024));
+    // Something that git started may hold a pipe open after git ended.
+    let words = |from: Option<mpsc::Receiver<Vec<u8>>>, wait| {
+        from.and_then(|from| from.recv_timeout(wait).ok())
+    };
     let mut pause = Duration::from_millis(5);
-    let stopped = loop {
+    let why = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => break None,
+            Ok(Some(status)) => {
+                return Ok(Ended {
+                    code: status.code(),
+                    out: words(out, Duration::from_secs(5)).ok_or_else(|| {
+                        Stopped::Failed("git ended, and its output did not".to_string())
+                    })?,
+                    err: words(err, Duration::from_secs(1)).unwrap_or_default(),
+                });
+            }
             Ok(None) => {}
             Err(e) => return Err(failed(e)),
         }
         if Instant::now() >= until {
-            break Some(format!(
-                "it did not answer within {} seconds",
-                LIMIT.as_secs()
-            ));
+            break format!("it did not answer within {} seconds", LIMIT.as_secs());
         }
-        if size_of(&objects).saturating_sub(before) > MAX_FETCH {
-            break Some(format!(
-                "it is too large: one update may bring {} MB. Keep the shared checks in a small repo of their own",
-                MAX_FETCH / 1024 / 1024
-            ));
+        if let Some(why) = over() {
+            break why;
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(100));
     };
-    let Some(why) = stopped else {
-        let text = words
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap_or_default();
-        let text = hidden_in(&String::from_utf8_lossy(&text));
-        return Err(Stopped::Failed(match text.is_empty() {
-            true => "git gave no reason".to_string(),
-            false => text,
-        }));
-    };
     end_tree(&mut child);
-    // What an unfinished fetch leaves behind.
-    for entry in std::fs::read_dir(objects.join("pack"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if entry.file_name().to_string_lossy().starts_with("tmp_") {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
     Err(Stopped::Limit(why))
+}
+
+/// All of `pipe`, once it ends, but no more than `most`.
+fn read_all(mut pipe: impl Read + Send + 'static, most: u64) -> mpsc::Receiver<Vec<u8>> {
+    let (send, words) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = Read::by_ref(&mut pipe).take(most).read_to_end(&mut text);
+        let _ = send.send(text);
+    });
+    words
 }
 
 /// End git and the programs it started, such as `git-remote-https`.
@@ -680,7 +729,7 @@ fn size_of(dir: &Path) -> u64 {
         .sum()
 }
 
-fn locked(dir: &Path, until: Instant) -> Result<File> {
+pub(crate) fn locked(dir: &Path, until: Instant) -> Result<File> {
     let failed = |e: std::io::Error| {
         anyhow!(
             "could not write to {}: {e}. Check that the folder is writable, then run `preci doctor`",
@@ -788,7 +837,7 @@ fn describe(name: &RepoName, state: State) -> Current {
 }
 
 /// The part of git's words that says most: what comes before its general advice.
-fn in_short(why: &str) -> String {
+pub(crate) fn in_short(why: &str) -> String {
     const MOST: usize = 120;
     let parts = why.split("fatal: ").map(str::trim);
     let first = parts.into_iter().find(|part| !part.is_empty());
@@ -800,7 +849,7 @@ fn in_short(why: &str) -> String {
 }
 
 /// `3 hours ago`, in the largest unit that fits.
-fn ago(seconds: i64) -> String {
+pub(crate) fn ago(seconds: i64) -> String {
     let count = |n: i64, unit: &str| {
         let s = if n == 1 { "" } else { "s" };
         format!("{n} {unit}{s} ago")

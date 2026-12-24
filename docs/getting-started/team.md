@@ -23,8 +23,8 @@ git commit -m "Add preci checks"
 git push
 ```
 
-preci reads `.preci.yml` from the base branch. A change to it counts once its pull request is
-merged. The [config reference](../reference/config.md) lists every key.
+preci reads `.preci.yml` from the newest commit of your default branch. It looks there before it checks
+a push, so a change counts for everyone once its pull request is merged, also on older branches. The [config reference](../reference/config.md) lists every key.
 
 ## 2. Share checks between repos
 
@@ -119,8 +119,15 @@ It opens a pull request with only the CI files, through your `gh`. If you can't 
 uses your fork. The change counts for everyone once it is merged.
 
 A push that changes only CI files goes ahead without running the checks. If a push also changes
-anything else, the checks of the base branch run, and preci offers `preci propose` to send the CI
+anything else, the checks of the default branch run, and preci offers `preci propose` to send the CI
 part on its own. See [concepts](../concepts.md#changes-to-the-checks).
+
+If someone adds a check to a workflow and not to `.preci.yml`, preci names it once. This opens a pull
+request that adds it, and leaves your own files alone:
+
+```sh
+preci propose --update
+```
 
 ## Turn a check off
 
