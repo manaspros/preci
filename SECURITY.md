@@ -56,6 +56,8 @@ the server, and with `cache_hours` it keeps the answers that long.
 
 These can use the network:
 
+- Before a push is checked, and at `preci run`, preci fetches the newest commit of the default branch from the
+  repo's own remote with `git`, at most every five minutes. It never asks for a password there.
 - Your checks do whatever your commands do.
 - With signoff on: the commit trailer goes with your push, and `gh` posts a commit status to
   GitHub with the commit id and the number of checks that passed. `git ls-remote` is used to wait

@@ -6,8 +6,8 @@ sends. The code is open, and this page is short on purpose.
 ## One push, step by step
 
 1. You or your agent run `git push`. A hook starts preci before anything is sent.
-2. preci reads the checks from `.preci.yml` on your base branch. If there is none, it finds them in your scripts and
-   workflows.
+2. preci asks the remote where your default branch is now, and reads the checks from `.preci.yml` there. If there is no
+   such file, it finds them in your scripts and workflows.
 3. It leaves out the checks that your change doesn't touch, and takes over those that passed before with the same files.
 4. It runs the rest side by side, as far as memory allows, and keeps the full logs.
 5. **All passed:** the push goes on. **One failed:** the push stops, and you get a report of a few lines.
@@ -61,10 +61,14 @@ back a code. An agent can't.
 
 ## What leaves your computer
 
-With what the guided setup ticks for you (the git hook, your coding agent, the search tools and the test guard): **nothing.** preci has no telemetry, no update check and no server of its own. What
-your checks do on the network is up to them.
+With what the guided setup ticks for you (the git hook, your coding agent, the search tools and the test guard), preci
+**sends none of your code, logs or results** anywhere. It has no telemetry, no update check and no server of its own.
 
-These go out only when you turn them on or use them:
+It does one thing on the network: before a push is checked, and at `preci run`, it fetches the newest commit of your
+default branch from your own remote with `git`, at most every five minutes. That is how everybody runs the same checks.
+Without a connection it takes what it knows. What your checks do on the network is up to them.
+
+These use the network only when you turn them on or use them:
 
 | You use | What happens | Through |
 |---|---|---|
