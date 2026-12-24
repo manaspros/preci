@@ -425,28 +425,22 @@ fn the_first_file_on_main_waits_as_well() {
 #[test]
 fn checks_that_are_detected_come_from_the_workflows_on_main() {
     let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
-    w.merged(&[(
-        WORKFLOW,
-        &workflow(&["git --version", "git --version --build-options"]),
-    )]);
+    w.merged(&[(WORKFLOW, &workflow(&["git --version", "git ls-files"]))]);
     for (_, said) in [w.git_push(), w.run(&["run"])] {
-        assert!(said.contains("git --version --build-options"), "{said}");
+        assert!(said.contains("git ls-files"), "{said}");
         assert!(said.contains("preci approve policy"), "{said}");
         assert_eq!(w.passed(), ["test/git-version"], "{said}");
     }
     w.approve();
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(
-        w.passed(),
-        ["test/git-version", "test/git-version-build-options"]
-    );
+    assert_eq!(w.passed(), ["test/git-version", "test/git-ls-files"]);
 }
 
 #[test]
 fn a_workflow_that_main_removed_does_not_run_on_and_its_first_one_counts() {
     let w = World::new(&[
-        (WORKFLOW, &workflow(&["git --version --build-options"])),
+        (WORKFLOW, &workflow(&["git ls-files"])),
         (".github/workflows/b.yml", &workflow(&["git --version"])),
     ]);
     fs::remove_file(w.tmp.path().join("other").join(WORKFLOW)).unwrap();
@@ -456,14 +450,14 @@ fn a_workflow_that_main_removed_does_not_run_on_and_its_first_one_counts() {
     assert_eq!(w.checks(), ["test/git-version"], "{said}");
 
     let w = World::new(&[]);
-    w.merged(&[(WORKFLOW, &workflow(&["git --version --build-options"]))]);
+    w.merged(&[(WORKFLOW, &workflow(&["git ls-files"]))]);
     let (_, said) = w.git_push();
-    assert!(said.contains("git --version --build-options"), "{said}");
+    assert!(said.contains("git ls-files"), "{said}");
     assert!(said.contains("preci approve policy"), "{said}");
     w.approve();
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(w.passed(), ["test/git-version-build-options"], "{said}");
+    assert_eq!(w.passed(), ["test/git-ls-files"], "{said}");
 }
 
 #[test]
@@ -1075,7 +1069,7 @@ fn a_new_check_counts_as_named_only_after_somebody_saw_it() {
 
 #[test]
 fn a_changed_step_replaces_the_old_command_only_if_nobody_edited_it() {
-    let own = "  \"test/first\":\n    run: \"git --version\"\n    shell: true\n  \"test/second\":\n    run: \"git --version --build-options\"\n    shell: true\n";
+    let own = "  \"test/first\":\n    run: \"git --version\"\n    shell: true\n  \"test/second\":\n    run: \"git ls-files\"\n    shell: true\n";
     let steps = |first: &str, second: &str| {
         format!(
             "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: first\n        run: {first}\n      - name: second\n        run: {second}\n"

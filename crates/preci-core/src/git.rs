@@ -1002,6 +1002,7 @@ mod tests {
             root: work,
             common_dir: store.clone(),
             git_dir: Some(store),
+            offline: false,
         };
         repo.git_ok(&["init", "-q"]).unwrap();
         repo.git_ok(&["config", "user.name", "t"]).unwrap();
