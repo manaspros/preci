@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 
 use super::{Ctx, Evidence, Ran, read_check, run_single};
 use crate::prep::{self, Prepared};
-use crate::select::tool_position;
+use crate::select::{through_a_shell, tool_position};
 
 impl Ctx<'_> {
     /// Let a failed check pass if the org excuses all of its failures and nothing else is wrong.
@@ -140,6 +140,11 @@ pub(crate) fn proven(first: Option<u32>, left_out: usize, second: Second) -> Res
 /// `argv` without exactly the tests in `ids`, or `None` when that is not possible.
 pub(crate) fn without(argv: &[String], ids: &BTreeSet<&str>) -> Option<Vec<String>> {
     if ids.is_empty() {
+        return None;
+    }
+    // A name can change the command that a shell makes of it, also between quotes.
+    let active = |c: char| c.is_control() || "\"'`$%!&|;<>^\\".contains(c);
+    if through_a_shell(argv) && ids.iter().any(|id| id.contains(active)) {
         return None;
     }
     let (start, tool) = tool_position(argv)?;
@@ -279,6 +284,23 @@ mod tests {
         assert_eq!(cut("go test -skip=TestB .", &["p.TestA"]), None);
         assert_eq!(cut("pytest", &["not a node id"]), None);
         assert_eq!(cut("pytest", &[]), None);
+    }
+
+    #[test]
+    fn a_name_that_a_shell_reads_is_refused() {
+        for name in [
+            "a; touch pwned",
+            "a & b",
+            "$(id)",
+            "%PATH%",
+            "it's",
+            "a \"b\"",
+        ] {
+            for command in ["npx vitest run", "C:/tools/jest.cmd --ci"] {
+                assert_eq!(cut(command, &[name]), None, "{command}: {name}");
+            }
+            assert!(cut("vitest run", &[name]).is_some());
+        }
     }
 
     #[test]

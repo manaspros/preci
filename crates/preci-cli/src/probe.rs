@@ -42,6 +42,15 @@ pub fn has_file(repo: &Repo, commit: &str, path: &str) -> Result<bool> {
     Ok(!out.stdout.is_empty())
 }
 
+/// Whether git tracks the file `path` in the checkout, seen from the root of the repo.
+pub fn is_tracked(repo: &Repo, path: &str) -> bool {
+    let out = git(repo)
+        .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--"])
+        .arg(path)
+        .output();
+    out.is_ok_and(|o| o.status.success())
+}
+
 impl BaseWorktree {
     /// Check out `base` into `<tmp_root>/<name>`, exactly as it was committed: no hook runs and no
     /// setting hides a file. `node_modules` of the main checkout is linked in, since it is ignored
@@ -237,6 +246,8 @@ mod tests {
         assert!(has_file(&repo, "HEAD", "a.txt").unwrap());
         assert!(!has_file(&repo, "HEAD", "b.txt").unwrap());
         assert!(has_file(&repo, "no-such-commit", "a.txt").is_err());
+        assert!(is_tracked(&repo, "a.txt") && !is_tracked(&repo, "b.txt"));
+        assert!(!is_tracked(&repo, "[a].txt"));
     }
 
     #[test]
