@@ -51,12 +51,15 @@ One pass in the two tries is enough for a test. The whole check then has to pass
 
 ## What it needs
 
-preci has to know which tests failed. It reads the output or the report of pytest, Jest, Vitest, `go test`,
-`cargo test` and any tool that writes JUnit. When it finds no test names in the log, it doesn't try again, and the
-failure counts.
+preci has to know which tests failed. It reads the output of Vitest, Jest, Mocha, `node --test`, pytest, unittest,
+`go test` and `cargo test`, and the report of any tool that writes JUnit. When it finds no test names in the log, it
+doesn't try again, and the failure counts.
 
-It runs only the failed tests again when the check calls the test tool directly, such as `run: [pytest]`. Behind a
-script, such as `npm test`, the whole check runs again.
+It runs only the failed tests again when the check calls one of these tools directly, such as `run: [pytest]`, or
+through a package.json script that is a single command, such as `npm test` with `"test": "vitest run"`. Behind `make`,
+or with several commands in one check, the whole check runs again.
+
+A test that has failed three times on the same files, and never passed, isn't tried again.
 
 ## Failures that are older than your change
 
