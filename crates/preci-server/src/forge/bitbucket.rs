@@ -527,10 +527,10 @@ fn sha1(mut data: Vec<u8>) -> [u8; 20] {
         0x1032_5476,
         0xc3d2_e1f0,
     ];
-    for block in data.chunks_exact(64) {
+    for block in data.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -556,8 +556,8 @@ fn sha1(mut data: Vec<u8>) -> [u8; 20] {
         }
     }
     let mut out = [0; 20];
-    for (bytes, value) in out.chunks_exact_mut(4).zip(h) {
-        bytes.copy_from_slice(&value.to_be_bytes());
+    for (bytes, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *bytes = value.to_be_bytes();
     }
     out
 }

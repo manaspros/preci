@@ -126,7 +126,7 @@ fn next_step(r: &RunReport, check: Option<&str>) -> String {
             let lines = c.failures.iter().find_map(|f| f.log_lines);
             command::log(&r.id.0, &c.name, lines)
         }
-        None if r.changed_during_run.invalidates() => "preci run".to_string(),
+        None if r.changed_during_run.invalidates() => command::after_changes(&r.changed_during_run),
         None => command::digest(&r.id.0),
     }
 }

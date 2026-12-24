@@ -319,16 +319,23 @@ impl Turn {
         let Some(dir) = self.by.governor.dir.as_deref() else {
             return;
         };
-        if peak == 0 || (!passed && self.usual_peak().is_some_and(|usual| peak < usual)) {
+        let retry = self.retry.as_ref().filter(|_| passed);
+        // 0: it was over before anyone looked. How it got through still counts.
+        if peak == 0 && retry.is_none() {
+            return;
+        }
+        if !passed && self.usual_peak().is_some_and(|usual| peak < usual) {
             // A check that fails early needs less than one that doesn't.
             return;
         }
         history::remember(dir, &self.key, |known| {
-            known.measured(peak, workers, self.guess);
+            if peak > 0 {
+                known.measured(peak, workers, self.guess);
+            }
             if passed {
                 known.ms = ms;
             }
-            if let Some(retry) = self.retry.as_ref().filter(|_| passed) {
+            if let Some(retry) = retry {
                 known.most_workers = Some(retry.workers);
                 known.js_heap_mb = retry.js_heap_mb;
                 known.limited_at = crate::budget::now_ms();
@@ -380,6 +387,50 @@ fn counted(since_last: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check can be over before anyone looked at its memory.
+    #[test]
+    fn a_second_try_too_short_to_measure_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let by = Governed {
+            governor: Governor::new(Some(dir.path().to_path_buf())),
+            run: "r_1".into(),
+            place: "here".into(),
+            scope: "repo".into(),
+        };
+        let def = CheckDef {
+            run: vec!["x".into()],
+            shell: false,
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            timeout: None,
+            depends_on: vec![],
+            paths: vec![],
+            report: None,
+            parser: None,
+            rerun_failed: 0,
+            required: true,
+            r#where: preci_core::config::Where::Local,
+            os: vec![],
+            kind: preci_core::config::CheckKind::Other,
+            replaces: vec![],
+            eval: None,
+            host: None,
+            when: None,
+            memory: None,
+            fix: None,
+        };
+        let mut turn = Turn::join(&by, "t", &def, dir.path(), |_| None);
+        // Without a second try there is nothing to keep.
+        turn.learn(true, 0, 50, 4);
+        assert_eq!(history::recall(dir.path(), &turn.key), None);
+        assert!(turn.again(4, false));
+        turn.learn(false, 0, 50, 1);
+        assert_eq!(history::recall(dir.path(), &turn.key), None);
+        turn.learn(true, 0, 50, 1);
+        let known = history::recall(dir.path(), &turn.key).unwrap();
+        assert_eq!((known.most_workers, known.peak), (Some(1), 0));
+    }
 
     #[test]
     fn a_night_asleep_is_no_long_wait() {

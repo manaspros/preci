@@ -232,6 +232,11 @@ pub struct InputChanges {
     /// is taken to write them itself. They do not invalidate the run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rewritten: Vec<String>,
+    /// Those of `tracked` and `rewritten` that only became executable: their content is still the
+    /// one of the commit. `npm ci` does that to the programs of a package that is a folder of the
+    /// repo.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub executable: Vec<String>,
     /// Files that are not in the commit and appeared, changed or went away.
     pub untracked: Vec<String>,
 }
@@ -252,6 +257,7 @@ impl InputChanges {
         for (mine, theirs) in [
             (&mut self.tracked, other.tracked),
             (&mut self.rewritten, other.rewritten),
+            (&mut self.executable, other.executable),
             (&mut self.untracked, other.untracked),
         ] {
             mine.extend(theirs);
@@ -276,12 +282,22 @@ impl InputChanges {
         }
     }
 
-    /// `HEAD moved to 1a2b3c4` or `a.rs, b.rs and 2 more changed`; `None` when the run is valid.
+    /// Whether all of `files`, and at least one, only became executable.
+    pub fn only_executable(&self, files: &[String]) -> bool {
+        !files.is_empty() && files.iter().all(|f| self.executable.contains(f))
+    }
+
+    /// `HEAD moved to 1a2b3c4`, `a.rs, b.rs and 2 more changed` or `a.js became executable`.
+    /// `None` when the run is valid.
     pub fn summary(&self) -> Option<String> {
         if let Some(head) = &self.head {
             return Some(format!("HEAD moved to {}", &head[..head.len().min(7)]));
         }
-        (!self.tracked.is_empty()).then(|| format!("{} changed", name_some(&self.tracked)))
+        let how = match self.only_executable(&self.tracked) {
+            true => "became executable",
+            false => "changed",
+        };
+        (!self.tracked.is_empty()).then(|| format!("{} {how}", name_some(&self.tracked)))
     }
 }
 
@@ -330,7 +346,7 @@ pub struct RunReport {
     pub base: Option<String>,
     /// A remote had the base when the run started. Without that, a check that was skipped because
     /// the change since the base doesn't need it may never have looked at the base either.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_pushed: bool,
     /// RFC 3339 timestamp.
     pub started_at: String,

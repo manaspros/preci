@@ -1,6 +1,8 @@
 //! The `preci` commands suggested to people and agents. Every one must work when it is pasted
 //! into bash or PowerShell as printed, whatever the check or test is called.
 
+use preci_core::report::InputChanges;
+
 /// `word` as one shell argument. `None` when no quoting means the same in every shell: then
 /// suggest a command that does not need it.
 pub fn quote(word: &str) -> Option<String> {
@@ -58,6 +60,31 @@ pub fn digest(run: &str) -> String {
     format!("preci digest {run}")
 }
 
+/// Longest [`make_executable`], so that a digest stays short.
+const MAX_CHMOD_CHARS: usize = 200;
+
+/// Records in git that `files` may be run, on every system. `None` when it would be too long, or
+/// can't be written for every shell.
+pub fn make_executable(files: &[String]) -> Option<String> {
+    let names: Option<Vec<String>> = files.iter().map(|f| quote(f)).collect();
+    // A name can start with a dash.
+    let sep = match files.iter().any(|f| f.starts_with('-')) {
+        true => " --",
+        false => "",
+    };
+    let command = format!("git add --chmod=+x{sep} {}", names?.join(" "));
+    (!files.is_empty() && command.chars().count() <= MAX_CHMOD_CHARS).then_some(command)
+}
+
+/// What to do after a run during which the code changed.
+pub fn after_changes(changes: &InputChanges) -> String {
+    let files = &changes.tracked;
+    let fix = (changes.head.is_none() && changes.only_executable(files))
+        .then(|| make_executable(files))
+        .flatten();
+    fix.unwrap_or_else(|| "preci run".to_string())
+}
+
 /// Words for `preci search "<words>"`: what a shell would expand becomes a space, and leading
 /// dashes go, which would read as an option. Can be empty.
 pub(crate) fn search_words(text: &str) -> String {
@@ -87,5 +114,16 @@ mod tests {
         assert_eq!(log("r_1", "it's $x", None), "preci digest r_1");
         assert_eq!(rerun("a b"), "preci run --only 'a b'");
         assert_eq!(rerun("a,b"), "preci run");
+        let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            make_executable(&files(&["a.js", "b c"])).as_deref(),
+            Some("git add --chmod=+x a.js 'b c'")
+        );
+        assert_eq!(
+            make_executable(&files(&["-a"])).as_deref(),
+            Some("git add --chmod=+x -- -a")
+        );
+        assert_eq!(make_executable(&files(&[&"a".repeat(300)])), None);
+        assert_eq!(make_executable(&[]), None);
     }
 }
