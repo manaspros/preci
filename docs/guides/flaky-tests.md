@@ -59,7 +59,11 @@ It runs only the failed tests again when the check calls one of these tools dire
 through a package.json script that is a single command, such as `npm test` with `"test": "vitest run"`. Behind `make`,
 or with several commands in one check, the whole check runs again.
 
-A test that has failed three times on the same files, and never passed, isn't tried again.
+A test counts as passed only when the output or the report of that run names it. A tool that prints a dot for a
+test that passes doesn't do that. Then there is no `FLAKY`, but a check whose own command passes in the second try
+still passes.
+
+A test that has failed in three runs on the same files, and never passed, isn't tried again.
 
 ## Failures that are older than your change
 

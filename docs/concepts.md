@@ -183,8 +183,9 @@ The digest is the short report your agent gets. It is at most about 400 tokens. 
 warnings, then new failures, then failures without a label, then failures that also happen on base,
 then flaky tests. Its last line says how to get more.
 
-For each failure it has the file and line, the message, the expected and the received value, and the
-first line in your own code. When there is no room for every failure, it says how many are missing and
+For each new failure, and each without a label, it has the file and line, the message, the expected and
+the received value, and the first line in your own code, as far as the tool says them. Of a
+`BASE-FAILING` or `FLAKY` one it has only the name. When there is no room for every failure, it says how many are missing and
 the command that shows them. `preci log` has each message and diff in full, also when the tool wrote
 them to a report instead of printing them.
 
@@ -193,13 +194,16 @@ shows the end of the output.
 
 - `NEW`: caused by your change, as far as preci knows. The check or the test passed on base, or
   there is no base to compare with.
-- No label: preci has not seen how base does, so the failure may be older than your change.
+- No label: preci has not seen how the test does on base, or that run didn't say so by the test's
+  name. The failure may be older than your change.
 - `BASE-FAILING`: the same failure was seen on the base branch. It still fails the run.
 - `FLAKY`: the test has both passed and failed on the same inputs. preci reruns failed tests to
   find this out. It runs only those tests again when the check, or its package.json script, is one
   command of a tool that can pick them: vitest, jest, mocha, `node --test`, pytest, unittest,
-  `go test` or `cargo test`. A test that has failed three times on the same files, and never passed,
-  is not tried again. [What that means for the push](guides/flaky-tests.md)
+  `go test` or `cargo test`. Otherwise the whole check runs again, also when the tool didn't find one
+  of the tests, or when a name or path has characters that a shell could take for a command. A test
+  that has failed in three runs on the same files, and never passed, is not tried again.
+  [What that means for the push](guides/flaky-tests.md)
 
 `could not start` means a program the check needs is not installed, or its folder does not exist.
 It says nothing about your code. The check still counts as not passed, so in `mode: block` the push
