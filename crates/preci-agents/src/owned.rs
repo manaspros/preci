@@ -127,8 +127,11 @@ impl FlatHook {
     }
 }
 
+/// The agents whose hook is one string for a shell, inside a group as in Claude Code.
+const IN_ONE_LINE: [&str; 4] = ["codex", "grok", "droid", "devin"];
+
 /// Program and arguments of a command handler: exec form (`command` + `args`, Claude Code) or
-/// one string ending in the arguments (Codex; `commandWindows` is what runs on Windows). `None`
+/// one string ending in the arguments ([`IN_ONE_LINE`]; Codex's `commandWindows` is what runs on Windows). `None`
 /// when one of the strings does anything else, on whatever system.
 fn split_handler(handler: &Value) -> Option<(String, Vec<String>)> {
     let command = handler.get("command")?.as_str()?;
@@ -140,7 +143,9 @@ fn split_handler(handler: &Value) -> Option<(String, Vec<String>)> {
         return Some((command.to_string(), args));
     }
     let read = |line: &str| {
-        let at = line.rfind(" hook codex ")?;
+        let at = IN_ONE_LINE
+            .iter()
+            .find_map(|agent| line.rfind(&format!(" hook {agent} ")))?;
         let args: Vec<String> = line[at..].split_whitespace().map(str::to_string).collect();
         Some((single_program(&line[..at])?, args))
     };
@@ -186,10 +191,10 @@ pub(crate) fn line_of_others(bytes: &[u8]) -> Option<String> {
         let program = before.trim_end().trim_end_matches(['"', '\'']);
         let program = program.rsplit(['/', '\\', ' ']).next().unwrap_or_default();
         ["preci", "preci.exe"].contains(&program.to_ascii_lowercase().as_str())
-            && matches!(
-                words.first(),
-                Some(&("claude" | "codex" | "copilot" | "cursor"))
-            )
+            && words.first().is_some_and(|agent| {
+                ["claude", "copilot", "cursor", "qwen"].contains(agent)
+                    || IN_ONE_LINE.contains(agent)
+            })
             && (words.len() != 2 || single_program(before).is_none())
     }
     fn find(value: &Value) -> Option<String> {
@@ -200,7 +205,9 @@ pub(crate) fn line_of_others(bytes: &[u8]) -> Option<String> {
             _ => None,
         }
     }
-    find(crate::jsonpatch::read_value(bytes)?.get("hooks")?)
+    let root = crate::jsonpatch::read_value(bytes)?;
+    // Droid's file has the events at its top.
+    find(root.get("hooks").unwrap_or(&root))
 }
 
 /// What a server entry holds besides what preci writes: a variable that the user set, say.

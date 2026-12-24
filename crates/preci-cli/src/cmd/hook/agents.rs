@@ -9,7 +9,7 @@ use preci_agents::claude::hook::{
     BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, config_block_message,
     guarded, match_pre_tool_use, pre_tool_use, stop, unchecked_message,
 };
-use preci_agents::{copilot, cursor};
+use preci_agents::{codex, copilot, cursor};
 use preci_core::config::{Mode, Trigger};
 
 use super::{CliBackend, OutputMode, emit, force_panic_for_tests, log_error, payload_cwd};
@@ -32,7 +32,7 @@ pub enum CodexEvent {
 }
 
 pub fn codex_hook(args: CodexHookArgs) -> i32 {
-    let stdin = read_stdin();
+    let stdin = codex::claude_payload(&read_stdin());
     let event = format!("{:?}", args.event);
     let (response, cwd) = match args.event {
         CodexEvent::PreToolUse => {
@@ -135,12 +135,60 @@ pub struct CursorHookArgs {
 pub enum CursorEvent {
     /// Before a shell command: run the checks when it is a push or PR.
     BeforeShellExecution,
+    /// When the agent has finished: ask for a run if changes are unchecked.
+    Stop,
+}
+
+/// Whether another agent that also loads Claude Code's settings started preci's Claude hook, while
+/// preci has a hook of its own there. Each is told by what only its payload has, and only then a
+/// file is read.
+pub(super) fn has_its_own_hook(stdin: &str) -> bool {
+    let is_there = |file: Option<std::path::PathBuf>, hook: &str| {
+        let text = file.and_then(|f| std::fs::read_to_string(f).ok());
+        text.is_some_and(|t| t.contains(hook))
+    };
+    if from_the_terminal(stdin) {
+        // It can't read the answers of the Claude hook, with or without a hook of its own.
+        return true;
+    }
+    if !stdin.contains("\"cursor_version\"") {
+        return false;
+    }
+    let v: serde_json::Value = serde_json::from_str(stdin).unwrap_or_default();
+    let home = preci_agents::home_dir();
+    v.get("cursor_version").is_some()
+        && is_there(home.map(|h| h.join(".cursor/hooks.json")), " hook cursor ")
+}
+
+/// Whether Grok Build in the terminal sent this. It loads the hooks of Claude Code and of the app,
+/// but no other agent has this key.
+fn from_the_terminal(stdin: &str) -> bool {
+    stdin.contains("\"hookEventName\"")
+        && serde_json::from_str::<serde_json::Value>(stdin)
+            .is_ok_and(|v| v.get("hookEventName").is_some())
 }
 
 /// Cursor blocks on anything but valid JSON, so every path here prints a permission.
 pub fn cursor_hook(args: CursorHookArgs) -> i32 {
     let event = format!("{:?}", args.event);
-    let stdin = cursor::claude_payload(&read_stdin());
+    let stdin = read_stdin();
+    if args.event == CursorEvent::Stop {
+        let stdin = cursor::claude_stop_payload(&stdin);
+        let cwd = payload_cwd(&stdin);
+        quiet_panics();
+        let response = cursor::finish_stop(guarded(HOOK_TIMEOUT, move || {
+            force_panic_for_tests();
+            stop(&stdin, &CliBackend)
+        }));
+        if let Some(cause) = &response.cause {
+            log_error("cursor", cwd.as_deref(), &event, cause);
+        }
+        return emit(&response);
+    }
+    if from_the_terminal(&stdin) {
+        return emit(&cursor::finish(HookResponse::pass()));
+    }
+    let stdin = cursor::claude_payload(&stdin);
     let Some(m) = match_pre_tool_use(&stdin) else {
         return emit(&cursor::finish(HookResponse::pass()));
     };

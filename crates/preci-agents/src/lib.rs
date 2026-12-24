@@ -21,6 +21,7 @@
 //! `<config_dir>/preci/replaced/`.
 
 pub mod claude;
+pub mod claude_like;
 pub mod codex;
 mod config_dir;
 pub mod copilot;

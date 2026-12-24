@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use preci_agents::claude::hook::{
-    BackendError, HookBackend, HookResponse, RunSummary, StopStatus, guarded, pre_tool_use,
+    BackendError, HookBackend, HookResponse, RunSummary, StopStatus, guarded, pre_tool_use, stop,
 };
-use preci_agents::cursor::{CursorPart, claude_payload, finish};
+use preci_agents::cursor::{
+    CursorPart, claude_payload, claude_stop_payload, finish, finish_stop,
+};
 use preci_agents::{InstallCtx, Part, apply, remove};
 use preci_core::config::{Mode, Trigger};
 use serde_json::{Value, json};
@@ -45,7 +47,11 @@ impl HookBackend for Backend {
         Ok("r_1".into())
     }
     fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
-        Ok(StopStatus::Nothing)
+        Ok(match self.0 {
+            Behave::Fail => StopStatus::NeedsRun(Mode::Block),
+            Behave::Pass => StopStatus::Nothing,
+            Behave::Panic => panic!("boom"),
+        })
     }
 }
 
@@ -101,6 +107,33 @@ fn cursor_always_prints_valid_json() {
         let expected = if i == 1 { "deny" } else { "allow" };
         assert_eq!(v["permission"], expected, "case {i}");
     }
+}
+
+#[test]
+fn cursor_is_asked_for_a_run_once_when_a_turn_is_done() {
+    let answer = |status: &str, loops: u64, behave: Behave| {
+        let stdin = json!({"status": status, "loop_count": loops, "workspace_roots": ["/repo"]});
+        let claude = claude_stop_payload(&stdin.to_string());
+        let r = finish_stop(guarded(Duration::from_secs(30), move || {
+            stop(&claude, &Backend(behave))
+        }));
+        assert_eq!(r.exit_code, 0);
+        serde_json::from_str::<Value>(&r.stdout).unwrap()
+    };
+    let asked = answer("completed", 0, Behave::Fail);
+    let text = asked["followup_message"].as_str().unwrap();
+    assert!(text.contains("preci run --agent"), "{text}");
+    for quiet in [
+        answer("completed", 1, Behave::Fail),
+        answer("aborted", 0, Behave::Fail),
+        answer("error", 0, Behave::Fail),
+        answer("completed", 0, Behave::Pass),
+        answer("completed", 0, Behave::Panic),
+    ] {
+        assert_eq!(quiet, json!({}));
+    }
+    let nonsense: Value = serde_json::from_str(&claude_stop_payload("nonsense")).unwrap();
+    assert_eq!(nonsense["stop_hook_active"], true);
 }
 
 struct Env {
@@ -159,6 +192,10 @@ fn cursor_add_then_remove_restores_bytes() {
     assert_eq!(
         entries[1]["command"],
         "\"/opt/preci/preci\" hook cursor before-shell-execution"
+    );
+    assert_eq!(
+        v["hooks"]["stop"],
+        json!([{"command": "\"/opt/preci/preci\" hook cursor stop", "timeout": 60}])
     );
     assert_eq!(
         read_json(&mcp)["mcpServers"]["preci"]["args"],

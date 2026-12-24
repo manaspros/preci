@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use preci_testkit::{FixtureRepo, fixture};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct World {
     home: tempfile::TempDir,
@@ -157,5 +157,129 @@ fn setup_recommends_the_skill_when_an_agent_reads_it() {
     fs::create_dir_all(w.home(".claude")).unwrap();
     assert!(!skill(&w).0, "Claude Code has its own");
     fs::create_dir_all(w.home(".gemini")).unwrap();
-    assert_eq!(skill(&w), (true, serde_json::json!(["gemini"])));
+    assert_eq!(skill(&w), (true, json!(["gemini"])));
+}
+
+// ---- the hooks --------------------------------------------------------------------------
+
+impl World {
+    /// Make the repo one whose only check fails.
+    fn failing(self) -> World {
+        let tool = preci_testkit::fake_tool_path();
+        let tool = serde_json::to_string(&tool.to_string_lossy().replace('\\', "/")).unwrap();
+        let config = format!(
+            "version: 1\nmode: block\nchecks:\n  fake:\n    run: [{tool}, \"--exit\", \"1\"]\n"
+        );
+        self.fx.write(".preci.yml", &config);
+        for args in [&["add", "-A"][..], &["commit", "-q", "-m", "checks"]] {
+            let out = preci_testkit::sandboxed("git")
+                .arg("-C")
+                .arg(self.dir())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", all(&out));
+        }
+        self
+    }
+
+    fn hook(&self, args: &[&str], stdin: &Value) -> Output {
+        self.hook_with(args, stdin, &[])
+    }
+
+    fn hook_with(&self, args: &[&str], stdin: &Value, env: &[(&str, &str)]) -> Output {
+        use std::io::Write;
+        let mut cmd = self.cmd(&[&["hook"], args].concat());
+        cmd.envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let text = stdin.to_string();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// How many runs the repo has had.
+    fn runs(&self) -> usize {
+        let dir = self.fx.repo.common_dir.join("preci/runs");
+        std::fs::read_dir(dir).map_or(0, Iterator::count)
+    }
+}
+
+fn json_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(out)))
+}
+
+#[test]
+fn cursor_is_told_at_the_end_of_a_turn() {
+    let w = World::new().failing();
+    w.fx.write("new.txt", "a change");
+    let mut stdin = json!({"status": "completed", "loop_count": 0, "workspace_roots": [w.dir()]});
+    let said = json_of(&w.hook(&["cursor", "stop"], &stdin));
+    let text = said["followup_message"].as_str().unwrap();
+    assert!(text.contains("preci run --agent"), "{text}");
+    stdin["loop_count"] = 1.into();
+    assert_eq!(json_of(&w.hook(&["cursor", "stop"], &stdin)), json!({}));
+}
+
+/// The app loads Claude Code's hooks, too.
+#[test]
+fn in_cursor_the_claude_hook_leaves_the_push_to_the_one_of_cursor() {
+    let w = World::new().failing();
+    let push = json!({"tool_name": "Bash", "tool_input": {"command": "git push"},
+                      "cwd": w.dir(), "cursor_version": "3.1"});
+    let claude = ["claude", "pre-tool-use"];
+    // Without a hook of its own there, this one is better than none.
+    assert_eq!(w.hook(&claude, &push).status.code(), Some(2));
+    assert_eq!(w.runs(), 1);
+    w.ok(&["add", "cursor"]);
+    assert_eq!(w.hook(&claude, &push).status.code(), Some(0));
+    assert_eq!(w.runs(), 1, "nothing is checked twice");
+    let mut elsewhere = push.clone();
+    elsewhere.as_object_mut().unwrap().remove("cursor_version");
+    assert_eq!(w.hook(&claude, &elsewhere).status.code(), Some(2));
+}
+
+/// Grok Build in the terminal loads the hooks of the app and of Claude Code.
+#[test]
+fn in_the_terminal_the_hooks_of_others_do_nothing() {
+    let w = World::new().failing();
+    let push = json!({"hookEventName": "PreToolUse", "toolName": "bash",
+                      "toolInput": {"command": "git push"}, "command": "git push",
+                      "cwd": w.dir()});
+    let cursor = w.hook(&["cursor", "before-shell-execution"], &push);
+    assert_eq!(json_of(&cursor)["permission"], "allow");
+    for event in ["pre-tool-use", "stop"] {
+        let out = w.hook(&["claude", event], &push);
+        assert_eq!((out.status.code(), all(&out)), (Some(0), String::new()));
+    }
+    assert_eq!(w.runs(), 0);
+}
+
+/// Codex calls PowerShell `Bash`. As a POSIX command this one has an open quote.
+#[cfg(windows)]
+#[test]
+fn a_windows_path_in_a_command_leads_to_the_right_repo() {
+    let w = World::new().failing();
+    let away = tempfile::tempdir().unwrap();
+    let dir = w.dir().to_string_lossy().replace('/', "\\");
+    for command in [
+        format!("cd \"{dir}\\\"; git push"),
+        format!("Set-Location {dir}; git push"),
+        format!("git -C {dir} push"),
+    ] {
+        let push = json!({"tool_name": "Bash", "tool_input": {"command": command},
+                          "cwd": away.path()});
+        let codex = w.hook(&["codex", "pre-tool-use"], &push);
+        assert_eq!(codex.status.code(), Some(2), "{command}: {}", all(&codex));
+        let copilot = json_of(&w.hook(&["copilot", "pre-tool-use"], &push));
+        assert_eq!(copilot["permissionDecision"], "deny", "{command}");
+    }
 }

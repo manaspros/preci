@@ -17,11 +17,10 @@
 //!   (600 when omitted). Unlike Claude Code there is no documented `args` exec form: `command`
 //!   is one string that Codex starts through a shell. `commandWindows` (TOML:
 //!   `command_windows`) is an optional Windows-only override.
-//! - **Not documented: which shell runs `command`, on Windows or on Unix, and which tool name a
-//!   Windows shell reports.** The installed Codex (0.178.0) could not be used to find out: a hook
-//!   only fires during a model turn, `codex debug` has nothing that runs hooks, and an isolated
-//!   `CODEX_HOME` has no login (preci does not copy credentials around to test). So preci does
-//!   not guess: on Unix `command` is POSIX-quoted (every Unix shell Codex could use reads it the
+//! - Tried on Windows with Codex 0.180.0 and a local stand-in for the model (2026-12-24): commands
+//!   run in PowerShell and are still reported as `Bash`, with their backslashes. So on Windows
+//!   preci reads a `Bash` command as PowerShell, see [`claude_payload`].
+//! - **Not documented: which shell runs `command`.** So preci does not guess: on Unix `command` is POSIX-quoted (every Unix shell Codex could use reads it the
 //!   same way), and on Windows `commandWindows` is the bare forward-slash absolute path with no
 //!   quotes, which cmd, PowerShell and sh all run unchanged. A preci path with whitespace or a
 //!   shell metacharacter cannot be written that way, so `preci add codex` refuses on Windows
@@ -136,6 +135,19 @@ pub fn command_line(exe: &Path, sub: &str) -> String {
         q
     };
     format!("{quoted} hook codex {sub}")
+}
+
+/// Codex's stdin as the shared decision code reads it: on Windows its `Bash` is PowerShell, where a
+/// backslash is only a backslash.
+pub fn claude_payload(stdin: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(stdin) else {
+        return stdin.to_string();
+    };
+    if cfg!(windows) && v.get("tool_name").and_then(|n| n.as_str()) == Some("Bash") {
+        v["tool_name"] = "PowerShell".into();
+        return v.to_string();
+    }
+    stdin.to_string()
 }
 
 /// The Windows command: the bare forward-slash absolute path and the arguments, with no quoting,

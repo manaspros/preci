@@ -41,7 +41,7 @@ pub enum HookAgent {
     Git(agents::GitHookArgs),
     /// Hook entry points for the Copilot CLI. Copilot runs these; you do not.
     Copilot(agents::CopilotHookArgs),
-    /// Hook entry point for Cursor. Cursor runs it; you do not.
+    /// Hook entry points for Cursor. Cursor runs these; you do not.
     Cursor(agents::CursorHookArgs),
 }
 
@@ -73,6 +73,9 @@ pub fn hook(args: HookArgs) -> i32 {
 
 fn claude_hook(claude: ClaudeHookArgs) -> i32 {
     let stdin = read_stdin();
+    if agents::has_its_own_hook(&stdin) {
+        return 0;
+    }
     let event = format!("{:?}", claude.event);
     let payload_cwd = (claude.event != ClaudeEvent::PreToolUse
         || match_pre_tool_use(&stdin).is_some())
