@@ -473,6 +473,21 @@ fn a_short_run_under_an_agent_reads_as_always() {
     assert!(text.starts_with("preci ✗"), "{text}");
 }
 
+/// Codex cuts a command after 10 seconds, and only its thread id says that it is Codex.
+#[test]
+fn codex_gets_the_hand_over_before_its_own_limit() {
+    let place = Place::new("", GATED);
+    let out = place
+        .preci(place.root(), &["run"])
+        .env("CODEX_THREAD_ID", "0199")
+        .output()
+        .unwrap();
+    std::fs::write(place.file("go"), "").unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", all(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--timeout 9m`"), "{text}");
+}
+
 #[test]
 fn a_killed_agent_leaves_no_check_behind() {
     let place = Place::new(

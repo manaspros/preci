@@ -10,6 +10,7 @@ use clap::Args;
 use dialoguer::MultiSelect;
 use preci_agents::Part as _;
 use preci_agents::claude::ClaudePart;
+use preci_agents::claude_like;
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
 use preci_agents::cursor::CursorPart;
@@ -48,6 +49,15 @@ pub struct Detection {
     pub copilot: bool,
     /// Whether Cursor is installed.
     pub cursor: bool,
+    /// The other agents that preci knows, as (name, title).
+    pub others: Vec<(&'static str, &'static str)>,
+}
+
+impl Detection {
+    /// Whether an agent is here that reads the skill of the part `skill`.
+    pub fn reads_skill(&self) -> bool {
+        self.codex || self.copilot || self.cursor || !self.others.is_empty()
+    }
 }
 
 /// Look at the current folder and the machine.
@@ -89,6 +99,11 @@ pub fn detect() -> Detection {
         codex: CodexPart::new().detect(),
         copilot: CopilotPart::new().detect(),
         cursor: CursorPart::new().detect(),
+        others: {
+            let like = claude_like::ALL.iter().filter(|like| like.found());
+            let like = like.map(|like| (like.name, like.title));
+            like.chain(preci_agents::skill::readers()).collect()
+        },
     }
 }
 
@@ -156,6 +171,7 @@ pub fn found_line(d: &Detection) -> String {
     ]
     .into_iter()
     .filter_map(|(found, name)| found.then_some(name))
+    .chain(d.others.iter().map(|(_, title)| *title))
     .collect();
     segments.push(match agents.split_last() {
         None => "no coding agent found".into(),
@@ -263,7 +279,7 @@ pub fn render_screen(d: &Detection, checked: &[bool]) -> String {
 
 /// The plan as commands, for when there is nobody to ask. Each command can be pasted as is: the
 /// description after it is a shell comment. What is `installed` is named apart from them.
-pub fn plan_text(d: &Detection, installed: &[&str]) -> String {
+pub fn plan_text(d: &Detection, installed: &[&str], why: CannotAsk) -> String {
     let ticked = screen_defaults(d, &[]);
     let lines = |want: bool| -> String {
         let parts = SCREEN_PARTS.iter().zip(&ticked);
@@ -280,7 +296,12 @@ pub fn plan_text(d: &Detection, installed: &[&str]) -> String {
     out.push_str("\n\n");
     out.push_str(&found_line(d));
     out.push_str("\n\n");
-    out.push_str("There is no terminal to ask in, so here is the setup as commands.\n");
+    out.push_str(&match why.way_out("preci setup") {
+        None => "There is no terminal to ask in, so here is the setup as commands.\n".to_string(),
+        Some(way_out) => {
+            format!("Here is the setup as commands, because {why}. {way_out}\n")
+        }
+    });
     let on = parts::ALL.iter().map(|p| p.name);
     let on: Vec<&str> = on.filter(|name| installed.contains(name)).collect();
     if !on.is_empty() {
@@ -321,26 +342,55 @@ fn more_parts(on: &[&str]) -> String {
         .collect()
 }
 
-/// True when a person can answer prompts: stdin and stdout are terminals and no coding agent's
+/// Why preci can't ask a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannotAsk {
+    /// Stdin or stdout is not a terminal.
+    NoTerminal,
+    /// This variable says that a coding agent started preci.
+    Agent(&'static str),
+}
+
+impl CannotAsk {
+    /// What to say to a person who sits at a terminal all the same. `command` is what they ran.
+    pub fn way_out(self, command: &str) -> Option<String> {
+        let CannotAsk::Agent(name) = self else {
+            return None;
+        };
+        Some(format!(
+            "To be asked, open a terminal that no agent started, or unset {name} in yours, and run `{command}` there."
+        ))
+    }
+}
+
+/// The reason as in "because ...".
+impl std::fmt::Display for CannotAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CannotAsk::NoTerminal => write!(f, "there is no terminal to ask in"),
+            CannotAsk::Agent(name) => {
+                write!(f, "{name} is set, so a coding agent may have started it")
+            }
+        }
+    }
+}
+
+/// `None` when a person can answer prompts: stdin and stdout are terminals and no coding agent's
 /// environment variable is set.
-pub fn is_interactive(
+pub fn cannot_ask(
     stdin_tty: bool,
     stdout_tty: bool,
     env: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    const AGENT_ENV: [&str; 4] = [
-        "CLAUDECODE",
-        "CODEX_SANDBOX",
-        "CURSOR_AGENT",
-        "COPILOT_AGENT",
-    ];
-    let set = |n: &str| env(n).is_some_and(|v| !v.is_empty());
-    stdin_tty && stdout_tty && !AGENT_ENV.iter().any(|n| set(n))
+) -> Option<CannotAsk> {
+    if !(stdin_tty && stdout_tty) {
+        return Some(CannotAsk::NoTerminal);
+    }
+    preci_core::agent::variable(env).map(CannotAsk::Agent)
 }
 
-/// [`is_interactive`] for this process.
-pub fn interactive_now() -> bool {
-    is_interactive(
+/// [`cannot_ask`] for this process.
+pub fn cannot_ask_now() -> Option<CannotAsk> {
+    cannot_ask(
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
         &|n| std::env::var(n).ok(),
@@ -531,11 +581,11 @@ pub fn setup() -> i32 {
         print!("{}", render_header(&d));
         return apply_and_show(&checked, &now);
     }
-    if !interactive_now() {
+    if let Some(why) = cannot_ask_now() {
         // A part that is on but broken is worth adding again.
         let fine = now.parts.iter().filter(|p| p.on && p.problems.is_empty());
         let fine: Vec<&str> = fine.map(|p| p.def.name).collect();
-        print!("{}", plan_text(&d, &fine));
+        print!("{}", plan_text(&d, &fine, why));
         return 0;
     }
 
@@ -698,6 +748,7 @@ mod tests {
             codex,
             copilot: false,
             cursor: false,
+            others: vec![],
         }
     }
 
@@ -1078,28 +1129,29 @@ Undo anything with `preci remove <part>`.";
     #[test]
     fn interactive_needs_two_terminals_and_no_agent() {
         let none = |_: &str| None;
-        assert!(is_interactive(true, true, &none));
-        assert!(!is_interactive(false, true, &none));
-        assert!(!is_interactive(true, false, &none));
-        for var in [
-            "CLAUDECODE",
-            "CODEX_SANDBOX",
-            "CURSOR_AGENT",
-            "COPILOT_AGENT",
-        ] {
+        assert_eq!(cannot_ask(true, true, &none), None);
+        assert_eq!(cannot_ask(false, true, &none), Some(CannotAsk::NoTerminal));
+        assert_eq!(cannot_ask(true, false, &none), Some(CannotAsk::NoTerminal));
+        for var in preci_core::agent::variables() {
             let env = move |n: &str| (n == var).then(|| "1".to_string());
-            assert!(!is_interactive(true, true, &env), "{var}");
+            let why = cannot_ask(true, true, &env).unwrap();
+            assert_eq!(why, CannotAsk::Agent(var));
+            // A person with the variable has a terminal and needs to know what is in the way.
+            let plan = plan_text(&det(true, false), &[], why);
+            assert!(!plan.contains("no terminal"), "{plan}");
+            assert!(plan.contains(&format!("{var} is set")), "{plan}");
+            assert!(plan.contains("run `preci setup` there"), "{plan}");
         }
         let empty = |_: &str| Some(String::new());
         assert!(
-            is_interactive(true, true, &empty),
+            cannot_ask(true, true, &empty).is_none(),
             "an empty value is unset"
         );
     }
 
     #[test]
     fn the_plan_is_copy_pasteable() {
-        let plan = plan_text(&det(true, false), &["guard"]);
+        let plan = plan_text(&det(true, false), &["guard"], CannotAsk::NoTerminal);
         for line in plan
             .lines()
             .filter(|l| l.trim_start().starts_with("preci add"))

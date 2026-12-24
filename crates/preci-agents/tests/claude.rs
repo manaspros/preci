@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use preci_agents::claude::hook::{
     BackendError, FAIL_OPEN_MESSAGE, HookBackend, HookResponse, LeftOut, Matched, RunSummary,
-    StopStatus, guarded, pre_tool_use, stop,
+    StopStatus, guarded, pre_tool_use, pre_tool_use_in_claude, stop,
 };
 use preci_agents::claude::{ClaudePart, Shell, find_trigger, is_trigger};
 use preci_agents::{InstallCtx, apply, remove};
@@ -328,6 +328,18 @@ fn async_mode_detaches_and_exits_0() {
     assert_eq!(r.exit_code, 0);
     assert_eq!(b.called(), vec!["mode", "detach"]);
     assert!(r.stdout.contains("r_abc"), "{}", r.stdout);
+}
+
+/// Only Claude Code can be woken when the checks are done.
+#[test]
+fn async_mode_promises_a_word_later_only_where_one_comes() {
+    let b = Fake::new(Some(Mode::Async), 1);
+    let push = payload("Bash", "git push");
+    let woken = pre_tool_use_in_claude(&push, &b).stdout;
+    assert!(woken.contains("you will be told"), "{woken}");
+    let other = pre_tool_use(&push, &b).stdout;
+    assert!(!other.contains("will be told"), "{other}");
+    assert!(other.contains("`preci wait r_abc`"), "{other}");
 }
 
 #[test]

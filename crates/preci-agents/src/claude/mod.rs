@@ -58,7 +58,7 @@ use serde_json::json;
 
 use crate::{Edit, EditKind, Error, InstallCtx, Part, Result};
 
-pub use command_match::{Sends, Shell, TriggerMatch, find_trigger, is_trigger};
+pub use command_match::{Sends, Shell, TriggerMatch, find_in_either, find_trigger, is_trigger};
 
 /// The skill text installed at `skills/preci/SKILL.md`.
 pub const SKILL: &str = include_str!("skill.md");

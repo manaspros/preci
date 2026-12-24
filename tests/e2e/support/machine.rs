@@ -75,13 +75,7 @@ impl Machine {
             .env("PRECI_CONFIG_DIR", root.join("config"))
             .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
-        for var in [
-            "CLAUDECODE",
-            "CODEX_SANDBOX",
-            "CURSOR_AGENT",
-            "COPILOT_AGENT",
-            "PRECI_HUMAN",
-        ] {
+        for var in preci_core::agent::variables().chain(["PRECI_HUMAN"]) {
             cmd.env_remove(var);
         }
         for (name, value) in &self.env {

@@ -585,15 +585,23 @@ fn agent_cannot_approve() {
     let org = Org::new();
     org.release(1, &enforced(&check("secrets", 0)));
     let c = org.repo("web");
-    for name in &AGENT_ENV[..4] {
+    let with_ci = |ci| preci_core::agent::variables().map(move |name| (name, ci));
+    for (name, ci) in with_ci("").chain(with_ci("true")) {
         let mut cmd = c.preci();
+        cmd.env("CI", ci);
         // Even one that knows the code.
         cmd.args(["approve", "policy"])
             .env(name, "1")
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern");
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{name}: {}", text(&out));
-        assert!(text(&out).contains("needs a human"), "{}", text(&out));
+        let said = text(&out);
+        assert!(said.contains("needs a human"), "{said}");
+        assert!(said.contains(&format!("{name} is set")), "{said}");
+        assert!(
+            said.trim_end().ends_with(": preci approve policy"),
+            "{said}"
+        );
     }
     assert_asks(&c, "--exit 0");
 }
