@@ -1,0 +1,79 @@
+<!-- fixture: python-pytest -->
+
+# Flaky tests
+
+A flaky test passes and fails on the same code. preci tries failed tests again and labels them `FLAKY`, so
+neither you nor your agent repairs code that is fine. This is on from the start.
+
+## What happens to the push
+
+When a check of `kind: test` fails, preci runs the failed tests once more. If they all pass, the whole check runs
+again, and **that** run decides:
+
+| The whole check, second time | The check |
+|---|---|
+| passes | passes. The report shows the test as `FLAKY` |
+| fails | fails, and the push is stopped |
+
+`FLAKY` can also come from the history: the test has passed and failed on the same files before. The label alone
+is no pass. If the test fails now, and again when it is tried once more, the push is stopped.
+
+## Look at the history of a test
+
+<!-- run -->
+```sh
+preci history "tests/test_text.py::test_slugify"
+```
+
+Use the name as the report shows it. It lists the runs in which the test failed, and how each was labelled.
+
+## Try more than once
+
+```yaml
+checks:
+  test:
+    run: [pytest]
+    kind: test
+    rerun_failed: 2
+```
+
+One pass in the two tries is enough for a test. The whole check then has to pass, too. The default is 1 for tests and 0 for everything else. `rerun_failed: 0` turns it off for a check.
+
+## What it needs
+
+preci has to know which tests failed. It reads the output or the report of pytest, Jest, Vitest, `go test`,
+`cargo test` and any tool that writes JUnit. When it finds no test names in the log, it doesn't try again, and the
+failure counts.
+
+It runs only the failed tests again when the check calls the test tool directly, such as `run: [pytest]`. Behind a
+script, such as `npm test`, the whole check runs again.
+
+## Failures that are older than your change
+
+`BASE-FAILING` is something else: the test also fails on your default branch. To find that out, preci runs up to
+five failed tests on a clean copy of the base, for at most two minutes. With more failures, or if that copy can't run
+them, there is no label. [The labels](../concepts.md#the-digest)
+
+## Excuse one test for a while
+
+A repo can't excuse its own tests. A repo with [shared checks](../getting-started/team.md#2-share-checks-between-repos)
+can: a reviewed change there lets one test fail for at most 30 days, with a reason. Run this in a clone of the
+central repo:
+
+```sh
+preci quarantine add "tests/test_pay.py::test_refund" \
+  --check test --repo acme/web --days 14 --reason "Race in the payment stub"
+preci propose
+```
+
+The check then passes if that test is the only failure, and if a second run without it passes. This needs a check
+that calls the test tool directly.
+
+## Forget the history
+
+`preci remove flaky` turns the labels from history off and deletes the history of this repo.
+
+## Next
+
+- Slow as well as flaky? [Slow checks](slow-tests.md)
+- It fails only in hosted CI: [Read a hosted failure](github-actions.md#read-a-hosted-failure)
