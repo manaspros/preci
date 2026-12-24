@@ -11,7 +11,8 @@ use preci_core::report::CheckStatus;
 use preci_runner::{CheckExecution, RunEvent};
 
 const FILE: &str = "progress.txt";
-/// One line for each check that is done: `failed` or `done`, a tab, and its name.
+/// One line for each check that is done: `failed` or `done`, a tab, and its name. A later line with
+/// `old` says that the base fails in the same way.
 const FINISHED: &str = "finished.txt";
 /// How long nothing may be heard of a run.
 pub(crate) const QUIET: Duration = Duration::from_secs(30);
@@ -65,9 +66,13 @@ impl Progress {
         let _ = std::fs::write(&self.file, s.line());
     }
 
+    /// The failure of `check` is not from this change.
+    pub(super) fn old(&self, check: &str) {
+        self.note("old", check);
+    }
+
     /// For whoever can't wait until the report is there.
     fn keep(&self, done: &CheckExecution) {
-        use std::io::Write;
         if done.unfinished() {
             return;
         }
@@ -81,19 +86,24 @@ impl Progress {
         } else {
             "done"
         };
+        self.note(word, &done.name);
+    }
+
+    fn note(&self, word: &str, check: &str) {
+        use std::io::Write;
         let file = self.file.with_file_name(FINISHED);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(file);
         if let Ok(mut file) = file {
-            let _ = file.write_all(format!("{word}\t{}\n", done.name).as_bytes());
+            let _ = file.write_all(format!("{word}\t{check}\n").as_bytes());
         }
     }
 }
 
-/// The checks of a run that are done, and those of them that failed. A failure may still turn out to
-/// be flaky or old: only the report says that.
+/// The checks of a run that are done, and those of them that failed and are not known to be old. A
+/// failure may still turn out to be flaky or old: only the report says that.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Finished {
     pub all: Vec<String>,
@@ -104,6 +114,10 @@ pub(crate) fn finished(run_dir: &Path) -> Finished {
     let mut finished = Finished::default();
     let text = std::fs::read_to_string(run_dir.join(FINISHED)).unwrap_or_default();
     for (word, name) in text.lines().filter_map(|l| l.split_once('\t')) {
+        if word == "old" {
+            finished.failed.retain(|failed| failed != name);
+            continue;
+        }
         finished.all.push(name.to_string());
         if word == "failed" {
             finished.failed.push(name.to_string());

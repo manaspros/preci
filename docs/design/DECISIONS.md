@@ -1069,7 +1069,11 @@
 - Scope: only static checks, and only a check that is one known tool. The table is `TOOLS` in `pipeline/known_tool.rs`: eslint, prettier, tsc, ruff check, ruff format. Tests, builds, evals and scripts with several commands hold the push as before, and `BASE-FAILING` is only information there.
 - Reason: a test or a build that fails says little about what it didn't get to, and a line that looks like an error is not all errors. An earlier version of this decision covered them, and its review found several ways to push something new behind something old.
 - Not in the table: golangci-lint (it stops at 50 findings of a linter and 3 of the same text), mypy (its packages can come from any Python), clippy and other compilers (they stop at the first broken crate).
-- Proof: the check runs on the base commit, in a clean worktree. Each finding (file, rule, whole message) has to be there at least as often, and the exit code has to be the same. Only the line and column of the finding itself may differ.
+- Proof: the check runs on the base commit, in a clean worktree. Each finding (file, rule, whole message) has to be there on the same line, and the exit code has to be the same. A diff from the base to the files as they are says where a line was. A finding on a line that the push added or changed is new, whatever the count says. One without a line proves nothing if the push touches its file.
+- Formatters: they name only files. A file that was already unformatted keeps warning when the push edits it, because the owner doesn't want old formatting to block. So worse formatting in such a file goes out with a warning.
+- The base commit has to be on a remote. Without `origin/main` the base can be a local commit that goes out with this push.
+- Reports: each run of a check, also a second try and the one on the base, writes a report of its own in `.preci/out/<id>/`, and it is read when the run ends. For a `report.path` from `.preci.yml` that two checks share while both can run, preci reads the logs and can't tell what is old.
+- Time: in a push, the base is asked while other checks still run. The answer counts only if no file changed by the end.
 - "Can't tell" holds the push and names the reason: an unknown flag or output line, `--max-warnings`, a tool that stopped early, a rule or type error that can depend on a file that is not in the commit, a changed manifest, lockfile or settings file, an installed package that is a folder of the repo, a flag that writes into `node_modules`, a check that needs files of another one, a build host, five minutes without a result.
 - tsc: `--showConfig` and `--listFilesOnly` run first. With `declaration` tsc hides declaration errors behind type errors, and it can read files that git ignores.
 - Saved answers: only a proven failure, for one hour, with the versions of preci and of the tool, the command, the base commit and the state of the installed packages in the key.
@@ -1080,9 +1084,9 @@
 ## A required central check that did not run holds the push
 
 - Date: 2026-12-24
-- Decision: a check that an org policy or a central repo defines and requires holds the push while it waits for a person's approval. The same goes for one that was skipped because a check it needs failed, whatever that failure was.
+- Decision: a check that an org policy or a central repo defines and requires holds the push while it waits for a person's approval. The same goes for one that was skipped because a check it needs failed, whatever that failure was, and for one that wasn't finished when the push stopped waiting.
 - Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off on every computer where nobody has approved it yet.
-- Not changed: a new check from the repo's own `.preci.yml`, or a central one with `required: false`, waits and the push goes ahead. A central check that is limited to other files or another system is not needed for this push, so it holds nothing.
+- Not changed: a new check from the repo's own `.preci.yml`, or a central one with `required: false`, waits and the push goes ahead. A central check that is limited to other files or another system is not needed for this push, so it holds nothing. When memory or disk space ran out, `on_no_resources` still decides, because an org can set that itself.
 - The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
 - Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.
 
@@ -1097,7 +1101,7 @@
 ## At the time limit, what is known to fail holds the push
 
 - Date: 2026-12-24
-- Decision: after 25 minutes a push goes ahead with what is not finished, but not when a check has already failed. That counts too when only another run of the same commit knows it, or when there was no time for a report.
+- Decision: after 25 minutes a push goes ahead with what is not finished, but not when a check has already failed for a reason that isn't old, or when central rules require one that isn't finished. A failure counts too when only another run of the same commit knows it, or when there was no time for a report.
 - How: a run writes each finished check to `finished.txt` in its folder. Whoever stops waiting reads it.
 - Affects: `pipeline/progress.rs`, `pipeline/shared.rs`, `no_report` in `cmd/hook.rs`, `tests/hook.rs`.
 

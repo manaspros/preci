@@ -52,7 +52,7 @@ checks:
 | What | Limit |
 |---|---|
 | One check | 30 minutes, or its `timeout` |
-| All checks of one push, in a hook | 25 minutes. A check that failed by then stops the push. Otherwise it goes ahead, and preci names what was **not checked** |
+| All checks of one push, in a hook | 25 minutes. A check that failed by then stops the push, and so does an unfinished one that shared rules require. Otherwise it goes ahead, and preci names what was **not checked** |
 | Waiting for memory behind other runs | 10 minutes |
 
 So a suite of more than 25 minutes can't guard a push. Run it with `preci run` before you push: its passes count for

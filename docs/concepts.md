@@ -245,9 +245,15 @@ An old failure is still no pass. The check stays failed, `preci run` exits with 
 marked as checked, so hosted CI runs.
 
 preci has to prove that all the check found is old. It runs the check on the base commit, in a temporary
-worktree, and compares finding by finding: the file, the rule and the whole message. Only the line may
-differ. One finding that is not on the base holds the push, and so does a second one of the same kind.
-That works for a check that runs one of these tools and nothing else:
+worktree, and compares finding by finding: the file, the rule, the whole message and the line. Lines that
+your change only moved count as the same. One finding that is not on the base holds the push. A finding on
+a line that your change added or edited is always new, even if you repaired one with the same text
+elsewhere in the file.
+
+Formatting has a limit. Prettier and `ruff format` only say that a file is not formatted. So a file that
+was already unformatted keeps warning, also when your change makes its formatting worse.
+
+The comparison works for a check that runs one of these tools and nothing else:
 
 | Tool | Command | It also needs |
 | --- | --- | --- |
@@ -271,7 +277,12 @@ With any doubt the push is held, and the report says why:
 - An installed package is really a folder of this repo, as in a workspace. The base would read the code of
   your change.
 - The check needs another check that makes files for it, or it ran on a build host.
-- It doesn't finish on the base. All checks together get five minutes there.
+- No remote has the base commit. It goes out with this push then, and so does what it broke.
+- A finding names no line, and the change touches its file.
+- Two checks that can run at the same time write one report file, because `report.path` in `.preci.yml` is the
+  same for both. Give each its own. Reports that preci asks for by itself are always apart.
+- It doesn't finish on the base. All checks together get five minutes there. In a push, preci asks the base
+  while the slower checks still run.
 
 A passing run never waits for this, nor does one that fails for something known to be new. A proven
 answer for a base commit is kept for an hour. `preci run --fresh` asks again.
@@ -294,7 +305,8 @@ When a coding agent's shell is about to stop waiting, the run goes on in the bac
 [When an agent is cut off](guides/long-runs.md)
 
 A hook holds a push for at most 25 minutes. Then it stops the checks that still run. What was done
-by then counts: a check that failed stops the push. Otherwise the push goes ahead, and preci says
+by then counts: a check that failed stops the push, unless the failure is [old](#old-failures). So does one
+that isn't finished, if an org's or a central repo's rules require it. Otherwise the push goes ahead, and preci says
 `not checked: over 25 minutes` with the names of the checks that were not finished. They never count
 as passed, and the commit gets no signoff mark.
 

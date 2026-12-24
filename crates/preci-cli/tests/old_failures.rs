@@ -37,6 +37,30 @@ if (args.includes("--showConfig")) {
   process.exitCode = found ? 2 : 0;
 }
 "#;
+/// Stands for ESLint. `<what it looks at>.lint` has a line `file|line|rule|message` for each finding.
+/// `COUNT.reports` lists the files that it wrote its report to.
+const ESLINT: &str = r#"
+const fs = require("fs"), path = require("path"), args = process.argv.slice(2);
+const what = args.find((a) => !a.startsWith("-")).replace(/^\.$/, "all");
+const out = args.find((a) => a.startsWith("--output-file=")).slice("--output-file=".length);
+const lines = fs.readFileSync(what + ".lint", "utf8").split("\n").filter(Boolean);
+const report = lines.map((l) => l.split("|")).map(([file, line, ruleId, message]) => ({
+  filePath: path.resolve(file),
+  messages: [{ ruleId, severity: 2, message, ...(line && { line: Number(line), column: 1 }) }],
+}));
+fs.appendFileSync(process.env.COUNT + ".reports", path.resolve(out) + "\n");
+fs.writeFileSync(out, JSON.stringify(report));
+process.exitCode = lines.length ? 1 : 0;
+"#;
+/// Stands for Prettier: `format.txt` names the files that are not formatted.
+const PRETTIER: &str = r#"
+const files = require("fs").readFileSync("format.txt", "utf8").split("\n").filter(Boolean);
+console.log("Checking formatting...");
+for (const file of files) console.log("[warn] " + file);
+if (files.length) console.log("[warn] Code style issues found in the above file. Run Prettier with --write to fix.");
+process.exitCode = files.length ? 1 : 0;
+"#;
+const LINT: &str = "  all: { run: [node_modules/.bin/eslint, .], kind: lint }\n";
 const CONFIG: &str = "{\"compilerOptions\": {\"noEmit\": true}}";
 const OLD: &str =
     "src/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
@@ -83,20 +107,26 @@ impl World {
     }
 
     fn install(&self) {
-        let shim = "#!/bin/sh\nexec node \"$(dirname \"$0\")/../typescript/bin/tsc\" \"$@\"\n";
-        for (file, text) in [
-            (".package-lock.json", "{}"),
-            ("typescript/package.json", "{\"version\": \"5.9.3\"}"),
-            ("typescript/bin/tsc", TSC),
-            (".bin/tsc", shim),
+        self.fx.write("node_modules/.package-lock.json", "{}");
+        for (package, name, program) in [
+            ("typescript", "tsc", TSC),
+            ("eslint", "eslint", ESLINT),
+            ("prettier", "prettier", PRETTIER),
         ] {
-            self.fx.write(&format!("node_modules/{file}"), text);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let shim = self.dir().join("node_modules/.bin/tsc");
-            std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let folder = format!("node_modules/{package}");
+            let version = "{\"version\": \"5.9.3\"}";
+            self.fx.write(&format!("{folder}/package.json"), version);
+            self.fx.write(&format!("{folder}/bin/{name}"), program);
+            let shim = format!(
+                "#!/bin/sh\nexec node \"$(dirname \"$0\")/../{package}/bin/{name}\" \"$@\"\n"
+            );
+            self.fx.write(&format!("node_modules/.bin/{name}"), &shim);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let shim = self.dir().join(format!("node_modules/.bin/{name}"));
+                std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
     }
 
@@ -149,8 +179,13 @@ impl World {
     }
 
     fn hook(&self, args: &[&str], stdin: &str) -> Output {
+        self.hook_with(args, stdin, &[])
+    }
+
+    fn hook_with(&self, args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> Output {
         let mut child = self
             .preci(args)
+            .envs(envs.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -165,11 +200,17 @@ impl World {
     /// What an agent's `git push` comes to.
     #[track_caller]
     fn push(&self, expected: i32) -> String {
+        self.push_with(expected, &[])
+    }
+
+    #[track_caller]
+    fn push_with(&self, expected: i32, envs: &[(&str, &str)]) -> String {
         let payload = json!({
             "tool_name": "Bash", "tool_input": {"command": "git push"},
             "cwd": self.dir().to_string_lossy(),
         });
-        let out = self.hook(&["hook", "claude", "pre-tool-use"], &payload.to_string());
+        let args = ["hook", "claude", "pre-tool-use"];
+        let out = self.hook_with(&args, &payload.to_string(), envs);
         let said = text(&out);
         assert_eq!(out.status.code(), Some(expected), "{said}");
         assert!(!said.contains('✓'), "never green: {said}");
@@ -189,6 +230,22 @@ impl World {
         serde_json::from_slice(&self.run(&["digest", "--json"]).stdout).unwrap()
     }
 
+    /// What git's own hook answers.
+    fn git_push(&self) -> Output {
+        let head = sandboxed("git")
+            .arg("-C")
+            .arg(self.dir())
+            .args(["rev-parse", "HEAD"])
+            .output();
+        let head = String::from_utf8(head.unwrap().stdout).unwrap();
+        let line = format!(
+            "refs/heads/feature {} refs/heads/feature {}\n",
+            head.trim(),
+            "0".repeat(40)
+        );
+        self.hook(&["hook", "git", "pre-push", "origin", "url"], &line)
+    }
+
     /// How often the check ran, on both sides.
     fn runs(&self) -> usize {
         let count = std::fs::read_to_string(self.outside.path().join("count"));
@@ -199,7 +256,9 @@ impl World {
 #[test]
 fn what_the_base_has_too_warns_and_never_counts_as_passed() {
     // The line moved, and that makes it no other finding.
-    let w = World::new(TYPES, &[("tsconfig.txt", OLD)]);
+    let code = "1\n2\nold\n";
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD), ("src/a.ts", code)]);
+    w.fx.write("src/a.ts", &format!("{}{code}", "new\n".repeat(37)));
     w.change("tsconfig.txt", &OLD.replace("(3,5)", "(40,9)"));
     let said = w.push(GOES);
     assert!(said.contains("already broken on origin/main"), "{said}");
@@ -221,18 +280,7 @@ fn what_the_base_has_too_warns_and_never_counts_as_passed() {
     assert_eq!(w.runs(), 4);
 
     // The other ways to a push say the same.
-    let head = sandboxed("git")
-        .arg("-C")
-        .arg(w.dir())
-        .args(["rev-parse", "HEAD"])
-        .output();
-    let head = String::from_utf8(head.unwrap().stdout).unwrap();
-    let line = format!(
-        "refs/heads/feature {} refs/heads/feature {}\n",
-        head.trim(),
-        "0".repeat(40)
-    );
-    let out = w.hook(&["hook", "git", "pre-push", "origin", "url"], &line);
+    let out = w.git_push();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(
         text(&out).contains("already broken on origin/main"),
@@ -491,4 +539,193 @@ fn the_base_is_not_asked_when_it_would_change_nothing() {
     assert_eq!(w.runs(), 1);
     w.push(HELD);
     assert_eq!(w.runs(), 2);
+}
+
+/// Both write a report, and the one that runs last must not speak for the other.
+#[test]
+fn two_checks_with_the_same_tool_keep_their_own_findings() {
+    let old = "src/old.js|1|no-undef|'x' is not defined.\n";
+    let new = "tests/t.js|1|no-undef|'y' is not defined.\n";
+    let src = "  src: { run: [node_modules/.bin/eslint, src], kind: lint, depends_on: [all] }\n";
+    let files = [("all.lint", old), ("src.lint", old), ("src/old.js", "x\n")];
+    let w = World::new(&format!("{LINT}{src}"), &files);
+    w.push(GOES);
+    w.fx.write("tests/t.js", "y\n");
+    w.change("all.lint", &format!("{old}{new}"));
+    let said = w.push(HELD);
+    assert!(said.contains("tests/t.js"), "{said}");
+    let report = w.report();
+    let found = |at: usize| {
+        let failures = report["checks"][at]["failures"].as_array().unwrap();
+        let files = failures.iter().map(|f| f["file"].as_str().unwrap());
+        files.map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(found(0), ["src/old.js", "tests/t.js"], "{report}");
+    assert_eq!(found(1), ["src/old.js"], "{report}");
+
+    // Here and on the base, each run has a file of its own, and none of them stays.
+    let reports = w.outside.path().join("count.reports");
+    let reports = std::fs::read_to_string(reports).unwrap();
+    let all: Vec<&str> = reports.lines().collect();
+    let different: std::collections::BTreeSet<&&str> = all.iter().collect();
+    assert_eq!(all.len(), different.len(), "{reports}");
+    assert!(
+        all.iter().all(|file| !Path::new(file).exists()),
+        "{reports}"
+    );
+}
+
+/// Nobody can say whose report it is, so neither the digest nor the push may go by it.
+#[test]
+fn a_report_that_two_checks_share_belongs_to_neither() {
+    let check = |name: &str, what: &str, more: &str| {
+        format!(
+            "  {name}: {{ run: [node_modules/.bin/eslint, {what}, --output-file=gen/out.json], kind: lint, report: {{ format: eslint-json, path: gen/out.json }}{more} }}\n"
+        )
+    };
+    let files = [
+        ("all.lint", "a.js|1|no-undef|'x' is not defined.\n"),
+        ("src.lint", "b.js|1|no-undef|'y' is not defined.\n"),
+    ];
+    let both = format!("{}{}", check("all", ".", ""), check("src", "src", ""));
+    let w = World::new(&both, &files);
+    let said = w.push(HELD);
+    let why = "`all` and `src` write the same report";
+    assert!(said.contains(why) && said.contains("can't tell"), "{said}");
+    assert!(!said.contains("a.js") && !said.contains("b.js"), "{said}");
+
+    // One after the other, each report is read before the next check starts.
+    let after = check("src", "src", ", depends_on: [all]");
+    let w = World::new(&format!("{}{after}", check("all", ".", "")), &files);
+    let said = w.push(HELD);
+    assert!(said.contains("a.js") && said.contains("b.js"), "{said}");
+}
+
+/// What is not in the push may be what the checks saw.
+#[test]
+fn an_old_failure_does_not_hide_that_something_is_not_in_the_push() {
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD), ("notes.txt", "")]);
+    w.fx.write("notes.txt", "not committed");
+    let says = "1 changed file is not in this push";
+    let said = w.push(GOES);
+    assert!(said.contains(says), "{said}");
+    assert!(said.contains("already broken"), "{said}");
+    let out = w.git_push();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains(says), "{}", text(&out));
+}
+
+/// The commits of a local `main` go out with this push, so what they broke is not old.
+#[test]
+fn a_base_that_no_remote_has_proves_nothing() {
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD)]);
+    w.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    proves_nothing(&w, "on no remote");
+    let said = w.push(HELD);
+    assert!(!said.contains("already broken"), "{said}");
+}
+
+/// One is repaired and another one with the same text appears, so the count is the same.
+#[test]
+fn a_new_finding_with_the_text_of_a_repaired_one_is_new() {
+    let at = |line: u32| format!("src/a.js|{line}|no-empty|Empty block statement.\n");
+    let code = "1\nbad\n3\n4\n5\n6\n";
+    let files = [("all.lint", &*at(2)), ("src/a.js", code)];
+    // On a line that the push changed, and on one that it didn't.
+    for (now, line) in [("1\ngood\n3\n4\nbad\n6\n", 5), ("1\ngood\n3\n4\n5\n6\n", 6)] {
+        let w = World::new(LINT, &files);
+        w.fx.write("src/a.js", now);
+        w.change("all.lint", &at(line));
+        let said = w.push(HELD);
+        assert!(said.contains("NEW"), "{said}");
+    }
+    // Lines before it came and went.
+    let w = World::new(LINT, &files);
+    w.fx.write("src/a.js", "0\n0\n0\nbad\n3\nx\n5\n6\n");
+    w.change("all.lint", &at(4));
+    w.push(GOES);
+}
+
+#[test]
+fn a_finding_without_a_line_says_nothing_in_a_file_that_the_push_touches() {
+    let found = "src/a.js||no-empty|Empty file.\n";
+    let w = World::new(LINT, &[("all.lint", found), ("src/a.js", "1\n")]);
+    w.push(GOES);
+    w.change("src/a.js", "2\n");
+    proves_nothing(&w, "no line");
+}
+
+/// The owner of a repo decided that: old formatting doesn't hold a push.
+#[test]
+fn a_file_that_was_not_formatted_only_warns_when_the_push_touches_it() {
+    let checks = "  format: { run: [node_modules/.bin/prettier, --check, .], kind: lint }\n";
+    let files = [("format.txt", "a.js\n"), ("a.js", "1\n"), ("b.js", "1\n")];
+    let w = World::new(checks, &files);
+    w.change("a.js", "2\n");
+    w.push(GOES);
+    w.change("format.txt", "a.js\nb.js\n");
+    w.push(HELD);
+}
+
+/// The base is asked while the slow check still runs, so there is time for it.
+#[cfg(debug_assertions)]
+#[test]
+fn at_the_limit_an_old_failure_is_known_to_be_old() {
+    let slow = "  slow: { run: [node, -e, \"setTimeout(() => {}, 600000)\"], kind: test }\n";
+    let w = World::new(&format!("{TYPES}{slow}"), &[("tsconfig.txt", OLD)]);
+    let said = w.push_with(GOES, &[("PRECI_TEST_PUSH_LIMIT", "45s")]);
+    assert!(said.contains("already broken on origin/main"), "{said}");
+    assert!(said.contains("Not finished: slow."), "{said}");
+    assert!(!said.contains("Fix the other problems"), "{said}");
+}
+
+/// A second push of the same commit waits for the first one, and takes what that one knows by then.
+#[cfg(debug_assertions)]
+#[test]
+fn at_the_limit_an_old_failure_of_the_other_run_is_old_too() {
+    let slow = "  slow: { run: [node, -e, \"setTimeout(() => {}, 600000)\"], kind: test }\n";
+    let w = World::new(&format!("{TYPES}{slow}"), &[("tsconfig.txt", OLD)]);
+    let payload = json!({
+        "tool_name": "Bash", "tool_input": {"command": "git push"},
+        "cwd": w.dir().to_string_lossy(),
+    });
+    let mut first = w
+        .preci(&["hook", "claude", "pre-tool-use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut pipe = first.stdin.take().unwrap();
+    pipe.write_all(payload.to_string().as_bytes()).unwrap();
+    drop(pipe);
+    // Here and on the base.
+    let start = std::time::Instant::now();
+    while w.runs() < 2 && start.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let asked = w.runs();
+    let said = w.push_with(GOES, &[("PRECI_TEST_PUSH_LIMIT", "15s")]);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert_eq!(asked, 2, "the base was asked while the slow check ran");
+    assert!(said.contains("Not finished: types, slow."), "{said}");
+}
+
+/// Somebody can run `git add` at any time, and it fails while another git holds the lock.
+#[test]
+fn a_push_never_writes_the_index() {
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD), ("notes.txt", "same")]);
+    // The same text at another time, so git reads the file again.
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let notes = std::fs::File::options()
+        .write(true)
+        .open(w.dir().join("notes.txt"));
+    notes.unwrap().set_modified(long_ago).unwrap();
+    let index = || std::fs::read(w.dir().join(".git/index")).unwrap();
+    let before = index();
+    let said = w.push(GOES);
+    assert!(!said.contains("not in this push"), "{said}");
+    assert!(w.git_push().status.success());
+    assert!(before == index());
 }

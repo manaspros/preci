@@ -24,6 +24,8 @@ pub(crate) struct Finding {
 
 pub(crate) struct Tool {
     pub name: &'static str,
+    /// It only says that a file is not formatted, so an old file stays old when the push edits it.
+    pub whole_files: bool,
     /// What the command starts with.
     words: &'static [&'static str],
     /// One of these has to be there.
@@ -53,6 +55,7 @@ const COUNTS: &str = "with it, warnings count as well";
 static TOOLS: [Tool; 5] = [
     Tool {
         name: "eslint",
+        whole_files: false,
         words: &["eslint"],
         needs: &[],
         flags: &[
@@ -87,6 +90,7 @@ static TOOLS: [Tool; 5] = [
     },
     Tool {
         name: "prettier",
+        whole_files: true,
         words: &["prettier"],
         needs: &["--check", "-c"],
         flags: &[
@@ -106,6 +110,7 @@ static TOOLS: [Tool; 5] = [
     },
     Tool {
         name: "tsc",
+        whole_files: false,
         words: &["tsc"],
         needs: &[],
         flags: &["--noEmit", "--strict", "--skipLibCheck"],
@@ -123,6 +128,7 @@ static TOOLS: [Tool; 5] = [
     },
     Tool {
         name: "ruff check",
+        whole_files: false,
         words: &["ruff", "check"],
         needs: &[],
         flags: &[
@@ -151,6 +157,7 @@ static TOOLS: [Tool; 5] = [
     },
     Tool {
         name: "ruff format",
+        whole_files: true,
         words: &["ruff", "format"],
         needs: &["--check"],
         flags: &["--check", "--preview", "--no-cache", "--force-exclude"],
@@ -175,6 +182,7 @@ fn ruff_settings(name: &str) -> bool {
 }
 
 /// A check that runs one of the tools and nothing else.
+#[derive(Clone)]
 pub(crate) struct Known {
     pub tool: &'static Tool,
     /// What is behind the words of the tool.

@@ -10,6 +10,8 @@ use preci_core::report::NotStarted;
 pub struct Prepared {
     pub def: CheckDef,
     pub report: Option<ReportSpec>,
+    /// preci asked for the report, so its path is only a pattern: see [`with_own_report`].
+    pub own_report: bool,
     /// Set when a program the check needs is known to be missing; `def` then only says so.
     pub not_started: Option<NotStarted>,
 }
@@ -28,6 +30,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
     let mut def = orig.clone();
     let cwd = cwd_of(root, orig);
     let mut not_started = None;
+    let mut own_report = false;
     if !def.shell {
         if def.report.is_none()
             && let Some((argv, spec)) =
@@ -35,6 +38,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
         {
             def.run = argv;
             def.report = Some(spec);
+            own_report = true;
         }
         if let Err(why) = resolve_program(&cwd, &mut def.run) {
             def.run = failing_command(&format!("preci: {}. {}.", why.reason, why.fix));
@@ -45,6 +49,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
     Prepared {
         def,
         report,
+        own_report,
         not_started,
     }
 }
@@ -59,7 +64,41 @@ pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
     Prepared {
         def,
         report: None,
+        own_report: false,
         not_started: looked_up.err(),
+    }
+}
+
+/// `def` for one run, with a report file that no other run writes to: another check can use the same
+/// tool. `spec` is the report that [`prepare`] asked for.
+pub fn with_own_report(def: &CheckDef, spec: &ReportSpec) -> (CheckDef, ReportSpec) {
+    let pattern = spec.path.to_string_lossy().replace('\\', "/");
+    let (folder, file) = pattern.rsplit_once('/').unwrap_or((".", &pattern));
+    let own = format!("{folder}/{}/{file}", crate::pipeline::new_run_id());
+    let mut def = def.clone();
+    for arg in &mut def.run {
+        *arg = arg.replace(&pattern, &own);
+    }
+    let spec = ReportSpec {
+        path: own.into(),
+        ..spec.clone()
+    };
+    def.report = Some(spec.clone());
+    (def, spec)
+}
+
+/// Remove the reports of runs that were killed.
+pub fn sweep_reports(cwd: &Path) {
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let folders = std::fs::read_dir(cwd.join(".preci").join("out"));
+    for entry in folders.into_iter().flatten().flatten() {
+        let old = entry.metadata().is_ok_and(|about| {
+            let age = about.modified().ok().and_then(|at| at.elapsed().ok());
+            about.is_dir() && age.is_some_and(|age| age > day)
+        });
+        if old && entry.file_name().to_string_lossy().starts_with("r_") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 

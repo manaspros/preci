@@ -25,7 +25,7 @@ mod win32;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,6 +69,9 @@ pub struct RunOptions {
     /// Asked about a check that failed and seems to have lacked memory or disk space. Without it
     /// only the lines of the output say whether something else is wrong.
     pub findings: Option<ReadFindings>,
+    /// Makes the definition for each start of a check from the one in the plan. A check that runs
+    /// again gets another one.
+    pub each_try: Option<EachTry>,
     /// When the caller stops waiting. A check that isn't done by then is stopped and has no
     /// result: see [`CheckExecution::unfinished`].
     pub deadline: Option<Deadline>,
@@ -123,6 +126,13 @@ impl Deadline {
 }
 
 impl RunOptions {
+    fn def_for_a_try(&self, name: &str, def: &CheckDef) -> CheckDef {
+        match &self.each_try {
+            Some(make) => make(name, def),
+            None => def.clone(),
+        }
+    }
+
     /// A variable as a check finds it, apart from its own `env`.
     fn var(&self, name: &str) -> Option<String> {
         match &self.env {
@@ -143,6 +153,7 @@ pub struct Findings {
     pub for_lack: Vec<String>,
 }
 
+pub type EachTry = Arc<dyn Fn(&str, &CheckDef) -> CheckDef + Send + Sync>;
 pub type ReadFindings = Arc<dyn Fn(&CheckExecution) -> Findings + Send + Sync>;
 
 impl Default for RunOptions {
@@ -153,6 +164,7 @@ impl Default for RunOptions {
             env: None,
             governed: None,
             findings: None,
+            each_try: None,
             deadline: None,
             blocks_nothing: HashSet::new(),
         }
@@ -219,7 +231,7 @@ pub async fn execute(
                 status: CheckStatus::Skipped(reason),
                 exit_code: None,
                 duration_ms: 0,
-                log_path: log_path(&plan.run_dir, name),
+                log_path: log_path(plan, name),
                 not_started: None,
                 resources: None,
             };
@@ -297,7 +309,7 @@ pub async fn execute(
 fn cut_off(name: &str, plan: &ExecPlan, deadline: Deadline, ran_for: Duration) -> CheckExecution {
     use std::io::Write;
     let shortage = deadline.shortage();
-    let log_path = log_path(&plan.run_dir, name);
+    let log_path = log_path(plan, name);
     let log = File::options().create(true).append(true).open(&log_path);
     if let Ok(mut log) = log {
         let _ = writeln!(
@@ -320,17 +332,27 @@ fn cut_off(name: &str, plan: &ExecPlan, deadline: Deadline, ran_for: Duration) -
     }
 }
 
-/// `<run_dir>/<check>.log`, with characters that file systems reject replaced by `_`.
-fn log_path(run_dir: &Path, check: &str) -> PathBuf {
-    let safe: String = check
+/// `<run_dir>/<check>.log`, with characters that file systems reject replaced by `_`. A number keeps
+/// checks apart whose names then differ in nothing, or only in upper and lower case.
+fn log_path(plan: &ExecPlan, check: &str) -> PathBuf {
+    let safe = safe_name(check);
+    let same = |other: &&String| safe_name(other).to_lowercase() == safe.to_lowercase();
+    let before = plan.checks.keys().take_while(|name| *name != check);
+    match before.filter(same).count() {
+        0 => plan.run_dir.join(format!("{safe}.log")),
+        n => plan.run_dir.join(format!("{safe}~{}.log", n + 1)),
+    }
+}
+
+fn safe_name(check: &str) -> String {
+    check
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             c if c.is_control() => '_',
             c => c,
         })
-        .collect();
-    run_dir.join(format!("{safe}.log"))
+        .collect()
 }
 
 /// How long to keep reading output after the leader has exited. A grandchild that outlives
@@ -352,14 +374,15 @@ async fn run_in_turn(
     };
     let Some(mut turn) = turn else {
         let none = Share::default();
+        let def = opts.def_for_a_try(&name, def);
         return finish(
-            run_check(&name, def, plan, opts, &none, None, on_event)
+            run_check(&name, &def, plan, opts, &none, None, on_event)
                 .await
                 .0,
         );
     };
     let get = |var: &str| opts.var(var);
-    let log = log_path(&plan.run_dir, &name);
+    let log = log_path(plan, &name);
     let first_log = log.with_extension("first.log");
     // The first try, when it failed as if memory had run out and preci measured nothing like it.
     let mut unproven: Option<(CheckExecution, String)> = None;
@@ -396,8 +419,9 @@ async fn run_in_turn(
                 });
             }
         };
+        let this = opts.def_for_a_try(&name, def);
         let (mut exec, ended) =
-            run_check(&name, def, plan, opts, &share, Some(&turn), on_event).await;
+            run_check(&name, &this, plan, opts, &share, Some(&turn), on_event).await;
         let peak = ended.seen.peak;
         let mut resources = turn.report(peak, &share.limits);
         let mut said = None;
@@ -518,7 +542,7 @@ async fn run_check(
     let name = name.to_string();
     on_event(RunEvent::Started(name.clone()));
     let started = Instant::now();
-    let log_path = log_path(&plan.run_dir, &name);
+    let log_path = log_path(plan, &name);
     let finish = |status: CheckStatus, exit_code: Option<i32>| {
         let exec = CheckExecution {
             name: name.clone(),

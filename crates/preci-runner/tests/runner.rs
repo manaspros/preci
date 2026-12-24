@@ -532,3 +532,18 @@ async fn nothing_starts_after_the_deadline() {
     assert!(find(&results, "a").unfinished());
     assert!(!mark.exists());
 }
+
+/// The log is what the digest reads, so one check must never write that of another.
+#[tokio::test]
+async fn checks_with_similar_names_have_logs_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["test:unit", "test/unit", "Test_unit"];
+    let checks = names.map(|name| (name, check(&["--say", name])));
+    let results = execute(&plan(dir.path(), checks.into()), &opts(3), |_| {}).await;
+    for name in names {
+        let log = std::fs::read_to_string(&find(&results, name).log_path).unwrap();
+        assert_eq!(log.trim(), name);
+    }
+    // The usual name stays as it was.
+    assert!(find(&results, names[0]).log_path.ends_with("test_unit.log"));
+}

@@ -1069,3 +1069,30 @@ fn status_shows_where_each_check_comes_from_and_what_is_off() {
     assert_eq!(json["checks"][0]["from"], "org.yml in acme/ci", "{json}");
     assert_eq!(json["off"][0]["name"], "e2e", "{json}");
 }
+
+/// Nobody knows whether it passes, however long the push waited.
+#[cfg(debug_assertions)]
+#[test]
+fn a_required_shared_check_that_is_not_finished_in_time_holds_the_push() {
+    let slow = |more: &str| {
+        check("e2e", 0)
+            .replace("\"--exit\"", "\"--sleep-ms\", \"120000\", \"--exit\"")
+            .replace(" }", &format!("{more} }}"))
+    };
+    for (more, held) in [("", true), (", required: false", false)] {
+        let org = org_yml(&format!("checks:\n{}", slow(more)));
+        let w = World::new("shared: acme/ci\n", &[("org.yml", &org)]);
+        w.approved();
+        w.commit_on_a_branch();
+        let head = git(&w.app(), &["rev-parse", "HEAD"]);
+        let refs = format!(
+            "refs/heads/work {head} refs/heads/work {}\n",
+            "0".repeat(40)
+        );
+        let args = ["git", "pre-push", "origin", "x"];
+        let out = w.hook_with(&args, &refs, &[("PRECI_TEST_PUSH_LIMIT", "15s")]);
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = "The push is held: the shared rules require e2e.";
+        assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
+    }
+}

@@ -82,8 +82,8 @@ What the org server gets and keeps is in [SECURITY.md](../SECURITY.md#what-leave
 It lets the push through and says `preci: internal error, not blocking (see preci doctor)`. A tool that
 saves you time must not lock you out.
 
-When the checks take longer than 25 minutes in a hook, the push goes ahead too, unless one has failed by then. preci
-names what was not checked.
+When the checks take longer than 25 minutes in a hook, the push goes ahead too, unless one has failed by then or
+the shared rules require one that isn't finished. preci names what was not checked.
 
 ## Next
 

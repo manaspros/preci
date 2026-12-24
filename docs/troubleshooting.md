@@ -110,6 +110,9 @@ If the program has moved, for example after a new Node version, put the hook bac
 The push went ahead, because nothing had failed by then. The named checks were not finished. What passed is saved, so
 the next run goes on from there. [Slow checks](guides/slow-tests.md)
 
+If the report says `The push is held: the shared rules require ...`, that check was not finished either. Run
+`preci run`, which has no such limit, then push again.
+
 ### `this push changes only CI files`
 
 That is on purpose. A change to the checks counts once its pull request is merged, so there is nothing to
