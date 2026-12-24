@@ -85,10 +85,13 @@ the program to another folder, run `preci doctor --fix` in your repos.
 
    `git-hook` is per repo. preci names the other repos that still have it. If you added a line to husky or lefthook by
    hand, delete it there.
-3. Delete the program from the folder above, and take the folder out of your `PATH`: on Windows in your user `Path`, elsewhere the
-   lines between `# >>> preci installer >>>` and `# <<< preci installer <<<` in your shell profile. With a build from the
-   source, `cargo uninstall preci-cli` does it all.
-4. Delete what preci has saved, if you want: `.git/preci` and `.preci/out` in each repo, and the two folders named `preci`
+3. Delete the program, and take its folder out of your `PATH`:
+   - **Windows:** delete `%LOCALAPPDATA%\Programs\preci`. Then open the list with
+     `rundll32 sysdm.cpl,EditEnvironmentVariables` and remove that folder from your user `Path`.
+   - **macOS, Linux:** delete `~/.local/bin/preci`, and in your shell profile the lines from `# >>> preci installer >>>` to
+     `# <<< preci installer <<<`.
+   - **Built from the source:** `cargo uninstall preci-cli`. There is nothing in your `PATH` to remove.
+4. Delete what preci has saved, if you want: `.git/preci`, `.preci/out` and the line for it in `.git/info/exclude` in each repo, and the two folders named `preci`
    in your [config and cache folder](../how-it-works.md#what-it-writes).
 5. `.preci.yml` and a condition in your workflow belong to your repo. Other people may use them.
 

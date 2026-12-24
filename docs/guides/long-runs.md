@@ -3,7 +3,8 @@
 # When an agent is cut off
 
 The shell tool of a coding agent stops waiting after a while. If preci knows how long your agent waits, the checks go on
-in the background and you take up the result again. If it doesn't, you tell it once.
+in the background and you take up the result again. If it doesn't, the checks stop with the agent, and you
+tell preci once how long the agent waits.
 
 ## Do this
 
@@ -38,6 +39,9 @@ background. preci prints its id and the command that waits for it, and exits wit
 | Cursor, Copilot CLI | `CURSOR_AGENT` or `COPILOT_AGENT` is set | 105 seconds |
 | any other | it can't, unless you [set the time](#change-the-time) | never. If the agent stops the command, the checks stop too |
 
+When Claude Code or Codex itself pushes, its hook runs the checks before the push starts. That has its own limit of 25
+minutes, so nothing is cut off there.
+
 A run that is silent for 30 seconds says that it is still going. For a person at a terminal the run just goes
 on in front of them.
 
@@ -47,16 +51,20 @@ Say how long your agent waits, in the terminal that you start the agent from. Th
 for one that preci doesn't know:
 
 ```sh
-export PRECI_AGENT_TIMEOUT=5m
+export PRECI_AGENT_TIMEOUT=2m
 ```
 
 ```powershell
-$env:PRECI_AGENT_TIMEOUT = "5m"
+$env:PRECI_AGENT_TIMEOUT = "2m"
 ```
 
-Your own `preci run` in that terminal hands over at the same time, too.
+- **Take the limit of your agent, not the time that your checks need.** For Codex outside its macOS sandbox that is `10s`.
+- preci hands over 15 seconds before the limit, or after 80% of it if that is later. With `10s` that is after 8 seconds.
+- It holds for this terminal. To keep it, put the line in your shell profile.
+- Your own `preci run` in that terminal hands over at the same time, too.
 
-preci hands over 15 seconds before that.
+To see that it works, let the agent run `preci run --fresh` on checks that take longer. It gets a run id instead of being
+stopped.
 
 ## Start a long run in the background yourself
 

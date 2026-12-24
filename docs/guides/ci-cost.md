@@ -27,6 +27,23 @@ preci add git-hook
 
 A push that fails here never reaches GitHub, so no hosted job starts. You need nothing else for this.
 
+## Run each commit once
+
+Does your workflow start on every `push` and on `pull_request`? Then GitHub runs it twice for each commit of a pull request
+from your own repo. This has nothing to do with preci, and is quickly repaired:
+
+```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+```
+
+Pushes to a branch without a pull request then start nothing, and neither do tags. If the workflow also releases on a
+tag, add `tags:` with your pattern under `push`. GitHub starts no `pull_request` run while the pull request has a merge
+conflict. Take the name of your own main branch. For
+[signoff](#stop-paying-twice) you need `push` for all branches instead.
+
 ## Stop paying twice
 
 **Signoff** marks a commit that passed here, and your workflow skips its jobs for such a commit. Use it when
@@ -81,6 +98,9 @@ everything has passed, preci adds the mark to your last commit. You see it in th
 ```sh
 git log -1
 ```
+
+The agent has to commit first and then run `git push` as a command of its own. After `git commit && git push` in one
+command, preci says `not marked`, and hosted CI runs.
 
 After your own `git push`, preci only posts a commit status with the name `preci` for the people who review. No job skips
 because of it.

@@ -145,7 +145,8 @@ A commit that passed every required check on a laptop can skip its jobs in GitHu
 
 1. [Install preci](install.md).
 2. Run `preci` in each repo. The git hook is per repo.
-3. With shared checks: run `preci approve policy` once, read the commands, and type the code.
+3. With shared checks: once the change that adds them is merged, pull it, run `preci approve policy` in one of the repos,
+   read the commands, and type the code. The other repos with the same shared checks need no second approval.
 
 Someone who does nothing pushes as before. Then only your hosted workflow checks the push. It doesn't know the shared
 checks, so keep the ones that matter in the workflow, too.
