@@ -1,12 +1,13 @@
 //! Python's `unittest`, and Django's test runner, which prints the same: a block between lines of
 //! `=` for each failed test.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use super::text::{block, wrap_up};
-use super::{Cx, Report};
+use super::{Cx, Report, TestRun};
 use crate::facts::own_frame;
 
 /// `ERROR: test_user (test_shop.T.test_user)`. Python before 3.11 leaves the name out of the
@@ -17,6 +18,39 @@ static HEAD: LazyLock<Regex> = LazyLock::new(|| {
 static RAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Ran (\d+) tests? in ").expect("valid regex"));
 
+/// With `-v`: `test_a (test_shop.T.test_a) ... ok`. The first line of a docstring stands between.
+static VERBOSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\S+) \(([\w.<>]+)\)(?: \.\.\. (.*))?$").expect("valid regex"));
+
+/// `test_shop.T.test_a`, for the two ways to write it.
+fn id_of(name: &str, class: &str) -> String {
+    if class.rsplit('.').next() == Some(name) {
+        class.to_string()
+    } else {
+        format!("{class}.{name}")
+    }
+}
+
+fn passed(lines: &[&str]) -> Vec<TestRun> {
+    let mut tests = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let Some(c) = VERBOSE.captures(line) else {
+            continue;
+        };
+        let ok = match c.get(3) {
+            Some(said) => said.as_str() == "ok",
+            None => lines.get(at + 1).is_some_and(|l| l.ends_with(" ... ok")),
+        };
+        if ok {
+            tests.push(TestRun {
+                name: id_of(&c[1], &c[2]),
+                ..TestRun::default()
+            });
+        }
+    }
+    tests
+}
+
 fn rule(line: &str, of: char) -> bool {
     line.len() >= 60 && line.chars().all(|c| c == of)
 }
@@ -25,7 +59,13 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let lines: Vec<&str> = log.lines().collect();
     let ran = lines.iter().filter_map(|l| RAN.captures(l));
     let ran: Vec<u32> = ran.filter_map(|c| c[1].parse().ok()).collect();
+    if ran.is_empty() && !lines.iter().any(|l| rule(l, '=')) {
+        return Report::default();
+    }
+    let mut tests = passed(&lines);
     let mut failures = Vec::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    let dashes: Vec<usize> = (0..lines.len()).filter(|&i| rule(lines[i], '-')).collect();
     for (at, line) in lines.iter().enumerate() {
         let before = at.checked_sub(1).map(|b| lines[b]);
         let Some(c) = HEAD
@@ -34,19 +74,22 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         else {
             continue;
         };
-        let Some(body) = (at + 1..lines.len()).find(|&i| rule(lines[i], '-')) else {
+        let Some(&body) = dashes.get(dashes.partition_point(|&i| i <= at)) else {
             continue;
         };
         let end = (body + 1..lines.len())
             .find(|&i| rule(lines[i], '=') || rule(lines[i], '-') || wrap_up(lines[i]))
             .unwrap_or(lines.len());
         let (text, last) = block(&lines, body + 1, end);
-        let (name, class) = (&c[1], &c[2]);
-        let id = if class.rsplit('.').next() == Some(name) {
-            class.to_string()
-        } else {
-            format!("{class}.{name}")
-        };
+        let name = id_of(&c[1], &c[2]);
+        let id = format!("{name}{}", &c[3]);
+        tests.push(TestRun {
+            // Each value of a `subTest` fails by itself, and it is one test.
+            same: !failed.insert(name.clone()),
+            name,
+            failed: Some(id.clone()),
+            ..TestRun::default()
+        });
         // The error itself is the first line after the last frame that isn't indented.
         let said: Vec<&str> = text.lines().collect();
         let frames = said.iter().rposition(|l| l.starts_with("  File "));
@@ -60,7 +103,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         let trace = said[..error.unwrap_or(said.len())].join("\n");
         let place = own_frame(&text);
         failures.push(cx.failure(
-            Some(format!("{id}{}", &c[3])),
+            Some(id),
             place.as_ref().map(|(file, _)| cx.path(file)),
             place.map(|(_, line)| line),
             &message,
@@ -71,5 +114,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     Report {
         failures,
         tests_run: (!ran.is_empty()).then(|| ran.iter().sum()),
+        tests,
+        ..Report::default()
     }
 }

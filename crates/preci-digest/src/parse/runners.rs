@@ -26,6 +26,8 @@ static NX_TASK: LazyLock<Regex> = LazyLock::new(|| pattern(r"^> (nx run )?([^\s:
 
 /// The lines of one package, or those that belong to none.
 pub(super) struct Part<'a> {
+    /// The package, or nothing.
+    pub name: &'a str,
     /// The package's folder, seen from the folder the check ran in.
     dir: Option<String>,
     root: Option<&'a Path>,
@@ -72,6 +74,7 @@ pub(super) fn split<'a>(cx: &Cx<'a>, log: &'a str) -> Vec<Part<'a>> {
     // The lines of no package come first.
     let mut names: HashMap<&str, usize> = HashMap::new();
     let mut parts = vec![Part {
+        name: "",
         dir: None,
         root: cx.root,
         lines: Vec::new(),
@@ -82,6 +85,7 @@ pub(super) fn split<'a>(cx: &Cx<'a>, log: &'a str) -> Vec<Part<'a>> {
         let mut part = |name: &'a str, dir: Option<String>| {
             *names.entry(name).or_insert_with(|| {
                 parts.push(Part {
+                    name,
                     dir,
                     root: cx.root,
                     lines: Vec::new(),

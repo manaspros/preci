@@ -6,11 +6,16 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::text::{block, wrap_up};
-use super::{Cx, Report, to_u32};
+use super::{Cx, Report, TestRun, to_u32};
 use crate::facts::own_frame;
 
 static NOT_OK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^( *)not ok \d+ - (.*)$").expect("valid regex"));
+static OK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^( *)ok \d+ - (.*)$").expect("valid regex"));
+/// `✔ adds (0.5ms)` and `▶ shop` in the `spec` form.
+static SPEC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^( *)([✔▶]) (.*?)(?: \([\d.]+ms\))?$").expect("valid regex"));
 static SUBTEST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^( *)# Subtest: (.*)$").expect("valid regex"));
 /// One line of the YAML under a result: `location: 'a.js:48:2'`.
@@ -33,18 +38,59 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let counts = lines.iter().filter_map(|l| COUNT.captures(l));
     let counts: Vec<u32> = counts.filter_map(|c| c[1].parse().ok()).collect();
     let empty = lines.iter().filter(|l| EMPTY_FILE.is_match(l)).count();
-    let mut failures = tap(cx, &lines);
+    if counts.is_empty() && !log.contains("TAP version ") && !log.contains("✖ failing tests:") {
+        return Report::default();
+    }
+    let mut tests = Vec::new();
+    let mut failures = tap(cx, &lines, &mut tests);
     failures.extend(spec(cx, &lines));
+    tests.extend(spec_passed(&lines));
+    tests.extend(failures.iter().filter_map(|f| {
+        let id = f.test_id.clone()?;
+        Some(TestRun {
+            name: id.clone(),
+            failed: Some(id),
+            ..TestRun::default()
+        })
+    }));
     Report {
         failures,
         tests_run: (!counts.is_empty()).then(|| {
             let all: u32 = counts.iter().sum();
             all.saturating_sub(u32::try_from(empty).unwrap_or(u32::MAX))
         }),
+        tests,
+        ..Report::default()
     }
 }
 
-fn tap(cx: &Cx, lines: &[&str]) -> Vec<preci_core::report::Failure> {
+/// Tests by their own name, as [`spec`] has it for those that failed. A suite ends with the line of a
+/// test that passed.
+fn spec_passed(lines: &[&str]) -> Vec<TestRun> {
+    let mut tests = Vec::new();
+    let mut suites: Vec<(usize, &str)> = Vec::new();
+    for line in lines.iter().take_while(|l| **l != "✖ failing tests:") {
+        let Some(c) = SPEC.captures(line) else {
+            continue;
+        };
+        let (depth, name) = (c[1].len(), c.get(3).map_or("", |m| m.as_str()));
+        if &c[2] == "▶" {
+            suites.retain(|(d, _)| *d < depth);
+            suites.push((depth, name));
+        } else if suites.last() == Some(&(depth, name)) {
+            suites.pop();
+        } else {
+            suites.retain(|(d, _)| *d < depth);
+            tests.push(TestRun {
+                name: name.to_string(),
+                ..TestRun::default()
+            });
+        }
+    }
+    tests
+}
+
+fn tap(cx: &Cx, lines: &[&str], tests: &mut Vec<TestRun>) -> Vec<preci_core::report::Failure> {
     let mut found = Vec::new();
     // The open suites and tests, each with its indentation.
     let mut open: Vec<(usize, &str)> = Vec::new();
@@ -55,10 +101,29 @@ fn tap(cx: &Cx, lines: &[&str]) -> Vec<preci_core::report::Failure> {
             open.push((depth, c.get(2).map_or("", |m| m.as_str())));
             continue;
         }
+        let own = |c: &regex::Captures<'_>| c[1].len();
+        if let Some(c) = OK.captures(line) {
+            let about = lines[at + 1..].iter().take(6).map(|l| l.trim());
+            let is_suite = about
+                .take_while(|l| *l != "...")
+                .any(|l| l == "type: 'suite'");
+            if !is_suite && !c[2].contains(" # TODO") && !c[2].contains(" # SKIP") {
+                let above = open
+                    .iter()
+                    .filter(|(d, _)| *d < own(&c))
+                    .map(|(_, name)| *name);
+                let name: Vec<&str> = above.chain(c.get(2).map(|m| m.as_str())).collect();
+                tests.push(TestRun {
+                    name: name.join(" › "),
+                    ..TestRun::default()
+                });
+            }
+            continue;
+        }
         let Some(c) = NOT_OK.captures(line) else {
             continue;
         };
-        let depth = c[1].len();
+        let depth = own(&c);
         // `# TODO` and `# SKIP` don't fail the run.
         if c[2].contains(" # TODO") || c[2].contains(" # SKIP") {
             continue;
@@ -67,8 +132,16 @@ fn tap(cx: &Cx, lines: &[&str]) -> Vec<preci_core::report::Failure> {
             continue;
         }
         let close = format!("{}...", " ".repeat(depth + 2));
+        // The next result, should the end be missing.
+        let next = |l: &str| {
+            l.trim_start().starts_with("# Subtest: ") && l.len() - l.trim_start().len() <= depth
+                || NOT_OK
+                    .captures(l)
+                    .or_else(|| OK.captures(l))
+                    .is_some_and(|c| c[1].len() <= depth)
+        };
         let end = (at + 2..lines.len())
-            .find(|&i| lines[i] == close)
+            .find(|&i| lines[i] == close || next(lines[i]))
             .unwrap_or(lines.len());
         let yaml = Yaml::read(&lines[at + 2..end], depth + 2);
         // A suite fails because of a test in it, which has its own entry.

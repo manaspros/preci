@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Cx, Report, strip_error_prefix, to_u32};
+use super::{Cx, Report, TestRun, strip_error_prefix, to_u32};
 
 /// `file.ts:LINE:COL` in a stack frame.
 static FRAME: LazyLock<Regex> = LazyLock::new(|| {
@@ -18,6 +18,7 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
 
     let mut failures = Vec::new();
     let mut tests_run: u32 = 0;
+    let mut tests = Vec::new();
 
     for suite in results {
         let name = suite.get("name").and_then(Value::as_str).unwrap_or("");
@@ -30,13 +31,20 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
 
         for a in assertions {
             let status = a.get("status").and_then(Value::as_str).unwrap_or("");
-            match status {
-                "passed" => tests_run += 1,
-                "failed" => {
-                    tests_run += 1;
-                    failures.push(assertion_failure(cx, file.as_deref(), a));
-                }
-                _ => {}
+            if !matches!(status, "passed" | "failed") {
+                continue;
+            }
+            tests_run += 1;
+            let failed = status == "failed";
+            let name = test_name(a);
+            tests.push(TestRun {
+                failed: failed.then(|| name.clone()),
+                name,
+                file: file.clone(),
+                ..TestRun::default()
+            });
+            if failed {
+                failures.push(assertion_failure(cx, file.as_deref(), a));
             }
         }
 
@@ -60,10 +68,13 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
     Some(Report {
         failures,
         tests_run: Some(tests_run),
+        tests,
+        ..Report::default()
     })
 }
 
-fn assertion_failure(cx: &Cx, suite_file: Option<&str>, a: &Value) -> preci_core::report::Failure {
+/// The suites and the title of a test.
+fn test_name(a: &Value) -> String {
     let title = a.get("title").and_then(Value::as_str).unwrap_or("");
     let mut parts: Vec<&str> = a
         .get("ancestorTitles")
@@ -71,7 +82,11 @@ fn assertion_failure(cx: &Cx, suite_file: Option<&str>, a: &Value) -> preci_core
         .map(|xs| xs.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     parts.push(title);
-    let test_id = parts.join(" › ");
+    parts.join(" › ")
+}
+
+fn assertion_failure(cx: &Cx, suite_file: Option<&str>, a: &Value) -> preci_core::report::Failure {
+    let test_id = test_name(a);
 
     let messages: Vec<&str> = a
         .get("failureMessages")

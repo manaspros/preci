@@ -6,7 +6,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use regex::Regex;
 
-use super::{Cx, Report, to_u32};
+use super::{Cx, Report, TestRun, to_u32};
 
 /// `path/to/file.ext:LINE` anywhere in a failure body (stack frames, pytest's location line).
 static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -27,6 +27,7 @@ struct Case {
     name: String,
     file: Option<String>,
     line: Option<u32>,
+    /// Skipped, disabled or left out.
     skipped: bool,
     /// `(message attribute, body text)` of the first `<failure>` or `<error>`.
     failure: Option<(String, String)>,
@@ -43,6 +44,7 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
     let mut reader = Reader::from_str(text);
     let mut failures = Vec::new();
     let mut tests_run: u32 = 0;
+    let mut tests = Vec::new();
     let mut saw_root = false;
 
     let mut case: Option<Case> = None;
@@ -80,7 +82,11 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
                     "testsuites" | "testsuite" => saw_root = true,
                     "testcase" => {
                         saw_root = true;
-                        tests_run += 1;
+                        let c = read_case(&e);
+                        if !c.skipped {
+                            tests_run += 1;
+                            tests.push(test_run(cx, &c, None));
+                        }
                     }
                     "failure" | "error" => {
                         if let Some(c) = case.as_mut()
@@ -125,12 +131,13 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
                     }
                     "testcase" => {
                         if let Some(c) = case.take() {
+                            let failure = build_failure(cx, &c);
                             if !c.skipped {
                                 tests_run += 1;
+                                let id = failure.as_ref().and_then(|f| f.test_id.clone());
+                                tests.push(test_run(cx, &c, id));
                             }
-                            if let Some(f) = build_failure(cx, c) {
-                                failures.push(f);
-                            }
+                            failures.extend(failure);
                         }
                     }
                     _ => {}
@@ -143,6 +150,8 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
     saw_root.then_some(Report {
         failures,
         tests_run: Some(tests_run),
+        tests,
+        ..Report::default()
     })
 }
 
@@ -183,18 +192,40 @@ fn read_case(e: &BytesStart<'_>) -> Case {
         name: attr(e, "name").unwrap_or_default(),
         file: attr(e, "file").filter(|f| !f.is_empty()),
         line: attr(e, "line").and_then(|l| l.parse().ok()),
-        skipped: false,
+        // googletest lists a test that it left out like one that passed.
+        skipped: ["status", "result"].iter().any(|key| {
+            let said = attr(e, key).unwrap_or_default().to_ascii_lowercase();
+            matches!(
+                said.as_str(),
+                "notrun" | "suppressed" | "skipped" | "disabled"
+            )
+        }),
         failure: None,
     }
 }
 
-fn build_failure(cx: &Cx, c: Case) -> Option<preci_core::report::Failure> {
-    let (message_attr, body) = c.failure?;
+fn test_run(cx: &Cx, c: &Case, failed: Option<String>) -> TestRun {
+    // vitest has the file for a class.
+    let class = Some(&c.classname).filter(|name| PATH_LIKE.is_match(name));
+    TestRun {
+        suite: match class {
+            Some(_) => String::new(),
+            None => c.classname.clone(),
+        },
+        name: c.name.clone(),
+        file: c.file.as_ref().or(class).map(|f| cx.path(f)),
+        failed,
+        same: false,
+    }
+}
+
+fn build_failure(cx: &Cx, c: &Case) -> Option<preci_core::report::Failure> {
+    let (message_attr, body) = c.failure.as_ref()?;
 
     // File and line: explicit attributes win, then the first `file:line` in the body, then a
     // path-like classname (vitest puts the file there).
     let located = LOCATION
-        .captures_iter(&body)
+        .captures_iter(body)
         .find(|m| !m[1].contains("node_modules"))
         .map(|m| (cx.path(&m[1]), m[2].parse::<u64>().ok().and_then(to_u32)));
     let (file, line) = match (&c.file, located) {

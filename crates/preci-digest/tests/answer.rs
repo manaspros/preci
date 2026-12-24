@@ -403,6 +403,30 @@ fn a_go_log_in_json_is_quoted_as_go_prints_it() {
     );
 }
 
+/// `eslint . && node scripts/licenses.js`: the first has only warnings and passes, the second fails.
+#[test]
+fn warnings_do_not_hide_what_failed_after_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let mut eslint = String::from("\n/work/x/src/a.js\n");
+    for i in 1..200 {
+        eslint.push_str(&format!(
+            "  {i}:7  warning  'v{i}' is defined but never used  no-unused-vars\n"
+        ));
+    }
+    eslint.push_str("\n✖ 199 problems (0 errors, 199 warnings)\n\n");
+    let biome = "src/a.js:2:5 lint/suspicious/noDebugger ━━━━━━━━━━\n\n  ! This is a debugger statement.\n\nChecked 1 file in 5ms. No fixes applied.\n";
+    for warnings in [eslint.as_str(), biome] {
+        std::fs::write(&log, format!("{warnings}GPL license found in foo\n")).unwrap();
+        let report = run(vec![check(CheckKind::Lint, &log, None, "/work/x")]);
+        says(
+            &render_agent_with_logs(&report),
+            &["GPL license found in foo"],
+        );
+        says(&render_agent(&report), &["GPL license found in foo"]);
+    }
+}
+
 /// A linter quotes names from the code, and a rule of one's own can say anything.
 #[test]
 fn what_is_sent_has_no_words_of_a_linter() {
@@ -414,6 +438,24 @@ fn what_is_sent_has_no_words_of_a_linter() {
     let sent = preci_digest::render_for_sending(&report);
     says(&sent, &["no-undef", "src/b.js:1"]);
     assert!(!sent.contains("is not defined"), "{sent}");
+}
+
+#[test]
+fn control_codes_of_a_report_are_removed() {
+    let said = "\u{1b}[?25l\u{1b}]8;;https://x.test\u{7}docs\u{1b}]8;;\u{7} \u{1b}[31mexpected 1\u{1b}[39m\u{1b}[?25h";
+    let json = serde_json::json!({"testResults": [{"name": "a.test.js", "status": "failed",
+        "assertionResults": [{"title": "adds", "status": "failed", "failureMessages": [said]}]}]});
+    let json = json.to_string();
+    let input = ParseInput {
+        check: "check",
+        kind: CheckKind::Test,
+        report: Some((&ReportFormat::JestJson, json.as_bytes())),
+        parser: None,
+        log: Path::new("none"),
+    };
+    let found = parse_in(&input, None).failures;
+    assert_eq!(found[0].message, "docs expected 1");
+    assert_eq!(found[0].detail.as_deref(), Some("docs expected 1"));
 }
 
 #[test]

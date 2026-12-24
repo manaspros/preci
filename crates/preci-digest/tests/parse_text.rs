@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use preci_core::config::CheckKind;
 use preci_core::report::Failure;
-use preci_digest::parse::{ParseInput, Parsed, parse_in};
+use preci_digest::parse::{ParseInput, Parsed, Seen, parse_in};
 
 fn data(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -251,4 +251,88 @@ fn other_text_is_not_taken_for_a_tool() {
     };
     let p = parse_in(&input, None);
     assert_eq!(rows(&p), Vec::<String>::new());
+}
+
+/// Which tests passed, from the output alone. The failed and the skipped one of each never do.
+#[test]
+fn the_tests_that_passed_are_known_by_name() {
+    let shop = |name: &str| format!("shop › {name}");
+    for (rel, id, passed, not) in [
+        (
+            "unittest/verbose.txt",
+            "test_shop.T.test_price (n=1)".to_string(),
+            vec![
+                "test_shop.T.test_adds".to_string(),
+                "test_shop.T.test_words".into(),
+            ],
+            vec![
+                "test_shop.T.test_later".to_string(),
+                "test_shop.T.test_price".into(),
+            ],
+        ),
+        (
+            "pytest/verbose.txt",
+            "test_shop.py::test_price".into(),
+            vec![
+                "test_shop.py::test_names[a b]".into(),
+                "test_shop.py::test_names[c]".into(),
+            ],
+            vec!["test_shop.py::test_later".into()],
+        ),
+        (
+            "gotest/verbose.txt",
+            "TestPrice".into(),
+            vec!["TestAdds".into(), "TestAdds/one".into()],
+            vec!["TestLater".into()],
+        ),
+        (
+            "jest/vitest-verbose.txt",
+            shop("costs 3"),
+            vec![shop("n › 0 is ok")],
+            vec![shop("later")],
+        ),
+        (
+            "jest/jest-verbose.txt",
+            shop("costs (net) 5 ms"),
+            vec![shop("deep › adds > 0"), "top".into()],
+            vec![shop("s"), shop("skipped s")],
+        ),
+        (
+            "mocha/mocha.txt",
+            shop("multiplies the price"),
+            vec![shop("adds 7")],
+            vec![],
+        ),
+        (
+            "node-test/tap.txt",
+            shop("multiplies the price"),
+            vec![shop("adds 7")],
+            vec!["shop".into()],
+        ),
+        (
+            "node-test/spec.txt",
+            "multiplies the price".into(),
+            vec!["adds 7".into()],
+            vec!["shop".into()],
+        ),
+    ] {
+        let p = read(rel, CheckKind::Test, "/work/none");
+        let first = &p.tests;
+        // As if each of them had failed before.
+        let seen = |name: &str| {
+            let failed = |t: &preci_digest::TestRun| preci_digest::TestRun {
+                failed: (t.name == name).then(|| name.to_string()),
+                ..t.clone()
+            };
+            let before = first.all().iter().map(failed).collect();
+            first.seen(name, None, &preci_digest::RanTests::new(before))
+        };
+        for name in &passed {
+            assert_eq!(seen(name), Seen::Passed, "{rel}: {name}");
+        }
+        for name in &not {
+            assert_ne!(seen(name), Seen::Passed, "{rel}: {name}");
+        }
+        assert_eq!(first.seen(&id, None, first), Seen::Failed, "{rel}: {id}");
+    }
 }

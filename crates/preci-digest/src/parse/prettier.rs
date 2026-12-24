@@ -30,6 +30,6 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     }
     Report {
         failures,
-        tests_run: None,
+        ..Report::default()
     }
 }

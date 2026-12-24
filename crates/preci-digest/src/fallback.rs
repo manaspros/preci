@@ -43,10 +43,15 @@ fn error_words(text: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// CSI sequences (colors, cursor moves), OSC sequences (titles, hyperlinks) and two-byte escapes.
+/// CSI sequences (colors, cursor moves), OSC sequences (titles, hyperlinks) and two-byte escapes. Also
+/// in the `#x1B` spelling that pytest's JUnit writer leaves, because XML can't hold the character.
 pub(crate) static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
-        .expect("ansi pattern")
+    regex::Regex::new(concat!(
+        r"(?:\x1b|#x1B)\[[0-?]*[ -/]*[@-~]",
+        r"|(?:\x1b|#x1B)\][^\x07\x1b\n]*?(?:\x07|#x07|\x1b\\|#x1B\\)",
+        r"|\x1b[@-Z\\-_]"
+    ))
+    .expect("ansi pattern")
 });
 static FILE_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?:^|[\s(\[])([\w./\\-]+\.[A-Za-z]{1,5}):(\d+)").expect("file:line pattern")
@@ -174,6 +179,35 @@ fn extract(check: &str, kind: CheckKind, log: &Path) -> std::io::Result<Vec<Fail
         });
     }
     Ok(failures)
+}
+
+/// The end of `log`, below line `from`. For a run in which preci found only warnings: what failed can
+/// be a second command, whose output says so there.
+pub(crate) fn below(check: &str, kind: CheckKind, log: &str, from: u64) -> Option<Failure> {
+    const MOST: usize = 12;
+    let lines: Vec<&str> = log.lines().collect();
+    let from = usize::try_from(from).ok()?;
+    let mut end = lines.len();
+    while end > from && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut start = from.max(end.saturating_sub(MOST));
+    while start < end && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    let last = lines[start..end].last()?;
+    let text: Vec<String> = lines[start..end]
+        .iter()
+        .map(|l| clip(l, MAX_LINE_CHARS))
+        .collect();
+    let place = Some((start as u64 + 1, end as u64));
+    Some(build(
+        check,
+        kind,
+        last.trim(),
+        Some(text.join("\n")),
+        place,
+    ))
 }
 
 fn build(
@@ -367,7 +401,7 @@ pub(crate) fn clean_line(raw: &[u8]) -> String {
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     let raw = raw.rsplit(|&b| b == b'\r').next().unwrap_or(raw);
     let text = String::from_utf8_lossy(raw);
-    if !text.contains('\x1b') {
+    if !text.contains('\x1b') && !text.contains("#x1B") {
         return text.into_owned();
     }
     ANSI.replace_all(&text, "").into_owned()

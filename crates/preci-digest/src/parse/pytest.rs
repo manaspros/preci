@@ -1,11 +1,12 @@
 //! pytest's terminal output. The `short test summary info` block names every failing test;
 //! the `FAILURES` section holds the details (assertion text, source line, location).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Cx, Report};
+use super::{Cx, Report, TestRun};
 
 static SUMMARY_LINE: LazyLock<Regex> = LazyLock::new(|| {
     // The values of a parametrized test are in the brackets, and can hold spaces and ` - `.
@@ -23,6 +24,12 @@ static RULE: LazyLock<Regex> =
 /// `tests\test_text.py:5: AssertionError`
 static LOCATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\S+?\.py):(\d+): ").expect("valid regex"));
+
+/// `tests/a.py::test_x PASSED  [ 50%]` with `-v`, and `PASSED tests/a.py::test_x` with `-rA`.
+static PASSED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\S+?\.py::.+?) PASSED(?:\s+\[ *\d+%\])?$|^PASSED (\S+?\.py::.+)$")
+        .expect("valid regex")
+});
 
 static COUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d+) (failed|passed|errors?|xfailed|xpassed)").expect("valid regex")
@@ -72,9 +79,19 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             failures.push(from_section(cx, s.header, None, None, Some(s)));
         }
     }
+    let mut by_header: HashMap<&str, Vec<&Section>> = HashMap::new();
+    for s in &sections {
+        by_header.entry(s.header).or_default().push(s);
+    }
     for (nodeid, summary_msg) in &summaries {
         // The header has no file, and two files can have a test of the same name.
-        let named = || sections.iter().filter(|s| matches_header(s.header, nodeid));
+        let found: Vec<&Section> = headers(nodeid)
+            .iter()
+            .filter_map(|h| by_header.get(h.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        let named = || found.iter().copied();
         let section = named().find(|s| s.is_in(nodeid)).or_else(|| named().next());
         failures.push(from_section(
             cx,
@@ -85,9 +102,27 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         ));
     }
 
+    let passed: HashSet<String> = lines
+        .iter()
+        .filter_map(|l| PASSED.captures(l))
+        .filter_map(|c| Some(c.get(1).or(c.get(2))?.as_str().replace('\\', "/")))
+        .collect();
+    let run = |name: String, failed: bool| TestRun {
+        failed: failed.then(|| name.clone()),
+        name,
+        ..TestRun::default()
+    };
+    let mut tests: Vec<TestRun> = passed.into_iter().map(|name| run(name, false)).collect();
+    tests.extend(
+        summaries
+            .iter()
+            .map(|(nodeid, _)| run(nodeid.clone(), true)),
+    );
     Report {
         failures,
         tests_run: tests_run(&lines),
+        tests,
+        ..Report::default()
     }
 }
 
@@ -130,14 +165,16 @@ fn sections<'a>(lines: &[&'a str]) -> Vec<Section<'a>> {
     out
 }
 
-/// Does a section header (`test_slugify`, `TestSlug.test_a`, `ERROR collecting x.py`) belong to
-/// this node id (`tests/test_text.py::TestSlug::test_a`)?
-fn matches_header(header: &str, nodeid: &str) -> bool {
+/// The section headers (`test_slugify`, `TestSlug.test_a`, `ERROR collecting x.py`) that this node
+/// id (`tests/test_text.py::TestSlug::test_a`) can have.
+fn headers(nodeid: &str) -> [String; 4] {
     let tail = nodeid.split_once("::").map_or(nodeid, |(_, t)| t);
-    header == tail.replace("::", ".")
-        || header == format!("ERROR collecting {nodeid}")
-        || header == format!("ERROR at setup of {tail}")
-        || header == format!("ERROR at teardown of {tail}")
+    [
+        tail.replace("::", "."),
+        format!("ERROR collecting {nodeid}"),
+        format!("ERROR at setup of {tail}"),
+        format!("ERROR at teardown of {tail}"),
+    ]
 }
 
 fn from_section(

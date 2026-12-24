@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::text::{block, wrap_up};
-use super::{Cx, Report};
+use super::{Cx, Report, TestRun};
 use crate::facts::own_frame;
 
 static COUNT: LazyLock<Regex> =
@@ -13,6 +13,44 @@ static COUNT: LazyLock<Regex> =
 /// `  1) shop`, and in the block for one test in one suite `  1) shop adds:`.
 static ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^  (\d+)\) (.*)$").expect("valid regex"));
+
+/// `    ✔ adds (12ms)`, on Windows also with `√`.
+static PASSED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^( {2,})[✔✓√] (.+?)(?: \(\d+ms\))?$").expect("valid regex"));
+static SUITE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^((?: {2})+)([^\s-].*)$").expect("valid regex"));
+
+/// The tests that passed, which mocha lists under their suites.
+fn passed(lines: &[&str]) -> Vec<TestRun> {
+    let mut tests = Vec::new();
+    let mut open: Vec<(usize, &str)> = Vec::new();
+    for line in lines {
+        // What follows is about those that failed.
+        if COUNT.captures(line).is_some_and(|c| &c[2] == "failing") {
+            break;
+        }
+        if let Some(c) = PASSED.captures(line) {
+            let depth = c[1].len();
+            let suites = open
+                .iter()
+                .filter(|(d, _)| *d < depth)
+                .map(|(_, name)| *name);
+            let name: Vec<&str> = suites.chain(c.get(2).map(|m| m.as_str())).collect();
+            tests.push(TestRun {
+                name: name.join(" › "),
+                ..TestRun::default()
+            });
+        } else if let Some(c) = SUITE.captures(line).filter(|_| !ANY_ENTRY.is_match(line)) {
+            let depth = c[1].len();
+            open.retain(|(d, _)| *d < depth);
+            open.push((depth, c.get(2).map_or("", |m| m.as_str())));
+        }
+    }
+    tests
+}
+
+static ANY_ENTRY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^ +\d+\) ").expect("valid regex"));
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let lines: Vec<&str> = log.lines().collect();
@@ -29,10 +67,15 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             start = Some(i + 1);
         }
     }
+    if tests_run.is_none() {
+        return Report::default();
+    }
+    let mut tests = passed(&lines);
     let Some(start) = start else {
         return Report {
-            failures,
             tests_run,
+            tests,
+            ..Report::default()
         };
     };
     let end = (start..lines.len())
@@ -59,10 +102,16 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             body += 1;
         }
         let name = title.join(" › ");
+        let name = name.trim_end_matches(':').to_string();
+        tests.push(TestRun {
+            name: name.clone(),
+            failed: Some(name.clone()),
+            ..TestRun::default()
+        });
         let (text, last) = block(&lines, body, stop);
         let place = own_frame(&text);
         failures.push(cx.failure(
-            Some(name.trim_end_matches(':').to_string()),
+            Some(name),
             place.as_ref().map(|(file, _)| cx.path(file)),
             place.map(|(_, line)| line),
             &text,
@@ -73,5 +122,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     Report {
         failures,
         tests_run,
+        tests,
+        ..Report::default()
     }
 }

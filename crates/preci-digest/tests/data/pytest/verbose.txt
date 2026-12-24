@@ -1,0 +1,24 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.9, pytest-8.4.2, pluggy-1.5.0 -- /opt/python/python.exe
+Fugue tests will be initialized with options:
+rootdir: /work/pytest
+plugins: anyio-4.11.0, Faker-25.9.2, fugue-0.9.1, langsmith-0.3.45, asyncio-0.23.3
+asyncio: mode=Mode.STRICT
+collecting ... collected 4 items
+
+test_shop.py::test_names[a b] PASSED                                     [ 25%]
+test_shop.py::test_names[c] PASSED                                       [ 50%]
+test_shop.py::test_price FAILED                                          [ 75%]
+test_shop.py::test_later SKIPPED (unconditional skip)                    [100%]
+
+================================== FAILURES ===================================
+_________________________________ test_price __________________________________
+
+    def test_price():
+>       assert 1 == 2
+E       assert 1 == 2
+
+test_shop.py:10: AssertionError
+=========================== short test summary info ===========================
+FAILED test_shop.py::test_price - assert 1 == 2
+=================== 1 failed, 2 passed, 1 skipped in 0.94s ====================

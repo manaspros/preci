@@ -1,11 +1,12 @@
 //! `cargo test` as it prints by itself, and the errors of rustc and clippy.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use super::text::block;
-use super::{Cx, Report, to_u32};
+use super::{Cx, Report, TestRun, to_u32};
 
 static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^---- (.+) stdout ----$").expect("valid regex"));
@@ -17,11 +18,16 @@ static RESULT: LazyLock<Regex> = LazyLock::new(|| {
 static FAILED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^test (.+) \.\.\. FAILED$").expect("valid regex"));
 
+static PASSED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^test (.+?)(?: - should panic)? \.\.\. ok$").expect("valid regex")
+});
+
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let lines: Vec<&str> = log.lines().collect();
     let mut tests_run = None;
     let mut failures = Vec::new();
     let mut named: Vec<(String, u64)> = Vec::new();
+    let mut tests = Vec::new();
     for (at, line) in lines.iter().enumerate() {
         if let Some(c) = RESULT.captures(line) {
             let of = |i: usize| c[i].parse::<u32>().unwrap_or(0);
@@ -29,6 +35,11 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         } else if let Some(c) = FAILED.captures(line) {
             let name = c[1].trim_end_matches(" - should panic").to_string();
             named.push((name, at as u64 + 1));
+        } else if let Some(c) = PASSED.captures(line) {
+            tests.push(TestRun {
+                name: c[1].to_string(),
+                ..TestRun::default()
+            });
         } else if let Some(c) = NAME.captures(line) {
             let end = (at + 1..lines.len())
                 .find(|&i| NAME.is_match(lines[i]) || lines[i] == "failures:")
@@ -38,8 +49,15 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         }
     }
     // A test that dies without a word has no block, but it failed all the same.
+    let said: HashSet<String> = failures.iter().filter_map(|f| f.test_id.clone()).collect();
     for (name, at) in named {
-        if !failures.iter().any(|f| f.test_id.as_ref() == Some(&name)) {
+        // cargo doesn't say here which binary a test is in.
+        tests.push(TestRun {
+            name: name.clone(),
+            failed: Some(name.clone()),
+            ..TestRun::default()
+        });
+        if !said.contains(&name) {
             let said = "failed without any output";
             failures.push(cx.failure(Some(name), None, None, said, None, Some((at, at))));
         }
@@ -53,6 +71,8 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     Report {
         failures,
         tests_run,
+        tests,
+        ..Report::default()
     }
 }
 

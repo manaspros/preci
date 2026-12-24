@@ -2,15 +2,20 @@
 //! report: a script, `make`, or a runner of a monorepo. Each parser takes only lines that its tool
 //! alone writes, so all of them read the same text.
 
-use super::{Cx, Report, biome, cargo, golangci, js_tests, lint_lines, mocha, mypy, node_test};
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::node_test;
+use super::{Cx, Report, TestRun, biome, cargo, golangci, js_tests, lint_lines, mocha, mypy};
 use super::{prettier, pytest, runners, tsc, unittest};
 
 /// A tool's own output. `lines[i]` is line `i + 1`.
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
-    let mut all = Report {
-        failures: Vec::new(),
-        tests_run: None,
-    };
+    let mut all = Report::default();
+    let mut known = HashSet::new();
+    let mut warnings = true;
     for part in runners::split(cx, log) {
         let text = part.text();
         let found = tools(cx, &text);
@@ -19,21 +24,25 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             all.tests_run = Some(all.tests_run.unwrap_or(0) + n);
         }
         for mut found in found {
+            warnings &= found.only_warnings || found.failures.is_empty();
+            // Two packages can have the same test.
+            all.tests.extend(found.tests.into_iter().map(|t| TestRun {
+                suite: part.name.to_string(),
+                ..t
+            }));
             for f in &mut found.failures {
                 part.place(f);
             }
             for f in found.failures {
-                let known = all.failures.iter().any(|g| {
-                    (&g.test_id, &g.file, g.line, &g.message)
-                        == (&f.test_id, &f.file, f.line, &f.message)
-                });
-                if !known {
+                let about = (f.test_id.clone(), f.file.clone(), f.line, f.message.clone());
+                if known.insert(about) {
                     all.failures.push(f);
                 }
             }
         }
     }
     all.failures.sort_by_key(|f| f.log_lines);
+    all.only_warnings = warnings && !all.failures.is_empty();
     all
 }
 
@@ -55,7 +64,10 @@ fn tools(cx: &Cx, text: &str) -> Vec<Report> {
     ]
 }
 
-/// Failed Go tests, which `go test` prints without `-json`.
+static GO_PASSED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*--- PASS: (\S+) \(").expect("valid regex"));
+
+/// Go tests, which `go test` prints without `-json`. Those that passed only with `-v`.
 fn go(cx: &Cx, text: &str) -> Report {
     let lines: Vec<&str> = text.lines().collect();
     let mut failures = Vec::new();
@@ -87,9 +99,22 @@ fn go(cx: &Cx, text: &str) -> Report {
             ));
         }
     }
+    let passed = lines.iter().filter_map(|l| GO_PASSED.captures(l));
+    let mut tests: Vec<TestRun> = passed
+        .map(|c| TestRun {
+            name: c[1].to_string(),
+            ..TestRun::default()
+        })
+        .collect();
+    tests.extend(failures.iter().map(|f| TestRun {
+        name: f.test_id.clone().unwrap_or_default(),
+        failed: f.test_id.clone(),
+        ..TestRun::default()
+    }));
     Report {
         failures,
-        tests_run: None,
+        tests,
+        ..Report::default()
     }
 }
 

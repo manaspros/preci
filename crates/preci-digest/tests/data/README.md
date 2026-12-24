@@ -74,3 +74,16 @@ Each was a small file added to the scratch copy only (not to the fixtures), capt
 - `src/api/typeerr.ts`: `export const n: number = "x";` and a use of an undefined name.
 - `app/typed.py`: a `-> int` function returning `"n/a"`, and `greet(42)` against `name: str`.
 - `calc/cleanup.go`: a function with `x := 1; x = 2; return x` (ineffassign).
+
+## Tests by name
+
+Small files of one failed, one skipped and two or three passed tests, to see which tests a run names
+(captured 2026-12-24):
+
+| File | Command |
+| --- | --- |
+| `unittest/verbose.txt` | `python -m unittest -v` (Python 3.12.9) |
+| `pytest/verbose.txt` | `python -m pytest -v` (8.4.2) |
+| `gotest/verbose.txt` | `go test -v ./...` |
+| `jest/vitest-verbose.txt` | `vitest run --reporter=verbose` (5.1.2) |
+| `jest/jest-verbose.txt` | `jest --verbose` |

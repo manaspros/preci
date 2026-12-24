@@ -39,12 +39,15 @@ mod mypy;
 mod node_test;
 mod prettier;
 mod pytest;
+mod ran;
 mod ruff;
 mod runners;
 mod sarif;
 mod text;
 mod tsc;
 mod unittest;
+
+pub use ran::{RanTests, Seen, TestRun};
 
 /// Longest `detail` kept for one failure, in characters.
 const MAX_DETAIL_CHARS: usize = 16_000;
@@ -67,9 +70,10 @@ pub struct Parsed {
     pub tests_run: Option<u32>,
     /// True when the failures came from a structured report rather than scraped text.
     pub structured: bool,
-    /// How many tests the text of the log says ran. Good enough to see that a selection of tests
-    /// matched something, but not to compare two commits: a log can be cut.
+    /// How many tests ran, by the report or by the text of the log.
     pub counted: Option<u32>,
+    /// The tests that the report or the log names as run. Not every tool names the ones that pass.
+    pub tests: RanTests,
 }
 
 impl Parsed {
@@ -79,14 +83,19 @@ impl Parsed {
             tests_run: None,
             structured: false,
             counted: None,
+            tests: RanTests::default(),
         }
     }
 }
 
 /// What a structured parser hands back; `parse_in` wraps it in [`Parsed`].
+#[derive(Default)]
 pub(crate) struct Report {
     pub failures: Vec<Failure>,
     pub tests_run: Option<u32>,
+    pub tests: Vec<TestRun>,
+    /// `failures` are findings that by themselves fail no run.
+    pub only_warnings: bool,
 }
 
 /// Parse a check's output, resolving absolute paths against the process's current directory.
@@ -113,6 +122,7 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
             tests_run: r.tests_run,
             structured: true,
             counted: r.tests_run,
+            tests: RanTests::new(r.tests),
         };
     }
     if let Some(kind) = input.parser
@@ -123,14 +133,23 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
             tests_run: r.tests_run,
             structured: false,
             counted: r.tests_run,
+            tests: RanTests::new(r.tests),
         };
     }
-    if let Some(r) = log_text(input.log).map(|log| text::parse(&cx, &log)) {
+    if let Some(log) = log_text(input.log) {
+        let mut r = text::parse(&cx, &log);
+        if r.only_warnings {
+            let end = r.failures.iter().filter_map(|f| f.log_lines).map(|l| l.1);
+            let below =
+                crate::fallback::below(input.check, input.kind, &log, end.max().unwrap_or(0));
+            r.failures.splice(0..0, below);
+        }
         return Parsed {
             failures: r.failures,
             tests_run: None,
             structured: false,
             counted: r.tests_run,
+            tests: RanTests::new(r.tests),
         };
     }
     Parsed::unreadable()
@@ -256,15 +275,9 @@ impl Cx<'_> {
     }
 }
 
-static ANSI: LazyLock<Regex> = LazyLock::new(|| {
-    // Real escapes, plus the `#x1B` spelling pytest's JUnit writer leaves when XML cannot hold
-    // the control character.
-    Regex::new(r"(?:\x1b|#x1B)\[[0-9;]*[A-Za-z]").expect("valid regex")
-});
-
-/// Remove colour codes and trim trailing whitespace on every line.
+/// Remove colour codes and other control sequences, and trim trailing whitespace on every line.
 fn clean(s: &str) -> String {
-    let s = ANSI.replace_all(s, "");
+    let s = crate::fallback::ANSI.replace_all(s, "");
     s.lines()
         .map(str::trim_end)
         .collect::<Vec<_>>()

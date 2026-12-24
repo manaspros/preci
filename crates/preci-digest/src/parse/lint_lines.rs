@@ -58,7 +58,8 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     }
     Report {
         // Only with a flag do warnings fail a run, and then there may be no error.
+        only_warnings: errors.is_empty() && !warnings.is_empty(),
         failures: if errors.is_empty() { warnings } else { errors },
-        tests_run: None,
+        ..Report::default()
     }
 }
