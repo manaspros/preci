@@ -415,3 +415,20 @@ fn what_is_sent_has_no_words_of_a_linter() {
     says(&sent, &["no-undef", "src/b.js:1"]);
     assert!(!sent.contains("is not defined"), "{sent}");
 }
+
+#[test]
+fn the_tools_own_count_is_found_behind_a_prefix_and_with_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    for (line, count) in [
+        ("      Tests  2 failed | 3 passed (5)", 2),
+        ("@m/api:test:       Tests  2 failed | 3 passed (5)", 2),
+        ("packages/api test:       Tests  2 failed | 3 passed (5)", 2),
+        ("@m/api: Tests:       2 failed, 3 passed, 5 total", 2),
+        ("===== 1 failed, 3 passed, 2 errors in 0.12s =====", 3),
+        ("===== 2 errors in 0.12s =====", 2),
+    ] {
+        std::fs::write(&log, format!("{line}\n")).unwrap();
+        assert_eq!(output::read(&log).unwrap().counted, Some(count), "{line}");
+    }
+}

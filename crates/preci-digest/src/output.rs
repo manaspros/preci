@@ -156,19 +156,29 @@ fn go_events(lines: &[(u64, String)]) -> Vec<(u64, String)> {
 fn counted(lines: &[(u64, String)]) -> Option<usize> {
     static COUNT: LazyLock<Regex> = LazyLock::new(|| {
         pattern(concat!(
-            r"^test result: FAILED\. \d+ passed; (\d+) failed;",
-            r"|^Found (\d+) errors?\b",
-            r"|^\s+(\d+) failing$",
-            r"|^(?:#|ℹ) fail (\d+)$",
-            r"|^=+ (?:.*\D)?(\d+) failed\b.* in [\d.]+s",
-            r"|^\s*Tests:?\s+(\d+) failed\b",
+            // turbo, pnpm, nx and lerna put the package in front.
+            r"^(?:[^\s:#]+[:#]\S+?: |\S+ [^\s:$]\S*?[:$] |[@\w][\w@./-]*: )?(?:",
+            r"test result: FAILED\. \d+ passed; (\d+) failed;",
+            r"|Found (\d+) errors?\b",
+            r"|\s+(\d+) failing$",
+            r"|(?:#|ℹ) fail (\d+)$",
+            r"|\s*Tests:?\s+(\d+) failed\b)",
         ))
     });
+    // pytest counts a test that can't start as an error.
+    static PYTEST: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"(?:^| )=+ (?:.*\D)?\d+ (?:failed|errors?)\b.* in [\d.]+s"));
+    static PART: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b(\d+) (?:failed|errors?)\b"));
     let mut sum = None;
     for (_, line) in lines {
         if let Some(c) = COUNT.captures(line) {
             let n = c.iter().skip(1).flatten().next()?.as_str().parse::<usize>();
             sum = Some(sum.unwrap_or(0) + n.unwrap_or(0));
+        } else if PYTEST.is_match(line) {
+            let n = PART
+                .captures_iter(line)
+                .filter_map(|c| c[1].parse::<usize>().ok());
+            sum = Some(sum.unwrap_or(0) + n.sum::<usize>());
         }
     }
     sum
