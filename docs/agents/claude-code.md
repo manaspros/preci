@@ -73,7 +73,7 @@ preci add memory
 ```
 
 It adds one more `PreToolUse` hook. When Claude wants to run `npm test`, the hook turns that into
-`preci run -- npm test`. [Your own commands](../concepts.md#your-own-commands) says what that does.
+`preci -- npm test`. [Your own commands](../concepts.md#your-own-commands) says what that does.
 `preci remove memory` takes the hook out again.
 
 The hook changes only one plain command that preci knows as a build, a test or a lint. It leaves everything
@@ -91,9 +91,11 @@ only, so the hook works around that:
 | The mode is `plan` or `dontAsk`, or the sandbox is on | nothing |
 | Rules on the command line (`--allowedTools`, `--disallowedTools`, `--settings`), or settings that preci can't read | nothing |
 
-- If you are asked about each changed command, allow it in its new form, such as
-  `Bash(preci run -- npm test)`. Don't allow `Bash(preci run *)`: that allows every command, because any can stand
-  behind it.
+- When Claude Code asks about a changed command, you can choose not to be asked again. It then allows exactly
+  this command, `Bash(preci -- npm test)`, and the hook goes on changing it.
+- Don't allow `Bash(preci -- *)` or `Bash(preci run *)`: that allows every command, because any can stand
+  behind it. Claude Code offers the second one by itself for the long form `preci run -- npm test`, so
+  the hook and preci's messages use the short one.
 - The hook doesn't see functions and aliases of your shell, or rules that you allowed for one session only.
 - If another hook changes the same command, Claude Code takes one of the two changes.
 

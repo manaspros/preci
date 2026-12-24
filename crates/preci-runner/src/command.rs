@@ -12,8 +12,11 @@ use preci_core::config::CheckDef;
 use preci_core::report::{Resource, Shortage, size_of};
 use preci_core::starter::Starter;
 
+pub use crate::budget::Ends;
+use crate::budget::Typed;
 use crate::governor::{Governed, Turn};
 use crate::process::{self, Outcome, Tree};
+use crate::streams::{self, Output};
 use crate::trouble::{self, Evidence};
 use crate::watch::{Seen, Watcher};
 
@@ -38,6 +41,8 @@ pub struct Command {
     /// It is known to be a check or a build, so it may run a second time. Anything else can have done
     /// something that must not happen twice.
     pub repeatable: bool,
+    /// Nothing waits for a server to end.
+    pub ends: Ends,
 }
 
 /// How it went.
@@ -48,9 +53,22 @@ pub enum Ending {
     /// As shells number it: 127 for a program that isn't there, 126 for one that can't be run.
     NotStarted { code: i32, why: String },
     /// There is no result.
-    NoMemory { shortage: Shortage, ran: bool },
-    /// Whoever started preci has ended, so nobody reads the output.
-    Abandoned,
+    NoMemory { shortage: Shortage, tries: Tries },
+    /// Whoever started preci has ended, so nobody reads the output. There is no result either.
+    Abandoned { ran: bool },
+}
+
+/// How often a command without a result was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tries {
+    None,
+    /// It may have changed something.
+    OnlyOne,
+    /// A second one would get no input, because the first has read it.
+    InputIsRead,
+    /// The output of the first is in a file or a pipe, and would mix with that of a second.
+    OutputHasBegun,
+    Two,
 }
 
 /// `tell` gets what there is to say meanwhile, a line at a time.
@@ -59,16 +77,25 @@ pub async fn run(command: &Command, by: &Governed, tell: impl Fn(String)) -> End
     let get = |name: &str| std::env::var(name).ok();
     let mut signals = Signals::listen();
     let starter = Starter::find();
-    let mut turn = Turn::join(by, &command.name, def, &command.root, get);
+    let (input, output) = streams::pipes();
+    let typed = Typed {
+        ends: command.ends,
+        input,
+        output,
+        shells: starter.shells(),
+    };
+    let starter = Some(starter).filter(|s| !s.is_let_go());
+    let mut turn = Turn::join(by, &command.name, def, &command.root, Some(typed), get);
+    let mut tries = Tries::None;
     loop {
         let waiting = turn.wait(def, &command.root, get, &tell);
         let share = tokio::select! {
             share = waiting => match share {
                 Ok(share) => share,
-                Err(shortage) => return Ending::NoMemory { shortage, ran: false },
+                Err(shortage) => return Ending::NoMemory { shortage, tries },
             },
             signal = signals.next() => return exited(128 + signal),
-            () = left_alone(&starter) => return Ending::Abandoned,
+            () = left_alone(starter.as_ref()) => return Ending::Abandoned { ran: false },
         };
         if !share.limits.shown().is_empty() {
             tell(format!(
@@ -76,6 +103,7 @@ pub async fn run(command: &Command, by: &Governed, tell: impl Fn(String)) -> End
                 share.workers, share.cores
             ));
         }
+        let before = Output::now();
         let started = Instant::now();
         let mut tree = match process::spawn_same(def, &share) {
             Ok(tree) => tree,
@@ -102,15 +130,13 @@ pub async fn run(command: &Command, by: &Governed, tell: impl Fn(String)) -> End
                     Err(_) => watched = false,
                 },
                 signal = signals.next() => pass_on(&tree, signal),
-                () = left_alone(&starter) => {
+                () = left_alone(starter.as_ref()) => {
                     end(&mut tree).await;
-                    return Ending::Abandoned;
+                    return Ending::Abandoned { ran: true };
                 }
             }
         };
         let seen = watcher.map(Watcher::finish).unwrap_or_default();
-        // Whatever it left behind goes now, as with a check.
-        tree.kill();
         let (code, signal) = match outcome {
             Outcome::Exited { code, signal, .. } => (code, signal),
             Outcome::WaitFailed(e) => {
@@ -137,24 +163,39 @@ pub async fn run(command: &Command, by: &Governed, tell: impl Fn(String)) -> End
                 .filter(|s| trouble::measured(&evidence, s.of) && s.of == Resource::Memory),
         };
         let Some(mut shortage) = shortage else {
+            tree.release();
             let code = code.unwrap_or_else(|| 128 + signal.unwrap_or(1));
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             turn.learn(code == 0, seen.peak, ms, share.workers);
             let hint = (code != 0).then(|| low(&seen)).flatten();
             return Ending::Exited { code, hint };
         };
+        tree.kill();
         shortage.running = seen.programs;
-        if command.repeatable && turn.again(share.workers, false) {
+        tries = if !command.repeatable {
+            Tries::OnlyOne
+        } else if tries != Tries::None {
+            Tries::Two
+        } else if !streams::input_can_be_read_again() {
+            Tries::InputIsRead
+        } else if !before.is_untouched() {
+            Tries::OutputHasBegun
+        } else {
+            // Until the second one is over.
+            Tries::None
+        };
+        if tries == Tries::None && turn.again(share.workers, false) {
+            tries = Tries::Two;
             tell(format!(
                 "not enough memory: {}. It runs once more from the start, alone and with fewer workers",
                 shortage.why
             ));
             continue;
         }
-        return Ending::NoMemory {
-            shortage,
-            ran: true,
-        };
+        if tries != Tries::Two {
+            turn.fewer_next(seen.peak, share.workers);
+        }
+        return Ending::NoMemory { shortage, tries };
     }
 }
 
@@ -177,7 +218,10 @@ async fn end(tree: &mut Tree) {
 }
 
 /// Resolves when a program that this preci was started through has ended.
-async fn left_alone(starter: &Starter) {
+async fn left_alone(starter: Option<&Starter>) {
+    let Some(starter) = starter else {
+        return std::future::pending().await;
+    };
     loop {
         tokio::time::sleep(LOOK_FOR_STARTER).await;
         if starter.is_gone() {

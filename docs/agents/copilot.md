@@ -37,7 +37,7 @@ missing and `preci add copilot` adds a second.
 ## Heavy builds and tests
 
 The part `memory` works only with Claude Code, and not with the Copilot CLI, so preci can't start its builds and tests safely by itself. Tell it, for example in
-`AGENTS.md`, to start them with `preci run -- <command>`. See
+`AGENTS.md`, to start them with `preci -- <command>`. See
 [Your own commands](../concepts.md#your-own-commands).
 
 ## Next

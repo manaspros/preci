@@ -210,6 +210,41 @@ pub(crate) fn ends(root: &Path, dir: &str, words: &[&str]) -> bool {
     read(&scripts, &call, &mut vec![]).is_none() && all_end(&scripts, &call, &mut vec![])
 }
 
+/// Whether a typed command runs a script that is a server or a watcher, by its name or by what it
+/// starts. False when nobody can tell.
+pub(crate) fn is_server(root: &Path, dir: &str, words: &[&str]) -> bool {
+    let Some(call) = script_call(words) else {
+        return false;
+    };
+    let folder = enter(&[], dir).and_then(|dir| match call.folder {
+        Some(to) => enter(&dir, to),
+        None => Some(dir),
+    });
+    let Some(folder) = folder else { return false };
+    let file = [folder, vec!["package.json".to_string()]]
+        .concat()
+        .join("/");
+    let text = read_optional(root, &file).ok().flatten();
+    let scripts = text.and_then(|text| crate::scripts::package_scripts(&text, &file).ok());
+    verdict::endless(&["x", call.script])
+        || scripts.is_some_and(|scripts| starts_server(&scripts, &call, &mut vec![]))
+}
+
+fn starts_server(scripts: &[(String, String)], call: &Call, seen: &mut Vec<String>) -> bool {
+    if seen.iter().any(|s| s == call.script) {
+        return false;
+    }
+    seen.push(call.script.to_string());
+    let text = scripts.iter().find(|(name, _)| name == call.script);
+    let commands = text.and_then(|(_, text)| shell::commands(text));
+    commands.unwrap_or_default().iter().any(|command| {
+        let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+        verdict::endless(&words)
+            || script_call(verdict::without_keywords(&words))
+                .is_some_and(|c| c.folder.is_none() && starts_server(scripts, &c, seen))
+    })
+}
+
 fn all_end(scripts: &[(String, String)], call: &Call, seen: &mut Vec<String>) -> bool {
     let name = call.script;
     if seen.iter().any(|s| s == name) {

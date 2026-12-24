@@ -348,6 +348,16 @@ impl Tree {
         }
     }
 
+    /// The command has ended by itself. What it left behind on purpose, such as the server of a build
+    /// tool, lives on, as it does without preci.
+    pub fn release(&mut self) {
+        #[cfg(windows)]
+        if let Meter::Job(job) = self.meter() {
+            crate::win32::release_job(&job);
+        }
+        self.settled = true;
+    }
+
     /// Kill whatever is left of the tree (best effort) and mark it settled.
     pub fn kill(&mut self) {
         let _ = self.child.start_kill();

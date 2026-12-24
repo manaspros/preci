@@ -88,7 +88,7 @@ Run the checks for this repo, or one command of your own after `--`
 
 ###### **Arguments:**
 
-* `<COMMAND>` — Run this command instead of the checks, and keep it from running the computer out of memory: `preci run -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there was not enough memory for a result
+* `<COMMAND>` — Run this command instead of the checks, and keep it from running the computer out of memory: `preci run -- npm test`, or `preci -- npm test` for short. Its output and exit code stay as they are. Exit code 3 means that there was not enough memory for a result
 
 ###### **Options:**
 

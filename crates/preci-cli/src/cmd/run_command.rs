@@ -1,5 +1,5 @@
-//! `preci run -- <command>`: any one command, protected like a check. It is no run of the checks:
-//! nothing of it is in the index, the pass cache or a signoff.
+//! `preci -- <command>`, short for `preci run -- <command>`: any one command, protected like a check.
+//! It is no run of the checks: nothing of it is in the index, the pass cache or a signoff.
 //!
 //! stdout belongs to the command. What preci has to say goes to stderr, and only when there is
 //! something to say.
@@ -10,15 +10,15 @@ use preci_core::git::Repo;
 use preci_core::report::Shortage;
 use preci_discover::typed;
 use preci_runner::Governed;
-use preci_runner::command::{Command, Ending, run};
+use preci_runner::command::{Command, Ending, Ends, Tries, run};
 
 pub(super) fn run_command(words: Vec<String>) -> i32 {
     let dir = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!(
-                "preci: the folder you are in can't be read ({e}). Go to another one, then run it again."
-            );
+            say(&format!(
+                "the folder you are in can't be read ({e}). Go to another one, then run it again."
+            ));
             return 1;
         }
     };
@@ -27,59 +27,86 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
     let root = repo.as_ref().and_then(|r| root_above(&dir, &r.root));
     let root = root.unwrap_or_else(|| dir.clone());
     let kind = typed::known(&root, &dir, &words);
-    let again = format!("preci run -- {}", line_of(&words));
+    let again = format!("preci -- {}", line_of(&words));
     let command = Command {
         name: name_of(&words),
         repeatable: kind.is_some(),
+        ends: match kind {
+            Some(_) => Ends::Yes,
+            None if typed::is_endless(&root, &dir, &words) => Ends::No,
+            None => Ends::Unsure,
+        },
         def: typed::definition(words, &dir, kind),
         root,
     };
     let by = governed(repo.as_ref(), &command.root, &dir);
-    let tell = |line: String| eprintln!("preci: {line}.");
+    let tell = |line: String| say(&format!("{line}."));
     match super::runtime().block_on(run(&command, &by, tell)) {
         Ending::Exited { code, hint } => {
             if let Some(hint) = hint {
-                eprintln!(
-                    "preci: {hint}. If the error above is about memory, run it again: {again}"
-                );
+                say(&format!(
+                    "{hint}. If the error above is about memory, run it again: {again}"
+                ));
             }
             code
         }
         Ending::NotStarted { code, why } => {
-            eprintln!("preci: {why}. Correct that, then run: {again}");
+            say(&format!("{why}. Correct that, then run: {again}"));
             code
         }
-        Ending::NoMemory { shortage, ran } => {
-            eprint!("{}", no_memory(&command, &shortage, ran, &again));
+        Ending::NoMemory { shortage, tries } => {
+            for line in no_memory(&command.name, &shortage, tries, &again) {
+                say(&line);
+            }
             3
         }
-        Ending::Abandoned => 1,
+        Ending::Abandoned { ran } => {
+            let what = if ran { "was stopped" } else { "did not start" };
+            say(&format!(
+                "`{}` {what}, because the shell or the agent that started it has ended. There is no result. With `nohup` in front it goes on without them. Run it again: {again}",
+                command.name
+            ));
+            3
+        }
     }
 }
 
+/// On stderr. Whoever started preci may have closed it, which must not end preci in a panic.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "preci: {line}");
+}
+
 /// Three lines: what happened, what used the memory, and what to do.
-fn no_memory(command: &Command, shortage: &Shortage, ran: bool, again: &str) -> String {
-    let name = &command.name;
-    let what = match (ran, shortage.computer) {
-        (false, _) => format!("`{name}` did not start. This is not a failure of the code"),
-        (true, true) => format!("`{name}` has no result. This is not a failure of the code"),
+fn no_memory(name: &str, shortage: &Shortage, tries: Tries, again: &str) -> [String; 3] {
+    let what = match (tries, shortage.computer) {
+        (Tries::None, _) => format!("`{name}` did not start. This is not a failure of the code"),
+        (_, true) => format!("`{name}` has no result. This is not a failure of the code"),
         // It says so in `why`: far more than before.
-        (true, false) => format!("`{name}` has no result"),
+        (_, false) => format!("`{name}` has no result"),
     };
     let most = match shortage.running.as_slice() {
         [] => String::new(),
-        all if ran => format!(" Most of the memory was used by {}.", all.join(", ")),
-        all => format!(" It waited for {}.", all.join(", ")),
+        all if tries == Tries::None => format!(" It waited for {}.", all.join(", ")),
+        all => format!(" Most of the memory was used by {}.", all.join(", ")),
     };
-    let then = if !ran || command.repeatable {
-        "Free some memory, then run"
-    } else {
-        "It was not run again, because it may have changed something. Look at that and free some memory, then run"
+    let then = match tries {
+        Tries::None | Tries::Two => "Free some memory, then run",
+        Tries::OnlyOne => {
+            "It was not run again, because it may have changed something. Look at that and free some memory, then run"
+        }
+        Tries::InputIsRead => {
+            "It was not run again, because it may have read its input. Free some memory, then run it with the same input"
+        }
+        Tries::OutputHasBegun => {
+            "It was not run again, because a part of its output may be written. Free some memory, then run"
+        }
     };
-    format!(
-        "preci: not enough memory: {what}.\npreci: {}.{most}\npreci: {then}: {again}\n",
-        upper_first(&shortage.why)
-    )
+    [
+        format!("not enough memory: {what}."),
+        format!("{}.{most}", upper_first(&shortage.why)),
+        format!("{then}: {again}"),
+    ]
 }
 
 fn upper_first(text: &str) -> String {

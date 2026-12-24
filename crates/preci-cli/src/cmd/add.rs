@@ -273,7 +273,7 @@ pub(crate) fn add_memory(opts: AddOpts) -> PartOutcome {
             fix: "preci add memory".into(),
         });
         out.message = format!(
-            "preci: {reason}. With another agent, start a build yourself with `preci run -- <command>`. Once Claude Code is installed, run `preci add memory`."
+            "preci: {reason}. With another agent, start a build yourself with `preci -- <command>`. Once Claude Code is installed, run `preci add memory`."
         );
         return out;
     }
@@ -283,7 +283,7 @@ pub(crate) fn add_memory(opts: AddOpts) -> PartOutcome {
             out.message = if opts.dry_run {
                 dry_run_note("preci add memory")
             } else {
-                "preci: Claude Code now starts plain builds and tests with `preci run --`. Undo it any time with `preci remove memory`.".into()
+                "preci: Claude Code now starts plain builds and tests with `preci --`. Undo it any time with `preci remove memory`.".into()
             };
             out
         }

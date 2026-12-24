@@ -207,10 +207,11 @@ when the push goes ahead.
 
 ### Your own commands
 
-`preci run -- <command>` runs any one command with the same protection, also outside a git repo:
+`preci -- <command>` runs any one command with the same protection, also outside a git repo. It is short for
+`preci run -- <command>`:
 
 ```sh
-preci run -- cargo test --workspace
+preci -- cargo test --workspace
 ```
 
 - It shares the budget and the line with all checks, gets the same limits for its workers and the same
@@ -219,13 +220,20 @@ preci run -- cargo test --workspace
   command has to wait, gets fewer workers or is stopped.
 - When memory runs out, preci stops the command and ends with exit code 3. It says that this is no
   failure of the code, what used most of the memory, and what to run next. That is never a pass.
-- A build, test or lint that preci knows then runs once more, alone and with fewer workers. Any other command
-  can have changed something, so it never runs twice.
+- A build, test or lint that preci knows then runs once more, alone and with fewer workers. That happens only
+  if the first try can't change the second: no input from a pipe or a file, and no output yet in a file. If
+  stdout is a pipe, preci can't tell, so there is no second try. Any other command can have changed something, so it never runs
+  twice. Without a second try the next run gets fewer workers.
 - If the command fails by itself while little memory was left, its own exit code stays, with a hint.
 - It is no run of the checks: it isn't in `preci status`, and doesn't count for a push, a saved pass
   or a signoff.
-- The command ends when the shell or the agent that started it does. So don't start a server with it that is
-  meant to stay.
+- The command ends when the shell or the agent that started it does. preci says so, with exit code 3. With
+  `nohup` in front the command goes on.
+- When the command has ended by itself, preci leaves alone what it left running, such as the servers of Gradle,
+  MSBuild or sccache.
+- Both ends of a pipe may use preci: `preci -- a | preci -- b` don't wait for each other.
+- Nothing waits for a dev server or a watcher that preci knows, such as `npm run dev`. preci can't know every
+  server, so start servers without it. If something waits for one, the line says so at once.
 - The time in the line, up to 10 minutes, counts for the time limit of an agent's shell tool. If the agent
   gives up, the command ends too.
 - On macOS and Linux a command that is started from a terminal gets a session of its own. It can read

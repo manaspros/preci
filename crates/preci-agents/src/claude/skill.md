@@ -20,9 +20,11 @@ A `guard:` line means preci caught something that looks like weakening the check
 
 ## Heavy builds and tests
 
-Start a build or a test run of your own with `preci run -- <command>`, such as `preci run -- npm test`. The output and the exit code stay the same. It waits until the command fits into the memory that is left, and stops it before the computer runs out.
+Start a build or a test run of your own with `preci -- <command>`, such as `preci -- npm test`. The output and the exit code stay the same. It waits until the command fits into the memory that is left, and stops it before the computer runs out.
 
 Exit code 3 with `not enough memory` means that there is no result: neither a pass nor a bug. Do not change code for it. Free some memory (stop servers and other builds that you started), then run the command that the last line names. If it happens again, run a smaller part or tell the user.
+
+Start servers and watchers (`npm run dev`) without preci: they never end, so they would hold memory that your tests need. A command in the background ends with the shell that started it; put `nohup` in front if it has to go on.
 
 ## Getting more detail
 

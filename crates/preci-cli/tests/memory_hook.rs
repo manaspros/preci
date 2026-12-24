@@ -142,7 +142,7 @@ fn read(out: &Output, payload: &Value) -> Did {
 }
 
 fn safe(command: &str) -> Did {
-    Did::Changed(format!("preci run -- {command}"))
+    Did::Changed(format!("preci -- {command}"))
 }
 
 #[test]
@@ -233,6 +233,7 @@ fn only_certain_commands_are_changed_and_exactly_so() {
         "jest",
         "./missing test",
         // Already safe.
+        "preci -- npm test",
         "preci run -- npm test",
         "preci run",
         "",
@@ -265,7 +266,7 @@ fn a_preci_that_is_not_on_the_path_is_called_by_its_own() {
         let mut cmd = desk.command();
         cmd.env("PATH", desk.path("bin"));
         let out = desk.send(cmd, &payload.to_string());
-        let expected = Did::Changed(format!("{start} run -- npm test"));
+        let expected = Did::Changed(format!("{start} -- npm test"));
         assert_eq!(read(&out, &payload), expected);
     }
 }
@@ -301,6 +302,7 @@ fn deny_and_ask_rules_keep_working() {
         "PowerShell(npm *)",
         "Bash(preci *)",
         "Bash(preci run -- npm test)",
+        "Bash(preci -- npm test)",
     ] {
         cases.push((USER, rule));
     }
@@ -334,7 +336,7 @@ fn allow_rules_lead_to_a_hint_and_never_to_other_questions() {
     let desk = Desk::new();
     let told = |did: Did, rule: &str| match did {
         Did::Told(text) => {
-            assert!(text.contains("`preci run -- npm test`"), "{text}");
+            assert!(text.contains("`preci -- npm test`"), "{text}");
             assert_eq!(text.lines().count(), 1, "{text}");
         }
         other => panic!("{rule}: {other:?}"),
@@ -343,6 +345,7 @@ fn allow_rules_lead_to_a_hint_and_never_to_other_questions() {
         "Bash(npm test)",
         "Bash(npm *)",
         "Bash(preci run *)",
+        "Bash(preci -- *)",
         "Bash(npm t*)",
     ] {
         desk.write(USER, &rules("allow", rule));
@@ -354,8 +357,8 @@ fn allow_rules_lead_to_a_hint_and_never_to_other_questions() {
         desk.write(USER, &rules("allow", rule));
         assert_eq!(desk.ask("npm test", "default"), safe("npm test"), "{rule}");
     }
-    let both = json!({"permissions": {"allow": ["Bash(npm test)", "Bash(preci run -- npm test)"]}});
-    desk.write(USER, &both.to_string());
+    let same = json!({"permissions": {"allow": ["Bash(preci -- npm test)"]}});
+    desk.write(USER, &same.to_string());
     assert_eq!(desk.ask("npm test", "default"), safe("npm test"));
     std::fs::remove_file(desk.path(USER)).unwrap();
     told(desk.ask("npm test", "auto"), "auto mode");
@@ -551,6 +554,6 @@ fn without_claude_code_the_part_says_what_to_do() {
     let out = cmd.args(["add", "memory"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("Claude Code was not found"), "{text}");
-    assert!(text.contains("`preci run -- <command>`"), "{text}");
+    assert!(text.contains("`preci -- <command>`"), "{text}");
     assert!(!Path::new(&desk.path("home/.claude")).exists());
 }

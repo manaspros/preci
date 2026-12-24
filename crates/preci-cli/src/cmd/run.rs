@@ -35,7 +35,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub json: bool,
     /// Run this command instead of the checks, and keep it from running the computer out of memory:
-    /// `preci run -- npm test`. Its output and exit code stay as they are. Exit code 3 means that
+    /// `preci run -- npm test`, or `preci -- npm test` for short. Its output and exit code stay as they are. Exit code 3 means that
     /// there was not enough memory for a result.
     #[arg(
         last = true,

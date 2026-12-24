@@ -65,6 +65,21 @@ impl Starter {
         self.chain.last().filter(|p| !shell(p))
     }
 
+    /// The ids of the shells. Two commands of one pipeline have at least one in common.
+    pub fn shells(&self) -> Vec<u32> {
+        let shell = |p: &&Process| p.command_line.as_deref().is_some_and(is_shell);
+        self.chain.iter().filter(shell).map(|p| p.id).collect()
+    }
+
+    /// Whether the command is to go on without whoever started it, as `nohup` says.
+    pub fn is_let_go(&self) -> bool {
+        let nohup = |p: &Process| {
+            let line = p.command_line.as_deref().unwrap_or_default();
+            program_of(line) == "nohup"
+        };
+        self.chain.iter().any(nohup) || ignores_hangup()
+    }
+
     /// Whether one of them has ended. Then nobody reads the output any more.
     pub fn is_gone(&self) -> bool {
         #[cfg(windows)]
@@ -85,6 +100,10 @@ impl Starter {
 
 /// `bash` for `/usr/bin/bash -c "npm test"`, `"C:\Program Files\Git\bin\bash.exe" -c x` and `-zsh`.
 fn is_shell(command_line: &str) -> bool {
+    SHELLS.contains(&program_of(command_line).as_str())
+}
+
+fn program_of(command_line: &str) -> String {
     let line = command_line.trim_start();
     let program = match line.strip_prefix('"') {
         Some(rest) => rest.split('"').next(),
@@ -93,7 +112,34 @@ fn is_shell(command_line: &str) -> bool {
     let name = program.unwrap_or_default().rsplit(['/', '\\']).next();
     let name = name.unwrap_or_default().to_ascii_lowercase();
     let name = name.trim_start_matches('-');
-    SHELLS.contains(&name.strip_suffix(".exe").unwrap_or(name))
+    name.strip_suffix(".exe").unwrap_or(name).to_string()
+}
+
+/// `nohup` starts a program with SIGHUP ignored.
+fn ignores_hangup() -> bool {
+    #[cfg(target_os = "linux")]
+    let mask = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            let line = text.lines().find_map(|l| l.strip_prefix("SigIgn:"));
+            Some(line?.trim().to_string())
+        });
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let mask = {
+        let mut cmd = crate::proc::command("ps");
+        cmd.args(["-o", "sigignore=", "-p", &std::process::id().to_string()]);
+        let out = cmd.stdin(std::process::Stdio::null()).output().ok();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    #[cfg(windows)]
+    let mask: Option<String> = None;
+    mask.is_some_and(|mask| has_hangup(&mask))
+}
+
+/// SIGHUP is signal 1, the lowest bit.
+fn has_hangup(mask: &str) -> bool {
+    let digits = mask.trim_start_matches("0x");
+    u128::from_str_radix(digits, 16).is_ok_and(|bits| bits & 1 == 1)
 }
 
 #[cfg(windows)]
@@ -190,6 +236,12 @@ mod tests {
         for line in ["claude --settings bash", "/opt/node /usr/bin/sh.js", ""] {
             assert!(!is_shell(line), "{line}");
         }
+    }
+
+    #[test]
+    fn reads_the_mask_of_ignored_signals() {
+        assert!(has_hangup("0000000000000001") && has_hangup("0x1001"));
+        assert!(!has_hangup("0000000000001006") && !has_hangup("") && !has_hangup("-"));
     }
 
     #[test]

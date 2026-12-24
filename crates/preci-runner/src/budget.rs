@@ -13,7 +13,8 @@
 //!
 //! No deadlock: when nothing runs, the first in line starts whatever it needs, a check never holds
 //! one place while it waits for another, and a preci inside a check ([`INSIDE`]) counts as part of
-//! that check. A waiter that no longer asks, such as a suspended process, holds nobody up.
+//! that check. Two commands of one pipeline ([`Typed`]) don't wait for each other, and nothing waits
+//! for a server to end. A waiter that no longer asks, such as a suspended process, holds nobody up.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -56,6 +57,50 @@ impl Need {
     }
 }
 
+/// Whether a command ends by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ends {
+    /// A check or a build.
+    #[default]
+    Yes,
+    /// Nobody can tell: it may be a server.
+    Unsure,
+    /// A dev server or a watcher.
+    No,
+}
+
+/// What is special about a command that somebody typed (`preci run --`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Typed {
+    pub ends: Ends,
+    /// The pipe that it reads from and the one that it writes to: the same text for both ends of a
+    /// pipe, and an empty one when the system doesn't tell which pipe it is.
+    pub input: Option<String>,
+    pub output: Option<String>,
+    /// The shells above it.
+    pub shells: Vec<u32>,
+}
+
+impl Typed {
+    /// Whether both are part of one pipeline. If one waits for the other to end, neither does: a pipe
+    /// fills up when nobody reads it. Something else may be between them.
+    fn is_piped_with(&self, other: &Typed) -> bool {
+        let differ = |a: &Option<String>, b: &Option<String>| {
+            a != b || a.as_deref().is_none_or(str::is_empty)
+        };
+        // Two that only share the pipes of their shell are beside each other.
+        let feeds = |a: &Typed, b: &Typed| {
+            a.output.is_some()
+                && b.input.is_some()
+                && differ(&a.output, &b.output)
+                && differ(&a.input, &b.input)
+        };
+        self.shells.iter().any(|id| other.shells.contains(id))
+            && (feeds(self, other) || feeds(other, self))
+    }
+}
+
 /// One check that runs, or waits to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {
@@ -77,6 +122,8 @@ pub struct Claim {
     /// Once it runs: what it may use and what it uses now.
     pub planned: u64,
     pub used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<Typed>,
     /// While it waits: how many others passed it, and when it last asked. From `line.json`.
     #[serde(skip)]
     pub passed: u32,
@@ -85,6 +132,10 @@ pub struct Claim {
 }
 
 impl Claim {
+    fn ends(&self) -> Ends {
+        self.typed.as_ref().map_or(Ends::Yes, |t| t.ends)
+    }
+
     fn key(&self) -> String {
         format!("{}/{}", self.owner, self.n)
     }
@@ -119,10 +170,19 @@ pub struct Waiting {
     pub for_: Vec<String>,
     /// Something of another preci runs, and nothing of this one.
     pub for_others_only: bool,
+    /// Those of `for_` that may be servers.
+    pub unsure: Vec<String>,
 }
 
 /// The workers and the memory `me` would start with beside `running`. `None`: it doesn't fit.
-fn fits(me: &Claim, running: &[&Claim], sharers: usize, machine: &Machine) -> Option<(usize, u64)> {
+/// `kept`: memory that others may still take.
+fn fits(
+    me: &Claim,
+    running: &[&Claim],
+    kept: u64,
+    sharers: usize,
+    machine: &Machine,
+) -> Option<(usize, u64)> {
     let most = me.most_workers.clamp(1, machine.cores.max(1));
     let mut workers = machine
         .cores
@@ -135,7 +195,8 @@ fn fits(me: &Claim, running: &[&Claim], sharers: usize, machine: &Machine) -> Op
     let free = machine
         .room
         .saturating_sub(machine.reserve())
-        .saturating_sub(promised);
+        .saturating_sub(promised)
+        .saturating_sub(kept);
     // With nothing beside it, waiting would not make more room. Fewer workers may help.
     let fewest = if running.is_empty() {
         1
@@ -175,8 +236,24 @@ pub fn decide(me: &Claim, claims: &[Claim], machine: &Machine, now: u64) -> Answ
         .iter()
         .filter(|c| c.running && c.key() != me.key())
         .collect();
+    let partner = |c: &&&Claim| match (&me.typed, &c.typed) {
+        (Some(me), Some(c)) => me.is_piped_with(c),
+        _ => false,
+    };
+    if running.iter().any(|c| partner(&c)) {
+        let least = (1, me.need.with(1));
+        let (workers, planned) = fits(me, &running, 0, claims.len(), machine).unwrap_or(least);
+        return Answer::Start { workers, planned };
+    }
+    // A server never makes room by ending, and what runs beside it may need it. So nothing waits for
+    // it, but what it takes is taken.
+    let (servers, running): (Vec<&Claim>, Vec<&Claim>) =
+        running.into_iter().partition(|c| c.ends() == Ends::No);
+    let left = |c: &&Claim| c.planned.saturating_sub(c.used);
+    let kept: u64 = servers.iter().map(left).sum();
     let before = before(me, claims, now);
-    let fits = |c: &Claim| fits(c, &running, claims.len(), machine);
+    let sharers = claims.len() - servers.len();
+    let fits = |c: &Claim| fits(c, &running, kept, sharers, machine);
     // One that can start does so first, and one that was passed often enough is passed no more.
     let must_wait = before
         .iter()
@@ -193,6 +270,11 @@ pub fn decide(me: &Claim, claims: &[Claim], machine: &Machine, now: u64) -> Answ
         place: before.len() + 1,
         for_: ahead.iter().map(|c| c.what.clone()).collect(),
         for_others_only: ahead.iter().all(|c| c.owner != me.owner),
+        unsure: ahead
+            .iter()
+            .filter(|c| c.ends() == Ends::Unsure)
+            .map(|c| c.what.clone())
+            .collect(),
     })
 }
 
@@ -549,9 +631,79 @@ mod tests {
             alone: false,
             planned: 0,
             used: 0,
+            typed: None,
             passed: 0,
             asked: 0,
         }
+    }
+
+    fn typed(mut c: Claim, input: Option<&str>, output: Option<&str>, shell: u32) -> Claim {
+        c.typed = Some(Typed {
+            ends: Ends::Unsure,
+            input: input.map(String::from),
+            output: output.map(String::from),
+            shells: vec![7, shell],
+        });
+        c
+    }
+
+    /// `a | b` in either order, also with something in between, and nothing else.
+    #[test]
+    fn only_commands_of_one_pipeline_start_beside_each_other() {
+        let starts = |first: Claim, second: Claim| {
+            let all = [running(first), second.clone()];
+            matches!(
+                decide(&second, &all, &machine(6), 5),
+                Answer::Start { workers: 1, .. }
+            )
+        };
+        let writer = |n| typed(claim(n, "a", 5), None, Some("p"), 1);
+        let reader = |n, pipe| typed(claim(n, "b", 5), Some(pipe), Some("out"), 1);
+        for pipe in ["p", "after tee", ""] {
+            assert!(starts(writer(1), reader(2, pipe)), "{pipe}");
+            assert!(starts(reader(1, pipe), writer(2)), "{pipe}");
+        }
+        // Both only have the pipes of their shell, or no pipe, or no shell in common.
+        let beside = |n| typed(claim(n, "a", 5), Some("in"), Some("out"), 1);
+        assert!(!starts(beside(1), beside(2)));
+        assert!(!starts(
+            typed(claim(1, "a", 5), None, Some("out"), 1),
+            beside(2)
+        ));
+        assert!(!starts(
+            typed(claim(1, "a", 5), None, None, 1),
+            reader(2, "p")
+        ));
+        let mut elsewhere = writer(1);
+        elsewhere.typed.as_mut().unwrap().shells = vec![9];
+        assert!(!starts(elsewhere, reader(2, "p")));
+        assert!(!starts(claim(1, "a", 5), reader(2, "p")));
+    }
+
+    #[test]
+    fn nothing_waits_for_a_server_and_its_memory_still_counts() {
+        let mut server = running(typed(claim(1, "s", 5), None, None, 1));
+        let me = claim(2, "b", 5);
+        let ask = |server: &Claim| decide(&me, &[server.clone(), me.clone()], &machine(9), 5);
+        let Answer::Wait(waiting) = ask(&server) else {
+            panic!("there is no room for both");
+        };
+        assert_eq!(waiting.unsure, ["s1"]);
+        server.typed.as_mut().unwrap().ends = Ends::No;
+        assert!(matches!(ask(&server), Answer::Start { .. }));
+        // Beside a check that ends, what the server may still take is missing.
+        let check = running(claim(3, "c", 1));
+        let small = claim(4, "d", 3);
+        let all = [server.clone(), check.clone(), small.clone()];
+        assert!(matches!(
+            decide(&small, &all, &machine(9), 5),
+            Answer::Wait(_)
+        ));
+        let all = [check, small.clone()];
+        assert!(matches!(
+            decide(&small, &all, &machine(9), 5),
+            Answer::Start { .. }
+        ));
     }
 
     fn running(mut c: Claim) -> Claim {

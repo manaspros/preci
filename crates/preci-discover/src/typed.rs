@@ -46,6 +46,14 @@ pub fn known(root: &Path, dir: &Path, words: &[String]) -> Option<CheckKind> {
     Some(kind)
 }
 
+/// Whether the command is known to go on until somebody stops it: a dev server, a watcher.
+pub fn is_endless(root: &Path, dir: &Path, words: &[String]) -> bool {
+    let all: Vec<&str> = words.iter().map(String::as_str).collect();
+    let place = dir.strip_prefix(root).ok().and_then(Path::to_str);
+    verdict::endless(&all)
+        || place.is_some_and(|dir| package::is_server(root, &dir.replace('\\', "/"), &all))
+}
+
 /// The words of `text`, if it is one plain command that means the same behind `preci run --`. `None`
 /// for anything that a shell does more with than split it at the spaces: a pipe, a variable, a
 /// pattern for file names.
@@ -113,6 +121,39 @@ mod tests {
         }
         for text in ["a @b", "a x,y", "a --% b", "a 'say \"x\"'", "a $b", "& a"] {
             assert_eq!(one_command(text, Syntax::PowerShell), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn knows_servers_and_watchers() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = r#"{"scripts": {"dev": "node x.js", "site": "vite", "up": "npm run site",
+            "test": "vitest run", "odd": "a $(b"}}"#;
+        std::fs::write(dir.path().join("package.json"), scripts).unwrap();
+        let endless = |text: &str| {
+            let words: Vec<String> = text.split(' ').map(String::from).collect();
+            is_endless(dir.path(), dir.path(), &words)
+        };
+        for text in [
+            "npm run dev",
+            "npm start",
+            "npm run site",
+            "npm run up",
+            "npx vite",
+            "nodemon x.js",
+            "npx vitest --watch",
+        ] {
+            assert!(endless(text), "{text}");
+        }
+        for text in [
+            "npm test",
+            "npm run odd",
+            "npm run none",
+            "node server.js",
+            "cargo test",
+            "make",
+        ] {
+            assert!(!endless(text), "{text}");
         }
     }
 

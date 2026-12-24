@@ -331,6 +331,7 @@ fn claim(n: u64, need: Need) -> Claim {
         alone: false,
         planned: 0,
         used: 0,
+        typed: None,
         passed: 0,
         asked: 0,
     }

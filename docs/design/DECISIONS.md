@@ -1070,3 +1070,16 @@
 - Limit: rules that a person allowed for one session, aliases and functions of the shell, and changes by other hooks are not visible to the hook.
 - Limit: on macOS and Linux a command from a terminal runs in its own session, without `/dev/tty` and Ctrl Z.
 - Affects: `preci_runner::command`, `preci_discover::typed`, `preci_core::starter`, `preci hook claude memory`.
+
+## A typed command never passes by its second try alone
+
+- Date: 2026-12-24
+- Problem: after a stop for memory, the second try got an empty input, because the first one had read the pipe. `echo "bad code" | preci run -- node test.js` passed. The output of both tries also ended up in one report.
+- Decision: a second try only when stdin is a terminal, the null device or closed, and when stdout is one of these or a file that has not changed since the start. A pipe on stdout counts as written, because nobody can tell. Otherwise exit code 3, and the next run gets a quarter of the workers.
+- Decision: after a normal end preci releases what the command left behind. Only a stop for memory or a lost starter kills the whole tree.
+- Decision: two commands in one pipeline don't wait for each other. preci knows them by a shell above both, a pipe on stdout of one and on stdin of the other. Commands that only share the pipes of their shell do wait. Both together may take too much, and then the watching stops one.
+- Decision: nothing waits for a command that is known as a server or a watcher. Its memory still counts. For a command that nobody knows, the waiting line says what to do if it is a server.
+- Decision: a command whose starter has ended says so and ends with 3. `nohup`, or SIGHUP ignored, turns that watching off.
+- Decision: `preci -- <command>` is short for `preci run -- <command>`, and the only form that preci suggests. Asked not to ask again, Claude Code 2.1.358 allows `preci run *` for the long form, which is every command, and exactly the one command for the short form (tried).
+- Limit: agents often connect stdout to a pipe or a file, so a second try is rare there.
+- Affects: `preci_runner::command`, `streams`, `budget::Typed`, `Tree::release`, `preci_core::starter`, `preci hook claude memory`.

@@ -53,7 +53,7 @@ Codex's own documentation calls hooks a guardrail, not a complete boundary. Add 
 ## Heavy builds and tests
 
 A Codex hook can only change a command if it also allows it, which would skip your approval, so preci can't start its builds and tests safely by itself. Tell it, for example in
-`AGENTS.md`, to start them with `preci run -- <command>`. See
+`AGENTS.md`, to start them with `preci -- <command>`. See
 [Your own commands](../concepts.md#your-own-commands).
 
 ## Windows

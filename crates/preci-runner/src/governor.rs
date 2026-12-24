@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use preci_core::config::CheckDef;
 use preci_core::report::{Resource, ResourceUse, Shortage, size_of};
 
-use crate::budget::{Answer, Budget, Claim, INSIDE, Need, Slot, Waiting, inside_another};
+use crate::budget::{Answer, Budget, Claim, INSIDE, Need, Slot, Typed, Waiting, inside_another};
 use crate::history::{self, Known};
 use crate::machine::Machine;
 use crate::tame::{self, Limits};
@@ -97,6 +97,7 @@ pub(crate) struct Turn {
     /// What it needs, as far as the kind of tool says it.
     guess: Need,
     what: String,
+    typed: Option<Typed>,
     slot: Option<Arc<Slot>>,
     /// Set for the second try.
     retry: Option<Retry>,
@@ -125,6 +126,7 @@ impl Turn {
         name: &str,
         def: &CheckDef,
         root: &Path,
+        typed: Option<Typed>,
         get: impl Fn(&str) -> Option<String>,
     ) -> Turn {
         let key = history::key(&by.scope, name, def);
@@ -149,6 +151,7 @@ impl Turn {
             known,
             own_limit: def.memory,
             what: format!("{name} of {}", by.place),
+            typed,
             slot: None,
             retry: None,
             waited: Duration::ZERO,
@@ -184,6 +187,7 @@ impl Turn {
             alone: self.retry.is_some(),
             planned: 0,
             used: 0,
+            typed: self.typed.clone(),
             passed: 0,
             asked: 0,
         };
@@ -317,6 +321,17 @@ impl Turn {
         true
     }
 
+    /// After a shortage without a second try: the next run starts with a quarter of the workers.
+    pub(crate) fn fewer_next(&self, peak: u64, workers: usize) {
+        if let Some(dir) = self.by.governor.dir.as_deref() {
+            history::remember(dir, &self.key, |known| {
+                known.measured(peak, workers, self.guess);
+                known.most_workers = Some((workers / 4).max(1));
+                known.limited_at = crate::budget::now_ms();
+            });
+        }
+    }
+
     /// Keep what this run showed for the next one.
     pub(crate) fn learn(&self, passed: bool, peak: u64, ms: u64, workers: usize) {
         let Some(dir) = self.by.governor.dir.as_deref() else {
@@ -368,8 +383,16 @@ fn line_of(w: &Waiting) -> String {
         0..=3 => String::new(),
         n => format!(" and {} more", n - 3),
     };
+    let server = match w.unsure.first() {
+        Some(name) => {
+            format!(
+                ". If that is a server (`{name}`), it never makes room: stop it and start it without preci"
+            )
+        }
+        None => String::new(),
+    };
     format!(
-        "waiting for memory, number {} in line, after {}{more}",
+        "waiting for memory, number {} in line, after {}{more}{server}",
         w.place,
         shown.collect::<Vec<_>>().join(", ")
     )

@@ -32,6 +32,7 @@
 //! --workers N               with --work: start N copies of this tool that each do all of it
 //! --like-jest               under a folder called `.git`: say that no tests were found and exit 0
 //! --wait-cap-ms N           give up waiting after N ms and exit 97 (default 60000)
+//! --leave-beating P        leave a process behind that writes to file P for 8 seconds
 //! --echo-stdin              copy stdin to stdout, byte for byte, until it ends
 //! --die-by N                end by signal N (Unix)
 //! ```
@@ -72,6 +73,7 @@ struct Opts {
     beat: Option<String>,
     spin: bool,
     echo_stdin: bool,
+    leave_beating: Option<String>,
     die_by: Option<u32>,
     work: u64,
     workers: usize,
@@ -161,6 +163,7 @@ fn parse(args: &[String]) -> Opts {
             "--echo-args" => o.echo_args = true,
             "--spin" => o.spin = true,
             "--echo-stdin" => o.echo_stdin = true,
+            "--leave-beating" => o.leave_beating = Some(text(a, it.next())),
             "--die-by" => o.die_by = Some(num(a, it.next())),
             "--work" => o.work = num(a, it.next()),
             "--workers" => o.workers = num(a, it.next()),
@@ -263,6 +266,15 @@ fn main() {
             fs::write(p, child.id().to_string())
                 .unwrap_or_else(|e| die(&format!("write {p}: {e}")));
         }
+    }
+    if let Some(path) = &o.leave_beating {
+        let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("current_exe: {e}")));
+        #[allow(clippy::zombie_processes)]
+        Command::new(exe)
+            .args(["--beat", path, "--sleep-ms", "8000"])
+            .env_remove("PRECI_FAKE_ARGS")
+            .spawn()
+            .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
     }
     let workers = std::env::var("GOMAXPROCS")
         .ok()

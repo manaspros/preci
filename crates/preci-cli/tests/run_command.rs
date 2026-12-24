@@ -189,8 +189,7 @@ fn a_program_that_is_not_there_is_no_failed_test() {
     let text = err(&out);
     assert!(text.contains("is not installed"), "{text}");
     assert!(
-        text.trim_end()
-            .ends_with("preci run -- no-such-program-x test"),
+        text.trim_end().ends_with("preci -- no-such-program-x test"),
         "{text}"
     );
     let out = desk.with_env(preci_command(), &desk.path("a"));
@@ -328,7 +327,7 @@ fn too_much_is_stopped_with_three_lines_and_an_unknown_command_never_runs_twice(
         "{text}"
     );
     assert!(lines[2].contains("may have changed something"), "{text}");
-    assert!(lines[2].contains(": preci run -- "), "{text}");
+    assert!(lines[2].contains(": preci -- "), "{text}");
     assert_eq!(desk.read("starts").lines().count(), 1, "it ran twice");
     // The other one is small, and never noticed.
     std::fs::write(&go, "").unwrap();
@@ -343,18 +342,21 @@ fn a_known_command_runs_again_with_fewer_workers_and_passes() {
     desk.computer(2_000, 100_000);
     // 200 MB with all workers, and 50 with a quarter of them. preci stops nothing below 64.
     let each = (200 / cores()).max(1).to_string();
-    let run = piped(&mut desk.pytest(&[
-        "--append-to",
-        &desk.text("starts"),
-        "--allocate-mb-per-worker",
-        &each,
-        "--print-env",
-        "gomaxprocs",
-        "--touch-file",
-        &desk.text("up"),
-        "--sleep-ms",
-        "9000",
-    ]));
+    let run = desk
+        .pytest(&[
+            "--append-to",
+            &desk.text("starts"),
+            "--allocate-mb-per-worker",
+            &each,
+            "--touch-file",
+            &desk.text("up"),
+            "--sleep-ms",
+            "9000",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     until("it has its memory", || desk.path("up").exists());
     desk.computer(2_000, 40);
     let out = run.wait_with_output().unwrap();
@@ -362,10 +364,10 @@ fn a_known_command_runs_again_with_fewer_workers_and_passes() {
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert_eq!(desk.read("starts").lines().count(), 2, "{text}");
     assert!(text.contains("It runs once more"), "{text}");
-    let said = String::from_utf8_lossy(&out.stdout).into_owned();
-    let last = said.trim_end().rsplit("GOMAXPROCS=").next().unwrap();
-    let workers: usize = last.parse().unwrap_or_else(|_| panic!("no limit: {said}"));
-    assert!((1..=(cores() / 4).max(1)).contains(&workers), "{said}");
+    let last = text.lines().last().unwrap().split("at most ").nth(1);
+    let workers = last.and_then(|l| l.split(' ').next()?.parse::<usize>().ok());
+    let workers = workers.unwrap_or_else(|| panic!("no limit: {text}"));
+    assert!((1..=(cores() / 4).max(1)).contains(&workers), "{text}");
 }
 
 #[test]
@@ -374,7 +376,12 @@ fn a_known_command_that_never_fits_has_no_result() {
     desk.computer(2_000, 100_000);
     let args = greedy(&desk);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let run = piped(&mut desk.pytest(&args));
+    let run = desk
+        .pytest(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     until("it has its memory", || desk.path("up").exists());
     desk.computer(2_000, 40);
     let out = run.wait_with_output().unwrap();
@@ -382,8 +389,7 @@ fn a_known_command_that_never_fits_has_no_result() {
     assert_eq!(out.status.code(), Some(3), "{text}");
     assert_eq!(desk.read("starts").lines().count(), 2, "{text}");
     assert!(
-        text.trim_end()
-            .ends_with("then run: preci run -- pytest -q"),
+        text.trim_end().ends_with("then run: preci -- pytest -q"),
         "{text}"
     );
 }
@@ -499,6 +505,226 @@ fn preci_inside_preci_does_not_wait_for_itself() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "stdout line 0");
 }
 
+// ---- a second try only when it means the same ----
+
+/// A known command that runs out of memory once. With `stdin` and `stdout` as given: what it said,
+/// and how often it started.
+fn short_of_memory(desk: &Desk, args: &[&str], stdin: Stdio, stdout: Stdio) -> (Output, usize) {
+    desk.computer(2_000, 100_000);
+    let each = (200 / cores()).max(1).to_string();
+    let (starts, up) = (desk.text("starts"), desk.text("up"));
+    let own = [
+        "--append-to",
+        &starts,
+        "--allocate-mb-per-worker",
+        &each,
+        "--touch-file",
+        &up,
+        "--sleep-ms",
+        "7000",
+    ];
+    let mut cmd = desk.pytest(&[args, &own[..]].concat());
+    cmd.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
+    let mut run = cmd.spawn().unwrap();
+    // It has read this before the memory runs out.
+    if let Some(mut pipe) = run.stdin.take() {
+        pipe.write_all(b"bad code").unwrap();
+    }
+    until("it has its memory", || desk.path("up").exists());
+    desk.computer(2_000, 40);
+    let out = run.wait_with_output().unwrap();
+    let count = desk.read("starts").lines().count();
+    (out, count)
+}
+
+/// The first try has read what was piped in. A second one would see an empty input, and pass.
+#[test]
+fn piped_input_allows_no_second_try() {
+    let desk = Desk::new();
+    let (out, starts) = short_of_memory(&desk, &["--echo-stdin"], Stdio::piped(), Stdio::null());
+    let text = err(&out);
+    assert_eq!((out.status.code(), starts), (Some(3), 1), "{text}");
+    assert!(text.contains("not run again"), "{text}");
+    assert!(text.trim_end().ends_with("preci -- pytest -q"), "{text}");
+
+    let desk = Desk::new();
+    std::fs::write(desk.path("input"), "bad code").unwrap();
+    let file = std::fs::File::open(desk.path("input")).unwrap();
+    let (out, starts) = short_of_memory(&desk, &["--echo-stdin"], file.into(), Stdio::null());
+    assert_eq!((out.status.code(), starts), (Some(3), 1), "{}", err(&out));
+}
+
+/// A report with the output of both tries is broken, so it must not come with a pass.
+#[test]
+fn output_of_a_stopped_try_never_becomes_part_of_a_pass() {
+    let says = ["--stdout-lines", "1"];
+    let desk = Desk::new();
+    let (out, starts) = short_of_memory(&desk, &says, Stdio::null(), Stdio::piped());
+    assert_eq!((out.status.code(), starts), (Some(3), 1), "{}", err(&out));
+
+    let desk = Desk::new();
+    let file = std::fs::File::create(desk.path("report")).unwrap();
+    let (out, starts) = short_of_memory(&desk, &says, Stdio::null(), file.into());
+    assert_eq!((out.status.code(), starts), (Some(3), 1), "{}", err(&out));
+    assert_eq!(desk.read("report").matches("stdout line 0").count(), 1);
+
+    // Nothing is in the file yet, so the second try makes a whole one.
+    let desk = Desk::new();
+    let file = std::fs::File::create(desk.path("report")).unwrap();
+    let (out, starts) = short_of_memory(&desk, &[], Stdio::null(), file.into());
+    assert_eq!((out.status.code(), starts), (Some(0), 2), "{}", err(&out));
+}
+
+/// After a stop the next run of the command gets fewer workers, since there was no second try.
+#[test]
+fn the_next_run_after_a_stop_gets_fewer_workers() {
+    let desk = Desk::new();
+    let (out, _) = short_of_memory(&desk, &[], Stdio::piped(), Stdio::null());
+    assert_eq!(out.status.code(), Some(3), "{}", err(&out));
+    desk.computer(16_000, 12_000);
+    let out = desk
+        .pytest(&["--print-env", "GOMAXPROCS"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let workers = format!("GOMAXPROCS={}", (cores() / 4).max(1));
+    assert_eq!(said.trim(), workers);
+}
+
+// ---- commands that need each other ----
+
+/// `text` in the shell of this system.
+fn in_shell(desk: &Desk, text: &str) -> Command {
+    #[cfg(windows)]
+    let cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = sandboxed("cmd");
+        cmd.raw_arg(format!("/D /S /C \"{text}\""));
+        cmd
+    };
+    #[cfg(unix)]
+    let cmd = {
+        let mut cmd = sandboxed("sh");
+        cmd.args(["-c", text]);
+        cmd
+    };
+    desk.with_env(cmd, &desk.path("a"))
+}
+
+fn quoted(path: impl AsRef<Path>) -> String {
+    format!("\"{}\"", path.as_ref().display())
+}
+
+/// Each waits for the other: the second for the output of the first, and the first for the room of
+/// the second, or the second for that of the first, which can't write any more.
+#[test]
+fn two_runs_in_a_pipe_do_not_wait_for_each_other() {
+    let desk = Desk::new();
+    // Room for one.
+    desk.computer(8_000, 880);
+    let (preci, tool) = (quoted(preci_exe()), quoted(fake_tool_path()));
+    let started = Instant::now();
+    // More than a pipe holds.
+    let first = format!("{preci} -- {tool} --stdout-lines 3 --bytes 300000");
+    let line = format!("{first} | {preci} -- {tool} --echo-stdin --exit 4");
+    let mut cmd = in_shell(&desk, &line);
+    let out = cmd.env("PRECI_TEST_WAIT_MS", "90000").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", err(&out));
+    assert!(
+        out.stdout.len() >= 300_000,
+        "{} {}",
+        out.stdout.len(),
+        err(&out)
+    );
+    assert!(started.elapsed() < Duration::from_secs(60), "{}", err(&out));
+}
+
+/// Two that only share an output are no pipeline, and keep to the budget.
+#[cfg(unix)]
+#[test]
+fn two_runs_beside_each_other_still_share_the_budget() {
+    let desk = Desk::new();
+    desk.computer(8_000, 1_064);
+    std::fs::create_dir_all(desk.path("count")).unwrap();
+    let count = quoted(desk.path("count"));
+    let one = format!(
+        "{} -- {} --count-in {count} --sleep-ms 900",
+        quoted(preci_exe()),
+        quoted(fake_tool_path())
+    );
+    let out = in_shell(&desk, &format!("{one} & {one}; wait"))
+        .output()
+        .unwrap();
+    assert_eq!(desk.read("count/most").trim(), "1", "{}", err(&out));
+}
+
+/// Tests that need a server must not wait for the server to end.
+#[test]
+fn a_dev_server_holds_nobody_up() {
+    let desk = Desk::new();
+    desk.computer(8_000, 880);
+    let bin = desk.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let name = format!("nodemon{}", std::env::consts::EXE_SUFFIX);
+    std::fs::copy(fake_tool_path(), bin.join(name)).unwrap();
+    let up = desk.text("up");
+    let mut server = desk.run(&["nodemon", "server.js"]);
+    let args = ["--touch-file", &up, "--sleep-ms", "60000"].join("\n");
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    server
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("PRECI_FAKE_ARGS", args);
+    let mut server = piped(&mut server);
+    until("the server runs", || Path::new(&up).exists());
+    let out = desk
+        .tool(&["--exit", "0"])
+        .env("PRECI_TEST_WAIT_MS", "4000")
+        .output()
+        .unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert!(!err(&out).contains("waiting"), "{}", err(&out));
+}
+
+/// preci can't know that `my-server` goes on for ever, but it can say what to do.
+#[test]
+fn behind_an_unknown_command_the_line_says_what_to_do_at_once() {
+    let desk = Desk::new();
+    desk.computer(8_000, 880);
+    let up = desk.text("up");
+    let mut first = piped(&mut desk.tool(&["--touch-file", &up, "--sleep-ms", "60000"]));
+    until("the first one runs", || Path::new(&up).exists());
+    let mut second = desk.tool(&["--exit", "0"]);
+    let out = second.env("PRECI_TEST_WAIT_MS", "1500").output().unwrap();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let text = err(&out);
+    let line = text.lines().find(|l| l.contains("waiting")).expect(&text);
+    assert!(line.contains("If that is a server"), "{text}");
+    assert!(line.contains("without preci"), "{text}");
+}
+
+/// sccache, Gradle and MSBuild leave a server behind on purpose.
+#[test]
+fn a_server_that_the_command_left_behind_lives_on() {
+    let desk = Desk::new();
+    let beat = desk.path("beat");
+    // The tool itself ends, and what it started goes on for some seconds.
+    let args = ["--leave-beating", &desk.text("beat"), "--exit", "0"];
+    let out = desk
+        .tool(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(out.success());
+    until("it beats", || beat.exists());
+    assert!(!is_quiet(&beat), "preci ended it");
+}
+
 // ---- whoever waited is gone ----
 
 #[test]
@@ -542,6 +768,65 @@ fn a_killed_agent_leaves_nothing_behind() {
     shell.kill().unwrap();
     shell.wait().unwrap();
     until("the command has ended", || is_quiet(&beat));
+}
+
+/// A background command that is stopped with its shell says so, and has no result.
+#[test]
+fn an_abandoned_command_says_so_and_has_no_result() {
+    let desk = Desk::new();
+    let beat = desk.path("beat");
+    let said = desk.path("said");
+    let preci = quoted(preci_exe());
+    let line = format!(
+        "{preci} -- {} --beat {} --sleep-ms 60000",
+        quoted(fake_tool_path()),
+        quoted(&beat)
+    );
+    let mut cmd = in_shell(&desk, &line);
+    cmd.stdout(Stdio::null());
+    cmd.stderr(std::fs::File::create(&said).unwrap());
+    let mut shell = cmd.spawn().unwrap();
+    until("the command runs", || beat.exists());
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    until("preci has said it", || {
+        desk.read("said").contains("stopped")
+    });
+    let text = desk.read("said");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("no result"), "{text}");
+    assert!(text.contains(" preci -- "), "{text}");
+    until("the command has ended", || is_quiet(&beat));
+}
+
+/// `nohup` says that the command is to go on without whoever started it.
+#[test]
+fn with_nohup_it_lives_on() {
+    let desk = Desk::new();
+    let beat = desk.path("beat");
+    // Without the one in `bin`, which only starts this one.
+    #[cfg(windows)]
+    let bash = preci_core::git::program_of_git("usr/bin/bash.exe").unwrap();
+    #[cfg(unix)]
+    let bash = "sh";
+    let path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let line = format!(
+        "/usr/bin/nohup '{}' -- '{}' --beat '{}' --sleep-ms 9000 > /dev/null 2>&1 & read -r wait",
+        path(&preci_exe()),
+        path(&fake_tool_path()),
+        path(&beat)
+    );
+    let mut cmd = desk.with_env(sandboxed(bash), &desk.path("a"));
+    cmd.args(["-c", &line])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut shell = cmd.spawn().unwrap();
+    until("the command runs", || beat.exists());
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!is_quiet(&beat), "it was stopped");
 }
 
 /// Agents start preci without a console. Windows would then open a window for the command.

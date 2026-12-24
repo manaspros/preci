@@ -1,4 +1,4 @@
-//! `preci hook claude memory`: starts a plain build or test of Claude with `preci run --`.
+//! `preci hook claude memory`: starts a plain build or test of Claude with `preci --`.
 //!
 //! Claude Code looks up its permission rules for the command that a hook hands back, and not for
 //! the one that Claude wanted to run. So a new command could get past a deny rule, or past a
@@ -45,9 +45,13 @@ struct Candidate {
 
 fn answer(stdin: &str) -> Option<HookResponse> {
     let found = candidate(stdin)?;
-    let safe = format!("{} run -- {}", this_preci(found.syntax)?, found.text);
+    let safe = format!("{} -- {}", this_preci(found.syntax)?, found.text);
     let old = [found.text.clone(), found.words.join(" ")];
-    let new = [safe.clone(), format!("preci run -- {}", found.text)];
+    let new = [
+        safe.clone(),
+        format!("preci -- {}", found.text),
+        format!("preci run -- {}", found.text),
+    ];
     let rules = Rules::read(&found.cwd)?;
     if rules.sandbox || rules.stand_against(&old) || rules.stand_against(&new) || told_by_flags() {
         return None;
@@ -234,7 +238,10 @@ impl Rules {
     fn allow_both_or_none(&self, old: &[String], new: &[String]) -> bool {
         let could = |forms| self.allow.iter().any(|rule| could_match(rule, forms));
         let surely = |form| self.allow.iter().any(|rule| surely_matches(rule, form));
-        (!could(old) && !could(new)) || (surely(&old[0]) && surely(&new[0]))
+        // "Don't ask again" for the new command, which has the old one in it, word for word.
+        self.allow.contains(&new[0])
+            || (!could(old) && !could(new))
+            || (surely(&old[0]) && surely(&new[0]))
     }
 }
 
