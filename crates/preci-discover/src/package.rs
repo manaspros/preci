@@ -26,15 +26,27 @@ type Folder = Vec<String>;
 /// that the step starts in.
 pub(crate) fn held_back(root: &Path, dir: Option<&str>, step: &str) -> Option<NotHere> {
     let start = enter(&vec![], dir.unwrap_or("."))?;
-    let mut reader = Reader {
-        root,
-        seen: HashSet::new(),
-        packages: None,
-    };
+    let mut reader = Reader::new(root);
     let (mut reason, folder) = reader.text(&start, step, None)?;
     // The command would run in another folder than the step.
     reason.check = reason.check.filter(|_| folder == start);
     Some(reason)
+}
+
+/// Every command that a step runs, also in the scripts that it starts.
+pub(crate) fn commands_of(root: &Path, dir: Option<&str>, step: &str) -> Vec<String> {
+    let mut reader = Reader::new(root);
+    if let Some(start) = enter(&vec![], dir.unwrap_or(".")) {
+        reader.text(&start, step, None);
+    }
+    reader.commands
+}
+
+/// Whether a package of the workspace has this script.
+pub(crate) fn a_package_has(root: &Path, script: &str) -> bool {
+    let all = packages(root);
+    all.iter()
+        .any(|p| p.scripts.iter().any(|(s, _)| s == script))
 }
 
 /// The folder `to`, seen from `from`. `None` if it isn't inside the repo or not known.
@@ -82,9 +94,20 @@ struct Reader<'r> {
     root: &'r Path,
     seen: HashSet<String>,
     packages: Option<Vec<Package>>,
+    /// Those that were read.
+    commands: Vec<String>,
 }
 
-impl Reader<'_> {
+impl<'r> Reader<'r> {
+    fn new(root: &'r Path) -> Reader<'r> {
+        Reader {
+            root,
+            seen: HashSet::new(),
+            packages: None,
+            commands: vec![],
+        }
+    }
+
     /// Every command of a step or script.
     fn text(&mut self, start: &Folder, text: &str, inside: Option<Inside>) -> Found {
         let mut now = Some(start.clone());
@@ -117,6 +140,7 @@ impl Reader<'_> {
         inside: Option<Inside>,
     ) -> Found {
         let nowhere = vec![];
+        self.commands.push(words.join(" "));
         // The words of the step itself are judged in `verdict`.
         let harm = inside.and_then(|_| verdict::script_harm(words));
         let line = || match inside {
@@ -139,6 +163,9 @@ impl Reader<'_> {
             ));
         }
         let folder = folder?;
+        if let Some(why) = self.hooks(words) {
+            return Some((why, folder.clone()));
+        }
         if let Some(file) = self.database_of(folder, words) {
             let why = NotHere {
                 why: Why::Services,
@@ -362,6 +389,45 @@ impl Reader<'_> {
         // Another language starts its commands from texts: `system! "bin/rails db:prepare"`.
         let mut texts = text.lines().flat_map(|l| l.split('"').skip(1).step_by(2));
         texts.find_map(|line| self.text(folder, line, inside))
+    }
+
+    /// Hooks that repair what they find. `pre-commit` has no way to only look.
+    fn hooks(&self, words: &[&str]) -> Option<NotHere> {
+        const REPAIR: &str = "\
+            black isort ruff-format prettier end-of-file-fixer trailing-whitespace pretty-format-json \
+            mixed-line-ending double-quote-string-fixer fix-byte-order-marker gofmt go-fmt \
+            terraform_fmt nixfmt shfmt clang-format autoflake pyupgrade add-trailing-comma \
+            requirements-txt-fixer file-contents-sorter rustfmt cargo-fmt fmt taplo-format";
+        if !words
+            .windows(2)
+            .any(|w| tool_name(w[0]) == "pre-commit" && w[1] == "run")
+        {
+            return None;
+        }
+        let file = ".pre-commit-config.yaml";
+        let text = read_optional(self.root, file).ok()??;
+        let doc: Value = serde_norway::from_str(&text).ok()?;
+        let repos = doc.get("repos")?.as_sequence()?.iter();
+        let hooks = repos
+            .filter_map(|r| r.get("hooks")?.as_sequence())
+            .flatten();
+        let mut hooks = hooks.filter_map(|hook| {
+            let id = hook.get("id")?.as_str()?;
+            let args = hook.get("args").and_then(Value::as_sequence);
+            let args = args.into_iter().flatten().filter_map(Value::as_str);
+            let args: Vec<&str> = args.collect();
+            let looks = args.iter().any(|a| ["--check", "--diff"].contains(a));
+            let fixes = args
+                .iter()
+                .any(|a| a.starts_with("--fix") || *a == "--write" || *a == "-w");
+            ((verdict::listed(REPAIR, id) && !looks) || fixes).then(|| id.to_string())
+        });
+        hooks.next().map(|id| NotHere {
+            why: Why::Rewrites,
+            line: format!("{file}: {id}"),
+            check: None,
+            is_check: true,
+        })
     }
 
     /// The file that says that the tests of a web app use a database on a server.

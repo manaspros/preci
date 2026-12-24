@@ -119,7 +119,7 @@ fn workflow_run_steps() {
 
     let lint = by_name(&checks, "build/lint");
     assert_eq!(lint.def.r#where, Where::Local);
-    assert_eq!(lint.def.run, ["echo \"lint ok\""]);
+    assert_eq!(lint.def.run, ["git --version && echo \"lint ok\""]);
     assert!(lint.def.shell);
     assert_eq!(lint.origin, ".github/workflows/ci.yml#build");
     assert_eq!(by_name(&checks, "build/test").def.kind, CheckKind::Test);
@@ -152,14 +152,14 @@ fn workflow_expressions_and_duplicate_names() {
     let fx = fixture("empty");
     fx.write(
         ".github/workflows/ci.yaml",
-        "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo one\n      - run: echo one\n      - run: echo ${{ secrets.TOKEN }}\n      - name: In dir\n        working-directory: app\n        run: |\n          npm ci\n          npm test\n",
+        "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make one\n      - run: make one\n      - run: echo ${{ secrets.TOKEN }}\n      - name: In dir\n        working-directory: app\n        run: |\n          npm ci\n          npm test\n",
     );
     let checks = discover(&fx.repo).unwrap();
     assert_eq!(
         names(&checks),
         [
-            "t/echo-one",
-            "t/echo-one-2",
+            "t/make-one",
+            "t/make-one-2",
             "t/echo-secrets-token",
             "t/in-dir"
         ]
@@ -861,7 +861,7 @@ fn package_scripts_are_read() {
         (&root, "run: npm run format:check", None),
         (&root, "run: npm run unit", None),
         (&root, "run: npm run types", None),
-        (&root, "run: npm run e2e", None),
+        (&root, "run: npm run e2e", Some((Why::EndToEnd, None))),
         // Not found, so the name counts.
         (&root, "run: npm run test:unit", None),
         (&[], "run: npm run lint", None),
@@ -893,13 +893,16 @@ fn package_scripts_are_read() {
         r#"{"scripts":{"ci":"npm run lint && npm test","lint":"eslint . --fix","test":"jest"}}"#,
     );
     let checks = discover(&fx.repo).unwrap();
-    assert_eq!(names(&checks), ["test", "lint"]);
+    assert_eq!(names(&checks), ["test", "lint", "ci"]);
     assert_eq!(held(&checks[0]), None);
+    // The linter runs without its `--fix`, and the script with it is only offered.
+    assert_eq!(held(&checks[1]), None);
+    assert_eq!(checks[1].def.run, ["npx eslint ."]);
     assert_eq!(
-        held(&checks[1]),
+        held(&checks[2]),
         Some((Why::Rewrites, Some("npx eslint .")))
     );
-    assert_eq!(checks[1].def.r#where, Where::Remote);
+    assert_eq!(checks[2].def.r#where, Where::Remote);
 }
 
 #[test]

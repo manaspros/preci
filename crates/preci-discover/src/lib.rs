@@ -17,6 +17,7 @@
 mod ci_entry;
 mod condition;
 mod conventions;
+mod gaps;
 mod needs;
 mod package;
 mod scripts;
@@ -219,10 +220,8 @@ pub enum DiscoverError {
     Parse { path: String, reason: String },
 }
 
-/// One discovery source: looks under a repo root and returns the checks it finds, if any.
-type Finder = fn(&Path) -> Result<Vec<DiscoveredCheck>, DiscoverError>;
-
-/// Find the checks to run for `repo`, using the highest-precedence source that has any.
+/// Find the checks to run for `repo`, using the highest-precedence source that has any, and the
+/// repo's own scripts for the lint, types and unit tests that it doesn't have.
 ///
 /// An empty repo is not an error: it yields `Ok(vec![])`, and the caller decides what to tell
 /// the user. A `.preci.yml` that exists but is invalid *is* an error, so a typo never silently
@@ -239,20 +238,31 @@ pub fn discover_detected(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverEr
 
 fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let root = repo.root.as_path();
-    let sources: [Finder; 5] = [
-        preci_yml,
-        ci_entry::discover,
-        workflows::discover,
-        scripts::discover,
-        conventions::discover,
-    ];
-    for find in sources.into_iter().skip(usize::from(!with_config)) {
-        let found = find(root)?;
+    if with_config {
+        let found = preci_yml(root)?;
         if !found.is_empty() {
             return Ok(found);
         }
     }
-    Ok(vec![])
+    let runs = |c: &DiscoveredCheck| c.def.r#where == Where::Local;
+    let mut entry = ci_entry::discover(root)?;
+    // One command that a person made for it does all.
+    if matches!(&entry[..], [only] if runs(only)) {
+        return Ok(entry);
+    }
+    let mut found = match entry.iter().any(runs) {
+        true => std::mem::take(&mut entry),
+        false => workflows::discover(root)?,
+    };
+    if found.is_empty() {
+        found = scripts::discover(root)?;
+    }
+    if found.is_empty() {
+        found = conventions::discover(root)?;
+    }
+    gaps::fill(root, &mut found)?;
+    found.extend(entry);
+    Ok(found)
 }
 
 fn preci_yml(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
@@ -368,15 +378,38 @@ pub(crate) fn slugify(text: &str) -> String {
 
 /// The package manager a JS repo uses, judged by its lockfile. Defaults to npm.
 pub(crate) fn package_manager(root: &Path) -> &'static str {
-    if is_file(root, "pnpm-lock.yaml") {
-        "pnpm"
-    } else if is_file(root, "yarn.lock") {
-        "yarn"
-    } else if is_file(root, "bun.lockb") || is_file(root, "bun.lock") {
-        "bun"
-    } else {
-        "npm"
-    }
+    package_manager_in(root, "")
+}
+
+/// The same for the project in `folder`. Without a lockfile of its own, `packageManager` counts, and
+/// then the lockfile at the root.
+pub(crate) fn package_manager_in(root: &Path, folder: &str) -> &'static str {
+    let folder = root.join(folder);
+    let by_lockfile = |folder: &Path| {
+        let files = [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lockb", "bun"),
+            ("bun.lock", "bun"),
+            ("package-lock.json", "npm"),
+        ];
+        let mut files = files.into_iter();
+        files.find_map(|(file, name)| folder.join(file).is_file().then_some(name))
+    };
+    let by_field = |folder: &Path| {
+        let text = std::fs::read_to_string(folder.join("package.json")).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let name = value.get("packageManager")?.as_str()?;
+        let names = ["pnpm", "yarn", "bun", "npm"];
+        names
+            .into_iter()
+            .find(|n| name.split('@').next() == Some(n))
+    };
+    by_lockfile(&folder)
+        .or_else(|| by_field(&folder))
+        .or_else(|| by_lockfile(root))
+        .or_else(|| by_field(root))
+        .unwrap_or("npm")
 }
 
 /// True when a Makefile or justfile line defines the target/recipe `name`: it starts at

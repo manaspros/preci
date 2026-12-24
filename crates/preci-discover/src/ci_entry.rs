@@ -35,11 +35,8 @@ fn judged(root: &Path, mut check: DiscoveredCheck) -> DiscoveredCheck {
     let command = check.def.run.join(" ");
     let held = package::held_back(root, None, &command).or_else(|| {
         // The name of the entry point says enough. A step has to be known.
-        let known = check.name == "ci" || verdict::judge(&command, None, false).is_ok();
-        (!known).then(|| {
-            let judged = verdict::judge(&command, None, false);
-            judged.expect_err("just judged")
-        })
+        let judged = (check.name != "ci").then(|| verdict::judge(&command, None, false));
+        judged.and_then(Result::err)
     });
     if let Some(reason) = held {
         check.def.r#where = Where::Remote;

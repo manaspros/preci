@@ -966,7 +966,7 @@ const STORES: &str = "\
     database db postgres postgresql pg mysql mariadb redis mongo mongodb rabbitmq amqp kafka \
     elasticsearch opensearch memcached minio mssql sqlserver clickhouse cassandra neo4j valkey";
 
-fn names_a_store(name: &str) -> bool {
+pub(crate) fn names_a_store(name: &str) -> bool {
     has(name, STORES) || name.starts_with("PG")
 }
 

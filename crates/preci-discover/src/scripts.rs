@@ -99,7 +99,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
 }
 
 /// The script `npm init` writes, which only prints an error. It is not a test suite.
-fn is_placeholder(command: &str) -> bool {
+pub(crate) fn is_placeholder(command: &str) -> bool {
     command.contains("no test specified")
 }
 
