@@ -12,10 +12,18 @@ use preci_core::config::{Mode, Trigger};
 use serde::Deserialize;
 
 pub use super::command_match::Sends;
-use super::command_match::{Shell, find_trigger};
+use super::command_match::{Shell, TriggerMatch, find_in_either, find_trigger};
 
 /// Printed (on stderr, exit 0) whenever preci itself breaks.
 pub const FAIL_OPEN_MESSAGE: &str = "preci: internal error, not blocking (see preci doctor)";
+
+/// The tool of an agent that doesn't say whether it runs PowerShell or bash. See
+/// [`super::find_in_either`].
+pub const EITHER_SHELL: &str = "PowerShell or bash";
+
+/// The name for the shell tool of an agent that calls every shell the same. On Windows the
+/// default is PowerShell, but several of them can start bash as well.
+pub(crate) const ANY_SHELL: &str = if cfg!(windows) { EITHER_SHELL } else { "Bash" };
 
 /// How long the checks of a blocking hook may run before preci stops them. Checks that are done by
 /// then count. For the others the push goes ahead, and the agent reads that they were not checked.
@@ -325,16 +333,13 @@ fn real_path(dir: &str) -> PathBuf {
 /// the command. `None` means "not a push or PR": exit 0 at once.
 pub fn match_pre_tool_use(stdin: &str) -> Option<Matched> {
     let payload: Payload = serde_json::from_str(stdin).ok()?;
-    if !matches!(payload.tool_name.as_deref(), Some("Bash" | "PowerShell")) {
-        return None;
-    }
-    let command = payload.tool_input?.command?;
-    let shell = if payload.tool_name.as_deref() == Some("PowerShell") {
-        Shell::PowerShell
-    } else {
-        Shell::Posix
+    let find: fn(&str) -> Option<TriggerMatch> = match payload.tool_name?.as_str() {
+        "Bash" => |command| find_trigger(command, Shell::Posix),
+        "PowerShell" => |command| find_trigger(command, Shell::PowerShell),
+        EITHER_SHELL => find_in_either,
+        _ => return None,
     };
-    let found = find_trigger(&command, shell)?;
+    let found = find(&payload.tool_input?.command?)?;
     let started_in = payload.cwd.filter(|c| !c.as_os_str().is_empty());
     // `cd <dir> && git push` and `git -C <dir> push` push that repo, not the one Claude works in.
     let cwd = match found.dir.filter(|_| !found.elsewhere) {
@@ -361,11 +366,20 @@ pub fn match_pre_tool_use(stdin: &str) -> Option<Matched> {
 
 /// PreToolUse: run the checks before a push or PR.
 pub fn pre_tool_use(stdin: &str, backend: &dyn HookBackend) -> HookResponse {
+    check_push(stdin, backend, false)
+}
+
+/// [`pre_tool_use`] for Claude Code, which a second hook wakes when a run in the background fails.
+pub fn pre_tool_use_in_claude(stdin: &str, backend: &dyn HookBackend) -> HookResponse {
+    check_push(stdin, backend, true)
+}
+
+fn check_push(stdin: &str, backend: &dyn HookBackend, wakes: bool) -> HookResponse {
     let Some(mut m) = match_pre_tool_use(stdin) else {
         return HookResponse::pass();
     };
     m.look_at_folder();
-    let mut response = answer(&m, backend);
+    let mut response = answer(&m, backend, wakes);
     let unseen = m.not_seen();
     if !unseen.is_empty() {
         response.say_first(&unseen);
@@ -373,7 +387,7 @@ pub fn pre_tool_use(stdin: &str, backend: &dyn HookBackend) -> HookResponse {
     response
 }
 
-fn answer(m: &Matched, backend: &dyn HookBackend) -> HookResponse {
+fn answer(m: &Matched, backend: &dyn HookBackend, wakes: bool) -> HookResponse {
     let old_mark = || match m.trigger {
         // The commits of this folder are not the ones that are pushed.
         Trigger::Push if !m.elsewhere && m.sends != Sends::Nothing => {
@@ -386,7 +400,7 @@ fn answer(m: &Matched, backend: &dyn HookBackend) -> HookResponse {
     if let Some(mark) = before.as_ref().filter(|mark| mark.holds) {
         return HookResponse::block(mark.text.clone());
     }
-    let mut response = decide(m, backend).unwrap_or_else(|e| match e {
+    let mut response = decide(m, backend, wakes).unwrap_or_else(|e| match e {
         BackendError::Config(problem) => HookResponse::block(config_block_message(&problem)),
         BackendError::Unchecked(problem) => {
             HookResponse::context("PreToolUse", &unchecked_message(&problem))
@@ -408,7 +422,11 @@ fn answer(m: &Matched, backend: &dyn HookBackend) -> HookResponse {
     response
 }
 
-fn decide(m: &Matched, backend: &dyn HookBackend) -> Result<HookResponse, BackendError> {
+fn decide(
+    m: &Matched,
+    backend: &dyn HookBackend,
+    wakes: bool,
+) -> Result<HookResponse, BackendError> {
     let cwd = m.cwd.as_deref();
     let mode = backend.mode(cwd, m.trigger);
     if mode == Ok(None) {
@@ -433,11 +451,14 @@ fn decide(m: &Matched, backend: &dyn HookBackend) -> Result<HookResponse, Backen
         if let Some(call) = &m.call {
             backend.started_for(cwd, &id, call)?;
         }
+        let then = if wakes {
+            format!("If they fail you will be told; to see the result now run `preci wait {id}`.")
+        } else {
+            format!("Nobody will tell you how they end. To see it, run `preci wait {id}`.")
+        };
         return Ok(HookResponse::context(
             "PreToolUse",
-            &format!(
-                "{note}preci started the checks in the background (run {id}). If they fail you will be told; to see the result now run `preci wait {id}`."
-            ),
+            &format!("{note}preci started the checks in the background (run {id}). {then}"),
         ));
     }
     let mut summary = backend.run(cwd, m.trigger)?;

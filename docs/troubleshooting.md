@@ -52,7 +52,9 @@ preci approve policy
 
 It lists the commands. If you trust them, type the code that it shows, then push again.
 
-An agent gets `needs a human at a terminal` and has to ask you.
+An agent gets `needs a human at a terminal` and has to ask you. If you get it yourself, a variable that
+coding agents set, such as `AGENT`, is set in your terminal. The message names it. Open a terminal that no
+agent started, or unset the variable there.
 
 If only some of the checks are new, the others run. `The push is held: the shared rules require lint.`
 means that one of the new ones is required by the shared checks, so the push waits for the approval.

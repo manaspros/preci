@@ -203,6 +203,9 @@ fn copilot_add_then_remove_restores_bytes() {
         assert_eq!(entries[0]["args"], json!(["hook", "copilot", sub]));
         assert_eq!(entries[0]["timeoutSec"], 1560);
         assert!(entries[0].get("command").is_none());
+        // Without it preci would start for every tool call.
+        let matcher = (event == "PreToolUse").then(|| json!("Bash"));
+        assert_eq!(entries[0].get("matcher"), matcher.as_ref());
     }
     let server = read_json(&mcp)["mcpServers"]["preci"].clone();
     assert_eq!(server["type"], "local");

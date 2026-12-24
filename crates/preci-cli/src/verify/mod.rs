@@ -449,17 +449,15 @@ fn ticket(
     })
 }
 
-/// The coding agent that started this run, by the variables that agents set.
+/// The coding agent that started this run.
 fn agent() -> Option<String> {
-    let agents = [
-        ("CLAUDECODE", "claude"),
-        ("CODEX_SANDBOX", "codex"),
-        ("CURSOR_AGENT", "cursor"),
-        ("COPILOT_AGENT", "copilot"),
-    ];
-    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    let found = agents.iter().find(|(name, _)| set(name))?;
-    Some(found.1.to_string())
+    agent_in(&|name| std::env::var(name).ok())
+}
+
+/// The name goes into a signed result, so a build server with a variable `AGENT` is not one.
+fn agent_in(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let agent = preci_core::agent::detect(env).filter(|_| preci_core::agent::reads_output(env));
+    agent.map(|agent| agent.name.to_string())
 }
 
 // --- the result ----------------------------------------------------------------------------------
@@ -801,4 +799,27 @@ pub(crate) fn remarks(run: &VerifiedRun) -> Vec<String> {
         );
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_server_is_not_named_as_an_agent() {
+        let named = |pairs: &[(&str, &str)]| {
+            let env = |name: &str| {
+                let pair = pairs.iter().find(|(n, _)| *n == name)?;
+                Some(pair.1.to_string())
+            };
+            agent_in(&env)
+        };
+        assert_eq!(named(&[("AGENT", "linux-3"), ("CI", "true")]), None);
+        assert_eq!(named(&[("AGENT", "1")]).as_deref(), Some("other"));
+        assert_eq!(
+            named(&[("AI_AGENT", "x"), ("CI", "true")]).as_deref(),
+            Some("other")
+        );
+        assert_eq!(named(&[]), None);
+    }
 }
