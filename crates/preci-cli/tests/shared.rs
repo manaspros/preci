@@ -93,6 +93,9 @@ impl World {
         }
         fs::write(w.path("gitconfig"), config).unwrap();
         w.create_central("ci", central);
+        // What `origin` names. preci asks it for its newest `main`.
+        fs::create_dir_all(w.bare("app")).unwrap();
+        git(&w.bare("app"), &["init", "-q", "--bare", "-b", "main"]);
         git(&w.app(), &["init", "-q", "-b", "main"]);
         git(&w.app(), &["config", "core.autocrlf", "false"]);
         let url = "https://github.com/acme/app.git";
@@ -155,6 +158,8 @@ impl World {
     fn commit_on_main(&self) {
         git(&self.app(), &["add", "-A"]);
         git(&self.app(), &["commit", "-q", "-m", "x"]);
+        let bare = self.bare("app").display().to_string();
+        git(&self.app(), &["push", "-q", &bare, "HEAD:refs/heads/main"]);
         let main = "refs/remotes/origin/main";
         git(&self.app(), &["update-ref", main, "HEAD"]);
     }

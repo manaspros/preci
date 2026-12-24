@@ -379,6 +379,16 @@ fn offline_the_known_checks_run_and_their_age_is_said() {
     assert_eq!(w.checks(), ["unit"]);
 }
 
+/// `origin/main` is left, and no remote has that name.
+#[test]
+fn without_the_remote_there_is_nobody_to_ask_and_nothing_to_say() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    let main = git(&w.app(), &["rev-parse", "origin/main"]);
+    git(&w.app(), &["remote", "remove", "origin"]);
+    git(&w.app(), &["update-ref", "refs/remotes/origin/main", &main]);
+    assert_eq!(w.git_push(), (0, String::new()));
+}
+
 /// A server that takes the connection and never answers, and one that wants a password.
 #[test]
 fn a_remote_that_hangs_or_asks_for_a_password_does_not_hold_the_push() {

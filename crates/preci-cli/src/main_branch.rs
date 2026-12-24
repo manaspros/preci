@@ -136,6 +136,12 @@ pub(crate) fn look(repo: &Repo) {
     let Some((remote, _)) = branch.split_once('/') else {
         return;
     };
+    // A ref of a remote that is not set up any more. There is nobody to ask, and nothing to say.
+    let mut url = repo.command();
+    let url = url.args(["remote", "get-url", remote]).output();
+    if url.is_ok_and(|out| !out.status.success()) {
+        return;
+    }
     // In an org, the signed run asks for itself, right before it signs.
     if crate::resolve::org_of(repo).is_ok_and(|org| org.is_some()) {
         return;
