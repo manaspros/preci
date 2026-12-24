@@ -21,7 +21,7 @@ pub fn detect_mode(
     stdout_is_tty: bool,
 ) -> OutputMode {
     let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
-    if agent_flag || preci_core::agent::detect(env).is_some() {
+    if agent_flag || preci_core::agent::reads_output(env) {
         return OutputMode::Agent;
     }
     if !stdout_is_tty && !set("PRECI_HUMAN") {

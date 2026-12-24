@@ -58,8 +58,8 @@ const KNOWN: [Agent; 6] = [
 /// An agent that only says that it is one. `AI_AGENT` means nothing else.
 const SOME_AGENT: Agent = agent("other", &["AI_AGENT"]);
 
-/// The same, but this name is short enough to have another meaning on a build server, so it does
-/// not count where `CI` is set.
+/// The same, but this name is short enough to have another meaning on a build server. So where `CI`
+/// is set it doesn't count for the output and the time limit.
 const MAYBE_AGENT: Agent = agent("other", &["AGENT"]);
 
 /// Every variable that selects an agent. A test that must not look like one removes them all.
@@ -74,6 +74,13 @@ fn set(get: Get, name: &str) -> bool {
     get(name).is_some_and(|value| !value.is_empty())
 }
 
+fn in_ci(get: Get) -> bool {
+    get("CI").is_some_and(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        !matches!(value.as_str(), "" | "0" | "false")
+    })
+}
+
 /// All agents that `get` shows: an agent can start another one.
 fn found(get: Get) -> Vec<Agent> {
     let here = |agent: &Agent| agent.vars.iter().any(|name| set(get, name));
@@ -81,7 +88,7 @@ fn found(get: Get) -> Vec<Agent> {
     if !known.is_empty() {
         return known;
     }
-    if here(&SOME_AGENT) || (here(&MAYBE_AGENT) && !set(get, "CI")) {
+    if here(&SOME_AGENT) || here(&MAYBE_AGENT) {
         return vec![SOME_AGENT];
     }
     Vec::new()
@@ -101,8 +108,21 @@ pub fn detect_now() -> Option<Agent> {
     detect(&|name| std::env::var(name).ok())
 }
 
+/// Whether an agent reads the output and has a time limit. Unlike [`detect`], which decides about
+/// what only a person may do, this can take a build server for one.
+pub fn reads_output(get: Get) -> bool {
+    detect(&|name| match name {
+        "AGENT" if in_ci(get) => None,
+        _ => get(name),
+    })
+    .is_some()
+}
+
 /// How long the agent waits for a command. With one agent inside another, the shorter time.
 pub fn command_limit(get: Get) -> Option<Duration> {
+    if !reads_output(get) {
+        return None;
+    }
     let limit = |agent: Agent| {
         let ms = agent.limit_var.and_then(get).and_then(|v| v.parse().ok());
         ms.map_or(agent.limit, Duration::from_millis)
@@ -160,9 +180,29 @@ mod tests {
     }
 
     #[test]
-    fn a_build_server_with_a_variable_called_agent_is_not_an_agent() {
-        assert_eq!(name(&[("AGENT", "linux-3"), ("CI", "true")]), None);
-        assert_eq!(name(&[("AI_AGENT", "x"), ("CI", "true")]), Some("other"));
+    fn a_build_server_with_a_variable_called_agent_gets_the_view_of_a_person() {
+        let seen = |pairs: &[(&str, &str)]| {
+            let env = env(pairs);
+            let limited = command_limit(&env).is_some();
+            assert_eq!(limited, reads_output(&env), "{pairs:?}");
+            limited
+        };
+        for ci in ["true", "1", "woodpecker"] {
+            assert!(!seen(&[("AGENT", "linux-3"), ("CI", ci)]), "{ci}");
+            assert!(seen(&[("AI_AGENT", "x"), ("CI", ci)]), "{ci}");
+            assert!(seen(&[("CODEX_THREAD_ID", "t"), ("CI", ci)]), "{ci}");
+        }
+        for no_ci in ["", "0", "false", "False"] {
+            assert!(seen(&[("AGENT", "1"), ("CI", no_ci)]), "{no_ci:?}");
+        }
+    }
+
+    /// What only a person may do is refused when in doubt.
+    #[test]
+    fn ci_hides_no_agent_from_what_asks_who_it_is() {
+        for var in variables() {
+            assert!(name(&[(var, "1"), ("CI", "true")]).is_some(), "{var}");
+        }
     }
 
     #[test]

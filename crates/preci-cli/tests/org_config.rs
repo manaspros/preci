@@ -585,8 +585,10 @@ fn agent_cannot_approve() {
     let org = Org::new();
     org.release(1, &enforced(&check("secrets", 0)));
     let c = org.repo("web");
-    for name in preci_core::agent::variables() {
+    let with_ci = |ci| preci_core::agent::variables().map(move |name| (name, ci));
+    for (name, ci) in with_ci("").chain(with_ci("true")) {
         let mut cmd = c.preci();
+        cmd.env("CI", ci);
         // Even one that knows the code.
         cmd.args(["approve", "policy"])
             .env(name, "1")

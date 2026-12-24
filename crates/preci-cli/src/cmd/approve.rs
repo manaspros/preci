@@ -207,15 +207,16 @@ fn approve_replaced(repo: &preci_core::git::Repo) -> Result<bool, i32> {
     Ok(true)
 }
 
-/// An environment variable of a coding agent is set. The other two reasons for agent output
-/// (a flag, a pipe) are ruled out here.
+/// An environment variable of a coding agent is set, also where `CI` is.
 pub(super) fn agent_started_this() -> bool {
-    use crate::output::{OutputMode, detect_mode};
-    detect_mode(false, &|name| std::env::var(name).ok(), true) == OutputMode::Agent
+    preci_core::agent::detect_now().is_some()
 }
 
 /// Show `prompt` and have a person type the code in it. `Err` is the exit code, after a message.
 pub(super) fn person_agrees(asks: &Asks, prompt: &dyn Fn(&str) -> String) -> Result<(), i32> {
+    if agent_started_this() {
+        return Err(asks.refuse());
+    }
     let agreed = match test_code() {
         Some(code) => {
             println!("{}", prompt(&code));
