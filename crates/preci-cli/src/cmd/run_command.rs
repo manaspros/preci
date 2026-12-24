@@ -15,17 +15,28 @@ use preci_runner::command::{Command, Ending, Ends, Tries, run};
 
 /// `preci run` never takes a command. Whoever allowed it allowed the checks of the repo.
 pub(super) fn not_with_run(words: &[String]) -> i32 {
+    let how = to_paste(words)
+        .unwrap_or_else(|| format!("type `preci --` and then the command by hand. {NOT_FOR_CMD}"));
     say(&format!(
-        "`preci run` only runs the checks and takes no command. To run one of your own: {}",
-        again(words)
+        "`preci run` only runs the checks and takes no command. To run one of your own: {how}"
     ));
     1
 }
 
-/// How to start `words` once more, to be pasted into the shell that started this preci.
+const NOT_FOR_CMD: &str =
+    "preci prints no line to paste, because cmd could read the \" or % in it as something else";
+
+/// How to start `words` once more.
 fn again(words: &[String]) -> String {
-    let shell = Starter::find().shell();
-    format!("preci -- {}", line_of(words, Paste::into(shell.as_deref())))
+    to_paste(words).unwrap_or_else(|| format!("type the same command by hand. {NOT_FOR_CMD}"))
+}
+
+/// The line to be pasted into the shell that started this preci. `None` when none is safe there.
+fn to_paste(words: &[String]) -> Option<String> {
+    let shell = Paste::into(Starter::find().shell().as_deref());
+    // Inside of quotes cmd still puts in `%NAME%`, and `"` ends them, also behind a `\`.
+    let safe = shell != Paste::Cmd || !words.iter().any(|w| w.contains(['"', '%', '\n', '\r']));
+    safe.then(|| format!("preci -- {}", line_of(words, shell)))
 }
 
 pub(super) fn run_command(words: Vec<String>) -> i32 {
@@ -218,17 +229,25 @@ fn quoted(word: &str, shell: Paste) -> String {
     }
     match shell {
         Paste::Posix => format!("'{}'", word.replace('\'', "'\\''")),
-        Paste::PowerShell { old: false } => format!("'{}'", word.replace('\'', "''")),
+        Paste::PowerShell { old: false } => format!("'{}'", doubled(word)),
         Paste::PowerShell { old: true } if word.is_empty() => "'\"\"'".into(),
         Paste::PowerShell { old: true } => {
-            let mut word = word.replace('"', "\\\"").replace('\'', "''");
+            let mut word = doubled(&word.replace('"', "\\\""));
             if word.ends_with('\\') && word.contains(' ') {
                 word.push('\\');
             }
             format!("'{word}'")
         }
+        Paste::Cmd if word.ends_with('\\') => format!("\"{word}\\\""),
         Paste::Cmd => format!("\"{}\"", word.replace('"', "\\\"")),
     }
+}
+
+/// PowerShell ends a string at each of these, and takes two of them for one.
+fn doubled(word: &str) -> String {
+    let single = |c| "'\u{2018}\u{2019}\u{201a}\u{201b}".contains(c);
+    let twice = word.chars().flat_map(|c| [Some(c), single(c).then_some(c)]);
+    twice.flatten().collect()
 }
 
 #[cfg(test)]
@@ -267,6 +286,14 @@ mod tests {
             ),
             (r"C:\a\b", r"'C:\a\b'", r"'C:\a\b'", r"'C:\a\b'", r"C:\a\b"),
             ("a\"b", "'a\"b'", "'a\"b'", "'a\\\"b'", "\"a\\\"b\""),
+            (
+                "a\u{2019};b",
+                "'a\u{2019};b'",
+                "'a\u{2019}\u{2019};b'",
+                "'a\u{2019}\u{2019};b'",
+                "\"a\u{2019};b\"",
+            ),
+            (r"a b\", r"'a b\'", r"'a b\'", r"'a b\\'", r#""a b\\""#),
             ("-a.b", "-a.b", "'-a.b'", "'-a.b'", "-a.b"),
             ("", "''", "''", "'\"\"'", "\"\""),
             ("--x=1", "--x=1", "--x=1", "--x=1", "--x=1"),

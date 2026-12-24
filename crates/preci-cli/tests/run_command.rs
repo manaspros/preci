@@ -158,6 +158,8 @@ fn a_suggested_line_means_the_same_when_it_is_pasted() {
     let desk = Desk::new();
     let words = [
         "it's $(touch pwned) `x`",
+        "a’; echo SECOND #",
+        "‘‚‛“”",
         "C:\\a\\b",
         "a b",
         "$HOME",
@@ -179,17 +181,25 @@ fn a_suggested_line_means_the_same_when_it_is_pasted() {
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", line]);
         cmd
     };
-    type Shell<'a> = (&'a dyn Fn(&str) -> Command, &'a str, &'a str);
-    let mut shells: Vec<Shell> = vec![(&posix, "", "'\\''")];
+    type Shell<'a> = (&'a dyn Fn(&str) -> Command, &'a str);
+    let mut shells: Vec<Shell> = vec![(&posix, "")];
     if cfg!(windows) {
-        shells.push((&power, "& ", "''"));
+        shells.push((&power, "& "));
     }
-    for (shell, call, quote) in shells {
+    for (shell, call) in shells {
         let slashes = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
-        let typed: Vec<String> = words
-            .iter()
-            .map(|w| format!("'{}'", w.replace('\'', quote)))
-            .collect();
+        let typed = words.map(|w| {
+            let mut typed = String::new();
+            for c in w.chars() {
+                match (call, c) {
+                    // PowerShell ends a string at each of these.
+                    ("& ", '\'' | '‘' | '’' | '‚' | '‛') => typed.extend([c, c]),
+                    (_, '\'') => typed.push_str("'\\''"),
+                    _ => typed.push(c),
+                }
+            }
+            format!("'{typed}'")
+        });
         let line = format!(
             "{call}'{}' -- no-such-program-x {}",
             slashes(preci_exe()),
@@ -210,6 +220,39 @@ fn a_suggested_line_means_the_same_when_it_is_pasted() {
         let want: String = words.iter().map(|w| format!("arg: {w}\n")).collect();
         assert!(got.ends_with(&want), "{again}\n{got}\n{}", err(&out));
         assert!(!desk.path("a/pwned").exists());
+    }
+}
+
+/// No quotes keep cmd from ending a string at `"`, or from reading `%NAME%`.
+#[cfg(windows)]
+#[test]
+fn for_cmd_no_line_is_printed_that_could_do_something_else() {
+    use std::os::windows::process::CommandExt;
+    let desk = Desk::new();
+    for (typed, word) in [
+        ("\"a\\\"^&echo SECOND\"", "a\"&echo SECOND"),
+        ("\"%NO_SUCH_NAME%\"", "%NO_SUCH_NAME%"),
+        ("\"a b\"", ""),
+    ] {
+        let preci = preci_exe();
+        for start in ["--", "run --"] {
+            let mut cmd = desk.with_env(sandboxed("cmd"), &desk.path("a"));
+            let line = format!(
+                "/D /S /C \"\"{}\" {start} no-such-program-x {typed}\"",
+                preci.display()
+            );
+            let out = cmd.raw_arg(line).output().unwrap();
+            let text = err(&out);
+            assert_eq!(
+                text.contains("no-such-program-x \"a b\""),
+                word.is_empty(),
+                "{text}"
+            );
+            if !word.is_empty() {
+                assert!(!text.contains(word), "{text}");
+                assert!(text.contains("by hand"), "{text}");
+            }
+        }
     }
 }
 
