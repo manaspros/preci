@@ -97,6 +97,36 @@ fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     assert_eq!(part(&v, "signoff")["installed"], false);
 }
 
+#[test]
+fn the_git_hook_is_recommended_in_a_repo_with_the_reason() {
+    let fx = fixture("empty");
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    let hook = part(&v, "git-hook");
+    assert_eq!(hook["recommended"], true, "{hook}");
+    assert!(hook["why"].as_str().unwrap().contains("git push"), "{hook}");
+    assert!(v["next"].as_str().unwrap().contains("git-hook"), "{v}");
+
+    let outside = tempfile::tempdir().unwrap();
+    let (_, v) = preci(outside.path(), &["setup", "--agent"]);
+    assert_eq!(part(&v, "git-hook")["recommended"], false, "{v}");
+}
+
+#[test]
+fn a_repo_with_its_own_hooks_gets_the_line_to_add_and_no_command_that_fails() {
+    let fx = fixture("empty");
+    fx.write(".husky/pre-push", "npm test\n");
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    assert_eq!(part(&v, "git-hook")["recommended"], false, "{v}");
+    assert!(!v["next"].as_str().unwrap().contains("git-hook"), "{v}");
+    let steps = v["person_must"].to_string();
+    assert!(
+        steps.contains("husky") && steps.contains("hook git pre-push"),
+        "{steps}"
+    );
+    let kept = std::fs::read_to_string(fx.dir.path().join(".husky/pre-push")).unwrap();
+    assert_eq!(kept, "npm test\n");
+}
+
 /// These need a name or a decision that only the person has.
 #[test]
 fn the_parts_of_the_repo_say_what_they_need() {

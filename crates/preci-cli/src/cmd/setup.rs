@@ -167,8 +167,8 @@ pub fn found_line(d: &Detection) -> String {
 
 /// Which checkboxes start ticked, one per [`SCREEN_PARTS`] entry. A part already set up is ticked
 /// too. Claude Code is ticked when its command is found; Codex only when it is found and Claude
-/// Code is not; Test guard always; Search tools when either agent is found. The beta agents are
-/// never ticked for the person.
+/// Code is not; Test guard always; Search tools when either agent is found; the git hook in a repo,
+/// so that every push is checked, whoever makes it. The beta agents are never ticked for the person.
 pub fn screen_defaults(d: &Detection, installed: &[&str]) -> Vec<bool> {
     SCREEN_PARTS
         .iter()
@@ -180,6 +180,7 @@ pub fn screen_defaults(d: &Detection, installed: &[&str]) -> Vec<bool> {
                     "mcp" => d.claude || d.codex,
                     "guard" => true,
                     "codex" => d.codex && !d.claude,
+                    "git-hook" => d.in_repo,
                     _ => false,
                 }
         })
@@ -747,12 +748,25 @@ mod tests {
 
     #[test]
     fn defaults_follow_what_is_installed() {
-        assert_eq!(ticked(&det(true, false)), ["claude", "mcp", "guard"]);
-        assert_eq!(ticked(&det(false, true)), ["mcp", "guard", "codex"]);
+        assert_eq!(
+            ticked(&det(true, false)),
+            ["claude", "mcp", "guard", "git-hook"]
+        );
+        assert_eq!(
+            ticked(&det(false, true)),
+            ["mcp", "guard", "codex", "git-hook"]
+        );
         // Codex is the default only when Claude Code is missing.
-        assert_eq!(ticked(&det(true, true)), ["claude", "mcp", "guard"]);
+        assert_eq!(
+            ticked(&det(true, true)),
+            ["claude", "mcp", "guard", "git-hook"]
+        );
         // Search tools need an agent to register in.
-        assert_eq!(ticked(&det(false, false)), ["guard"]);
+        assert_eq!(ticked(&det(false, false)), ["guard", "git-hook"]);
+        // The hook belongs to a repo.
+        let mut outside = det(true, false);
+        outside.in_repo = false;
+        assert_eq!(ticked(&outside), ["claude", "mcp", "guard"]);
         // Parts that are already set up start ticked.
         let on = screen_defaults(&det(false, false), &["signoff", "git-hook"]);
         assert_eq!(
@@ -855,7 +869,7 @@ mod tests {
  [x] Search tools  let agents search full logs instead of reading them
  [x] Test guard    warn when tests are skipped or deleted
  [ ] Codex         same, for Codex
- [ ] Git hook      run checks on every git push (humans too)
+ [x] Git hook      run checks on every git push (humans too)
  [ ] Signoff       mark commits that passed locally so CI can skip them
  [ ] Copilot CLI   same, for Copilot CLI (beta)
  [ ] Cursor        same, for Cursor (beta)

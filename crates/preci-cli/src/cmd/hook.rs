@@ -659,12 +659,24 @@ impl CliBackend {
             count_if_held(&repo, &head, &outcome.report, outcome.exit_code);
         }
         match run {
-            Ok(Checked::WorkingCopy(o)) => Ok(RunSummary {
-                exit_code: o.exit_code,
-                unchecked: o.report.lets_push_through(),
-                warned: worth_a_word(&o.report),
-                digest: render(&o.report, out, &o.notes, false),
-            }),
+            Ok(Checked::WorkingCopy(o)) => {
+                let summary = RunSummary {
+                    exit_code: o.exit_code,
+                    unchecked: o.report.lets_push_through(),
+                    warned: worth_a_word(&o.report),
+                    digest: render(&o.report, out, &o.notes, false),
+                };
+                let failed = o
+                    .report
+                    .checks
+                    .iter()
+                    .any(|c| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut));
+                let agents = out == OutputMode::Agent && trigger == Trigger::Push;
+                if agents && failed && !summary.holds(o.mode) {
+                    crate::pipeline::shared::leave_for_gits_hook(&repo, &o.report.id.0);
+                }
+                Ok(summary)
+            }
             Ok(Checked::Commit(run)) => {
                 // Also a failed one: the pull request says so then.
                 let sent = match crate::verify::save_for_sending(&repo, &head, &run) {

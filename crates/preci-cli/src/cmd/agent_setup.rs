@@ -6,6 +6,7 @@
 //! a command of another program that only clears the way. What only a person may do is listed under
 //! `person_must`; no option here does it for them.
 
+use preci_agents::githook::{Advice, GitHookPart};
 use serde_json::{Value, json};
 
 use super::setup::{self, Detection, SCREEN_PARTS};
@@ -45,6 +46,17 @@ fn changes(part: &str) -> &'static str {
     }
 }
 
+/// What to do by hand when another tool has this repo's pre-push hook. preci never writes there.
+fn other_hook() -> Option<Advice> {
+    let ctx = super::add::install_ctx().ok()?;
+    ctx.repo.as_ref()?;
+    let part = GitHookPart::new();
+    match part.wired(&ctx) {
+        Ok(None) => part.advice(&ctx).ok()?,
+        _ => None,
+    }
+}
+
 fn why(part: &str, d: &Detection, recommended: bool) -> String {
     let yes = |text: &str| text.to_string();
     match part {
@@ -58,7 +70,13 @@ fn why(part: &str, d: &Detection, recommended: bool) -> String {
             yes("Codex is installed here too; add it if this person works with Codex")
         }
         "codex" => yes("Codex was not found"),
-        "git-hook" => yes("only when people push from this repo without an agent, too"),
+        "git-hook" if recommended => yes(
+            "each `git push` in this repo is checked then, by a person or an agent; checks that just passed don't run again",
+        ),
+        "git-hook" if d.in_repo => {
+            yes("another tool has the pre-push hook here, so a person adds preci's line to it")
+        }
+        "git-hook" => yes("only inside a git repo"),
         "signoff" => yes("only when the person wants hosted CI to skip commits that passed here"),
         "copilot" if d.copilot => yes("the Copilot CLI is installed; this part is a beta"),
         "copilot" => yes("the Copilot CLI was not found"),
@@ -79,12 +97,14 @@ fn why(part: &str, d: &Detection, recommended: bool) -> String {
     }
 }
 
-fn recommended(d: &Detection) -> Vec<&'static str> {
+fn recommended(d: &Detection, other_hook: Option<&Advice>) -> Vec<&'static str> {
     let ticked = setup::screen_defaults(d, &[]);
     SCREEN_PARTS
         .iter()
         .zip(ticked)
         .filter_map(|(name, on)| on.then_some(*name))
+        // It could not be installed, and an agent would try it again each time.
+        .filter(|name| *name != "git-hook" || other_hook.is_none())
         .collect()
 }
 
@@ -219,7 +239,17 @@ pub(super) fn setup(chosen: &[String], yes: bool) -> i32 {
 }
 
 fn overview(now: &Installed, d: &Detection) -> i32 {
-    let recommended = recommended(d);
+    let other_hook = other_hook();
+    let recommended = recommended(d, other_hook.as_ref());
+    let mut person = person_must();
+    person.extend(other_hook.map(|advice| {
+        format!(
+            "Have `git push` checked, too: this repo uses {} for its hooks. Add this to {}: {}",
+            advice.manager,
+            preci_core::paths::shown(&advice.target),
+            advice.snippet.trim_end()
+        )
+    }));
     let parts: Vec<Value> = parts::ALL
         .iter()
         .map(|part| {
@@ -268,7 +298,7 @@ fn overview(now: &Installed, d: &Detection) -> i32 {
         },
         "parts": parts,
         "recommended": recommended,
-        "person_must": person_must(),
+        "person_must": person,
         "next": next,
     }))
 }

@@ -53,6 +53,8 @@ git push
 
 ## 3. Install the git hook
 
+If you ran the guided setup (`preci`) in this repo and left the hook ticked, you have it already.
+
 <!-- run contains="the pre-push hook is installed" -->
 ```sh
 preci add git-hook

@@ -2,7 +2,8 @@
 
 # Git hook
 
-A `pre-push` hook checks every push from this repo, by a person or an agent.
+A `pre-push` hook checks every push from this repo, by a person or an agent. The guided setup
+(`preci`) has it ticked when you start it inside a repo. To install only the hook:
 
 <!-- run contains="the pre-push hook is installed" -->
 ```sh
@@ -74,8 +75,9 @@ Once the line is there, `preci status` and `preci doctor` count the hook as wire
 
 ## With an agent hook too
 
-A push can run the checks twice: once from the agent hook and once from git. Checks that passed are
-not run again when nothing changed.
+Both hooks see the same push: first the agent's, then git's. The checks still run once. Checks that
+passed are not run again when nothing changed. When `mode: warn` lets a push with a failed check go
+ahead, git's hook shows the result that the agent's hook had.
 
 To remove:
 
