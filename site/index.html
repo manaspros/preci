@@ -42,25 +42,23 @@ nav { display:flex; flex-wrap:wrap; gap:8px 24px; margin-top:28px }
 </picture>
 <h1>Stop paying for CI runs that were always going to fail</h1>
 <p class="lead">preci runs your CI checks on your laptop before <code>git push</code>, and tells your coding agent only what failed. Free and open source.</p>
+<!-- Until the first release: the commands for install.sh and install.ps1 come back with it. -->
 <div class="os">
-  <section id="unix">
-    <h2>macOS and Linux</h2>
-    <div class="cmd"><code tabindex="0">curl -fsSL https://preci.manaschoudhary.dev/install.sh | sh</code><button type="button">Copy</button></div>
-  </section>
-  <section id="windows">
-    <h2>Windows (PowerShell)</h2>
-    <div class="cmd"><code tabindex="0">irm https://preci.manaschoudhary.dev/install.ps1 | iex</code><button type="button">Copy</button></div>
+  <section>
+    <h2>Build it from the source (Rust 1.89 or newer, a few minutes)</h2>
+    <div class="cmd"><code tabindex="0">cargo install --git https://github.com/manaspros/preci preci-cli --locked</code><button type="button">Copy</button></div>
   </section>
 </div>
+<p class="then">The first release is on its way. Then installing takes one short command and no Rust.</p>
 <p class="then">Then run <code>preci</code> in your repo. It asks before it changes anything.</p>
 <nav>
+  <a href="docs/">Docs</a>
+  <a href="docs/getting-started/solo/">Start in two minutes</a>
+  <a href="docs/agents/install/">Let your agent install it</a>
   <a href="https://github.com/manaspros/preci">Source on GitHub</a>
-  <a href="https://github.com/manaspros/preci/blob/main/docs/getting-started/solo.md">Getting started</a>
-  <a href="https://github.com/manaspros/preci/blob/main/docs/agents/install.md">Let your agent install it</a>
 </nav>
 </main>
 <script>
-if (/Win/.test(navigator.platform)) document.querySelector('.os').prepend(document.getElementById('windows'));
 for (const b of document.querySelectorAll('button')) b.addEventListener('click', async () => {
   const code = b.previousElementSibling;
   try { await navigator.clipboard.writeText(code.textContent); b.textContent = 'Copied'; }
