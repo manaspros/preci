@@ -73,7 +73,7 @@ then push.
 If a check itself writes a file that is in git, such as a coverage report, the next run accepts it. To stop
 this for good, take the file out of git: `git rm --cached <file>`, then add it to `.gitignore`.
 
-### ``the checks passed only with what `preci fix` changed``
+### ``the checks ran with what `preci fix` changed``
 
 `preci fix` repaired files that you haven't committed. Run the `git add` and `git commit` that the message
 shows, then push again.
