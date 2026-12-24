@@ -1,18 +1,28 @@
 name: try
-on: [push, pull_request, workflow_dispatch]
+on: [push, pull_request]
 permissions: {}
 jobs:
   covered:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.run_attempt > 1 || !contains(toJSON(vars), format('{0}@{1}:covered;', github.head_ref || github.ref, github.event.pull_request.head.sha || github.sha)) }}
+    if: ${{ github.run_attempt > 1 || !contains(toJSON(vars), format('{0}@{1}:covered;', github.head_ref || github.ref, github.event.pull_request.head.sha || github.sha)) }}
     runs-on: ubuntu-latest
     steps:
       - run: echo ran
-  hosted-only:
+  matrix-job:
+    if: ${{ github.run_attempt > 1 || !contains(toJSON(vars), format('{0}@{1}:matrix-job;', github.head_ref || github.ref, github.event.pull_request.head.sha || github.sha)) }}
+    strategy:
+      matrix:
+        v: [1, 2]
     runs-on: ubuntu-latest
     steps:
       - run: echo ran
-  after:
+  plain-dependent:
     needs: covered
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ran
+  fixed-dependent:
+    needs: covered
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - run: echo ran
