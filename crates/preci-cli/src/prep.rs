@@ -171,7 +171,7 @@ pub fn script_of<'a>(cwd: &Path, argv: &'a [String]) -> Option<Script<'a>> {
 }
 
 /// The items of `new` that are not part of `old`, given that `new` is `old` with items inserted.
-fn inserted(old: &[String], new: &[String]) -> Vec<String> {
+pub(crate) fn inserted(old: &[String], new: &[String]) -> Vec<String> {
     let mut i = 0;
     let mut extra = Vec::new();
     for item in new {

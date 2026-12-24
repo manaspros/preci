@@ -121,7 +121,7 @@ pub fn report_notes(report: &RunReport) -> Vec<String> {
 pub fn render(report: &RunReport, mode: OutputMode, notes: &[String], color: bool) -> String {
     match mode {
         OutputMode::Agent => {
-            let mut text = preci_digest::render_agent(report);
+            let mut text = preci_digest::render_agent_with_logs(report);
             text.push('\n');
             text
         }

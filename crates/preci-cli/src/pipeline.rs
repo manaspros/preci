@@ -751,8 +751,10 @@ impl Ctx<'_> {
             if entry.status != CheckStatus::Failed
                 || !valid
                 || attempts == 0
-                || !entry.structured
+                || !names_its_tests(entry.structured, p.def.kind, &entry.failures)
                 || entry.failures.is_empty()
+                || (!self.opts.fresh
+                    && known_to_fail(entry, history.as_ref(), &hashes[&entry.name]))
             {
                 continue;
             }
@@ -839,7 +841,7 @@ impl Ctx<'_> {
         {
             let names: Vec<&str> = set.iter().map(String::as_str).collect();
             notes.push(format!(
-                "re-ran the whole of {} instead of only the failing tests: single tests can only be picked when the check runs the test tool directly (vitest, jest, pytest, go test, cargo test), not through `npm test` or `make`",
+                "re-ran the whole of {} instead of only the failing tests: single tests can only be picked when the check, or its package.json script, is one command of a test tool (vitest, jest, mocha, node --test, pytest, unittest, go test, cargo test), and not through `make`",
                 names.join(", ")
             ));
         }
@@ -909,7 +911,21 @@ impl Ctx<'_> {
             .then(|| self.files_id(&mut notes))
             .flatten();
 
-        // Step 10: report, index, prune.
+        // Step 10: report, index, prune. First what the tools wrote only to their reports goes to
+        // the logs, where `preci log` and the search look.
+        // Not for evals: their log has the secrets taken out.
+        let evals = |name: &str| self.selected[name].kind == CheckKind::Eval;
+        for r in ran
+            .iter_mut()
+            .filter(|r| r.eval.is_none() && !evals(&r.name))
+        {
+            if let Err(e) = preci_digest::output::keep(&r.exec.log_path, &mut r.failures) {
+                notes.push(format!(
+                    "could not add the failures of {} to its log: {e}",
+                    r.name
+                ));
+            }
+        }
         let checks: Vec<CheckResult> = ran
             .into_iter()
             .map(|r| CheckResult {
@@ -1131,6 +1147,24 @@ impl Ctx<'_> {
         Some(format!("{branch}@{short}"))
     }
 
+    /// Whether the base has none of the files that `failures` are in: then they are new, and no run
+    /// of the base is needed to say so.
+    fn not_on_base(&self, base: &str, failures: &[&Failure]) -> bool {
+        let mut files: Vec<&str> = Vec::new();
+        for f in failures {
+            match f.file.as_deref() {
+                Some(file) if !files.contains(&file) => files.push(file),
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        !files.is_empty()
+            && files.iter().all(|file| {
+                self.repo.root.join(file).is_file()
+                    && matches!(crate::probe::has_file(self.repo, base, file), Ok(false))
+            })
+    }
+
     /// `def` limited to the tests in `failures` when the tool allows it. The flag says whether it
     /// was; if not, the whole check will run and that is reported once.
     fn narrowed(
@@ -1183,7 +1217,13 @@ impl Ctx<'_> {
             .map(|f| f.fingerprint.clone())
             .collect();
         let mut whole = None;
-        for attempt in 1..=attempts {
+        let mut pick = true;
+        let mut left = attempts;
+        // A selection that missed a test is followed by the whole check, and doesn't count.
+        for attempt in 1.. {
+            if left == 0 {
+                break;
+            }
             if let Some(spec) = &p.report {
                 prep::clear_report(&cwd, spec);
             }
@@ -1194,7 +1234,11 @@ impl Ctx<'_> {
                 .filter(|f| remaining.contains(&f.fingerprint))
                 .cloned()
                 .collect();
-            let (def, narrowed) = self.narrowed(&entry.name, &p.def, &failing, &cwd);
+            let (def, narrowed) = if pick {
+                self.narrowed(&entry.name, &p.def, &failing, &cwd)
+            } else {
+                (p.def.clone(), false)
+            };
             let exec = run_single(&entry.name, &def, root, dir, None, &self.run_options()).await;
             let parsed = read_check(root, root, &entry.name, &def, p.report.as_ref(), &exec);
             let Ok(now) = Snapshot::take(self.repo) else {
@@ -1210,10 +1254,12 @@ impl Ctx<'_> {
                 .iter()
                 .map(|f| f.fingerprint.clone())
                 .collect();
-            if narrowed && parsed.tests_run.is_none_or(|n| n == 0) {
-                // The selection matched nothing: that says nothing about the failures.
-                break;
+            let wanted = crate::select::wanted(&p.def.run, &failing, &cwd);
+            if narrowed && !parsed.ran_those(&failing, wanted) {
+                pick = false;
+                continue;
             }
+            left -= 1;
             if let Some(h) = evidence.history {
                 for fp in remaining.iter().filter(|fp| !still.contains(*fp)) {
                     let _ = h.record(fp, evidence.hash, evidence.commit, true);
@@ -1278,7 +1324,12 @@ impl Ctx<'_> {
         // Failures that the base has never been asked about.
         let mut candidates: Vec<(String, String)> = Vec::new(); // (check, fingerprint)
         for r in ran.iter() {
-            if !r.structured || self.selected[&r.name].kind != CheckKind::Test {
+            let kind = self.selected[&r.name].kind;
+            // A build host's checks have nothing prepared here.
+            if kind != CheckKind::Test
+                || !prepared.contains_key(&r.name)
+                || !names_its_tests(r.structured, kind, &r.failures)
+            {
                 continue;
             }
             for f in &r.failures {
@@ -1290,6 +1341,26 @@ impl Ctx<'_> {
             }
         }
         if candidates.is_empty() || candidates.len() > PROBE_MAX_FAILURES {
+            return None;
+        }
+
+        let all_new = ran.iter().all(|r| {
+            let of = candidates.iter().filter(|(name, _)| *name == r.name);
+            let of: HashSet<&str> = of.map(|(_, fp)| fp.as_str()).collect();
+            let open = r
+                .failures
+                .iter()
+                .filter(|f| of.contains(f.fingerprint.as_str()));
+            let open: Vec<&Failure> = open.collect();
+            open.is_empty() || self.not_on_base(base, &open)
+        });
+        if all_new {
+            let found: HashSet<&str> = candidates.iter().map(|(_, fp)| fp.as_str()).collect();
+            for f in ran.iter_mut().flat_map(|r| &mut r.failures) {
+                if found.contains(f.fingerprint.as_str()) {
+                    f.novelty = Novelty::New;
+                }
+            }
             return None;
         }
 
@@ -1359,9 +1430,9 @@ impl Ctx<'_> {
             // that matched no test.
             let usable = (exec.status == CheckStatus::Passed
                 || (exec.status == CheckStatus::Failed
-                    && parsed.structured
+                    && names_its_tests(parsed.structured, p.def.kind, &parsed.failures)
                     && !parsed.failures.is_empty()))
-                && (!narrowed || parsed.tests_run.is_some_and(|n| n > 0));
+                && (!narrowed || parsed.counted.is_some_and(|n| n > 0));
             if usable {
                 failing_on_base.insert(
                     name.clone(),
@@ -1407,6 +1478,19 @@ impl Ctx<'_> {
         }
         (!test_checks.is_empty()).then_some(total)
     }
+}
+
+/// Whether this very code has failed in the same way often enough that one more try says nothing:
+/// two runs, and the second try of one of them. A pass in between shows up as one of the outcomes.
+fn known_to_fail(entry: &Ran, history: Option<&History>, hash: &str) -> bool {
+    const ENOUGH: u32 = 3;
+    let Some(h) = history else {
+        return false;
+    };
+    entry.failures.iter().all(|f| {
+        h.at_input(&f.fingerprint, hash)
+            .is_ok_and(|s| s.passes == 0 && s.failures >= ENOUGH)
+    })
 }
 
 /// Write the run down. The verdict is known by now and must reach the caller whatever happens
@@ -1570,6 +1654,33 @@ struct CheckOutput {
     failures: Vec<Failure>,
     tests_run: Option<u32>,
     structured: bool,
+    /// How many tests ran, by a report or by the text of the log.
+    counted: Option<u32>,
+}
+
+impl CheckOutput {
+    /// Whether a run that picked the tests of `failures` really ran them, and no more than the
+    /// tool's own trouble with the selection came out of it.
+    fn ran_those(&self, failures: &[Failure], wanted: usize) -> bool {
+        let ids: HashSet<&str> = failures
+            .iter()
+            .filter_map(|f| f.test_id.as_deref())
+            .collect();
+        self.counted.is_some_and(|n| n as usize >= wanted.max(1))
+            && self
+                .failures
+                .iter()
+                .all(|f| f.test_id.as_deref().is_some_and(|id| ids.contains(id)))
+    }
+}
+
+/// Whether each failure is a test by name, so that the same one can be found in another run. From a
+/// report, or from the text of a tool that names its tests.
+fn names_its_tests(structured: bool, kind: CheckKind, failures: &[Failure]) -> bool {
+    structured
+        || (kind == CheckKind::Test
+            && !failures.is_empty()
+            && failures.iter().all(|f| f.test_id.is_some()))
 }
 
 /// Step 7: structured report first, then the text parser, then the fallback. Fingerprints are
@@ -1619,6 +1730,7 @@ fn read_check(
         failures: parsed.failures,
         tests_run: parsed.tests_run,
         structured: parsed.structured,
+        counted: parsed.counted,
     }
 }
 
@@ -1858,6 +1970,7 @@ mod tests {
             failures: vec![],
             tests_run: None,
             structured: false,
+            counted: None,
         };
         let used = ResourceUse {
             shortage,

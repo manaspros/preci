@@ -128,7 +128,7 @@ fn finished_digest(id: &str, dir: &Path) -> Result<String, String> {
         ));
     }
     read_report(dir)
-        .map(|r| preci_digest::render_agent(&r))
+        .map(|r| preci_digest::render_agent_with_logs(&r))
         .ok_or_else(|| format!("preci: run {id} left no report. Call preci_rerun to try again."))
 }
 
@@ -270,7 +270,7 @@ impl Backend for CliBackend {
                 Some(PipelineError::NoChecks | PipelineError::NoCommits) => format!("preci: {e}"),
                 _ => format!("preci: {e:#}"),
             })?;
-        let mut text = preci_digest::render_agent(&outcome.report);
+        let mut text = preci_digest::render_agent_with_logs(&outcome.report);
         if !tests.is_empty() {
             text.push_str(
                 "\nNote: preci reran the whole check; it cannot select single tests yet.",
