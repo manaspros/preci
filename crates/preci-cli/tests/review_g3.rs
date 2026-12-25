@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use preci_testkit::{FixtureRepo, fake_tool_path, fixture};
+use preci_testkit::{FixtureRepo, fake_tool_path, fixture, write_program};
 
 const HANG: Duration = Duration::from_secs(120);
 
@@ -33,12 +33,7 @@ impl Place {
         let hook = place.fx.repo.common_dir.join("hooks/pre-push");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         let script = preci_agents::githook::script(&preci_testkit::preci_exe());
-        std::fs::write(&hook, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&hook, script);
         place
     }
 

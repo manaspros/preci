@@ -98,10 +98,8 @@ impl World {
         .unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let file = self.path("bin/claude");
-            fs::write(&file, format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n")).unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            preci_testkit::write_program(&file, format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n"));
         }
     }
 }
