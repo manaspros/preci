@@ -159,7 +159,7 @@ fn off_names_each_workflow_and_everyone_and_on_takes_back_only_that() {
         "CI (ci.yml)",
         "Release (release.yml): it runs for tags",
         "everyone",
-        "forks",
+        "Colleagues and forks without preci then have no check at all",
         "preci hosted on",
     ] {
         assert!(text.contains(said), "{said}: {text}");
@@ -168,6 +168,7 @@ fn off_names_each_workflow_and_everyone_and_on_takes_back_only_that() {
 
     let status = all(&w.preci(&["status"]));
     assert!(status.contains("off on GitHub: CI"), "{status}");
+    assert!(status.contains("CI runs only on this laptop"), "{status}");
     let json: Value = serde_json::from_slice(&w.preci(&["status", "--json"]).stdout).unwrap();
     assert_eq!(json["hosted_off"], json!(["CI"]));
     let doctor = all(&w.preci(&["doctor"]));
@@ -521,7 +522,7 @@ fn the_setup_asks_where_ci_should_run() {
     let prepared = |w: &World| file(w, ".github/workflows/ci.yml").contains("PRECI_PASSED_");
 
     let w = world_to_skip();
-    let said = setup(&w, "0", "yes");
+    let said = setup(&w, "1", "yes");
     assert!(said.contains("as before"), "{said}");
     assert!(!prepared(&w) && w.switched().is_empty());
 
@@ -530,7 +531,18 @@ fn the_setup_asks_where_ci_should_run() {
         said.contains("everyone") && w.switched().is_empty(),
         "{said}"
     );
-    let said = setup(&w, "1", "yes,no");
+    // Enter takes the first answer, and that changes nothing without a yes either.
+    let said = setup(&w, "", "no");
+    assert!(
+        said.contains("On this laptop. GitHub runs only what didn't pass here (recommended)"),
+        "{said}"
+    );
+    assert!(
+        said.contains("+     if: ${{") && said.contains("Nothing changed"),
+        "{said}"
+    );
+    assert!(!prepared(&w) && w.switched().is_empty(), "{said}");
+    let said = setup(&w, "0", "yes,no");
     assert!(prepared(&w) && w.switched().is_empty(), "{said}");
 
     let w = world_to_skip();
@@ -988,6 +1000,33 @@ fn no_run_on_the_default_branch_is_ever_dropped() {
     assert!(text.contains(line), "{text}");
 }
 
+/// The plan ends with three numbers, below the change itself.
+#[test]
+fn the_plan_ends_with_what_everybody_gets() {
+    let w = world_to_skip();
+    let other = if runner() == "ubuntu-latest" {
+        "macos-latest"
+    } else {
+        "ubuntu-latest"
+    };
+    let text = format!(
+        "{}  other:\n    runs-on: {other}\n    steps:\n      - run: npm test\n  deploy:\n    environment: prod\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./deploy.sh\n  odd:\n    runs-on: {}\n    steps:\n      - uses: acme/thing@v1\n",
+        CHECKS.replace("ubuntu-latest", runner()),
+        runner()
+    );
+    w.workflows(&[("CI", "ci.yml", &text)]);
+    let said = all(&w.person(&["hosted"], "no"));
+    // The release workflow has a job, too.
+    let end = &said[said.find("+     if: ${{").expect(&said)..];
+    for line in [
+        "GitHub can skip from now on: 1 job",
+        "GitHub keeps running: 4 jobs (1 for another system, 2 with a deploy, a release or write access, 1 that preci doesn't fully understand)",
+        "Somebody without preci gets everything: 5 jobs",
+    ] {
+        assert!(end.contains(line), "{line}: {said}");
+    }
+}
+
 /// What a command puts there is a tool, too.
 #[test]
 fn the_plan_shows_the_commands_that_prepare_a_job() {
@@ -1004,5 +1043,38 @@ fn the_plan_shows_the_commands_that_prepare_a_job() {
     assert!(
         line.contains("npm install -g typescript@3") && line.contains("18.1.2"),
         "{said}"
+    );
+}
+
+/// One line says where CI runs, for each of the three answers.
+#[test]
+fn status_names_the_choice() {
+    let status = |w: &World| {
+        let said = all(&w.preci(&["status"]));
+        let lines: Vec<String> = said
+            .lines()
+            .filter(|l| l.contains("CI runs"))
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 1, "{said}");
+        lines[0].clone()
+    };
+    let w = world_to_skip();
+    let both = status(&w);
+    assert!(
+        both.contains("everything again on GitHub") && both.contains("preci hosted"),
+        "{both}"
+    );
+    written(&w);
+    git(&w, &["add", "-A"]);
+    git(&w, &["commit", "-q", "-m", "skip"]);
+    let first = status(&w);
+    assert!(first.contains("only what didn't pass here"), "{first}");
+    let w = World::new();
+    w.person(&["hosted", "off"], "yes");
+    let only = status(&w);
+    assert!(
+        only.contains("only on this laptop") && only.contains("preci hosted on"),
+        "{only}"
     );
 }

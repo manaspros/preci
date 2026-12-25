@@ -1072,6 +1072,14 @@
 - Limit: another clone doesn't know what this one turned off. There `preci hosted` shows it as off with the `gh` command that turns it on.
 - Affects: `crates/preci-cli/src/cmd/hosted.rs`, `crates/preci-discover/src/workflows/hosted.rs`.
 
+## This laptop is the default place for CI
+
+- Date: 2026-12-25
+- Decision: `preci setup` asks where CI runs, and the first and preselected answer is "On this laptop. GitHub runs only what didn't pass here". Then "On this laptop, then everything again on GitHub", then "Only on this laptop". Enter leads to the plan with the exact change. Nothing on GitHub or in the files changes without a yes to that.
+- Decision: the plan ends with three numbers: jobs that GitHub can skip, jobs that keep running and why, and what somebody without preci gets. `preci status` names the choice in one line, worked out from what is there and not from a saved answer.
+- Limit: pull requests run in full unless a person decides otherwise or the default branch only takes branches that are up to date. So with the first answer alone, a push to a branch with an open pull request saves nothing. The plan says so.
+- Affects: `crates/preci-cli/src/cmd/hosted.rs`, `crates/preci-cli/src/cmd/status.rs`.
+
 ## GitHub skips jobs that passed here, per job and without changing the commit
 
 - Date: 2026-12-24

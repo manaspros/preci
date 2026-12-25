@@ -420,13 +420,17 @@ pub fn status(args: StatusArgs) -> i32 {
         println!("  problem: {}. Run `{}`.", p.message, p.fix);
     }
     println!("  mode: {mode}");
-    if let Some(skip) = &hosted_skip {
-        println!("  {}.", skip.text());
-    }
+    // One line for where CI runs.
     if let Some(off) = &hosted_off {
         println!(
-            "  off on GitHub: {}. To take that back, run `preci hosted on`.",
+            "  CI runs only on this laptop, off on GitHub: {}. To take that back, run `preci hosted on`.",
             off.names().join(", ")
+        );
+    } else if let Some(skip) = &hosted_skip {
+        println!("  {}.", skip.text());
+    } else if repo.as_ref().is_some_and(super::hosted::undecided) {
+        println!(
+            "  CI runs on this laptop, then everything again on GitHub. To change that, run `preci hosted`."
         );
     }
     for line in here_now().iter().map(line_of_claim) {

@@ -7,6 +7,19 @@ your laptop. preci stops the first by itself. The second takes one change in you
 
 On public repos GitHub's standard runners are free. There you save waiting time, not money.
 
+## Choose where CI runs
+
+`preci setup` asks once for each repo, and `preci hosted` shows it again and changes it later. The choice changes nothing on
+GitHub or in your files before you have seen the exact change and said yes.
+
+| Answer | What GitHub still runs | Without preci | To change it |
+|---|---|---|---|
+| **On this laptop. GitHub runs only what didn't pass here** (recommended) | Each job that didn't pass here or that no check here covers, releases and deploys, your default branch. Pull requests as well, unless [you decide otherwise](#pull-requests) | Everything runs on GitHub | `preci hosted`, back with `preci hosted --undo` |
+| **On this laptop, then everything again on GitHub** | Everything. Nothing changes | Everything runs on GitHub | `preci hosted` |
+| **Only on this laptop** | Only workflows that release, deploy or that preci doesn't understand. The check workflows are off for everyone | Colleagues and forks have no check at all | `preci hosted off`, back with `preci hosted on` |
+
+`preci status` says in one line which of the three it is.
+
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="../assets/how-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="../assets/how-phone-light.svg">
@@ -45,7 +58,7 @@ conflict. Take the name of your own main branch. `preci hosted` offers this chan
 
 ## Stop paying twice
 
-`preci setup` asks where CI should run. With the second answer, GitHub skips a job when the checks
+With the first answer of `preci setup`, GitHub skips a job when the checks
 that do the same passed on your computer. This command shows it for each job of the repo, and does it
 after a yes:
 
@@ -53,8 +66,9 @@ after a yes:
 preci hosted
 ```
 
-It says which jobs GitHub can skip and which keep running, each with the reason. Then it shows the
-exact change of the workflow files: a condition for each job that can be skipped, and nothing for a
+It says which jobs GitHub can skip and which keep running, each with the reason. It ends with three
+numbers: the jobs that GitHub can skip from now on, the ones that keep running and why, and what somebody
+without preci gets, which is all of them. Before that it shows the exact change of the workflow files: a condition for each job that can be skipped, and nothing for a
 job that releases, deploys, publishes or that preci doesn't fully understand. In a file that only
 checks it also cancels runs that a newer push replaced. When GitHub may skip pull requests, too (see
 [Pull requests](#pull-requests)), the change also starts one run for a commit instead of two.

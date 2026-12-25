@@ -131,26 +131,31 @@ pub(crate) fn ask_where() {
         return;
     };
     const ANSWERS: [&str; 3] = [
-        "Laptop first, then GitHub        (nothing changes on GitHub)",
-        "Laptop, GitHub only if needed    (GitHub skips jobs that passed here)",
-        "Laptop only                      (turns the check workflows on GitHub off, for everyone)",
+        "On this laptop. GitHub runs only what didn't pass here (recommended)",
+        "On this laptop, then everything again on GitHub",
+        "Only on this laptop (turns the check workflows on GitHub off for everyone)",
     ];
+    const FIRST: usize = 0;
     println!();
-    let answer = match test_answer() {
-        Some(answer) => Some(answer),
+    let answer = match test_answer(FIRST) {
+        Some(answer) => {
+            println!("{}", ANSWERS[answer]);
+            Some(answer)
+        }
         None if cannot_ask_now().is_some() => return,
         None => {
             theme::init();
             Select::with_theme(&theme::theme())
                 .with_prompt("Where should CI run for your pushes?")
                 .items(ANSWERS)
-                .default(0)
+                .default(FIRST)
                 .interact_on_opt(&console::Term::stdout())
                 .unwrap_or(None)
         }
     };
     let done = match answer {
-        Some(1) => plan::plan(&repo, &HostedArgs::default()),
+        // Both show what would change, and do it only after a yes.
+        Some(0) => plan::plan(&repo, &HostedArgs::default()),
         Some(2) => GitHub::of(&repo).and_then(|github| github.turn_off()),
         _ => {
             println!("GitHub runs everything as before. To change that later: preci hosted");
@@ -162,12 +167,14 @@ pub(crate) fn ask_where() {
     }
 }
 
-/// Stands in for the choice, so that tests need no terminal. Debug builds only.
-fn test_answer() -> Option<usize> {
+/// Stands in for the choice, so that tests need no terminal: a number, or nothing for Enter. Debug
+/// builds only.
+fn test_answer(first: usize) -> Option<usize> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    std::env::var("PRECI_TEST_WHERE").ok()?.parse().ok()
+    let says = std::env::var("PRECI_TEST_WHERE").ok()?;
+    Some(says.parse().unwrap_or(first).min(2))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -594,7 +601,7 @@ impl<'a> GitHub<'a> {
             self.slug
         );
         println!(
-            "Pull requests from forks and from people without preci are then not checked at all."
+            "Colleagues and forks without preci then have no check at all. Their pushes and pull requests are not checked anywhere."
         );
         let steps = self.not_here(&off, &resolved.config, branch)?;
         if !steps.is_empty() {
@@ -611,7 +618,7 @@ impl<'a> GitHub<'a> {
                 gone.join(", ")
             );
         }
-        println!("Take it back any time: preci hosted on\n");
+        println!("To turn it on again, any time: preci hosted on\n");
         let what = match off.len() {
             1 => "Turn this workflow off for everyone?".to_string(),
             n => format!("Turn these {n} workflows off for everyone?"),

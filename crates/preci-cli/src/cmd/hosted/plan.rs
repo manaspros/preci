@@ -10,7 +10,7 @@ use preci_core::config::{Config, Os, PullRequests};
 use preci_core::git::Repo;
 use preci_core::report::count_of;
 use preci_discover::hosted;
-use preci_discover::skip::{self, Claim, Computer, Planned, Version};
+use preci_discover::skip::{self, Claim, Computer, Kept, Planned, Version};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -30,6 +30,7 @@ struct Line {
     versions: Vec<Version>,
     /// The commands that put more tools there.
     prepares: Vec<String>,
+    kept: Option<Kept>,
     planned: Planned,
 }
 
@@ -132,11 +133,13 @@ pub(super) fn plan(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
 
     if change.files.is_empty() {
         println!("\nNo file has to change.");
+        print_numbers(&change, pulls);
         return Ok(0);
     }
     println!("\nThe change:\n");
     print!("{}", diff_of(&change));
     explain(&change, &default, pulls);
+    print_numbers(&change, pulls);
     let yes = args.yes || ask("Write this change?", true, "preci hosted --yes")?;
     if !yes {
         println!("Nothing changed.");
@@ -371,6 +374,7 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
                 job: job.id.clone(),
                 versions: vec![],
                 prepares: vec![],
+                kept: read.kept(job).or(Some(Kept::Other)),
                 planned: Planned::Runs(why.clone()),
             }));
             continue;
@@ -417,6 +421,7 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
                 file: file.clone(),
                 versions: about.map(|j| j.versions.clone()).unwrap_or_default(),
                 prepares: about.map(|j| j.prepares.clone()).unwrap_or_default(),
+                kept: about.and_then(|j| read.kept(j)),
                 job: id,
                 planned,
             });
@@ -625,15 +630,9 @@ fn print_plan(change: &Change, here: &BTreeMap<&'static str, String>) {
     for why in &change.left {
         println!("\n{}", in_lines(why));
     }
-    println!();
     if count == 0 {
         println!(
-            "GitHub can't skip any of these jobs yet: each one does something that no check here does."
-        );
-    } else {
-        println!(
-            "GitHub can skip {count} of {}.",
-            count_of(change.lines.len(), "job")
+            "\nGitHub can't skip any of these jobs yet: each one does something that no check here does."
         );
     }
 }
@@ -650,6 +649,55 @@ fn tools_of(line: &Line, here: &BTreeMap<&'static str, String>) -> String {
         out.push_str(&format!("; it first runs `{}`", prepares.join("`, `")));
     }
     out
+}
+
+/// The end of the plan: what everybody gets.
+fn print_numbers(change: &Change, pulls: Pulls) {
+    let all = change.lines.len();
+    let mut skipped = 0;
+    let (mut system, mut acts, mut unknown, mut other) = (0, 0, 0, 0);
+    for line in &change.lines {
+        match (&line.planned, line.kept) {
+            (Planned::Skipped { .. }, _) => skipped += 1,
+            (Planned::OtherSystem { .. }, _) => system += 1,
+            (_, Some(Kept::Acts)) => acts += 1,
+            (_, Some(Kept::Unknown)) => unknown += 1,
+            _ => other += 1,
+        }
+    }
+    let when = match pulls {
+        _ if skipped == 0 => "",
+        Pulls::Run if !change.pulls.is_empty() => {
+            ", for a push that passed here to a branch without an open pull request"
+        }
+        _ => ", for a push that passed here",
+    };
+    println!(
+        "\nGitHub can skip from now on: {}{when}",
+        count_of(skipped, "job")
+    );
+    let why: Vec<String> = [
+        (system, "for another system"),
+        (acts, "with a deploy, a release or write access"),
+        (unknown, "that preci doesn't fully understand"),
+        (other, "for another reason, see above"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, why)| format!("{n} {why}"))
+    .collect();
+    let why = match why.is_empty() {
+        true => String::new(),
+        false => format!(" ({})", why.join(", ")),
+    };
+    println!(
+        "GitHub keeps running: {}{why}",
+        count_of(all - skipped, "job")
+    );
+    println!(
+        "Somebody without preci gets everything: {}",
+        count_of(all, "job")
+    );
 }
 
 /// `text` without what a terminal would act on, each line for itself.

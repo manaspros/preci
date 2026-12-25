@@ -142,13 +142,13 @@ impl State {
     pub fn text(&self) -> String {
         match (&self.waits_for, &self.last) {
             (Some(branch), _) => format!(
-                "GitHub skips nothing yet, because the change of the workflows is not on `{branch}`. To open a pull request with it, run `preci propose`"
+                "CI runs on this laptop, and still everything again on GitHub, because the change of the workflows is not on `{branch}`. To open a pull request with it, run `preci propose`"
             ),
             (None, None) => {
-                "GitHub skips jobs that passed here. No push from here was marked so far".into()
+                "CI runs on this laptop, and on GitHub only what didn't pass here. No push from here was marked so far".into()
             }
             (None, Some(mark)) => format!(
-                "GitHub skips jobs that passed here. The last push: {} of `{}`, {}",
+                "CI runs on this laptop, and on GitHub only what didn't pass here. The last push: {} of `{}`, {} skipped there",
                 preci_agents::signoff::short_sha(&mark.commit),
                 mark.branch,
                 name_some(&mark.skipped)

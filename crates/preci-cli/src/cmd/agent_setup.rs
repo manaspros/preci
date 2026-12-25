@@ -180,7 +180,7 @@ fn person_must() -> Vec<String> {
         ));
     }
     if super::hosted::undecided(&repo) {
-        steps.push("Decide where CI should run. Now GitHub runs everything again after a push. `preci hosted` shows which jobs GitHub can skip after a pass here. `preci hosted off` turns the workflows that only check off, for everyone on the repo.".into());
+        steps.push("Decide where CI should run. Now it runs on this laptop, then everything again on GitHub. Recommended: on this laptop, and GitHub runs only what didn't pass here. `preci hosted` shows that change and asks first. `preci hosted off` turns the workflows that only check off, for everyone on the repo.".into());
     }
     steps
 }

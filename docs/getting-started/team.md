@@ -161,7 +161,7 @@ preci hosted off
 ```
 
 It lists each workflow with what happens to it, and asks. It applies to everyone who uses the repo,
-and pull requests from forks and from people without preci are then not checked at all. Only a person
+and colleagues and forks without preci then have no check at all. Only a person
 can answer, so a coding agent can't do it.
 
 These stay on, each with the reason: a workflow that releases, deploys, publishes, runs on a
