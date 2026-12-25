@@ -4,8 +4,9 @@
 //! `held` appears when one waits. Its files, not variables: the host passes few of those on.
 //!
 //! With the file `fail-at` beside it, the call with that number fails, counted from 1, and so does the
-//! same question later, as when a file stays locked. The calls in between work. `fail-with` has the
-//! exit code in its first line, then what git says. `call-1` and so on hold each call as JSON.
+//! same question later, as when a file stays locked. The calls in between work. With the file `once`
+//! only the one call fails. `fail-with` has the exit code in its first line, then what git says.
+//! `call-1` and so on hold each call as JSON.
 
 use std::io::Write;
 use std::path::Path;
@@ -21,7 +22,9 @@ fn main() -> ExitCode {
         let call = format!("{args:?}");
         let number = number(beside, &call).to_string();
         let failing = std::fs::read_to_string(beside.join(format!("call-{}", at.trim())));
-        if at.trim() == number || failing.is_ok_and(|failing| failing == call) {
+        if at.trim() == number
+            || (!beside.join("once").exists() && failing.is_ok_and(|failing| failing == call))
+        {
             let answer = std::fs::read_to_string(beside.join("fail-with")).unwrap_or_default();
             let (code, said) = answer
                 .split_once('\n')

@@ -2561,24 +2561,30 @@ fn a_locked_or_missing_file_of_git_never_makes_a_push_pass() {
     held_by(&some, "locked packed-refs", &|| lock(&packed));
 }
 
-/// A virus scanner lets go again after a moment.
+/// A virus scanner lets go again after a moment, so the second try has the answer.
 #[test]
-fn a_file_that_is_locked_for_a_moment_holds_nothing() {
+fn a_git_call_that_fails_only_once_holds_nothing() {
     let c = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
-    // Long enough for the first read, whenever that is, and gone before the third.
-    let file = c.path().join(".git/refs/remotes/origin/main");
-    let (cmd, input) = c.asked("claude");
-    let git = FailingGit::new(0, (0, ""));
-    let mut cmd = cmd;
-    git.put_on_path(&mut cmd);
-    let held = preci_testkit::hold(&file);
-    let run = start(cmd, &input);
-    let asks = |git: &FailingGit| git.questions().iter().any(|q| q[0] == "for-each-ref");
-    wait_until("git was asked for the branch", || asks(&git));
-    drop(held);
-    let (passes, said) = passed(run);
-    assert!(passes, "{said}");
-    assert!(!said.contains("nothing was checked"), "{said}");
+    let passes = |git: &FailingGit| {
+        std::fs::write(git.0.path().join("once"), "").unwrap();
+        c.passes("claude", |cmd| git.put_on_path(cmd))
+    };
+    let clean = FailingGit::new(0, (0, ""));
+    assert!(passes(&clean).0);
+    let questions = clean.questions();
+    let about_the_branch = |q: &Vec<String>| q.iter().any(|a| a.contains("origin/main"));
+    let the_files = |q: &Vec<String>| q[0] == "ls-tree";
+    for at in [
+        questions.iter().position(about_the_branch),
+        questions.iter().position(the_files),
+    ] {
+        let at = at.unwrap();
+        let git = FailingGit::new(at + 1, (128, LOCKED_REFS));
+        let (passes, said) = passes(&git);
+        assert!(passes, "{:?}: {said}", questions[at]);
+        assert!(!said.contains("nothing was checked"), "{said}");
+        assert_eq!(git.questions()[at], git.questions()[at + 1], "asked again");
+    }
 }
 
 /// What a held push says: one reason, one next step, and for a person how to push all the same.
