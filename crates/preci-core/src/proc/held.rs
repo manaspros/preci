@@ -23,8 +23,6 @@ const FROZEN_AFTER: Duration = Duration::from_secs(10);
 pub enum Input<'a> {
     Nothing,
     Bytes(&'a [u8]),
-    /// What the caller has set on the command, such as a file.
-    AsSet,
 }
 
 /// preci ended a program that the system never let run.
@@ -44,6 +42,9 @@ impl std::error::Error for NeverStarted {}
 pub trait Held {
     /// The output, after a second start when the first never ran.
     fn held_output(&mut self, input: Input<'_>) -> io::Result<Output>;
+    /// For a program that may ask the person to log in, in a window: it, and a browser that it
+    /// opens, stay when preci ends.
+    fn held_asking(&mut self, input: Input<'_>) -> io::Result<Output>;
     /// For a caller that looks after the child itself. One that never ran is ended, not started
     /// again.
     fn held_spawn(&mut self) -> io::Result<HeldChild>;
@@ -98,65 +99,78 @@ impl HeldChild {
 
 impl Held for Command {
     fn held_output(&mut self, input: Input<'_>) -> io::Result<Output> {
-        match input {
-            Input::Nothing => {
-                self.stdin(Stdio::null());
-            }
-            Input::Bytes(_) => {
-                self.stdin(Stdio::piped());
-            }
-            Input::AsSet => {}
-        }
-        self.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut again = true;
-        loop {
-            let mut child = spawn(self)?;
-            let pipe = child.stdin.take();
-            let ended = child._guard.ended.clone();
-            // git answers while it still reads, so writing and reading can't take turns.
-            if let (Some(mut pipe), Input::Bytes(bytes)) = (pipe, &input) {
-                let bytes = bytes.to_vec();
-                // A program that fails early closes its input. Its own message says more.
-                std::thread::spawn(move || pipe.write_all(&bytes));
-            }
-            let Some(out) = child.output_within(frozen_after())? else {
-                return Err(never(format!(
-                    "`{}` ended, but a program that it started still holds its output, so preci \
-                     doesn't wait for the rest. Run `git status`, then `preci run` again.",
-                    named(self)
-                )));
-            };
-            match ended.load(Ordering::SeqCst) {
-                RAN => return Ok(out),
-                // Not one step of it ran, so it has written nothing.
-                ITSELF => {}
-                // It ran and may have written something before it started what never ran.
-                _ if only_reads(self) => {}
-                _ => {
-                    return Err(never(format!(
-                        "a program that `{}` started never ran, and preci ended it, so it may \
-                         have done only part of its work. Run `git status`, then `preci run` again.",
-                        named(self)
-                    )));
-                }
-            }
-            if !std::mem::take(&mut again) {
-                return Err(never(format!(
-                    "`{}` never started: the system held it before its first step, twice, so it \
-                     changed nothing. Run `preci run` again.",
-                    named(self)
-                )));
-            }
-        }
+        output(self, input, true)
+    }
+
+    fn held_asking(&mut self, input: Input<'_>) -> io::Result<Output> {
+        output(self, input, false)
     }
 
     fn held_spawn(&mut self) -> io::Result<HeldChild> {
-        spawn(self)
+        spawn(self, true)
     }
 }
 
+/// [`Held::held_output`], and without `tied` [`Held::held_asking`].
+fn output(cmd: &mut Command, input: Input<'_>, tied: bool) -> io::Result<Output> {
+    match input {
+        Input::Nothing => {
+            cmd.stdin(Stdio::null());
+        }
+        Input::Bytes(_) => {
+            cmd.stdin(Stdio::piped());
+        }
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut again = true;
+    loop {
+        let mut child = spawn(cmd, tied)?;
+        let pipe = child.stdin.take();
+        let ended = child._guard.ended.clone();
+        // git answers while it still reads, so writing and reading can't take turns.
+        if let (Some(mut pipe), Input::Bytes(bytes)) = (pipe, &input) {
+            let bytes = bytes.to_vec();
+            // A program that fails early closes its input. Its own message says more.
+            std::thread::spawn(move || pipe.write_all(&bytes));
+        }
+        let Some(out) = child.output_within(frozen_after())? else {
+            return Err(never(format!(
+                "`{}` ended, but a program that it started still holds its output, so preci \
+                 doesn't wait for the rest. Run `git status`, then `preci run` again.",
+                named(cmd)
+            )));
+        };
+        match ended.load(Ordering::SeqCst) {
+            RAN => return Ok(out),
+            // Not one step of it ran, so it has written nothing.
+            ITSELF => {}
+            // It ran and may have written something before it started what never ran.
+            _ if only_reads(cmd) => {}
+            _ => {
+                return Err(never(format!(
+                    "a program that `{}` started never ran, and preci ended it, so it may \
+                     have done only part of its work. Run `git status`, then `preci run` again.",
+                    named(cmd)
+                )));
+            }
+        }
+        if !std::mem::take(&mut again) {
+            return Err(never(format!(
+                "`{}` never started: the system held it before its first step, twice, so it \
+                 changed nothing. Run `preci run` again.",
+                named(cmd)
+            )));
+        }
+    }
+}
+
+/// How long preci waits for output that is still open after its program has ended.
+pub fn held_pipe_limit() -> Duration {
+    frozen_after()
+}
+
 /// Read `pipe` to its end, beside whatever else is going on.
-fn read_beside(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
+pub fn read_beside(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -170,7 +184,7 @@ fn never(why: String) -> io::Error {
     io::Error::other(NeverStarted(why))
 }
 
-fn spawn(cmd: &mut Command) -> io::Result<HeldChild> {
+fn spawn(cmd: &mut Command, tied: bool) -> io::Result<HeldChild> {
     #[cfg(debug_assertions)]
     let child = match test::freeze(cmd) {
         true => test::spawn_frozen(cmd)?,
@@ -182,7 +196,7 @@ fn spawn(cmd: &mut Command) -> io::Result<HeldChild> {
     };
     #[cfg(not(debug_assertions))]
     let child = cmd.spawn()?;
-    let _guard = adopt(child.id());
+    let _guard = watched_over(child.id(), tied);
     Ok(HeldChild { child, _guard })
 }
 
@@ -283,9 +297,16 @@ fn watched() -> MutexGuard<'static, Vec<Watched>> {
 /// Take in a child that was started, also by another library such as tokio. It has not been
 /// waited for yet, so `id` is still its own.
 pub fn adopt(id: u32) -> Adopted {
+    watched_over(id, true)
+}
+
+/// [`adopt`], and without `tied` the program stays when preci ends.
+fn watched_over(id: u32, tied: bool) -> Adopted {
     static KEY: AtomicU64 = AtomicU64::new(0);
     static WATCH: Once = Once::new();
-    sys::tie(id);
+    if tied {
+        sys::tie(id);
+    }
     let key = KEY.fetch_add(1, Ordering::Relaxed);
     let ended = Arc::new(AtomicU8::new(RAN));
     let mut all = watched();

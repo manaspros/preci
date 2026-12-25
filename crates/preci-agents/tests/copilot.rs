@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use preci_agents::claude::hook::{
-    BackendError, HookBackend, HookResponse, RunSummary, StopStatus, guarded, pre_tool_use, stop,
+    Applies, BackendError, HookBackend, HookResponse, RunSummary, StopStatus, guarded,
+    guarded_push, pre_tool_use, stop,
 };
 use preci_agents::copilot::{CopilotPart, claude_payload, finish_pre_tool_use, finish_stop};
 use preci_agents::{InstallCtx, apply, remove};
@@ -24,7 +25,7 @@ enum Behave {
 struct Backend(Behave);
 
 impl HookBackend for Backend {
-    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Mode>, BackendError> {
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
         match self.0 {
             Behave::Error => Err("boom".into()),
             Behave::Panic => panic!("boom"),
@@ -32,10 +33,10 @@ impl HookBackend for Backend {
                 std::thread::sleep(Duration::from_secs(5));
                 Ok(None)
             }
-            Behave::Fail | Behave::Pass => Ok(Some(Mode::Block)),
+            Behave::Fail | Behave::Pass => Ok(Some(Mode::Block.into())),
         }
     }
-    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, String> {
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
         let fail = matches!(self.0, Behave::Fail);
         Ok(RunSummary {
             exit_code: i32::from(fail),
@@ -48,7 +49,7 @@ impl HookBackend for Backend {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, String> {
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
         Ok("r_1".into())
     }
     fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
@@ -69,7 +70,7 @@ fn payload(command: &str) -> String {
 /// The way the CLI calls the adapter: translate, decide under the guard, translate back.
 fn hook(stdin: &str, behave: Behave, timeout: Duration) -> HookResponse {
     let claude = claude_payload(stdin);
-    finish_pre_tool_use(guarded(timeout, move || {
+    finish_pre_tool_use(guarded_push(timeout, move || {
         pre_tool_use(&claude, &Backend(behave))
     }))
 }
@@ -115,7 +116,7 @@ fn copilot_non_push_passes_silently() {
 }
 
 #[test]
-fn copilot_crash_never_denies() {
+fn copilot_crash_denies_the_push() {
     for (behave, timeout) in [
         (Behave::Panic, LONG),
         (Behave::Error, LONG),
@@ -123,9 +124,9 @@ fn copilot_crash_never_denies() {
     ] {
         let r = hook(&payload("git push"), behave, timeout);
         assert_eq!(r.exit_code, 0);
-        assert!(!r.stdout.contains("deny"), "{}", r.stdout);
+        assert!(r.stdout.contains("deny"), "{}", r.stdout);
+        assert!(r.stdout.contains("so this was blocked"), "{}", r.stdout);
         assert!(r.cause.is_some());
-        assert!(r.stderr.contains("not blocking"), "{}", r.stderr);
     }
 }
 

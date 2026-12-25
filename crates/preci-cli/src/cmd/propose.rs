@@ -959,7 +959,7 @@ fn gh(dir: &Path, args: &[&str]) -> Outcome<String> {
     cmd.current_dir(dir)
         .args(args)
         .env("GH_PROMPT_DISABLED", "1");
-    run_command(cmd).map_err(|e| match e {
+    run_command(cmd, false).map_err(|e| match e {
         RunError::NotFound => {
             "`gh` is not installed. Get it from https://cli.github.com.".to_string()
         }
@@ -977,7 +977,15 @@ fn git(dir: &Path, args: &[&str]) -> Outcome<String> {
         // Don't refresh the user's index on the side, and don't wait for a password.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
-    run_command(cmd).map_err(|e| match e {
+    // A person at a terminal can log in, in a window of Git Credential Manager. Without one there
+    // is nobody to answer it.
+    use std::io::IsTerminal;
+    let talks = matches!(args.first(), Some(&("ls-remote" | "fetch" | "push")));
+    let person = talks && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !person {
+        cmd.env("GCM_INTERACTIVE", "never");
+    }
+    run_command(cmd, person).map_err(|e| match e {
         RunError::NotFound => "`git` is not installed".to_string(),
         RunError::Failed(why) => why.trim_end_matches('.').to_string(),
     })
@@ -989,13 +997,15 @@ enum RunError {
 }
 
 /// Run `cmd` and return its output, without the line break at the end.
-fn run_command(mut cmd: std::process::Command) -> Result<String, RunError> {
-    let out = cmd
-        .held_output(Input::Nothing)
-        .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => RunError::NotFound,
-            _ => RunError::Failed(e.to_string()),
-        })?;
+fn run_command(mut cmd: std::process::Command, asks: bool) -> Result<String, RunError> {
+    let out = match asks {
+        true => cmd.held_asking(Input::Nothing),
+        false => cmd.held_output(Input::Nothing),
+    };
+    let out = out.map_err(|e| match e.kind() {
+        ErrorKind::NotFound => RunError::NotFound,
+        _ => RunError::Failed(e.to_string()),
+    })?;
     if out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         return Ok(text.trim_end().to_string());
@@ -1011,4 +1021,18 @@ fn run_command(mut cmd: std::process::Command) -> Result<String, RunError> {
     } else {
         said.join(" ").replace(char::is_control, " ")
     }))
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    /// A test run has no terminal, so nobody could answer a login window.
+    #[test]
+    fn without_a_terminal_git_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(git(dir.path(), &["init", "-q"]).is_ok());
+        let said = git(dir.path(), &["-c", "alias.x=!echo $GCM_INTERACTIVE", "x"]);
+        assert_eq!(said.ok().as_deref(), Some("never"));
+    }
 }

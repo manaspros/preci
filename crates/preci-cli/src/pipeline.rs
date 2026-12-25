@@ -35,7 +35,9 @@ use preci_runner::{
 use crate::hint::{WRITABLE, hinted};
 use crate::prep::{self, Prepared};
 use crate::probe::BaseWorktree;
-use crate::resolve::{OrgContext, Remarks, Resolved, label_base, resolve, resolve_for_push};
+use crate::resolve::{
+    OrgContext, Remarks, Resolved, head_of, label_base, resolve, resolve_for_push,
+};
 
 mod condition;
 mod evals;
@@ -156,7 +158,7 @@ pub async fn run_pipeline(repo: &Repo, opts: PipelineOpts) -> Result<RunReport> 
 
 /// Run the pipeline and return the report with its exit code and notes.
 pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<RunOutcome> {
-    repo.head().map_err(|_| PipelineError::NoCommits)?;
+    head_of(repo)?;
     let resolved = match opts.approved {
         true => resolve_for_push(repo)?,
         false => resolve(repo)?,
@@ -181,7 +183,7 @@ pub(crate) async fn run_resolved(
 ) -> Result<RunOutcome> {
     let head = match &opts.at {
         Some(at) => at.commit.clone(),
-        None => repo.head().map_err(|_| PipelineError::NoCommits)?,
+        None => head_of(repo)?,
     };
     let paths = PreciPaths::for_repo(repo);
     exclude_scratch_dir(repo);
@@ -195,12 +197,19 @@ pub(crate) async fn run_resolved(
         org,
         shared: _,
         shared_missing,
+        no_policy,
         off: _,
         origins,
         mut notes,
         hash: config_hash,
         sources: _,
+        basis: _,
     } = resolved;
+    if config.checks.is_empty()
+        && let Some(missing) = no_policy
+    {
+        return Err(missing.into());
+    }
     // Otherwise there is something to say about the checks that did not run.
     if config.checks.is_empty() && off.is_empty() && shared_missing.is_none() {
         return Err(PipelineError::NoChecks.into());
@@ -1119,6 +1128,9 @@ impl Ctx<'_> {
             .then(|| self.files_id(&mut notes))
             .flatten();
 
+        // Without the guard's answer the run proves nothing: signoff and the Stop hook go by `tree`.
+        let blind = guard.iter().any(|f| f.rule == GuardRule::CouldNotLook);
+
         // Step 10: report, index, prune.
         let checks: Vec<CheckResult> = ran
             .into_iter()
@@ -1168,8 +1180,8 @@ impl Ctx<'_> {
                 lines
             },
             worktree: (self.opts.at.is_none()).then(|| crate::fix::state::key(&self.repo.root)),
-            tree,
-            tree_after,
+            tree: tree.filter(|_| !blind),
+            tree_after: tree_after.filter(|_| !blind),
             checks,
             guard,
             compliance: self.compliance,
@@ -1228,8 +1240,6 @@ impl Ctx<'_> {
         true
     }
 
-    /// The checks that only look at the code. What comes after one in a workflow needs none of its
-    /// files, so it runs even if this one fails.
     /// For [`RunOptions::vanished`].
     fn vanished(&self, tries: &Arc<Tries>, prepared: &HashMap<String, Prepared>) -> ReadVanished {
         let tries = Arc::clone(tries);
@@ -1254,6 +1264,8 @@ impl Ctx<'_> {
         })
     }
 
+    /// The checks that only look at the code. What comes after one in a workflow needs none of its
+    /// files, so it runs even if this one fails.
     fn static_checks(&self) -> HashSet<String> {
         let looks = |(_, def): &(&String, &CheckDef)| match def.kind {
             CheckKind::Lint | CheckKind::Typecheck => true,

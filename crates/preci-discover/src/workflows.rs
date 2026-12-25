@@ -29,7 +29,7 @@ use serde_norway::Value;
 use crate::condition::{Runs, runs};
 use crate::{
     DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
-    package, slugify, verdict,
+    package, read_optional, slugify, verdict,
 };
 
 pub mod hosted;
@@ -208,11 +208,17 @@ impl Outer {
 
 pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let dir = root.join(".github").join("workflows");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    if !dir.is_dir() && !dir.is_symlink() {
         return Ok(vec![]);
+    }
+    let unreadable = |source| DiscoverError::Io {
+        path: ".github/workflows".to_string(),
+        source,
     };
+    let entries = std::fs::read_dir(&dir).map_err(unreadable)?;
+    let entries: Vec<_> = entries.collect::<Result<_, _>>().map_err(unreadable)?;
     let mut files: Vec<String> = entries
-        .filter_map(Result::ok)
+        .into_iter()
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
@@ -223,11 +229,9 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
     let mut used = HashSet::new();
     for file in files {
         let rel = format!(".github/workflows/{file}");
-        let text =
-            std::fs::read_to_string(dir.join(&file)).map_err(|source| DiscoverError::Io {
-                path: rel.clone(),
-                source,
-            })?;
+        let Some(text) = read_optional(root, &rel)? else {
+            continue;
+        };
         let workflow: Workflow =
             serde_norway::from_str(&text).map_err(|e| DiscoverError::Parse {
                 path: rel.clone(),

@@ -9,6 +9,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use crate::proc::{Held, Input, NeverStarted, command, git_as_called};
+use crate::retry::{PAUSE, again_unless};
 
 /// Settings that keep `git commit`, `git fetch` and others from cleaning up the user's repo on the
 /// side. That clean-up also forgets worktrees whose folder can't be seen right now.
@@ -17,7 +18,10 @@ pub const NO_UPKEEP: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=fal
 /// Settings of a person that change what git prints or which files it names. preci reads the
 /// output, so every call in a [`Repo`] turns them off. A diff that is read line by line needs
 /// `--no-ext-diff` and `--no-textconv` as well, for which there is no setting.
-pub const PLAIN_OUTPUT: [&str; 26] = [
+pub const PLAIN_OUTPUT: [&str; 28] = [
+    // A broken one makes git complain in calls that work.
+    "-c",
+    "core.fsmonitor=false",
     "-c",
     "core.quotepath=off",
     "-c",
@@ -84,6 +88,38 @@ pub enum GitError {
         "git refuses to use this repo, because another user owns the folder `{dir}`. If you trust it, run `{fix}`."
     )]
     NotTrusted { dir: String, fix: String },
+}
+
+impl GitError {
+    /// What went wrong in one line, without the advice. git often says the same thing several times,
+    /// and what it says about an object a second time is no news.
+    pub fn in_short(&self) -> String {
+        let GitError::Failed { args, code, stderr } = self else {
+            return self.to_string().replace('\n', " ");
+        };
+        let mut said: Vec<&str> = Vec::new();
+        for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let id = line
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .find(|word| word.len() >= 40);
+            if !said
+                .iter()
+                .any(|before| before.contains(id.unwrap_or(line)))
+            {
+                said.push(line);
+            }
+        }
+        let said = match said.is_empty() {
+            true => "it does not say why".to_string(),
+            false => said.join("; "),
+        };
+        format!("`git {args}` failed (exit {code}): {said}")
+    }
+}
+
+/// [`crate::retry::again`] for git. [`crate::proc::Held`] has started a frozen one twice already.
+fn again_git<T>(read: impl FnMut() -> Result<T>) -> Result<T> {
+    again_unless(|e| matches!(e, GitError::NeverStarted(_)), read)
 }
 
 /// A discovered repository: the working tree root and the shared `.git` directory.
@@ -228,6 +264,33 @@ fn failed(args: &[&str], out: &Output) -> GitError {
     }
 }
 
+/// Whether git has an answer, for a question asked with `--quiet`: it says "there is none" with
+/// exit code 1 and no complaint. Whatever else goes wrong says nothing about the question.
+fn has_answer(args: &[&str], out: &Output) -> Result<bool> {
+    match out.code {
+        0 | 1 if !complains(&out.stderr) => Ok(out.code == 0),
+        _ => Err(failed(args, out)),
+    }
+}
+
+/// What git printed. An exit code of 0 is not enough: `for-each-ref` ends with it after a ref that it
+/// could not read, and only warns that it left the ref out.
+fn worked(args: &[&str], out: Output) -> Result<String> {
+    match out.code {
+        0 if !complains(&out.stderr) => text(args, out.stdout),
+        _ => Err(failed(args, &out)),
+    }
+}
+
+/// Other lines come from `GIT_TRACE`, or are about something else.
+fn complains(stderr: &str) -> bool {
+    let is_one = |line: &str| {
+        let starts = ["fatal: ", "error: ", "warning: ignoring "];
+        starts.iter().any(|start| line.starts_with(start))
+    };
+    stderr.lines().any(is_one)
+}
+
 fn text(args: &[&str], bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| GitError::NotUtf8 {
         args: args.join(" "),
@@ -254,7 +317,19 @@ fn not_trusted(stderr: &str) -> Option<GitError> {
 }
 
 /// The repo that `git` finds, and its own git folder (a linked worktree has one of its own).
-fn find(git: Command) -> Result<Option<(Repo, PathBuf)>> {
+fn find(git: impl Fn() -> Command, start: &Path) -> Result<Option<(Repo, PathBuf)>> {
+    let found = find_once(&git, start);
+    match found {
+        // This won't change by itself, and a git that never started was tried twice already.
+        Err(GitError::NotTrusted { .. } | GitError::NeverStarted(_)) | Ok(_) => found,
+        Err(_) => {
+            std::thread::sleep(PAUSE);
+            find_once(&git, start)
+        }
+    }
+}
+
+fn find_once(git: &dyn Fn() -> Command, start: &Path) -> Result<Option<(Repo, PathBuf)>> {
     let args = [
         "rev-parse",
         "--path-format=absolute",
@@ -262,13 +337,18 @@ fn find(git: Command) -> Result<Option<(Repo, PathBuf)>> {
         "--git-common-dir",
         "--git-dir",
     ];
-    let out = run(git, &args)?;
+    let out = run(git(), &args)?;
     if out.code != 0 {
-        // A bare repo has no files to work with.
-        if ["not a git repository", "must be run in a work tree"]
-            .iter()
-            .any(|m| out.stderr.contains(m))
-        {
+        // A bare repo has no files to work with, and neither has the inside of a git folder.
+        let about = run(
+            git(),
+            &["rev-parse", "--is-bare-repository", "--is-inside-git-dir"],
+        )?;
+        if about.code == 0 && about.stdout.windows(4).any(|word| word == b"true") {
+            return Ok(None);
+        }
+        // git says the same when it can't read the `HEAD` of a repo that is there.
+        if out.stderr.contains("not a git repository") && !has_git_folder(start) {
             return Ok(None);
         }
         return Err(not_trusted(&out.stderr).unwrap_or_else(|| failed(&args, &out)));
@@ -287,6 +367,37 @@ fn find(git: Command) -> Result<Option<(Repo, PathBuf)>> {
     Ok(Some((repo, git_dir)))
 }
 
+/// Whether `start`, or a folder above it where git looks too, has a `.git`, or `GIT_DIR` names a
+/// folder that is there.
+fn has_git_folder(start: &Path) -> bool {
+    let start = std::path::absolute(start).unwrap_or_else(|_| start.to_path_buf());
+    if let Some(dir) = std::env::var_os("GIT_DIR").filter(|dir| !dir.is_empty())
+        && start.join(dir).exists()
+    {
+        return true;
+    }
+    let ceilings = std::env::var_os("GIT_CEILING_DIRECTORIES").unwrap_or_default();
+    let ceilings: Vec<PathBuf> = std::env::split_paths(&ceilings).collect();
+    start
+        .ancestors()
+        .take_while(|dir| *dir == start || !ceilings.iter().any(|ceiling| ceiling == dir))
+        .take_while(|dir| same_disk(dir, &start))
+        .any(|dir| dir.join(".git").symlink_metadata().is_ok())
+}
+
+/// git doesn't look for a repo on another disk than the one it starts on.
+#[cfg(unix)]
+fn same_disk(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let disk = |path: &Path| std::fs::metadata(path).map(|about| about.dev()).ok();
+    disk(a) == disk(b)
+}
+
+#[cfg(not(unix))]
+fn same_disk(_: &Path, _: &Path) -> bool {
+    true
+}
+
 impl Repo {
     /// Find the repo containing `start`, or the one that `GIT_DIR` and `GIT_WORK_TREE` name: git
     /// sets them for its hooks, and a caller may have. `Ok(None)` when there is none, or when it
@@ -297,15 +408,16 @@ impl Repo {
             .into_iter()
             .any(set)
         {
-            return Ok(find(in_dir(command("git"), start))?.map(|(repo, _)| repo));
+            return Ok(find(|| in_dir(command("git"), start), start)?.map(|(repo, _)| repo));
         }
-        let Some((named, git_dir)) = find(in_dir(git_as_called(), start))? else {
+        let Some((named, git_dir)) = find(|| in_dir(git_as_called(), start), start)? else {
             return Ok(None);
         };
         // Usually the variables name the repo git would find anyway. Then nothing is special about
         // it. With `GIT_DIR` alone git takes any folder for the root of the working tree, so a
         // subfolder of the repo is not believed.
-        if let Ok(Some((plain, plain_dir))) = find(in_dir(command("git"), &named.root))
+        if let Ok(Some((plain, plain_dir))) =
+            find(|| in_dir(command("git"), &named.root), &named.root)
             && plain_dir == git_dir
             && (plain.root == named.root || !set("GIT_WORK_TREE"))
         {
@@ -349,12 +461,22 @@ impl Repo {
         run(self.command(), args)
     }
 
-    fn git_ok(&self, args: &[&str]) -> Result<String> {
-        let out = self.git(args)?;
-        if out.code != 0 {
-            return Err(failed(args, &out));
-        }
-        text(args, out.stdout)
+    /// Ask git, and once more when `answer` finds none in what it said. See [`again`].
+    fn ask<T>(&self, args: &[&str], answer: impl Fn(Output) -> Result<T>) -> Result<T> {
+        again_git(|| answer(self.git(args)?))
+    }
+
+    /// What git prints. A complaint is an error, also with exit code 0.
+    pub fn git_ok(&self, args: &[&str]) -> Result<String> {
+        self.ask(args, |out| worked(args, out))
+    }
+
+    /// [`Repo::git_ok`] for a question that can have the answer "there is none".
+    fn git_if_any(&self, args: &[&str]) -> Result<Option<String>> {
+        self.ask(args, |out| match has_answer(args, &out)? {
+            true => Ok(Some(text(args, out.stdout)?.trim().to_string())),
+            false => Ok(None),
+        })
     }
 
     /// Whether `name`, as a server sent it, is a branch's full name by git's own rules. Anything
@@ -383,10 +505,33 @@ impl Repo {
         Ok(self.git_ok(&["rev-parse", "HEAD"])?.trim().to_string())
     }
 
+    /// A setting of git. `Ok(None)` when it is not set, or empty.
+    pub fn setting(&self, name: &str) -> Result<Option<String>> {
+        let value = self.git_if_any(&["config", "--get", name])?;
+        Ok(value.filter(|value| !value.is_empty()))
+    }
+
+    /// The commit id `HEAD` points at. `Ok(None)` in a repo with no commits yet.
+    pub fn head_if_any(&self) -> Result<Option<String>> {
+        let head = self.git_if_any(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        if head.is_some() {
+            return Ok(head);
+        }
+        // git gives the same silent answer when the file of the branch is damaged.
+        if let Some(branch) = self.current_branch()? {
+            let branch = format!("refs/heads/{branch}");
+            if self.is_branch(&branch)? {
+                return self.commit_of(&branch);
+            }
+        }
+        Ok(None)
+    }
+
     /// The branch to compare against, as a name usable with `merge_base` and `changed_files`.
     /// In order: what `origin/HEAD` names, `origin/main` or `origin/master` (a pushed repo often
     /// has no `origin/HEAD`), the remote branch that the local `main` or `master` follows, that
-    /// local branch, `None`. A remote name that does not resolve to a commit is skipped.
+    /// local branch, `None`. A remote name that does not resolve to a commit is skipped, but one of
+    /// the branches that is there and can't be read is an error.
     pub fn default_branch(&self) -> Result<Option<String>> {
         let args = [
             "symbolic-ref",
@@ -394,21 +539,21 @@ impl Repo {
             "--short",
             "refs/remotes/origin/HEAD",
         ];
-        let out = self.git(&args)?;
-        if out.code == 0 {
-            let name = text(&args, out.stdout)?.trim().to_string();
-            if !name.is_empty() && self.resolves_to_commit(&name)? {
-                return Ok(Some(name));
-            }
+        if let Some(name) = self.git_if_any(&args)?
+            && !name.is_empty()
+            && (self.resolves_to_commit(&name)?
+                || self.is_branch(&format!("refs/remotes/{name}"))?)
+        {
+            return Ok(Some(name));
         }
         for candidate in ["main", "master"] {
-            if self.resolves_to_commit(&format!("refs/remotes/origin/{candidate}"))? {
+            if self.is_branch(&format!("refs/remotes/origin/{candidate}"))? {
                 return Ok(Some(format!("origin/{candidate}")));
             }
         }
         for candidate in ["main", "master"] {
             let refname = format!("refs/heads/{candidate}");
-            if self.resolves_to_commit(&refname)? {
+            if self.is_branch(&refname)? {
                 let upstream = self.remote_upstream(&refname)?;
                 return Ok(Some(upstream.unwrap_or_else(|| candidate.to_string())));
             }
@@ -419,31 +564,44 @@ impl Repo {
     /// The remote branch that the local branch `refname` follows, such as `company/main`, when
     /// it has been fetched.
     fn remote_upstream(&self, refname: &str) -> Result<Option<String>> {
-        let args = ["for-each-ref", "--format=%(upstream)", refname];
-        let out = self.git(&args)?;
-        if out.code != 0 {
-            return Ok(None);
-        }
-        let full = text(&args, out.stdout)?.trim().to_string();
+        let full = self.git_ok(&["for-each-ref", "--format=%(upstream)", refname])?;
+        let full = full.trim().to_string();
         match full.strip_prefix("refs/remotes/") {
-            Some(name) if self.resolves_to_commit(&full)? => Ok(Some(name.to_string())),
+            Some(name) if self.is_branch(&full)? => Ok(Some(name.to_string())),
             _ => Ok(None),
         }
     }
 
     /// The branch that is checked out, without `refs/heads/`. `None` when `HEAD` is detached.
     pub fn current_branch(&self) -> Result<Option<String>> {
-        let args = ["symbolic-ref", "--quiet", "HEAD"];
-        let out = self.git(&args)?;
-        if out.code != 0 {
-            return Ok(None);
-        }
-        let full = text(&args, out.stdout)?;
-        Ok(full.trim().strip_prefix("refs/heads/").map(str::to_string))
+        let full = self.git_if_any(&["symbolic-ref", "--quiet", "HEAD"])?;
+        Ok(full.and_then(|full| Some(full.strip_prefix("refs/heads/")?.to_string())))
     }
 
     fn resolves_to_commit(&self, name: &str) -> Result<bool> {
         Ok(self.commit_of(name)?.is_some())
+    }
+
+    /// Whether the branch `refname` is there. An error when it is, but its commit can't be read.
+    fn is_branch(&self, refname: &str) -> Result<bool> {
+        if self.resolves_to_commit(refname)? {
+            return Ok(true);
+        }
+        // git gives the same silent answer for a branch whose commit is missing.
+        let named = self.git_ok(&["for-each-ref", "--format=%(refname)", refname])?;
+        // The pattern also finds `main/x`.
+        if !named.lines().any(|name| name == refname) {
+            return Ok(false);
+        }
+        // Fails when the commit can't be read, and git says why. Else the branch was locked a moment ago.
+        self.git_ok(&["cat-file", "-e", &format!("{refname}^{{commit}}")])?;
+        Ok(true)
+    }
+
+    /// The address that a push to `remote` goes to, after `insteadOf`.
+    pub fn push_url(&self, remote: &str) -> Result<String> {
+        let url = self.git_ok(&["remote", "get-url", "--push", remote])?;
+        Ok(url.lines().next().unwrap_or_default().trim().to_string())
     }
 
     /// The commit `rev` names, looking through annotated tags. `Ok(None)` when it names none.
@@ -458,12 +616,15 @@ impl Repo {
 
     fn object_of(&self, rev: &str, kind: &str) -> Result<Option<String>> {
         let spec = format!("{rev}^{{{kind}}}");
-        let args = ["rev-parse", "--verify", "--quiet", &spec];
-        let out = self.git(&args)?;
-        if out.code != 0 {
+        let found = self.git_if_any(&["rev-parse", "--verify", "--quiet", &spec]);
+        // `HEAD:file` is there, but it is no commit.
+        if found.is_err()
+            && let Ok(there) = self.git_ok(&["cat-file", "-t", &format!("{rev}^{{}}")])
+            && (there.trim() == "blob" || (there.trim() == "tree" && kind == "commit"))
+        {
             return Ok(None);
         }
-        Ok(Some(text(&args, out.stdout)?.trim().to_string()))
+        found
     }
 
     /// The files that differ from `HEAD`, also staged ones, and the new ones that git doesn't ignore.
@@ -494,6 +655,10 @@ impl Repo {
     /// Works on a copy of the index and writes its objects to a temporary folder, so nothing in the
     /// repo changes.
     pub fn files_id(&self) -> Result<String> {
+        again_git(|| self.files_id_now())
+    }
+
+    fn files_id_now(&self) -> Result<String> {
         let path_of = |what: &str| -> Result<PathBuf> {
             let out = self.git_ok(&["rev-parse", "--git-path", what])?;
             // A relative answer is one from `root`.
@@ -522,11 +687,7 @@ impl Repo {
             .env("GIT_INDEX_FILE", &index)
             .env("GIT_OBJECT_DIRECTORY", &objects)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &real);
-            let out = run(git, args)?;
-            match out.code {
-                0 => text(args, out.stdout),
-                _ => Err(failed(args, &out)),
-            }
+            worked(args, run(git, args)?)
         };
         // The copy knows which files are as they were, so git reads only the others. In a fresh
         // index it would read them all.
@@ -606,8 +767,8 @@ impl Repo {
             add(path, about);
         }
         for path in &empty_repos {
-            let git = in_dir(command("git"), &self.root.join(path));
-            if let Some((inner, _)) = find(git)? {
+            let dir = self.root.join(path);
+            if let Some((inner, _)) = find(|| in_dir(command("git"), &dir), &dir)? {
                 add(path, &inner.files_id()?);
             }
         }
@@ -640,10 +801,12 @@ impl Repo {
     /// in the index which of them only have a new time, and its lock would make a `git add` fail that
     /// runs right now. Told not to, it names those files as changed. So it gets a copy.
     pub fn look(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let place = tempfile::tempdir()?;
-        let index = place.path().join("index");
-        self.copy_index(&index)?;
-        self.look_with(&index, args)
+        again_git(|| {
+            let place = tempfile::tempdir()?;
+            let index = place.path().join("index");
+            self.copy_index(&index)?;
+            self.look_with(&index, args)
+        })
     }
 
     fn look_with(&self, index: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -651,9 +814,9 @@ impl Repo {
         git.args(["-c", "core.splitIndex=false"])
             .env("GIT_INDEX_FILE", index);
         let out = run(git, args)?;
-        match out.code {
-            0 => Ok(out.stdout),
-            _ => Err(failed(args, &out)),
+        match out.code == 0 && !complains(&out.stderr) {
+            true => Ok(out.stdout),
+            false => Err(failed(args, &out)),
         }
     }
 
@@ -670,7 +833,7 @@ impl Repo {
             let spec = format!("{from}:{file}");
             let args = ["cat-file", "--filters", &spec];
             let out = self.git(&args)?;
-            if out.code != 0 {
+            if out.code != 0 || complains(&out.stderr) {
                 return Err(failed(&args, &out));
             }
             let now = std::fs::read(self.root.join(file))?;
@@ -713,6 +876,10 @@ impl Repo {
     /// A sparse checkout marks the files that it leaves out. Those count as deleted only with
     /// `also_missing`.
     pub fn index_that_hides_nothing(&self, to: &Path, also_missing: bool) -> Result<bool> {
+        again_git(|| self.unhidden_index(to, also_missing))
+    }
+
+    fn unhidden_index(&self, to: &Path, also_missing: bool) -> Result<bool> {
         if !self.copy_index(to)? {
             return Ok(false);
         }
@@ -763,31 +930,26 @@ impl Repo {
     /// The best common ancestor of `HEAD` and `other`. `Ok(None)` when the histories are
     /// unrelated; an error when `other` does not exist.
     pub fn merge_base(&self, other: &str) -> Result<Option<String>> {
-        let args = ["merge-base", "HEAD", other];
-        let out = self.git(&args)?;
-        match out.code {
-            0 => Ok(Some(text(&args, out.stdout)?.trim().to_string())),
-            // git exits 1 with no message when there is simply no common ancestor.
-            1 if out.stderr.is_empty() => Ok(None),
-            _ => Err(failed(&args, &out)),
-        }
+        self.git_if_any(&["merge-base", "HEAD", other])
+    }
+
+    /// Whether `old` is part of the history of `new`, or the same commit.
+    pub fn is_ancestor(&self, old: &str, new: &str) -> Result<bool> {
+        let args = ["merge-base", "--is-ancestor", old, new];
+        self.ask(&args, |out| has_answer(&args, &out))
     }
 
     /// The contents of `path` at `rev`. `Ok(None)` when the file does not exist at that rev.
     pub fn show(&self, rev: &str, path: &str) -> Result<Option<String>> {
-        let spec = format!("{rev}:{path}");
-        let args = ["show", spec.as_str()];
-        let out = self.git(&args)?;
-        if out.code == 0 {
-            return Ok(Some(text(&args, out.stdout)?));
-        }
-        let missing = out.stderr.contains("does not exist in")
-            || out.stderr.contains("exists on disk, but not in");
-        if missing {
-            Ok(None)
-        } else {
-            Err(failed(&args, &out))
-        }
+        // `git show <rev>:<path>` says that the file isn't there also when it can't read the list of
+        // files. This says nothing then, and ends with 0 only when it could.
+        let listed = self.git_ok(&["ls-tree", "-z", "--full-tree", rev, "--", path])?;
+        // `<mode> <type> <id>\t<path>`
+        let Some((about, _)) = listed.split_once('\t') else {
+            return Ok(None);
+        };
+        let id = about.rsplit(' ').next().unwrap_or_default();
+        self.git_ok(&["cat-file", "blob", id]).map(Some)
     }
 
     /// Files changed relative to `base`: committed since the merge-base with `base`, plus staged,
@@ -878,11 +1040,7 @@ impl Repo {
         if !there.is_empty() {
             let paths: String = there.iter().map(|(path, _)| format!("{path}\n")).collect();
             let args = ["hash-object", "--stdin-paths"];
-            let out = run_with(self.command(), &args, &paths)?;
-            if out.code != 0 {
-                return Err(failed(&args, &out));
-            }
-            let now = text(&args, out.stdout)?;
+            let now = again_git(|| worked(&args, run_with(self.command(), &args, &paths)?))?;
             let pairs = now.lines().zip(&there);
             differs.extend(
                 pairs
@@ -972,7 +1130,7 @@ impl Repo {
         if !dir.join(".git").exists() {
             return Ok(None);
         }
-        let Some((inner, _)) = find(in_dir(command("git"), &dir))? else {
+        let Some((inner, _)) = find(|| in_dir(command("git"), &dir), &dir)? else {
             return Ok(None);
         };
         let Some(mut state) = inner.commit_of("HEAD")? else {

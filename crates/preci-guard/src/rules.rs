@@ -41,9 +41,17 @@ pub fn evaluate_with_note(
     tests_run_base: Option<u32>,
 ) -> (Vec<GuardFlag>, Option<String>) {
     let mut flags = Vec::new();
+    // Why git gave no answer to one of the guard's questions. Never read as "no changes".
+    let mut blind = None;
     // Without a usable base only the checks that need no base run: compare to HEAD.
     let mut note = None;
-    let (from, full) = match base.map(|b| (b, diff_origin(repo, b))) {
+    let mut origin = |b| {
+        diff_origin(repo, b).unwrap_or_else(|why| {
+            blind.get_or_insert(why);
+            None
+        })
+    };
+    let (from, full) = match base.map(|b| (b, origin(b))) {
         Some((_, Some(origin))) => (origin, true),
         Some((b, None)) => {
             note = Some(format!(
@@ -53,7 +61,7 @@ pub fn evaluate_with_note(
         }
         None => ("HEAD".to_string(), false),
     };
-    let changes = collect_changes(repo, &from);
+    let changes = collect_changes(repo, &from, &mut blind);
     let tests = glob_set(TEST_GLOBS.iter().copied());
 
     if full {
@@ -75,9 +83,19 @@ pub fn evaluate_with_note(
             }
         }
     }
-    protected_flags(repo, &from, cfg, &changes, &mut flags);
+    protected_flags(repo, &from, cfg, &changes, &mut blind, &mut flags);
     for c in &changes {
         suppression_flags(c, &mut flags);
+    }
+    if let Some(why) = blind {
+        flags.push(GuardFlag {
+            rule: GuardRule::CouldNotLook,
+            file: None,
+            line: None,
+            message: format!(
+                "the guard could not look at the whole change, so it may miss a weakened test: {why}"
+            ),
+        });
     }
     (flags, note)
 }
@@ -257,6 +275,7 @@ fn protected_flags(
     from: &str,
     cfg: &GuardConfig,
     changes: &[FileChange],
+    blind: &mut Option<String>,
     flags: &mut Vec<GuardFlag>,
 ) {
     let (whole, sections) = protected_globs(cfg, flags);
@@ -277,22 +296,28 @@ fn protected_flags(
     for c in changes.iter().filter(|c| !is_first(c)) {
         let hit = whole(&c.path)
             || c.old_path.as_deref().is_some_and(whole)
-            || sections
-                .iter()
-                .any(|(g, section)| g.is_match(&c.path) && section_changed(repo, from, c, section));
+            || sections.iter().any(|(g, section)| {
+                g.is_match(&c.path) && section_changed(repo, from, c, section, blind)
+            });
         if hit {
             flags.push(protected_edit(&c.path));
         }
     }
 }
 
-fn section_changed(repo: &Repo, from: &str, c: &FileChange, section: &str) -> bool {
+fn section_changed(
+    repo: &Repo,
+    from: &str,
+    c: &FileChange,
+    section: &str,
+    blind: &mut Option<String>,
+) -> bool {
     let before_path = c.old_path.as_deref().unwrap_or(&c.path);
-    let before = repo
-        .show(from, before_path)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let before = repo.show(from, before_path).unwrap_or_else(|e| {
+        blind.get_or_insert_with(|| e.in_short());
+        None
+    });
+    let before = before.unwrap_or_default();
     let now = std::fs::read_to_string(repo.root.join(&c.path)).unwrap_or_default();
     crate::section_changed(&before, &now, section)
 }
@@ -333,47 +358,48 @@ fn glob_set<'a>(patterns: impl IntoIterator<Item = &'a str>) -> GlobSet {
     b.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
-fn git(repo: &Repo, args: &[&str]) -> Option<Vec<u8>> {
-    let out = repo
-        .command()
-        .args(args)
-        .env("LC_ALL", "C")
-        .held_output(Input::Nothing)
-        .ok()?;
-    out.status.success().then_some(out.stdout)
+fn git(repo: &Repo, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_with_index(repo, args, None)
 }
 
-fn git_with_index(repo: &Repo, args: &[&str], index: Option<&TempDir>) -> Option<Vec<u8>> {
+/// What git prints. An error says why there is no answer.
+fn git_with_index(repo: &Repo, args: &[&str], index: Option<&TempDir>) -> Result<Vec<u8>, String> {
     let mut git = repo.command();
     git.args(args).env("LC_ALL", "C");
     if let Some(index) = index {
         git.env("GIT_INDEX_FILE", index.path().join("index"));
     }
-    let out = git.held_output(Input::Nothing).ok()?;
-    out.status.success().then_some(out.stdout)
+    let out = git.held_output(Input::Nothing).map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let said = said.lines().next().unwrap_or("it does not say why");
+    Err(format!("`git {}` failed: {said}", args[0]))
 }
 
 /// A copy of the index without the marks that keep an edited file out of every diff. A diff also
 /// writes to the index, whose lock would make a `git add` fail that runs right now.
-fn index_that_hides_nothing(repo: &Repo) -> Option<TempDir> {
-    let place = tempfile::tempdir().ok()?;
+fn index_that_hides_nothing(repo: &Repo) -> Result<TempDir, String> {
+    let place = tempfile::tempdir().map_err(|e| e.to_string())?;
     let index = place.path().join("index");
-    repo.index_that_hides_nothing(&index, false).ok()?;
-    Some(place)
+    repo.index_that_hides_nothing(&index, false)
+        .map_err(|e| e.in_short())?;
+    Ok(place)
 }
 
 /// The commit to diff the working tree against: the merge-base with `base`, else `base` itself.
 /// `None` when `base` does not name a commit.
-fn diff_origin(repo: &Repo, base: &str) -> Option<String> {
-    if let Ok(Some(mb)) = repo.merge_base(base) {
-        return Some(mb);
+fn diff_origin(repo: &Repo, base: &str) -> Result<Option<String>, String> {
+    if repo.commit_of(base).map_err(|e| e.in_short())?.is_none() {
+        return Ok(None);
     }
-    let spec = format!("{base}^{{commit}}");
-    git(repo, &["rev-parse", "--verify", "--quiet", &spec]).map(|_| base.to_string())
+    let shared = repo.merge_base(base).map_err(|e| e.in_short())?;
+    Ok(Some(shared.unwrap_or_else(|| base.to_string())))
 }
 
 /// Added and removed lines of the working tree (staged, unstaged and untracked) versus `from`.
-fn collect_changes(repo: &Repo, from: &str) -> Vec<FileChange> {
+fn collect_changes(repo: &Repo, from: &str, blind: &mut Option<String>) -> Vec<FileChange> {
     let mut by_path: BTreeMap<String, FileChange> = BTreeMap::new();
     // Nothing in someone's git settings or in `.gitattributes` may change what is read here: another
     // diff program, a converter, other prefixes, or `-diff`, which shows a file as binary.
@@ -394,14 +420,28 @@ fn collect_changes(repo: &Repo, from: &str) -> Vec<FileChange> {
         from,
     ];
     // The copy is gone when `shown` goes out of scope.
-    let shown = index_that_hides_nothing(repo);
-    if let Some(out) = git_with_index(repo, &args, shown.as_ref()) {
-        for c in parse_diff(&String::from_utf8_lossy(&out)) {
-            by_path.insert(c.path.clone(), c);
+    let shown = index_that_hides_nothing(repo)
+        .map_err(|why| {
+            blind.get_or_insert(why);
+        })
+        .ok();
+    match git_with_index(repo, &args, shown.as_ref()) {
+        Ok(out) => {
+            for c in parse_diff(&String::from_utf8_lossy(&out)) {
+                by_path.insert(c.path.clone(), c);
+            }
+        }
+        Err(why) => {
+            blind.get_or_insert(why);
         }
     }
     let mut untracked = Vec::new();
-    if let Some(out) = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+    let others = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    {
+        let out = others.unwrap_or_else(|why| {
+            blind.get_or_insert(why);
+            Vec::new()
+        });
         for path in String::from_utf8_lossy(&out)
             .split('\0')
             .filter(|p| !p.is_empty())
@@ -422,7 +462,11 @@ fn collect_changes(repo: &Repo, from: &str) -> Vec<FileChange> {
         .map(|c| c.path.clone())
         .collect();
     for old in deleted {
-        let Ok(Some(old_text)) = repo.show(from, &old) else {
+        let old_text = repo.show(from, &old).unwrap_or_else(|e| {
+            blind.get_or_insert_with(|| e.in_short());
+            None
+        });
+        let Some(old_text) = old_text else {
             continue;
         };
         let pos = untracked.iter().position(|(_, new_text)| {

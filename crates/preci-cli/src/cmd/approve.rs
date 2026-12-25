@@ -128,7 +128,12 @@ fn approve_policy() -> i32 {
         Ok(replaced) => replaced,
         Err(code) => return code,
     };
-    let waiting = crate::resolve::resolve(&repo).and_then(|r| crate::trust::pending(&repo, &r));
+    let resolved = crate::resolve::resolve(&repo);
+    let waiting = resolved.and_then(|r| match crate::trust::pending(&repo, &r)? {
+        // Commands of the policy may wait, but there is no policy to look in.
+        None => r.no_policy.map_or(Ok(None), |missing| Err(missing.into())),
+        waiting => Ok(waiting),
+    });
     let waiting = match waiting {
         Ok(Some(waiting)) => waiting,
         Ok(None) if replaced => {

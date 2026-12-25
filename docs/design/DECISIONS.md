@@ -1301,3 +1301,40 @@
 - Decision: one second try for one check. A check that ran again for memory is not run again for this, and `rerun_failed` adds none after this.
 - Limit: a file missing outside the repo, or in a folder that is missing too, stays a failure.
 - Affects: `preci_runner::RunOptions::vanished`, `preci-cli/src/gone.rs`, `Repo::knows`.
+
+## A push goes ahead only for a reason that is known
+
+- Date: 2026-12-25
+- This changes "Git pre-push hook never blocks on preci's own failures", and the sentence "Every other failure inside preci still fails open" in "A `.preci.yml` that preci cannot use blocks the push". Both now hold only for hooks that decide about no push, such as Stop.
+- Problem: a hook let a push go after any error it had no name for. One failed git call out of about 150 was enough, for example while a virus scanner had a file of git open. Each repaired place left others.
+- Decision: one function (`may_push`) answers for git's pre-push hook and the hooks of all agents. A push goes ahead only when
+  - the checks that count ran and passed, or are proven not needed for the changed files;
+  - the repo doesn't use preci, and that is sure: no `.preci.yml` on the default branch or in the working copy, no organization and no approved set. Checks that preci finds there still hold a push when they fail, an error doesn't;
+  - an exception in this file applies: the repo never had a policy and the server is out of reach, only CI files change, `HEAD` is not pushed, the computer lacked memory, the 25 minutes are over and nothing has failed, only old lint errors are left, and so on.
+- Decision: everything else holds it, also a panic and a hook that hangs. After 25 minutes it has to be known which checks the central rules require. The message has one reason and the next command. After an error that a person may not be able to repair, it also has git's `--no-verify`, but only for a person. An agent isn't told.
+- Decision: `mode: warn` or `async` lets a push go after an error, and the first thing said is that nothing was checked. That counts only when the mode comes from the approved config, read whole in this push. The working copy, a saved older policy or an old copy of shared checks is not enough. It is no pass and leaves no mark, and `preci verify` ends with 1.
+- Decision: a remote that preci has no name for, such as one with a port of its own, holds no push: the server can't have a policy for it. The hook says that nothing was checked, and `preci verify` ends with 1.
+- Decision: files that preci only searches for checks (a Makefile, workflows) hold no push. Text that is not UTF-8 is read loosely, and a folder with such a name is no file.
+- Decision: what fails to be read is read once more after a quarter of a second. After that the first error decides: nothing is looked at again to get another answer.
+- As before: when the `preci` program itself is gone, the hook script lets the push go. Nobody can ask preci then.
+- Reason: "not blocking" protected people from preci's mistakes, but it also made every such mistake look like a pass. A push that is held for no good reason costs a minute. One that goes out unchecked without anybody knowing costs the trust in all the others.
+- Affects: `may_push`, `Goes` and `Verdict` in `crates/preci-agents/src/claude/hook.rs`, `cmd/hook.rs`, `cmd/hook/agents.rs`, `Resolved::basis`, `preci_core::git`, `preci_core::retry`.
+
+## Not known is not "none"
+
+- Date: 2026-12-25
+- Problem: when one git call failed, preci took the default branch, `.preci.yml` on it or the address of the remote for missing. An org repo then had "no checks to run here", and `preci verify` ended with 0. A policy that could not be had ended the same way.
+- Decision: while preci finds out which checks count, "there is none" needs a clear answer: git's silent exit code 1, or an empty list of files. Everything else is an error. `preci run` and `preci verify` end with 1 and say what could not be read.
+- Decision: something here can't be read (git, a saved policy, a login file, the workflows folder) = the push is held. preci reads it once more after a short pause first.
+- Decision: the server can't be reached or nobody is logged in, and this computer never had a policy = the push goes ahead unverified. Somebody without a login must be able to push, and hosted CI still runs. The hook says that nothing was checked, why, and the next command. No run, no mark and no signed result come from it. A server without a released policy counts the same.
+- Decision: a policy that the server offers and that is refused, such as one with a wrong signature, holds the push when there is no saved one and the repo has no checks of its own.
+- Decision: with checks of its own, or with a saved policy, the repo is checked with those, as before. A saved policy that can't be read, and can't be fetched again, holds the push also with checks of its own.
+- Affects: `preci_core::git`, `RepoName::read_of_remote`, `preci_client::Current::never_had`, `resolve.rs`, the hooks.
+
+## One second try, and a guard that says when it could not look
+
+- Date: 2026-12-26
+- Decision: a git that never started is started once more by `preci_core::proc::Held`, and nothing above it asks again. So one call is started twice at most.
+- Decision: when git gives the guard no answer, the run gets the flag `could-not-look`. Nobody can approve it. Such a run has no `tree`, so signoff and the Stop hook don't count it, and `preci verify` signs nothing.
+- Decision: preci's git may open a login window only in `preci propose` at a terminal; there it stays when preci ends, with the browser it opened. Everywhere else `GCM_INTERACTIVE=never`.
+- Affects: `retry::again_unless`, `Held::held_asking`, `GuardRule::CouldNotLook`.

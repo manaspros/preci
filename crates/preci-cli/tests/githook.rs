@@ -137,16 +137,14 @@ fn githook_warn_mode_prints_the_digest_and_pushes() {
 
 #[cfg(debug_assertions)] // PRECI_FORCE_PANIC is honoured in debug builds only (R7)
 #[test]
-fn githook_fails_open_and_logs() {
+fn a_crash_of_the_githook_holds_the_push_and_is_logged() {
     let (fx, _remote) = repo("block", 1);
     let mut cmd = hook_cmd(fx.dir.path(), &["hook", "git", "pre-push", "origin", "x"]);
     cmd.env("PRECI_FORCE_PANIC", "1");
     let (code, _, stderr) = run_hook(cmd, "");
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("preci: internal error, not blocking (see preci doctor)"),
-        "{stderr}"
-    );
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("so this was blocked"), "{stderr}");
+    assert!(stderr.contains("run `preci doctor`"), "{stderr}");
     let log =
         std::fs::read_to_string(fx.repo.common_dir.join("preci").join("hook-errors.log")).unwrap();
     assert!(log.contains("git pre-push"), "{log}");
@@ -265,14 +263,14 @@ fn githook_push_of_another_commit_is_skipped_with_a_note() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn codex_hooks_fail_open() {
+fn a_crash_of_codexs_hooks_holds_the_push_and_not_the_stop() {
     let (fx, _remote) = repo("block", 1);
     let mut cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "pre-tool-use"]);
     cmd.env("PRECI_FORCE_PANIC", "1");
     let (code, stdout, stderr) =
         run_hook(cmd, &codex_payload(fx.dir.path(), "git push origin main"));
-    assert_eq!((code, stdout.as_str()), (0, ""));
-    assert!(stderr.contains("preci: internal error, not blocking (see preci doctor)"));
+    assert_eq!((code, stdout.as_str()), (2, ""));
+    assert!(stderr.contains("so this was blocked"), "{stderr}");
 
     let mut cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "stop"]);
     cmd.env("PRECI_FORCE_PANIC", "1");
@@ -501,4 +499,105 @@ fn the_result_of_the_agent_hook_counts_once_and_only_for_the_same_files() {
         2,
         "the files are not the ones the agent hook checked"
     );
+}
+
+/// git that stays frozen, or froze often enough for one call: a red check still holds the push.
+#[cfg(debug_assertions)] // the freeze hook is for debug builds only (R7)
+#[test]
+fn a_frozen_git_never_lets_a_red_check_through() {
+    let calls = [
+        "rev-parse HEAD:2",
+        "rev-parse:99",
+        "merge-base:99",
+        "ls-files:99",
+        "ls-tree:99",
+        "cat-file:99",
+        "show:99",
+    ];
+    let mut through = Vec::new();
+    for call in calls {
+        let (fx, _remote) = repo("block", 1);
+        let head = git(fx.dir.path(), &["rev-parse", "HEAD"]).stdout;
+        let head = String::from_utf8_lossy(&head).trim().to_string();
+        let push = format!(
+            "refs/heads/main {head} refs/heads/main {}\n",
+            "0".repeat(40)
+        );
+        let by_git = hook_cmd(fx.dir.path(), &["hook", "git", "pre-push", "origin", "x"]);
+        let by_claude = hook_cmd(fx.dir.path(), &["hook", "claude", "pre-tool-use"]);
+        let payload = codex_payload(fx.dir.path(), "git push origin main");
+        for (who, mut cmd, stdin, held) in [
+            ("git", by_git, &push, 1),
+            ("claude", by_claude, &payload, 2),
+        ] {
+            cmd.env("PRECI_TEST_FREEZE_GIT", call)
+                .env("PRECI_TEST_FROZEN_MS", "500");
+            let (code, stdout, stderr) = run_hook(cmd, stdin);
+            let says = format!("{stdout}{stderr}").contains("preci");
+            if code != held || !says {
+                through.push(format!("{who}, {call}: exit {code} {stdout}{stderr}"));
+            }
+        }
+    }
+    assert!(through.is_empty(), "{}", through.join("\n"));
+}
+
+/// A repo with a passing check and a test file that is deleted, and what the hooks say when git
+/// gives the guard no answer.
+#[cfg(debug_assertions)]
+fn guard_blind(guard: &str, call: &str, who: &str) -> (i32, String, FixtureRepo) {
+    let (fx, _remote) = repo("block", 0);
+    let config = std::fs::read_to_string(fx.dir.path().join(".preci.yml")).unwrap();
+    fx.write(".preci.yml", &format!("guard: {guard}\n{config}"));
+    fx.write("a.test.js", "test('a', () => expect(1).toBe(1));\n");
+    git_ok(fx.dir.path(), &["add", "-A"]);
+    git_ok(fx.dir.path(), &["commit", "-q", "-m", "a test"]);
+    std::fs::remove_file(fx.dir.path().join("a.test.js")).unwrap();
+    let head = git(fx.dir.path(), &["rev-parse", "HEAD"]).stdout;
+    let head = String::from_utf8_lossy(&head).trim().to_string();
+    let (mut cmd, stdin) = match who {
+        "git" => (
+            hook_cmd(fx.dir.path(), &["hook", "git", "pre-push", "origin", "x"]),
+            format!(
+                "refs/heads/main {head} refs/heads/main {}\n",
+                "0".repeat(40)
+            ),
+        ),
+        "claude" => (
+            hook_cmd(fx.dir.path(), &["hook", "claude", "pre-tool-use"]),
+            codex_payload(fx.dir.path(), "git push origin main"),
+        ),
+        _ => (hook_cmd(fx.dir.path(), &["run", "--json"]), String::new()),
+    };
+    cmd.env("PRECI_TEST_FREEZE_GIT", call)
+        .env("PRECI_TEST_FROZEN_MS", "500");
+    let (code, stdout, stderr) = run_hook(cmd, &stdin);
+    (code, format!("{stdout}{stderr}"), fx)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_guard_that_cannot_look_holds_the_push_in_block_mode() {
+    let mut through = Vec::new();
+    for call in ["diff --text:2"] {
+        for (who, held) in [("git", 1), ("claude", 2)] {
+            let (code, said, _fx) = guard_blind("block", call, who);
+            if code != held || !said.contains("guard could not look") {
+                through.push(format!("{who}, {call}: exit {code} {said}"));
+            }
+        }
+    }
+    assert!(through.is_empty(), "{}", through.join("\n"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_guard_that_cannot_look_lets_warn_go_but_nothing_is_verified() {
+    let (code, said, _fx) = guard_blind("warn", "diff --text:2", "git");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("guard could not look"), "{said}");
+    let (code, said, _fx) = guard_blind("warn", "diff --text:2", "run");
+    let report: serde_json::Value = serde_json::from_str(said.trim()).expect(&said);
+    assert_eq!(code, 0, "{said}");
+    assert!(report.get("tree").is_none_or(|t| t.is_null()), "{said}");
 }

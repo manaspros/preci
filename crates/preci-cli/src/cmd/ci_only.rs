@@ -80,7 +80,8 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
         true => format!("✓ `{name}` runs on this computer again."),
         false => format!("✓ `{name}` is left to hosted CI. A push no longer waits for it."),
     };
-    if crate::resolve::has_approved(&repo) {
+    // Only a hint: the file is written.
+    if crate::resolve::has_approved(&repo).unwrap_or(false) {
         said.push_str(&format!(
             " This counts for pushes once {CONFIG} is merged to the default branch: `preci propose`."
         ));

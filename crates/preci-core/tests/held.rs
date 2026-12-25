@@ -117,6 +117,23 @@ fn role() {
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
         }
+        // git asks a person to log in, and opens a window for it.
+        "asks" => {
+            let exe = std::env::current_exe().unwrap();
+            let exe = exe.to_string_lossy().replace('\\', "/");
+            let alias = format!("alias.opens=!'{exe}' role --exact --nocapture");
+            repo()
+                .command()
+                .args(["-c", &alias, "opens"])
+                .env(ROLE, "window")
+                .held_asking(Input::Nothing)
+                .unwrap();
+        }
+        "window" => {
+            std::fs::write("opened", "").unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            std::fs::write("survived", "").unwrap();
+        }
         "stays" => {
             std::fs::write("stays-id", std::process::id().to_string()).unwrap();
             std::thread::sleep(Duration::from_secs(120));
@@ -376,4 +393,41 @@ fn a_program_that_holds_the_output_of_an_ended_git_is_not_waited_for() {
     let (ok, said) = ends(preci("left", dir.path(), &[AFTER]));
     assert!(ok && said.contains("still holds its output"), "{said}");
     assert!(started.elapsed() < Duration::from_secs(30), "{said}");
+}
+
+/// `held_output` has started it a second time already. Nobody above it asks a third.
+#[test]
+fn a_git_that_stays_frozen_is_started_twice_in_all() {
+    let (dir, _) = repo();
+    let pids = dir.path().join("pids");
+    let pids_at = pids.to_str().unwrap();
+    let (ok, said) = ends(preci(
+        "head-fails",
+        dir.path(),
+        &[
+            (FREEZE, "rev-parse HEAD:99"),
+            ("PRECI_TEST_GIT_PIDS", pids_at),
+            AFTER,
+        ],
+    ));
+    assert!(ok && said.contains("never started"), "{said}");
+    let started = std::fs::read_to_string(&pids).unwrap();
+    assert_eq!(started.matches("frozen").count(), 2, "{started}");
+}
+
+/// Git Credential Manager may open the browser for a login, and that browser is the person's.
+#[test]
+fn a_window_that_a_person_was_asked_in_outlives_preci() {
+    let (dir, _) = repo();
+    let child = preci("asks", dir.path(), &[]).spawn().unwrap();
+    let wait_for = |name: &str| {
+        let started = Instant::now();
+        while !dir.path().join(name).is_file() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        dir.path().join(name).is_file()
+    };
+    assert!(wait_for("opened"));
+    stop(child);
+    assert!(wait_for("survived"), "it ended with preci");
 }

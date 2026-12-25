@@ -1,8 +1,8 @@
 //! What the Claude Code hooks decide. The pipeline itself is behind [`HookBackend`], so this
 //! crate needs no dependency on `preci-cli`.
 //!
-//! preci's own problems fail open: an internal error, a panic or a timeout never blocks the
-//! agent. A `.preci.yml` that cannot be used is the user's to fix, so it blocks a push.
+//! A push goes ahead only for a reason that preci knows, see [`Goes`] and [`may_push`]. An error, a
+//! panic or a timeout is none. In every other hook, preci's own problems never block the agent.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -14,7 +14,7 @@ use serde::Deserialize;
 pub use super::command_match::Sends;
 use super::command_match::{Shell, TriggerMatch, find_in_either, find_trigger};
 
-/// Printed (on stderr, exit 0) whenever preci itself breaks.
+/// Printed (on stderr, exit 0) whenever preci itself breaks in a hook that decides about no push.
 pub const FAIL_OPEN_MESSAGE: &str = "preci: internal error, not blocking (see preci doctor)";
 
 /// The tool of an agent that doesn't say whether it runs PowerShell or bash. See
@@ -80,7 +80,12 @@ impl HookResponse {
                 let told = v.pointer("/hookSpecificOutput/additionalContext")?;
                 Some(told.as_str()?.to_string())
             });
-        let all = format!("{text}{}", said.unwrap_or_default());
+        let said = said.unwrap_or_default();
+        let all = match said.starts_with(NOTHING_CHECKED) {
+            // Nobody may have to look for this one.
+            true => format!("{}\n{text}", said.trim_end()),
+            false => format!("{text}{said}"),
+        };
         self.stdout = HookResponse::context("PreToolUse", &all).stdout;
     }
 
@@ -156,10 +161,146 @@ pub enum BackendError {
     /// The user has to fix something before anything can be checked: a `.preci.yml` that cannot be
     /// read or is invalid, or a repo git does not trust. Holds what is wrong and what to do.
     Config(String),
-    /// The same, in a repo whose config lets a push go ahead when checks fail.
+    /// Something could not be read, so nobody knows which checks count.
+    Unknown(String),
+    /// Nothing can be checked, and docs/design/DECISIONS.md lets a push go ahead for this reason.
     Unchecked(String),
     /// Anything else: preci's own problem.
     Internal(String),
+}
+
+/// Why a push goes ahead. There are no other reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goes {
+    /// The checks that count passed, or were not needed, or the config lets a failure through.
+    Checked,
+    /// This repo doesn't use preci, and that is sure.
+    NotUsed,
+    /// An exception that docs/design/DECISIONS.md lists.
+    Decided,
+}
+
+/// The answer to a push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    /// `None`: it is held.
+    pub goes: Option<Goes>,
+    /// What to say, with a new line at the end, or nothing.
+    pub text: String,
+    /// It is held by an error that the person may not be able to repair. A mistake in the config or
+    /// commands that wait for approval are none.
+    pub stuck: bool,
+    /// What went wrong inside preci, for `hook-errors.log`.
+    pub cause: Option<String>,
+}
+
+impl Verdict {
+    pub fn goes(why: Goes, text: impl Into<String>) -> Verdict {
+        Verdict {
+            goes: Some(why),
+            text: text.into(),
+            stuck: false,
+            cause: None,
+        }
+    }
+
+    pub fn held(text: impl Into<String>) -> Verdict {
+        Verdict {
+            goes: None,
+            text: text.into(),
+            stuck: false,
+            cause: None,
+        }
+    }
+
+    /// The answer after an error. It holds the push, unless a failing check would not hold it either
+    /// (`errors_pass`, see [`Applies`]).
+    pub fn after(e: BackendError, errors_pass: bool) -> Verdict {
+        let stuck = !matches!(e, BackendError::Config(_));
+        let (problem, cause) = match e {
+            BackendError::Unchecked(problem) => {
+                return Verdict::goes(Goes::Decided, unchecked_message(&problem));
+            }
+            BackendError::Config(problem) | BackendError::Unknown(problem) => (problem, None),
+            BackendError::Internal(cause) => (with_a_next_step(&cause), Some(cause)),
+        };
+        let answer = match errors_pass {
+            true => Verdict::goes(Goes::Decided, unchecked_message(&problem)),
+            false => Verdict::held(config_block_message(&problem)),
+        };
+        Verdict {
+            stuck,
+            cause,
+            ..answer
+        }
+    }
+}
+
+fn with_a_next_step(cause: &str) -> String {
+    let cause = cause.trim_end();
+    if cause.contains("Run `") || cause.contains("run `") {
+        return cause.to_string();
+    }
+    let cause = cause.trim_end_matches('.');
+    format!("{cause}. Push again. If it happens again, run `preci doctor`.")
+}
+
+impl From<Verdict> for HookResponse {
+    fn from(verdict: Verdict) -> HookResponse {
+        let mut response = match verdict.goes {
+            None => HookResponse::block(verdict.text),
+            Some(_) if verdict.text.is_empty() => HookResponse::pass(),
+            Some(_) => HookResponse::context("PreToolUse", &verdict.text),
+        };
+        response.cause = verdict.cause;
+        response
+    }
+}
+
+/// What a push is checked with, once preci knows that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applies {
+    pub mode: Mode,
+    /// An error from here on holds no push: it goes ahead and says that nothing was checked. Only
+    /// where the approved config is sure to let a failing check through, or in a repo that has no
+    /// config, organization or approved set at all.
+    pub errors_pass: bool,
+}
+
+impl From<Mode> for Applies {
+    fn from(mode: Mode) -> Applies {
+        Applies {
+            mode,
+            errors_pass: false,
+        }
+    }
+}
+
+/// The rule for a push, for git's own hook and those of all agents: it goes ahead for one of the
+/// reasons in [`Goes`], and everything else holds it.
+///
+/// The first error decides. `exception` gives the text for a push that needs no checks, such as one
+/// of only CI files. It is asked before a mistake in the config counts, because this push may be what
+/// repairs it. After an unreadable file it isn't asked: it reads the same ones.
+pub fn may_push(
+    applies: Result<Option<Applies>, BackendError>,
+    exception: impl FnOnce() -> Result<Option<String>, BackendError>,
+    check: impl FnOnce(Mode) -> Result<Verdict, BackendError>,
+) -> Verdict {
+    let known = match applies {
+        Ok(None) => return Verdict::goes(Goes::NotUsed, ""),
+        Ok(Some(applies)) => Ok(applies),
+        Err(e @ (BackendError::Config(_) | BackendError::Unchecked(_))) => Err(e),
+        Err(e) => return Verdict::after(e, false),
+    };
+    match (exception(), known) {
+        (Ok(Some(text)), _) => Verdict::goes(Goes::Decided, text),
+        (_, Err(e)) => Verdict::after(e, false),
+        (Err(e), Ok(applies)) => Verdict::after(e, applies.errors_pass),
+        (Ok(None), Ok(applies)) => {
+            check(applies.mode).unwrap_or_else(|e| Verdict::after(e, applies.errors_pass))
+        }
+    }
 }
 
 impl From<String> for BackendError {
@@ -179,19 +320,21 @@ pub fn config_block_message(problem: &str) -> String {
     format!("preci: nothing could be checked, so this was blocked. {problem}\n")
 }
 
+const NOTHING_CHECKED: &str = "preci: nothing was checked.";
+
 /// What a push that goes ahead says when nothing could be checked.
 pub fn unchecked_message(problem: &str) -> String {
-    format!("preci: nothing was checked. {problem}\n")
+    format!("{NOTHING_CHECKED} {problem}\n")
 }
 
 /// The pipeline, as the hooks use it. `cwd` is the directory Claude Code reported.
 pub trait HookBackend {
-    /// The config mode when a run for `trigger` applies here; `None` when there is nothing to
+    /// What applies when there is a run for `trigger` here; `None` when there is surely nothing to
     /// run (not a repo, no checks, trigger not enabled).
-    fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Mode>, BackendError>;
-    fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, String>;
+    fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Applies>, BackendError>;
+    fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, BackendError>;
     /// Start a background run and return its id.
-    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, String>;
+    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError>;
     /// Note that the background run `id` belongs to the tool call `call`, for the hook that waits
     /// for it.
     fn started_for(&self, _cwd: Option<&Path>, _id: &str, _call: &str) -> Result<(), String> {
@@ -224,8 +367,12 @@ pub trait HookBackend {
     }
     /// What to tell the agent about the refs a `git push` names (`sources`) that are not at
     /// HEAD: the hook only ever checks HEAD. `None` when there are none.
-    fn unchecked_note(&self, _cwd: Option<&Path>, _sources: &[String]) -> Option<String> {
-        None
+    fn unchecked_note(
+        &self,
+        _cwd: Option<&Path>,
+        _sources: &[String],
+    ) -> Result<Option<String>, BackendError> {
+        Ok(None)
     }
     /// What to say when the push (of `sources`, or of the current branch) changes only CI files. It
     /// goes ahead without a run then. `None` when it changes anything else, or when that is not
@@ -234,8 +381,12 @@ pub trait HookBackend {
         None
     }
     /// What the checks saw that the push (of `sources`, or of the current branch) doesn't send.
-    fn left_out(&self, _cwd: Option<&Path>, _sources: &[String]) -> Option<LeftOut> {
-        None
+    fn left_out(
+        &self,
+        _cwd: Option<&Path>,
+        _sources: &[String],
+    ) -> Result<Option<LeftOut>, BackendError> {
+        Ok(None)
     }
 }
 
@@ -413,38 +564,28 @@ fn check_push(stdin: &str, backend: &dyn HookBackend, wakes: bool) -> HookRespon
 }
 
 fn answer(m: &Matched, backend: &dyn HookBackend, wakes: bool) -> HookResponse {
-    decide(m, backend, wakes).unwrap_or_else(|e| match e {
-        BackendError::Config(problem) => HookResponse::block(config_block_message(&problem)),
-        BackendError::Unchecked(problem) => {
-            HookResponse::context("PreToolUse", &unchecked_message(&problem))
-        }
-        BackendError::Internal(cause) => HookResponse::fail_open(cause),
-    })
+    decide(m, backend, wakes).into()
 }
 
-fn decide(
+fn decide(m: &Matched, backend: &dyn HookBackend, wakes: bool) -> Verdict {
+    let cwd = m.cwd.as_deref();
+    let applies = backend.mode(cwd, m.trigger);
+    let exception = || Ok(m.alone.then(|| backend.only_ci(cwd, &m.sources)).flatten());
+    may_push(applies, exception, |mode| check(m, backend, mode, wakes))
+}
+
+fn check(
     m: &Matched,
     backend: &dyn HookBackend,
+    mode: Mode,
     wakes: bool,
-) -> Result<HookResponse, BackendError> {
+) -> Result<Verdict, BackendError> {
     let cwd = m.cwd.as_deref();
-    let mode = backend.mode(cwd, m.trigger);
-    if mode == Ok(None) {
-        return Ok(HookResponse::pass());
-    }
-    // Before a problem with the config is one: this push may be what repairs it.
-    if m.alone
-        && let Some(text) = backend.only_ci(cwd, &m.sources)
-    {
-        return Ok(HookResponse::context("PreToolUse", &text));
-    }
-    let Some(mode) = mode? else {
-        return Ok(HookResponse::pass());
+    let note = match m.sources.is_empty() {
+        true => None,
+        false => backend.unchecked_note(cwd, &m.sources)?,
     };
-    let note = (!m.sources.is_empty())
-        .then(|| backend.unchecked_note(cwd, &m.sources))
-        .flatten()
-        .map_or_else(String::new, |n| format!("{n}\n"));
+    let note = note.map_or_else(String::new, |n| format!("{n}\n"));
     if mode == Mode::Async {
         let id = backend.start_detached(cwd)?;
         if let Some(call) = &m.call {
@@ -455,16 +596,16 @@ fn decide(
         } else {
             format!("Nobody will tell you how they end. To see it, run `preci wait {id}`.")
         };
-        return Ok(HookResponse::context(
-            "PreToolUse",
-            &format!("{note}preci started the checks in the background (run {id}). {then}"),
+        return Ok(Verdict::goes(
+            Goes::Decided,
+            format!("{note}preci started the checks in the background (run {id}). {then}"),
         ));
     }
     let mut summary = backend.run(cwd, m.trigger)?;
     // A command before the push may still commit it. The git hook sees what really goes out.
     if !summary.holds(mode)
         && m.alone
-        && let Some(left) = backend.left_out(cwd, &m.sources)
+        && let Some(left) = backend.left_out(cwd, &m.sources)?
     {
         summary.leave_out(left);
     }
@@ -482,12 +623,9 @@ fn decide(
     if !green || summary.warned {
         text.push_str(&summary.digest);
     }
-    Ok(if summary.holds(mode) {
-        HookResponse::block(text)
-    } else if text.is_empty() {
-        HookResponse::pass()
-    } else {
-        HookResponse::context("PreToolUse", &text)
+    Ok(match summary.holds(mode) {
+        true => Verdict::held(text),
+        false => Verdict::goes(Goes::Checked, text),
     })
 }
 
@@ -502,12 +640,14 @@ pub fn stop(stdin: &str, backend: &dyn HookBackend) -> HookResponse {
     match backend.stop_status(cwd.as_deref()) {
         Err(BackendError::Internal(cause)) => HookResponse::fail_open(cause),
         // Only a warning: nothing is being pushed yet.
-        Err(BackendError::Config(problem) | BackendError::Unchecked(problem)) => {
-            HookResponse::context(
-                "Stop",
-                &format!("preci: your changes cannot be checked. {problem}"),
-            )
-        }
+        Err(
+            BackendError::Config(problem)
+            | BackendError::Unknown(problem)
+            | BackendError::Unchecked(problem),
+        ) => HookResponse::context(
+            "Stop",
+            &format!("preci: your changes cannot be checked. {problem}"),
+        ),
         Ok(StopStatus::Nothing | StopStatus::Green) => HookResponse::pass(),
         Ok(StopStatus::NeedsRun(Mode::Block)) => HookResponse::block(format!("{STOP_GUIDANCE}\n")),
         // Outside block mode the agent is told once; `stop_hook_active` then ends the loop.
@@ -518,36 +658,56 @@ pub fn stop(stdin: &str, backend: &dyn HookBackend) -> HookResponse {
 const STOP_GUIDANCE: &str = "preci: your changes have not passed the checks yet, so they may fail CI after you push. Run `preci run --agent` and fix what it reports.";
 
 /// Run `f` so that a panic or a run longer than `timeout` ends as [`HookResponse::fail_open`],
-/// with the panic message or the timeout as its `cause`.
-/// On timeout the worker thread is left behind; the process exits right after.
+/// with the panic message or the timeout as its `cause`. For hooks that decide about no push.
 pub fn guarded<F>(timeout: Duration, f: F) -> HookResponse
 where
     F: FnOnce() -> HookResponse + Send + 'static,
 {
+    finished(timeout, f).unwrap_or_else(HookResponse::fail_open)
+}
+
+/// [`guarded`] for a push, which is held then.
+pub fn guarded_push<F>(timeout: Duration, f: F) -> HookResponse
+where
+    F: FnOnce() -> HookResponse + Send + 'static,
+{
+    finished(timeout, f).unwrap_or_else(|cause| crashed(cause).into())
+}
+
+/// The answer to a push when preci itself broke.
+pub fn crashed(cause: String) -> Verdict {
+    let problem = format!("preci itself failed ({cause})");
+    Verdict {
+        cause: Some(cause),
+        ..Verdict::after(BackendError::Internal(problem), false)
+    }
+}
+
+/// What `f` gives, or why it gave nothing. On timeout the worker thread is left behind; the process
+/// exits right after.
+pub fn finished<T, F>(timeout: Duration, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("preci-hook".into())
         .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(
-                |payload| {
-                    let message = payload
-                        .downcast_ref::<&str>()
-                        .map(|s| (*s).to_string())
-                        .or_else(|| payload.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "unknown panic".into());
-                    HookResponse::fail_open(format!("panic: {message}"))
-                },
-            );
-            let _ = tx.send(result);
-        });
-    if let Err(e) = spawned {
-        return HookResponse::fail_open(format!("could not start the hook thread: {e}"));
-    }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = tx.send(result.map_err(|payload| {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".into());
+                format!("panic: {message}")
+            }));
+        })
+        .map_err(|e| format!("could not start the hook thread: {e}"))?;
     rx.recv_timeout(timeout).unwrap_or_else(|e| {
-        HookResponse::fail_open(match e {
-            mpsc::RecvTimeoutError::Timeout => {
-                format!("timed out after {}s", timeout.as_secs())
-            }
+        Err(match e {
+            mpsc::RecvTimeoutError::Timeout => format!("timed out after {}s", timeout.as_secs()),
             mpsc::RecvTimeoutError::Disconnected => "the hook thread ended without a result".into(),
         })
     })

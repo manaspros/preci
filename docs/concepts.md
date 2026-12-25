@@ -454,7 +454,8 @@ then skips the job again. Push a fix, and the new commit is checked as always.
   hook (`preci add git-hook`) sees all of these.
 - The git hook checks your working tree as it is, including uncommitted changes.
 - `git push --no-verify` skips the git hook.
-- Hooks fail open: if preci itself breaks, the push goes ahead.
+- An error is no pass: if git can't answer, or preci itself breaks, the push is blocked. With `mode: warn`
+  or `async` it goes ahead and says that nothing was checked.
 - A push waits at most 25 minutes for its checks. See [Long runs](#long-runs).
 - Checks run directly on your machine, not in a sandbox.
 - A local pass says nothing about other operating systems.

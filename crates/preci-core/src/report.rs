@@ -66,6 +66,8 @@ pub enum GuardRule {
     AssertionsReduced,
     ProtectedFileEdited,
     SuppressionAdded,
+    /// git gave no answer about the change. Nobody can approve this, and the run proves nothing.
+    CouldNotLook,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

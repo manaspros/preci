@@ -100,8 +100,10 @@ pub(super) async fn join(repo: &Repo, resolved: &Resolved, opts: &mut PipelineOp
             let id = std::fs::read_to_string(&note).unwrap_or_default();
             if is_id(&id) {
                 let run_dir = paths.runs.join(id);
-                let failed = super::progress::finished(&run_dir).failed;
-                opts.failed_there = Some(FailedThere { run_dir, failed });
+                if let Ok(done) = super::progress::finished(&run_dir) {
+                    let failed = done.failed;
+                    opts.failed_there = Some(FailedThere { run_dir, failed });
+                }
             }
             return Shared::Run(None);
         }

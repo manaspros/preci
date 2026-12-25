@@ -10,6 +10,8 @@
 - `preci ci-only <check>` leaves a slow check to hosted CI. A workflow's plain `paths` filter decides which checks run.
 - A check that failed only because another check had a file there for a moment, such as a linter beside a test tool, runs
   once more, alone, and that result counts.
+- When git gives the test guard no answer, the guard says so instead of finding no changes. `guard: block` holds the
+  push; `guard: warn` lets it go, and the run counts for neither signoff nor `preci verify`.
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
   approvals stay. Each eval now needs an approval of its own.
 - preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;

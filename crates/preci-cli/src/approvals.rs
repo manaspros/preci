@@ -148,9 +148,9 @@ pub fn split(
     let Some(approval) = load(paths, input_hash) else {
         return (guard, Vec::new());
     };
-    guard
-        .into_iter()
-        .partition(|f| !approval.flags.iter().any(|a| same_flag(a, f)))
+    guard.into_iter().partition(|f| {
+        f.rule == GuardRule::CouldNotLook || !approval.flags.iter().any(|a| same_flag(a, f))
+    })
 }
 
 /// Flags match on rule, file and line; the message may carry numbers that are free to differ.
@@ -202,6 +202,7 @@ mod tests {
             GuardRule::AssertionsReduced,
             GuardRule::ProtectedFileEdited,
             GuardRule::SuppressionAdded,
+            GuardRule::CouldNotLook,
         ] {
             assert_eq!(parse_rule(&rule_name(rule)), Some(rule));
         }

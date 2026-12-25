@@ -27,7 +27,9 @@
 
 mod held;
 
-pub use held::{Adopted, Held, HeldChild, Input, NeverStarted, adopt};
+pub use held::{
+    Adopted, Held, HeldChild, Input, NeverStarted, adopt, held_pipe_limit, read_beside,
+};
 
 use std::ffi::OsStr;
 use std::io;

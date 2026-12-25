@@ -418,7 +418,9 @@ fn copilot_hook_denies_a_failing_push_and_never_exits_non_zero() {
     let quiet = hook(&env, dir, &COPILOT_PRE, &claude_shaped(dir, "ls"), false);
     assert_eq!(quiet, (0, String::new()));
     let crashed = hook(&env, dir, &COPILOT_PRE, &push, true);
-    assert_eq!(crashed, (0, String::new()));
+    assert_eq!(crashed.0, 0);
+    let v: Value = serde_json::from_str(&crashed.1).unwrap();
+    assert_eq!(v["permissionDecision"], "deny", "{v}");
 
     fx.write("new.txt", "change\n");
     let (code, out) = hook(&env, dir, &["hook", "copilot", "stop"], &push, false);
@@ -437,7 +439,7 @@ fn cursor_hook_always_prints_a_permission() {
         (push.as_str(), false, "deny"),
         (&cursor_shaped(dir, "git status"), false, "allow"),
         ("not json", false, "allow"),
-        (push.as_str(), true, "allow"),
+        (push.as_str(), true, "deny"),
     ] {
         let (code, out) = hook(&env, dir, &CURSOR_PRE, stdin, panic);
         assert_eq!(code, 0, "{stdin}");

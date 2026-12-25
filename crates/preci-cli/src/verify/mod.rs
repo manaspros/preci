@@ -18,8 +18,8 @@ use preci_core::paths::PreciPaths;
 use preci_core::policy::Stage;
 use preci_core::repo_name::RepoName;
 use preci_core::report::{
-    CheckResult, CheckStatus, Compliance, Failure, InputChanges, Novelty, RunId, RunReport,
-    SkipReason, name_some,
+    CheckResult, CheckStatus, Compliance, Failure, GuardFlag, GuardRule, InputChanges, Novelty,
+    RunId, RunReport, SkipReason, name_some,
 };
 use preci_index::Index;
 use preci_runner::{CheckExecution, ExecPlan, RunOptions, execute};
@@ -28,7 +28,7 @@ use time::OffsetDateTime;
 use crate::pipeline::{
     self, PipelineError, PipelineOpts, RunOutcome, VerifiedAt, current_os, new_run_id,
 };
-use crate::resolve::{Resolved, ask_for_tip, org_of, resolve, resolve_approved};
+use crate::resolve::{Resolved, ask_for_tip, head_of, org_of, resolve, resolve_approved};
 
 pub(crate) mod fork;
 pub(crate) mod outbox;
@@ -81,8 +81,8 @@ pub(crate) async fn run_verified_as(
     head_is(repo, commit)?;
     opts.approved |= how.approved;
     // A failure isn't the end of the run: the local copy of the default branch is used then.
-    let asked = match org_of(repo) {
-        Ok(Some(_)) if !how.unsigned => Some(ask_for_tip(repo)),
+    let asked = match org_of(repo)? {
+        Some(_) if !how.unsigned => Some(ask_for_tip(repo)),
         _ => None,
     };
     let resolved = if how.approved {
@@ -94,6 +94,9 @@ pub(crate) async fn run_verified_as(
         return Err(PipelineError::NotApproved(waiting.message()).into());
     }
     if resolved.config.checks.is_empty() {
+        if let Some(missing) = resolved.no_policy {
+            return Err(missing.into());
+        }
         let off = resolved.off_checks();
         if let Some(why) = resolved.shared_missing {
             bail!("{why}. This repo has no checks of its own");
@@ -137,7 +140,7 @@ pub(crate) async fn run_verified_as(
 }
 
 fn head_is(repo: &Repo, commit: &str) -> Result<()> {
-    let head = repo.head().map_err(|_| PipelineError::NoCommits)?;
+    let head = head_of(repo)?;
     if head != commit {
         bail!(
             "HEAD moved from {} to {} before the checks started. Run `preci verify` again",
@@ -347,6 +350,9 @@ async fn run_on_copy(
             Err("this computer lacked the memory or disk space for it.".to_string())
         }
         (Ok(_), None) => Err("none of the checks can run on this computer.".to_string()),
+        (Ok(_), _) if outcome.report.guard.iter().any(could_not_look) => Err(
+            "the test guard could not look at the change. Run `preci verify` again.".to_string(),
+        ),
         (Ok(ticket), Some(result)) => {
             predicate.nonce = ticket.nonce;
             predicate.result = result;
@@ -380,6 +386,10 @@ async fn run_on_copy(
         not_run: run.not_run,
         outdated,
     })
+}
+
+fn could_not_look(flag: &GuardFlag) -> bool {
+    flag.rule == GuardRule::CouldNotLook
 }
 
 /// Whether a verified run can prove this check. One that asks for a build host without
@@ -420,9 +430,9 @@ fn ticket(
     tip: Option<Result<String, String>>,
 ) -> Result<Ticket, String> {
     let Some(org) = &resolved.org else {
-        return Err(match org_of(repo) {
-            Ok(Some(_)) => resolved.notes.first().cloned().unwrap_or_default(),
-            _ => "this repo belongs to no org server.".to_string(),
+        return Err(match &resolved.no_policy {
+            Some(_) => resolved.notes.first().cloned().unwrap_or_default(),
+            None => "this repo belongs to no org server.".to_string(),
         });
     };
     if org.stage == Stage::Draft {
@@ -747,9 +757,10 @@ fn setup_failed(
 /// is not a draft. Without any policy to look at, the stage is not known, and the clean run is the
 /// one that tells the truth about the commit.
 pub(crate) fn wanted(repo: &Repo) -> Result<bool> {
-    Ok(match crate::resolve::resolve_for_push(repo)?.org {
+    let resolved = crate::resolve::resolve_for_push(repo)?;
+    Ok(match resolved.org {
         Some(org) => org.stage != Stage::Draft,
-        None => org_of(repo)?.is_some(),
+        None => resolved.no_policy.is_some(),
     })
 }
 

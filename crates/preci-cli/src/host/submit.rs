@@ -374,6 +374,8 @@ fn quiet_push(repo: &Repo) -> Command {
     }
     cmd.args(["push", "--quiet", "--no-verify"]);
     cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
+    // It runs inside `preci run` and the hooks, where no window may wait for a login.
+    cmd.env("GCM_INTERACTIVE", "never");
     cmd
 }
 
@@ -487,3 +489,27 @@ fn judge(
 
 /// How every refusal of a host starts.
 pub(super) const REFUSED: &str = "the build host refused, and nothing was run";
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn the_push_to_a_build_host_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init(dir.path());
+        let push = quiet_push(&repo);
+        let never = Some(std::ffi::OsStr::new("never"));
+        assert!(
+            push.get_envs()
+                .any(|(n, v)| n == "GCM_INTERACTIVE" && v == never)
+        );
+    }
+
+    fn init(dir: &std::path::Path) -> Repo {
+        let mut git = preci_core::proc::command("git");
+        git.args(["init", "-q"]).arg(dir);
+        assert!(git.held_output(Input::Nothing).unwrap().status.success());
+        Repo::discover(dir).unwrap().unwrap()
+    }
+}

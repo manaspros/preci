@@ -18,7 +18,7 @@ pub struct ExplainArgs {
     pub json: bool,
 }
 
-const RULES: [(GuardRule, &str, &str); 6] = [
+const RULES: [(GuardRule, &str, &str); 7] = [
     (
         GuardRule::SkipMarkerAdded,
         "skip-marker-added",
@@ -43,6 +43,11 @@ const RULES: [(GuardRule, &str, &str); 6] = [
         GuardRule::ProtectedFileEdited,
         "protected-file-edited",
         "A file that defines what counts as passing was edited, such as `.preci.yml`, a CI workflow or a lint config. Changing the rules in the same change that has to obey them is flagged so a person looks at it.",
+    ),
+    (
+        GuardRule::CouldNotLook,
+        "could-not-look",
+        "git gave no answer when the guard asked what changed, so a weakened test could be in the change unseen. Nobody can approve this. Run `preci run` again; if it happens again, run `preci doctor`.",
     ),
     (
         GuardRule::SuppressionAdded,

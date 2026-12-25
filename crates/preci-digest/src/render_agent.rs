@@ -725,6 +725,7 @@ pub fn rule_name(rule: GuardRule) -> &'static str {
         GuardRule::AssertionsReduced => "assertions-reduced",
         GuardRule::ProtectedFileEdited => "protected-file-edited",
         GuardRule::SuppressionAdded => "suppression-added",
+        GuardRule::CouldNotLook => "could-not-look",
     }
 }
 
