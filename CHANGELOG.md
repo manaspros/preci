@@ -9,6 +9,11 @@
 - When a test check's tests are no longer counted, though the base branch had a count, preci says so. It holds the push when
   the branch changed the check or committed a report that the check didn't write.
 - A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
+- Before it runs checks, preci asks the remote for its default branch, where the push goes, so that everybody runs
+  the newest checks. A command that only that branch has waits for `preci approve policy`; an earlier version of the
+  check that your checkout has runs meanwhile.
+- A new `shared` or `org.server` address that only the default branch names is not contacted until a person approves
+  it, your checkout names it or this computer has used it.
 
 ## 0.1.0
 
