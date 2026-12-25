@@ -222,6 +222,17 @@ fn a_line_that_nobody_understands_proves_nothing() {
     assert!(repo.read(TSC, 2, cut).unwrap_err().contains("shortens"));
 }
 
+/// npm tells of its own updates, also when it only starts the tool for `npx`.
+#[test]
+fn what_npm_says_about_itself_under_npx_is_not_output_of_the_tool() {
+    let repo = Repo::new();
+    let notice =
+        "npm notice\nnpm notice New minor version of npm available! 10.1.0 -> 10.9.0\nnpm notice\n";
+    let output = format!("{}{notice}", recorded!("tsc.txt"));
+    let found = repo.read(TSC, 2, &output).unwrap();
+    assert_eq!(found, repo.read(TSC, 2, recorded!("tsc.txt")).unwrap());
+}
+
 #[test]
 fn what_a_package_manager_prints_around_a_script_is_known() {
     let repo = Repo::new();

@@ -305,7 +305,6 @@ fn digest_stays_under_1600_chars_with_everything() {
         everything.push(eval(&format!("u{name}"), unsure, CheckStatus::Passed));
         let mut lost = check(&format!("l{name}"), CheckStatus::Failed);
         lost.not_started = Some(NotStarted {
-            new_check: false,
             program: "a build host".into(),
             reason: long.clone(),
             fix: long.clone(),

@@ -92,7 +92,6 @@ pub(crate) fn why_not_started(def: &CheckDef, repo_root: &Path, e: &io::Error) -
         program,
         reason,
         fix,
-        new_check: false,
     }
 }
 

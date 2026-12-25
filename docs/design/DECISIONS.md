@@ -1089,9 +1089,9 @@
 ## A required central check that did not run holds the push
 
 - Date: 2026-12-24
-- Decision: a check that an org policy or a central repo defines and requires holds the push while it waits for a person's approval. The same goes for one that was skipped because a check it needs failed, whatever that failure was, and for one that wasn't finished when the push stopped waiting.
-- Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off on every computer where nobody has approved it yet.
-- Not changed: a new check from the repo's own `.preci.yml`, or a central one with `required: false`, waits and the push goes ahead. A central check that is limited to other files or another system is not needed for this push, so it holds nothing. When memory or disk space ran out, `on_no_resources` still decides, because an org can set that itself.
+- Decision: a check that an org policy or a central repo defines and requires holds the push when it was skipped because a check it needs failed, whatever that failure was, and when it wasn't finished by the time the push stopped waiting.
+- Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off.
+- Not changed: a central check with `required: false` holds nothing, and one that is limited to other files or another system is not needed for this push, so it holds nothing. When memory or disk space ran out, `on_no_resources` still decides, because an org can set that itself.
 - The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
 - Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.
 
@@ -1136,17 +1136,12 @@
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
 
-## A new check of the repo's own that waits doesn't hold the push
+## A command that waits for approval stops every check
 
 - Date: 2026-12-25
-- Old: a command that was new on the default branch stopped every check, and every agent's push was held until a person approved it.
-- New: the approved checks run and decide. If they pass, the push goes ahead although a new check of the repo's own `.preci.yml` waits.
-- New means proven: neither the name nor the command was ever approved here, no command of the last approval has gone, a remote has the base commit, and another check could run here. A changed or renamed check, one that needs something new, and one that waits because approvals were given apart hold the push, as before. Approvals note the check names for this; an older one without names holds.
-- Reason: an agent can't approve, so one merged line stopped everybody.
-- It is never a full pass: the push's answer names the check as not run and how to approve it, the report has it as `not_approved`, `preci run` exits with 2, and no signoff, verified result or "passed here" mark comes from such a run.
-- Also held: a waiting check that shared checks or an org's policy require, and a run in which nothing may run or nothing can run.
-- The exit test changes with this: `tests/e2e/local.rs` (part 3, and the renamed check, where a failed check beside the waiting one gives exit code 1).
-- Affects: `trust.rs`, `RunReport::lets_push_through`, `docs/concepts.md`.
+- Decision: as long as a command that is new on the default branch waits for a person, no check runs and the push is held.
+- Tried and dropped: to run the approved checks and let the push go while a new check waited. preci had to prove that the check was new and not a changed one. Names and commands can't prove that, and three reviews each found more ways to get a changed, broken check out as new.
+- Affects: nothing. `trust.rs` is as before.
 
 ## Nothing from a fetched file or a git server reaches past the repo
 

@@ -414,7 +414,8 @@ impl Known {
             .collect();
         let lines = match self.managed {
             true => lines.into_iter().filter(|l| !MANAGER.is_match(l)).collect(),
-            false => lines,
+            // `npx` alone only tells of updates of npm.
+            false => (lines.into_iter().filter(|l| !l.starts_with("npm notice"))).collect(),
         };
         let report = run.report.map(|(spec, path)| (&spec.format, path));
         let output = Output {

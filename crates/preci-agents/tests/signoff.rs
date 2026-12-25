@@ -575,13 +575,6 @@ fn a_required_check_that_did_not_run_here_stops_the_mark() {
         assert_eq!(ask(&run, "").is_some(), stops, "{reason:?}");
         assert_eq!(ask(&run, ", required: false"), None, "{reason:?}");
     }
-    // Nobody has seen its command here, so `required: false` doesn't make the commit checked.
-    let mut run = green_report(&repo, &head);
-    let waits = CheckStatus::Skipped(SkipReason::NotApproved);
-    run.checks.push(check("docs", waits));
-    for docs in ["", ", required: false"] {
-        assert!(matches!(ask(&run, docs), Some(WhyNot::NotRun(_))), "{docs}");
-    }
     let mut run = green_report(&repo, &head);
     assert_eq!(ask(&run, ""), Some(WhyNot::LeftOut(vec!["docs".into()])));
     assert_eq!(ask(&run, ", required: false"), None);

@@ -14,7 +14,6 @@ use serde_json::json;
 use super::store::{fail, print_json};
 use crate::install_state::{Problem, look};
 use crate::resolve::Resolved;
-use crate::trust::Admission;
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
@@ -38,7 +37,6 @@ fn result_word(code: i32, r: &RunReport) -> &'static str {
         1 if outdated(r) => "not valid, the code changed while it ran",
         0 => "passed",
         1 => "failed",
-        2 if r.only_waits() => "not complete, a check waits for a person's approval",
         2 if !r.guard_holds_push() => "failed on a guard flag",
         2 => "blocked by the guard",
         3 => "timed out",
@@ -276,9 +274,6 @@ pub fn status(args: StatusArgs) -> i32 {
     let mut guard: Option<&'static str> = None;
     let mut org: Option<Org> = None;
     let mut waiting = 0;
-    let mut waiting_from = String::new();
-    // The checks that don't run until then. `None` when that is all of them.
-    let mut held: Option<Vec<String>> = None;
     let mut checks = Checks::default();
     if let Some(repo) = &repo {
         let paths = PreciPaths::for_repo(repo);
@@ -301,14 +296,10 @@ pub fn status(args: StatusArgs) -> i32 {
             Ok(r) => {
                 org = Org::of(repo, &r);
                 checks = Checks::of(repo, &r);
-                let pending = crate::trust::pending(repo, &r).ok().flatten();
-                waiting = pending.as_ref().map_or(0, |p| p.count());
-                waiting_from = pending.map_or_else(String::new, |p| p.from());
-                held = match crate::trust::admission(repo, &r) {
-                    Ok(Admission::Nothing(_)) | Err(_) => None,
-                    Ok(Admission::All) => Some(Vec::new()),
-                    Ok(Admission::Without(w)) => Some(w.checks.into_keys().collect()),
-                };
+                waiting = crate::trust::pending(repo, &r)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |p| p.count());
                 let (config, compliance) = (r.config, r.compliance);
                 guard = Some(match config.guard {
                     _ if !settings.guard => "off",
@@ -386,7 +377,6 @@ pub fn status(args: StatusArgs) -> i32 {
             "off": checks.off,
             "shared": checks.shared,
             "waiting_for_approval": waiting,
-            "checks_waiting": held,
             "last_run": last_json,
             "running_now": here_now()
                 .iter()
@@ -441,9 +431,8 @@ pub fn status(args: StatusArgs) -> i32 {
     }
     checks.print();
     if waiting > 0 {
-        let until = crate::trust::until_then(held.as_deref());
         println!(
-            "  approval: a person has to approve {} from {waiting_from}. {until}",
+            "  approval: {} from the policy or .preci.yml must be approved by a person before anything runs.",
             count_of(waiting, "command")
         );
     }

@@ -283,17 +283,6 @@ fn propose_repo_edit_opens_pr() {
     );
 }
 
-/// A new command waits for a person on every computer, so whoever proposes it hears that now.
-#[test]
-fn a_new_command_comes_with_a_word_about_its_approval() {
-    let world = World::app();
-    let more = format!("{EDITED}  test:\n    run: [npm, test]\n");
-    write(&world.work(), ".preci.yml", &more);
-    let (out, _) = world.proposed();
-    let said = text(&out);
-    assert!(said.contains("preci approve policy"), "{said}");
-}
-
 #[test]
 fn propose_policy_edit_opens_pr() {
     let world = World::policy();

@@ -101,9 +101,6 @@ fn status_word(s: CheckStatus) -> &'static str {
         CheckStatus::Skipped(SkipReason::Condition) => {
             "did not run, because its `when` condition is false for this change"
         }
-        CheckStatus::Skipped(SkipReason::NotApproved) => {
-            "did not run, because a person has not approved its command yet (`preci approve policy`)"
-        }
     }
 }
 
@@ -344,14 +341,7 @@ fn explain_check(r: &RunReport, name: &str) -> Option<String> {
             "In run {}, check {name} could not start: {}. That says nothing about your code. {}.",
             r.id.0, why.reason, why.fix
         ),
-        // Why it waits says where its command comes from.
-        None => match c.not_started.as_ref() {
-            Some(why) if c.status == CheckStatus::Skipped(SkipReason::NotApproved) => format!(
-                "In run {}, check {name} did not run: {}. {}.",
-                r.id.0, why.reason, why.fix
-            ),
-            _ => format!("In run {}, check {name} {}.", r.id.0, status_word(c.status)),
-        },
+        None => format!("In run {}, check {name} {}.", r.id.0, status_word(c.status)),
     };
     text.push_str(&resources_paragraph(r, c));
     if let Some(host) = &c.ran_on {

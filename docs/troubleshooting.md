@@ -56,9 +56,6 @@ An agent gets `needs a human at a terminal` and has to ask you. If you get it yo
 coding agents set, such as `AGENT`, is set in your terminal. The message names it. Open a terminal that no
 agent started, or unset the variable there.
 
-If only some of the checks are new, the others run. `The push is held: the shared rules require lint.`
-means that one of the new ones is required by the shared checks, so the push waits for the approval.
-
 ### `the checks take longer than your tool may wait`
 
 Nothing is wrong. The agent's shell would have stopped waiting, so the run went on in the background. Run

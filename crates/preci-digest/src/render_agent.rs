@@ -163,8 +163,6 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         )
     } else if failed == 0 && changed.is_some() {
         format!("preci ✗ {CHANGED_HEADLINE}, {checks} (run {id}, {secs}s)")
-    } else if report.only_waits() {
-        format!("preci ⚠ {checks} (run {id}, {secs}s)")
     } else if report.only_old() {
         format!(
             "preci ⚠ {}: {checks} (run {id}, {secs}s)",
@@ -355,9 +353,6 @@ fn with_room(text: String, line: Option<String>, max: usize) -> String {
 fn not_run_lines(report: &RunReport) -> Vec<String> {
     let old = crate::old::lines(report);
     let mut lines: Vec<String> = old.iter().map(|l| clip(l, MAX_OLD_CHARS)).collect();
-    if let Some(line) = crate::shortage::waiting_line(report, MAX_UNFINISHED_CHARS) {
-        lines.push(format!("⚠ {line}"));
-    }
     if let Some(line) = crate::shortage::unfinished_line(report, MAX_UNFINISHED_CHARS) {
         lines.push(format!("⚠ {line}"));
         let cut = report.checks.iter().find(|c| c.unfinished());
@@ -681,11 +676,6 @@ fn more_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) ->
             )
         }
         None if report.checks.iter().any(CheckResult::unfinished) => "next: preci run".to_string(),
-        // What is left to do is for a person.
-        None if report.waiting().next().is_some() => format!(
-            "more: {}   |  a person runs in a terminal: preci approve policy",
-            command::explain(id)
-        ),
         None => format!("more: {}", command::explain(id)),
         Some(u) if u.not_started => format!("next: {}", unit_command(u, id)),
         Some(u) => {
@@ -838,10 +828,6 @@ fn search_query(f: &Failure) -> String {
 }
 
 fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
-    // What waits for a person has one line for all of it: `shortage::waiting_line`.
-    if matches!(c.status, CheckStatus::Skipped(_)) {
-        return Vec::new();
-    }
     let label = clip(&c.name, MAX_CHECK_CHARS);
     let mut units: Vec<Unit> = Vec::new();
     // Lint failures with the same rule in the same file become one unit.

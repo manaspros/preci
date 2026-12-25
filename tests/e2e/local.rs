@@ -540,15 +540,10 @@ fn new_shared_check(w: &World, central: &Path, web: &Path, api: &Path) {
     w.branch(web, "cart", &[("src/cart.js", GOOD)]);
     w.branch(api, "orders", &[("src/orders.js", GOOD)]);
     // A new command waits for a person again. The one that is known is not marked as new.
-    let asked = w.is_blocked(web, "cart", "not run, a person has to approve it first");
+    let asked = w.is_blocked(web, "cart", "a person has not approved these commands");
     let new: Vec<&str> = asked.lines().filter(|l| l.contains("(new) ")).collect();
     assert_eq!(new.len(), 1, "{asked}");
     assert!(new[0].contains("CHANGELOG.md is missing"), "{asked}");
-    // The shared rules require it, so it holds the push although the others pass.
-    assert!(
-        asked.contains("the shared rules require changelog"),
-        "{asked}"
-    );
     laptop.approve(web);
     for (dir, branch, own) in [(web, "cart", "test"), (api, "orders", "unit")] {
         w.is_blocked(dir, branch, "CHANGELOG.md is missing");
@@ -649,13 +644,9 @@ fn weakened(w: &World, api: &Path, wrong: &mut Wrong) {
             w.merge(api, &[(".preci.yml", &api_yml(&rest))]);
             w.branch(api, branch, &[("src/app.js", BAD)]);
             if branch == "rename" {
-                // The project's own new command waits for a person, as any other. The shared check
-                // that failed beside it decides the exit code.
-                let asked = laptop.says(api, 1, &["run"]);
+                // The project's own new command waits for a person, as any other.
+                let asked = laptop.says(api, 2, &["run"]);
                 assert!(asked.contains("preci approve policy"), "{asked}");
-                assert!(asked.contains(FINDING), "{asked}");
-                let waits = "not run, a person has to approve it first: style";
-                assert!(asked.contains(waits), "{asked}");
                 laptop.approve(api);
             }
             digests.push((told, w.is_blocked(api, branch, FINDING)));
@@ -687,10 +678,7 @@ fn weakened(w: &World, api: &Path, wrong: &mut Wrong) {
 /// Part 3 of the central checks: what a push does to CI files counts once it is merged.
 fn ci_files(w: &World, api: &Path, wrong: &mut Wrong) {
     let laptop = &w.laptop;
-    // `style` was approved in this repo, so it stays: with an approved command gone, a new check
-    // could be that one renamed, and would hold the push.
-    let style = check("style", "process.exit(0)");
-    let audit = style.clone() + &check("audit", "console.error('the audit ran'); process.exit(1)");
+    let audit = check("audit", "console.error('the audit ran'); process.exit(1)");
     let not_approved = "a person has not approved these commands";
 
     wrong.case("part 3. a push of only CI files", || {
@@ -724,65 +712,10 @@ fn ci_files(w: &World, api: &Path, wrong: &mut Wrong) {
         laptop.git(api, &["merge", "-q", "--no-ff", "--no-edit", "add-audit"]);
         laptop.git(api, &["push", "-q", "origin", "main"]);
         w.branch(api, "after", &[("src/after.js", GOOD)]);
-        // A new check of the project's own doesn't hold a push whose other checks pass. It is
-        // never taken for one that passed (DECISIONS.md).
-        // Signoff speaks of being logged in to `gh`. Step 7 looks for a preci server to log in
-        // to, so what these commands say is not part of its transcript.
-        let aside = |args: &[&str]| {
-            let heard = laptop.said.borrow().len();
-            let said = laptop.preci(api, args);
-            laptop.said.borrow_mut().truncate(heard);
-            said
-        };
-        assert_eq!(aside(&["add", "signoff"]).code, Some(0));
-        let told = laptop.agent_hears(api);
-        let waits = "not run, a person has to approve it first: audit";
-        for part in [waits, "preci approve policy"] {
-            assert!(told.contains(part), "no {part:?} in: {told}");
-        }
-        w.goes_through(api, "after");
-        let message = laptop.git(api, &["log", "-1", "--format=%B"]);
-        assert!(!message.contains("Preci-Verified"), "{message}");
-        for args in [&["signoff", "--post"][..], &["verify"]] {
-            let said = aside(args);
-            assert_ne!(said.code, Some(0), "preci {args:?}: {}", said.text);
-            assert!(
-                said.text.contains("approv"),
-                "preci {args:?}: {}",
-                said.text
-            );
-        }
-        assert_eq!(aside(&["remove", "signoff"]).code, Some(0));
-        laptop.says(api, 2, &["run"]);
-        let report = laptop.report(api);
-        assert_eq!(names(&report), ["lint", "unit", "style", "audit"]);
-        let status = &report["checks"][3]["status"];
-        assert_eq!(*status, json!({"skipped": "not_approved"}), "{report:#}");
-
+        w.is_blocked(api, "after", not_approved);
         laptop.approve(api);
-        w.branch(api, "approved", &[("src/approved.js", GOOD)]);
-        w.is_blocked(api, "approved", "the audit ran");
-        assert_eq!(
-            names(&laptop.report(api)),
-            ["lint", "unit", "style", "audit"]
-        );
-
-        // A check that was approved and then changed is not new: it holds the push until a
-        // person approves the change. Here the changed one is the broken one.
-        let changed = style.clone() + &check("audit", "process.exit(3)");
-        w.merge(api, &[(".preci.yml", &api_yml(&changed))]);
-        w.branch(api, "changed", &[("src/changed.js", GOOD)]);
-        let held = "The push is held until a person approves what waits for `audit`";
-        w.is_blocked(api, "changed", held);
-        laptop.says(api, 2, &["run"]);
-    });
-    wrong.case("part 3. nothing at all may run", || {
-        let alone = check("alone", "console.log('alone')");
-        let yml = format!("version: 1\nchecks:\n{alone}");
-        w.merge(api, &[(".preci.yml", &yml)]);
-        w.branch(api, "nothing", &[("src/nothing.js", GOOD)]);
-        w.is_blocked(api, "nothing", not_approved);
-        laptop.says(api, 2, &["run"]);
+        w.is_blocked(api, "after", "the audit ran");
+        assert_eq!(names(&laptop.report(api)), ["lint", "unit", "audit"]);
     });
     let clean = api_yml("");
     w.merge(api, &[(".preci.yml", &clean), ("src/app.js", GOOD)]);

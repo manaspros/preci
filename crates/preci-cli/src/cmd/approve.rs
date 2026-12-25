@@ -128,15 +128,14 @@ fn approve_policy() -> i32 {
         Ok(replaced) => replaced,
         Err(code) => return code,
     };
-    let waiting = crate::resolve::resolve(&repo)
-        .and_then(|r| Ok((crate::trust::pending(&repo, &r)?, r.config)));
-    let (waiting, config) = match waiting {
-        Ok((Some(waiting), config)) => (waiting, config),
-        Ok((None, _)) if replaced => {
+    let waiting = crate::resolve::resolve(&repo).and_then(|r| crate::trust::pending(&repo, &r));
+    let waiting = match waiting {
+        Ok(Some(waiting)) => waiting,
+        Ok(None) if replaced => {
             println!("No other commands are waiting for approval. Run `preci run` to check.");
             return 0;
         }
-        Ok((None, _)) => {
+        Ok(None) => {
             println!(
                 "no commands are waiting for approval in this repo. Run `preci run` to check."
             );
@@ -172,8 +171,7 @@ fn approve_policy() -> i32 {
     let n = waiting.count();
     for set in waiting.sets {
         let how = crate::trust::How::Person;
-        let shared = set.shared.as_ref();
-        if let Err(e) = crate::trust::record(&repo, shared, set.commands, &config, how) {
+        if let Err(e) = crate::trust::record(&repo, set.shared.as_ref(), set.commands, how) {
             return fail(format!("{e:#}."));
         }
     }

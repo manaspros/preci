@@ -30,9 +30,6 @@ pub enum SkipReason {
     DependencyFailed,
     /// The check's `when` is false for this change.
     Condition,
-    /// Its command, or that of a check it needs, is new on the default branch and waits for a
-    /// person's approval. It never counts as passed. [`CheckResult::not_started`] names the command.
-    NotApproved,
 }
 
 /// How a failure relates to the base branch and to history.
@@ -98,35 +95,14 @@ pub struct NotStarted {
     pub reason: String,
     /// What to do about it, as an instruction without a full stop.
     pub fix: String,
-    /// It waits for a person, and it is proven that neither its name nor its command was ever
-    /// approved here. Only such a check doesn't hold a push.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub new_check: bool,
 }
 
-/// Around the name of the source in [`NotStarted::waiting`].
-const WAITS: (&str, &str) = (
-    "a person has not approved its command from ",
-    " on this computer yet",
-);
-
 impl NotStarted {
-    /// The reason of a check whose command waits for a person. `from`: where the command comes from.
-    pub fn waiting(from: &str) -> String {
-        format!("{}{from}{}", WAITS.0, WAITS.1)
-    }
-
-    /// Where the command comes from, when it waits for a person.
-    pub fn waits_from(&self) -> Option<&str> {
-        self.reason.strip_prefix(WAITS.0)?.strip_suffix(WAITS.1)
-    }
-
     pub fn not_installed(program: &str) -> NotStarted {
         NotStarted {
             program: program.to_string(),
             reason: format!("`{program}` is not installed, or not on your PATH"),
             fix: "Install it, or install the project's dependencies if it is one of them".into(),
-            new_check: false,
         }
     }
 }
@@ -547,14 +523,10 @@ impl RunReport {
             .iter()
             .filter(|c| matches!(c.status, CheckStatus::Skipped(_)))
             .count();
-        let waiting = self.waiting().count();
-        let mut suffix = match skipped - waiting {
+        let suffix = match skipped {
             0 => String::new(),
             n => format!(", {n} skipped"),
         };
-        if waiting > 0 {
-            suffix.push_str(&format!(", {waiting} not approved yet"));
-        }
         let total = count_of(self.checks.len(), "check");
         let (unchecked, rest): (Vec<_>, Vec<_>) = self
             .checks
@@ -634,30 +606,11 @@ impl RunReport {
         if old && self.checks.iter().any(|c| c.status == not_run) {
             return false;
         }
-        (bad.peek().is_some() || self.waiting().next().is_some())
-            && self.held_by_waiting().is_empty()
+        bad.peek().is_some()
             && bad.all(goes)
             && (self.missing_central().next().is_none() || !holds)
             && !self.guard_blocked()
             && !self.changed_during_run.invalidates()
-    }
-
-    /// The waiting checks that hold the push. A check goes without the approval only when it is
-    /// new, the base is on a remote, and something else can be checked here.
-    pub fn held_by_waiting(&self) -> Vec<&str> {
-        let cannot = [
-            SkipReason::OsMismatch,
-            SkipReason::RemoteOnly,
-            SkipReason::NotApproved,
-        ]
-        .map(CheckStatus::Skipped);
-        let checks_something = self.checks.iter().any(|c| !cannot.contains(&c.status));
-        let proven = self.base_pushed && checks_something;
-        let new = |c: &CheckResult| c.not_started.as_ref().is_some_and(|why| why.new_check);
-        self.waiting()
-            .filter(|c| !(proven && new(c)))
-            .map(|c| c.name.as_str())
-            .collect()
     }
 
     /// True when a push goes ahead although checks failed, because the base fails in the same way.
@@ -666,12 +619,12 @@ impl RunReport {
         self.checks.iter().any(old) && self.lets_push_through()
     }
 
-    /// The checks that central rules require and that have no result: they wait for a person or for a
-    /// check that failed, or they were not finished when the push stopped waiting.
+    /// The checks that central rules require and that have no result: a check they need failed, or
+    /// they were not finished when the push stopped waiting.
     pub fn missing_central(&self) -> impl Iterator<Item = &CheckResult> {
         let missing = |c: &&CheckResult| {
-            let reasons = [SkipReason::NotApproved, SkipReason::DependencyFailed];
-            c.central && (reasons.map(CheckStatus::Skipped).contains(&c.status) || c.unfinished())
+            let held_back = CheckStatus::Skipped(SkipReason::DependencyFailed);
+            c.central && (c.status == held_back || c.unfinished())
         };
         self.checks.iter().filter(missing)
     }
@@ -687,29 +640,13 @@ impl RunReport {
         self.checks.iter().any(new) || self.guard_blocked() || self.changed_during_run.invalidates()
     }
 
-    /// The checks that wait for a person's approval.
-    pub fn waiting(&self) -> impl Iterator<Item = &CheckResult> {
-        let waits = CheckStatus::Skipped(SkipReason::NotApproved);
-        self.checks.iter().filter(move |c| c.status == waits)
-    }
-
-    /// True when all that ran is fine, and only a person's approval is missing for the others.
-    pub fn only_waits(&self) -> bool {
-        let bad = |c: &CheckResult| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut);
-        self.waiting().next().is_some()
-            && !self.checks.iter().any(bad)
-            && !self.guard_blocked()
-            && !self.changed_during_run.invalidates()
-    }
-
     /// True when every check without a result was cut off by the limit of the push.
     pub fn only_unfinished(&self) -> bool {
         let mut short = self.checks.iter().filter(|c| c.not_checked().is_some());
         short.clone().next().is_some() && short.all(CheckResult::unfinished)
     }
 
-    /// Process exit code: 0 pass, 1 checks failed, 2 a person has to approve something (a guard flag,
-    /// or the command of a check), 3 timeout.
+    /// Process exit code: 0 pass, 1 checks failed, 2 guard block, 3 timeout.
     ///
     /// Guard flags only produce 2 under [`GuardMode::Block`]; otherwise they are reported but do
     /// not change the code. A failed check outranks a timeout, so 3 means "timed out and
@@ -728,9 +665,6 @@ impl RunReport {
             .any(|c| c.status == CheckStatus::TimedOut)
         {
             return 3;
-        }
-        if self.only_waits() {
-            return 2;
         }
         i32::from(self.changed_during_run.invalidates())
     }

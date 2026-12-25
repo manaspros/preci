@@ -7,9 +7,7 @@ use crate::command;
 
 /// Before the counts, for a run whose only failures the base has too.
 pub(crate) fn headline(report: &RunReport) -> &'static str {
-    let all = report.checks.iter().all(|c| {
-        c.not_checked().is_none() && c.status != CheckStatus::Skipped(SkipReason::NotApproved)
-    });
+    let all = report.checks.iter().all(|c| c.not_checked().is_none());
     match all {
         true => "nothing new found",
         false => "nothing new found in what was checked",
@@ -79,30 +77,20 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
     lines
 }
 
-/// Whether the push goes ahead, for a run with checks that failed on the base too, or that wait for a
-/// person. Nobody should have to work that out.
+/// Whether the push goes ahead, for a run with checks that failed on the base too. Nobody should
+/// have to work that out.
 pub(crate) fn push_line(report: &RunReport) -> Option<String> {
     let old = |c: &CheckResult| {
         let labelled = c.failures.iter().any(|f| f.novelty == Novelty::BaseFailing);
         c.on_base.is_some() || labelled
     };
-    let says = report.waiting().next().is_some()
-        || report.missing_central().next().is_some()
-        || report.checks.iter().any(old);
-    // A check that waits holds the push in every mode.
-    let held = report.held_by_waiting();
-    if !says || (held.is_empty() && !matches!(report.mode, None | Some(Mode::Block))) {
+    let says = report.missing_central().next().is_some() || report.checks.iter().any(old);
+    if !says || !matches!(report.mode, None | Some(Mode::Block)) {
         return None;
     }
     let missing: Vec<&str> = report.missing_central().map(|c| c.name.as_str()).collect();
     Some(if report.lets_push_through() {
         "The push goes ahead.".into()
-    } else if missing.is_empty() && !held.is_empty() {
-        let names: Vec<String> = held.iter().map(|n| format!("`{n}`")).collect();
-        format!(
-            "The push is held until a person approves what waits for {}: `preci approve policy`. Don't edit the check to get around this.",
-            names.join(", ")
-        )
     } else if missing.is_empty() {
         "The push is held.".into()
     } else {

@@ -176,7 +176,6 @@ fn not_run(status: CheckStatus) -> Option<&'static str> {
         CheckStatus::Skipped(SkipReason::DependencyFailed) => {
             Some("did not run because a check it depends on failed")
         }
-        CheckStatus::Skipped(SkipReason::NotApproved) => Some("waits for a person's approval"),
     }
 }
 
@@ -216,11 +215,9 @@ pub fn why_not(
     if !left_out.is_empty() {
         return Ok(Some(WhyNot::LeftOut(left_out)));
     }
-    // Nobody here has looked at that one, so nobody can say that it isn't needed.
-    let waits = |name: &str| run.waiting().any(|c| c.name == name);
     let missing: Vec<String> = in_run
         .chain(off)
-        .filter(|(name, _)| required(name) || waits(name))
+        .filter(|(name, _)| required(name))
         .map(|(name, why)| format!("{name} {why}"))
         .collect();
     if !missing.is_empty() {

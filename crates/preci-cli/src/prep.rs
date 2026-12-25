@@ -458,7 +458,6 @@ fn resolve_program(cwd: &Path, run: &mut Vec<String>) -> Result<(), NotStarted> 
                     "`{first}` is a shell script and `sh`, which runs it, is not installed"
                 ),
                 fix: "Install Git for Windows, which has it: `winget install Git.Git`".into(),
-                new_check: false,
             })?;
             run[0] = first.replace('\\', "/");
             run.insert(0, sh.to_string_lossy().into_owned());
