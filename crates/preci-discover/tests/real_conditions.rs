@@ -126,8 +126,8 @@ fn each_command_of_a_matrix_is_a_check() {
     let text = job(rust, &["run: cargo +${{ matrix.rust }} test"]);
     // These are offered, with the one that a person would take.
     let has = |text: &str, run: &str| {
-        let all = found(&[(CI, text)]);
-        all.iter().any(|c| c.def.run == [run])
+        let all = preci_discover::offers(&found(&[(CI, text)]));
+        all.iter().any(|o| o.command == run)
     };
     assert!(has(&text, "cargo +stable test"));
     let tox = "strategy: { matrix: { env: [py311, py312, lint] } }";

@@ -39,7 +39,13 @@ fn tests_that_need_a_browser_or_an_app_are_only_offered() {
     ] {
         assert_eq!(npm_test(script), "EndToEnd", "{script}");
     }
-    for script in ["vitest run", "jest --ci", "node --test", "mocha"] {
+    for script in [
+        "vitest run",
+        "vitest run --exclude tests/e2e",
+        "jest --ci",
+        "node --test",
+        "mocha",
+    ] {
         assert_eq!(npm_test(script), "here", "{script}");
     }
     // A file counts by its name, if it is there.

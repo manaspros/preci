@@ -5,19 +5,22 @@ mod common;
 use common::{CI, found, held, here, job, package};
 use preci_core::config::CheckKind;
 
-fn with_env(env: &str) -> bool {
+fn with_env(env: &str) -> Vec<String> {
     let step = format!("{{ run: npm test, env: {{ {env} }} }}");
     let ci = job("", &[&step]);
     let files = [(CI, &*ci), ("package.json", &package(&[("test", "jest")]))];
-    !held(&files).iter().any(|c| c.ends_with(": RealUsers"))
+    held(&files)
 }
 
 /// A sentence that denies production is about a secret. Elsewhere it can be the name of the place.
 #[test]
 fn a_denial_counts_only_for_a_secret() {
-    assert!(with_env("JWT_SECRET: test-secret-not-for-production"));
-    assert!(!with_env("TENANT: do-not-use-prod"));
-    assert!(!with_env("APP_DB: never-use-in-prod"));
+    // Still a name that preci doesn't know, so a person is asked.
+    let secret = with_env("JWT_SECRET: test-secret-not-for-production");
+    assert_eq!(secret, ["j/npm-test: Unclear", "test: Unclear"]);
+    for env in ["TENANT: do-not-use-prod", "APP_DB: never-use-in-prod"] {
+        assert_eq!(with_env(env)[0], "j/npm-test: RealUsers", "{env}");
+    }
 }
 
 #[test]

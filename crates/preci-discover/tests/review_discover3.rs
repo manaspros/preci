@@ -475,7 +475,6 @@ fn ordinary_checks_stay() {
         "cargo doc --no-deps --document-private-items",
         "cargo check --target wasm32-unknown-unknown",
         "cargo deny check advisories",
-        "go test -v -covermode=atomic -coverprofile=coverage.out ./...",
         "go test -race -count=1 -timeout 10m ./...",
         "golangci-lint run --timeout=5m",
         "pytest -n auto --dist loadfile",
@@ -531,13 +530,17 @@ fn ordinary_variables_stay() {
         ("RAILS_ENV", "test"),
         ("TURBO_TELEMETRY_DISABLED", "1"),
     ];
+    let mut here = vec![];
     let held: Vec<_> = vars
         .iter()
         .filter_map(|(name, value)| {
-            let (here, note) = verdict(&format!("on: push\nenv: {{ {name}: \"{value}\" }}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"));
+            let (is_here, note) = verdict(&format!("on: push\nenv: {{ {name}: \"{value}\" }}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"));
             // Of a variable that preci doesn't know, a person is asked.
             let asks = note.contains("why: Unclear");
-            (!here && !asks).then(|| format!("{name}={value}   => {note}"))
+            if is_here {
+                here.push(format!("{name}={value}"));
+            }
+            (!is_here && !asks).then(|| format!("{name}={value}   => {note}"))
         })
         .collect();
     assert!(
@@ -545,6 +548,26 @@ fn ordinary_variables_stay() {
         "{} of {} held back: {held:#?}",
         held.len(),
         vars.len()
+    );
+    // With these it runs unasked.
+    assert_eq!(
+        here,
+        [
+            "CARGO_TERM_COLOR=always",
+            "RUSTFLAGS=-Dwarnings",
+            "RUST_BACKTRACE=full",
+            "CARGO_INCREMENTAL=0",
+            "FORCE_COLOR=1",
+            "CI=true",
+            "NODE_OPTIONS=--max-old-space-size=8192",
+            "NEXT_TELEMETRY_DISABLED=1",
+            "HUSKY=0",
+            "PYTHONUNBUFFERED=1",
+            "PIP_DISABLE_PIP_VERSION_CHECK=1",
+            "DOTNET_NOLOGO=true",
+            "DOTNET_CLI_TELEMETRY_OPTOUT=1",
+            "TURBO_TELEMETRY_DISABLED=1"
+        ]
     );
 }
 

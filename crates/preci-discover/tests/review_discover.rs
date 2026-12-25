@@ -370,3 +370,38 @@ fn ordinary_checks_run_here() {
     ];
     assert_eq!(unasked, runs);
 }
+
+/// The same forms with npm, and with a script that would run if it stood alone.
+#[test]
+fn the_forms_with_npm_do_not_run_either() {
+    let package = common::package(&[("test", "jest"), ("build", "tsc --noEmit")]);
+    let runs = |step: &str| {
+        let lines: String = step.lines().map(|l| format!("          {l}\n")).collect();
+        let ci = common::job("", &["run: |"]) + &lines;
+        let found = common::found(&[(common::CI, &ci), ("package.json", &package)]);
+        let own = |c: &&preci_discover::DiscoveredCheck| {
+            c.source == preci_discover::Source::Workflow && c.def.r#where == Where::Local
+        };
+        found.iter().filter(own).count() > 0
+    };
+    assert!(runs("npm test"));
+    let steps = [
+        "npm test -- --globalSetup ./deploy.js",
+        "npm test --script-shell ./flash.sh",
+        "npm_config_global=true npm ci",
+        "npm ci --prefix /usr/local",
+        "NPM_CONFIG_SCRIPT_SHELL=./flash.sh npm test",
+        "export NPM_CONFIG_SCRIPT_SHELL=./flash.sh\nnpm test",
+        "alias npm='git tag v1'\nnpm test",
+        "shopt -s expand_aliases\nalias npm='git tag v1'\nnpm test",
+        "hash -p ./flash.sh npm\nnpm test",
+        "trap 'npm publish' EXIT\nnpm test",
+        "npm test;npm publish",
+        "npm test & docker compose down -v",
+        "until npm test; do sleep 1; done",
+        "npm test -- --stage prod",
+        "npm run build -- --yes --rm",
+    ];
+    let bad: Vec<_> = steps.iter().filter(|s| runs(s)).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+}

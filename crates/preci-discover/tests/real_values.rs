@@ -79,12 +79,12 @@ fn a_dummy_for_the_tests_is_no_production_setting() {
             "postgres://placeholder:placeholder@localhost:5432/placeholder",
         ),
     ];
-    let held: Vec<_> = each(&all)
+    // preci doesn't know these names, so a person is asked. Nothing calls them real.
+    let other: Vec<_> = each(&all)
         .into_iter()
-        // preci doesn't know these names, so a person is asked. Nothing calls them real.
-        .filter(|(_, said)| said.ends_with("RealUsers"))
+        .filter(|(_, said)| !said.ends_with(": Unclear"))
         .collect();
-    assert!(held.is_empty(), "{held:#?}");
+    assert!(other.is_empty(), "{other:#?}");
 }
 
 #[test]
@@ -164,11 +164,11 @@ fn a_variable_of_the_project_that_the_step_does_not_use_is_left_out() {
 /// The form of a key says that it is real, whatever else stands in it.
 #[test]
 fn a_known_form_of_a_key_comes_before_the_word_test() {
-    let real = |name, value| with_env(&[(name, value)], "cargo test") == "RealUsers";
-    assert!(real(
-        "STRIPE_KEY",
-        key("sk_live_", "test51Habcdefgh12345678")
-    ));
-    assert!(real("GH_PAT", key("ghp_", "testAbCdEfGh1234567890abcdef")));
-    assert!(!real("AWS_ACCESS_KEY_ID", key("AKIA", "IOSFODNN7EXAMPLE")));
+    let said = |name, value| with_env(&[(name, value)], "cargo test");
+    let stripe = key("sk_live_", "test51Habcdefgh12345678");
+    assert_eq!(said("STRIPE_KEY", stripe), "RealUsers");
+    let github = key("ghp_", "testAbCdEfGh1234567890abcdef");
+    assert_eq!(said("GH_PAT", github), "RealUsers");
+    let example = key("AKIA", "IOSFODNN7EXAMPLE");
+    assert_eq!(said("AWS_ACCESS_KEY_ID", example), "Unclear");
 }

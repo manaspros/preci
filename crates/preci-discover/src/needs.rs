@@ -178,7 +178,7 @@ fn the_app(name: &str, first: &str, said: &[&str], args: &[&str]) -> bool {
 }
 
 /// `vitest run -c vitest.config.e2e.ts`, but not `--exclude tests/e2e`.
-fn picks_the_app(args: &[&str]) -> bool {
+pub(crate) fn picks_the_app(args: &[&str]) -> bool {
     let leaves_out = |a: &str| a.contains("exclude") || a.to_lowercase().contains("ignore");
     args.iter().enumerate().any(|(i, a)| {
         let before = i.checked_sub(1).map_or("", |i| args[i]);

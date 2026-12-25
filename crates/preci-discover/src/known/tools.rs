@@ -121,6 +121,67 @@ const DENO: &str = "\
     -A --allow-all --allow-read --allow-write --allow-net --allow-env --allow-run --allow-sys --allow-ffi \
     --no-check --parallel --frozen --quiet -q --coverage --doc --all";
 
+/// Options whose value can be a package or a file that the tool loads.
+pub(super) const NAMED: &str = "\
+    --reporter --reporters --coverageReporters --coverage.reporter --coverage.provider --coverage-reporter \
+    --test-reporter -R --format -f --formatter --output-format --env --environment --pool --ui -u --parser";
+
+/// The values that a tool brings itself, for those tools that take a module there: the tools, the
+/// options, the names. For any other tool a plain word is enough.
+pub(super) const OWN: &[(&str, &str, &str)] = &[
+    (
+        "jest react-scripts",
+        "--reporters",
+        "default summary github-actions agent",
+    ),
+    (
+        "jest react-scripts vitest",
+        "--coverageReporters --coverage.reporter",
+        "clover cobertura html html-spa json json-summary lcov lcovonly none teamcity text text-lcov text-summary",
+    ),
+    ("jest", "--env", "node jsdom"),
+    (
+        "vitest",
+        "--reporter",
+        "default basic verbose dot json junit tap tap-flat hanging-process html github-actions blob tree agent",
+    ),
+    (
+        "vitest",
+        "--environment",
+        "node jsdom happy-dom edge-runtime",
+    ),
+    ("vitest", "--pool", "threads forks vmThreads vmForks"),
+    ("vitest", "--coverage.provider", "v8 istanbul"),
+    (
+        "mocha",
+        "--reporter -R",
+        "spec dot nyan tap landing list progress json json-stream html min doc markdown xunit",
+    ),
+    ("mocha", "--ui -u", "bdd tdd qunit exports"),
+    (
+        "eslint next xo",
+        "--format -f --reporter",
+        "stylish html json json-with-metadata",
+    ),
+    ("standard", "--parser --env", ""),
+    ("node tsx", "--test-reporter", "spec tap dot junit lcov"),
+    (
+        "tap",
+        "--reporter -R",
+        "base terse min specy dot tap json junit markdown",
+    ),
+    (
+        "knip",
+        "--reporter",
+        "symbols compact codeowners json codeclimate markdown disclosure github-actions",
+    ),
+    (
+        "stylelint",
+        "--formatter -f",
+        "compact github json string tap unix verbose",
+    ),
+];
+
 pub(super) const TOOLS: &[Tool] = &[
     // JavaScript and TypeScript
     tool(
@@ -909,6 +970,12 @@ pub(super) fn settings_are_known(file: &str, text: &str) -> bool {
                             || trimmed.starts_with("checksum:"),
                         own,
                     );
+            }
+            // All of it in one line, or in one more pair of brackets: `plugins: [./x.cjs]`.
+            if trimmed.starts_with(['{', '"', '\''])
+                || (trimmed.starts_with("plugins") && trimmed != "plugins:")
+            {
+                return false;
             }
             plugins = trimmed == "plugins:";
             if plugins {

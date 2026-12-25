@@ -442,7 +442,7 @@ fn real_workflows() {
             "a coverage step after the tests",
             "on: push\njobs:\n  test:\n    steps:\n      - run: go test -coverprofile=c.out ./...\n      - uses: codecov/codecov-action@v5\n      - run: bash <(curl -s https://codecov.io/bash)\n      - if: failure()\n        run: cat npm-debug.log\n      - if: failure()\n        uses: slackapi/slack-github-action@v2\n",
             &[
-                "test/go-test-coverprofile-c-out = local",
+                "test/go-test-coverprofile-c-out = Unclear: go test -coverprofile=c.out ./...",
                 "test/codecov-action = Action: codecov/codecov-action@v5",
                 "test/bash-curl-s-https-codecov-io-bash = Installs: bash <(curl -s https://codecov.io/bash)",
             ],
@@ -969,64 +969,70 @@ fn after_a_step_that_starts_a_database_only_linters_run_here() {
     }
 
     // Nobody saw it start, but the address says enough.
-    for (env, step, runs_here) in [
-        (url, "run: cargo test", false),
-        ("PGHOST: localhost", "run: cargo test", false),
+    for (env, step, why) in [
+        (url, "run: cargo test", Some(Why::Services)),
+        ("PGHOST: localhost", "run: cargo test", Some(Why::Services)),
         (
             "DSN: \"mysql://root@127.0.0.1/x\"",
             "run: cargo test",
-            false,
+            Some(Why::Services),
         ),
         (
             "",
             "run: REDIS_URL=redis://localhost:6379 cargo test",
-            false,
+            Some(Why::Services),
         ),
         (
             "",
             "run: export MONGO_URL=mongodb://localhost && cargo test",
-            false,
+            Some(Why::Services),
         ),
-        (url, "run: tsc --noEmit", true),
+        (url, "run: tsc --noEmit", None),
         (
             "API_URL: \"http://localhost:3000\"",
             "run: cargo test",
-            true,
+            Some(Why::Unclear),
         ),
         (
             "DATABASE_URL: \"sqlite://test.db\"",
             "run: cargo test",
-            true,
+            Some(Why::Unclear),
         ),
     ] {
         let checks = steps_with(&[], env, &[step]);
-        let service = held(&checks[0]).map(|h| h.0) == Some(Why::Services);
-        assert_eq!(service, !runs_here, "{env} {step}");
+        assert_eq!(held(&checks[0]).map(|h| h.0), why, "{env} {step}");
     }
 }
 
 #[test]
 fn node_env_production_is_for_builds() {
     let env = "NODE_ENV: production";
-    for (env, step, runs_here) in [
-        (env, "run: npm run build", true),
-        (env, "run: npm ci && npm run build", true),
-        (env, "run: npx vite build", true),
-        (env, "run: pnpm --filter web run build", true),
-        (env, "run: npx eslint .", true),
-        (env, "run: npm test", false),
-        (env, "run: npm run build && npm test", false),
+    for (env, step, why) in [
+        (env, "run: npm run build", Why::Unclear),
+        (env, "run: npm ci && npm run build", Why::Unclear),
+        (env, "run: npx vite build", Why::Unclear),
+        (env, "run: pnpm --filter web run build", Why::Unclear),
+        (env, "run: npx eslint .", Why::Unclear),
+        (env, "run: npm test", Why::RealUsers),
+        (env, "run: npm run build && npm test", Why::RealUsers),
         (
             "",
             "run: NODE_ENV=production npm run build && npm test",
-            true,
+            Why::Unclear,
         ),
-        ("", "run: NODE_ENV=production npx jest build", false),
-        ("", "run: export NODE_ENV=production && npm run e2e", false),
+        (
+            "",
+            "run: NODE_ENV=production npx jest build",
+            Why::RealUsers,
+        ),
+        (
+            "",
+            "run: export NODE_ENV=production && npm run e2e",
+            Why::RealUsers,
+        ),
     ] {
         let checks = steps_with(&[], env, &[step]);
         // A build is offered at most. Only with the tests does the value count as real.
-        let real = held(&checks[0]).map(|h| h.0) == Some(Why::RealUsers);
-        assert_eq!(real, !runs_here, "{env} {step}");
+        assert_eq!(held(&checks[0]).map(|h| h.0), Some(why), "{env} {step}");
     }
 }

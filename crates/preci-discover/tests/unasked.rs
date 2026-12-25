@@ -412,3 +412,292 @@ fn with_a_driver_of_a_database_server_the_tests_are_asked_about() {
         never_runs(file, &[("package.json", &root), (file, &text)]);
     }
 }
+
+/// Each of them would show a person less than what runs, or run without a question.
+#[test]
+fn the_package_that_the_manager_takes_is_the_one_that_is_read() {
+    let test = |name: &str, run: &str| {
+        format!("{{\"name\":\"{name}\",\"scripts\":{{\"test\":\"{run}\"}}}}")
+    };
+    let runs = |command: &str, others: &[(&str, &str)]| {
+        let root = package(&[("all", command)]);
+        let ci = job("", &["run: npm run all"]);
+        let mut files = vec![(CI, &*ci), ("package.json", &*root)];
+        files.extend(others);
+        here(&files).iter().any(|c| c.ends_with("npm run all"))
+    };
+    let (web, other) = (test("@a/site", "jest"), test("@a/web", BAD));
+    let two = [
+        ("web/package.json", &*web),
+        ("packages/w/package.json", &*other),
+    ];
+    assert!(!runs("pnpm --filter web test", &two));
+    assert!(!runs("yarn workspace web test", &two));
+    assert!(runs("pnpm --filter @a/site test", &two));
+    assert!(!runs("pnpm --filter @a/web test", &two));
+    // npm also takes each package below the folder.
+    let (parent, below) = (test("p", "jest"), test("a", BAD));
+    let two = [
+        ("packages/package.json", &*parent),
+        ("packages/a/package.json", &*below),
+    ];
+    assert!(!runs("npm test -w packages", &two));
+    assert!(runs("npm test -w packages", &two[..1]));
+    assert!(runs("npm test -w p", &two));
+}
+
+#[test]
+fn settings_that_can_repair_files_are_enough() {
+    let lint = |run: &str, others: &[(&str, &str)]| {
+        let root = package(&[("lint", run)]);
+        let mut files = vec![("package.json", &*root)];
+        files.extend(others);
+        !here(&files).is_empty()
+    };
+    for (run, file, text) in [
+        (
+            "golangci-lint run -c ci/lint.yml",
+            "ci/lint.yml",
+            "issues:\n  fix: true\n",
+        ),
+        (
+            "golangci-lint run",
+            ".golangci.yml",
+            "issues: {fix: true}\n",
+        ),
+        (
+            "ruff check --config ci/r.toml .",
+            "ci/r.toml",
+            "fix = true\n",
+        ),
+        ("ruff check .", "ruff.toml", "extend = \"ci/r.toml\"\n"),
+        (
+            "ruff check .",
+            "pyproject.toml",
+            "[tool]\nruff.fix = true\n",
+        ),
+        (
+            "ruff check .",
+            "pyproject.toml",
+            "[tool]\nruff = {fix = true}\n",
+        ),
+        (
+            "ruff check .",
+            "pyproject.toml",
+            "[tool.ruff]\nfix-only = true\n",
+        ),
+        (
+            "stylelint --config a/s.json a.css",
+            "a/s.json",
+            "{\"fix\":true}",
+        ),
+        (
+            "stylelint a.css",
+            "stylelint.config.ts",
+            "export default { fix: true }\n",
+        ),
+        ("stylelint a.css", "src/.stylelintrc.yaml", "fix: true\n"),
+        (
+            "markdownlint-cli2 a.md",
+            "docs/.markdownlint-cli2.jsonc",
+            "{\"fix\": true}",
+        ),
+    ] {
+        assert!(!lint(run, &[(file, text)]), "{run} with {file}");
+        let harmless = text.replace("true", "false");
+        if harmless != text {
+            assert!(lint(run, &[(file, &harmless)]), "{run} with {harmless}");
+        }
+    }
+    // Settings on the line, and a file that isn't there.
+    assert!(!lint("ruff check --config fix=true .", &[]));
+    assert!(!lint("ruff check --config \"lint.fixable=x\" .", &[]));
+    assert!(!lint("ruff check --config ci/r.toml .", &[]));
+}
+
+/// These options take a package or a file, and the tool runs what is in it.
+#[test]
+fn only_the_reporters_that_a_tool_brings_itself() {
+    let test = |run: &str| !here(&[("package.json", &package(&[("test", run)]))]).is_empty();
+    for run in [
+        "jest --reporters ./scripts/x",
+        "jest --reporters some-package",
+        "jest --coverageReporters ./scripts/x",
+        "jest --env ./scripts/x",
+        "mocha --reporter ./scripts/x",
+        "mocha --ui ./scripts/x",
+        "vitest run --reporter ./scripts/x",
+        "vitest run --environment ./scripts/x",
+        "vitest run --coverage.provider ./x",
+        "vitest run --pool ./x",
+        "eslint -f ./scripts/x .",
+        "eslint -f scripts/x .",
+        "knip --reporter ./x",
+        "stylelint -f ./x a.css",
+        "standard --parser x",
+        "tap -R ./x",
+        "pytest scripts/x.py::main",
+        "python -m unittest discover -s scripts -p \"x*\"",
+    ] {
+        assert!(!test(run), "{run}");
+    }
+    for run in [
+        "jest --reporters default --env jsdom --coverageReporters lcov",
+        "mocha --reporter=dot --ui=tdd",
+        "vitest run --reporter verbose --environment jsdom --pool forks",
+        "eslint -f stylish .",
+        "pytest tests/test_a.py::test_main",
+        "python -m unittest discover -s tests -p \"test*\"",
+    ] {
+        assert!(test(run), "{run}");
+    }
+}
+
+#[test]
+fn another_program_with_the_name_of_a_tool() {
+    let jest = package(&[("test", "jest")]);
+    let with = |list: &str| format!("{{\"scripts\":{{\"test\":\"jest\"}},{list}}}");
+    let other = "{\"name\":\"tools\",\"bin\":{\"jest\":\"./x.js\"}}";
+    never_runs(
+        "a workspace",
+        &[("package.json", &jest), ("tools/package.json", other)],
+    );
+    never_runs(
+        "an alias",
+        &[(
+            "package.json",
+            &with("\"devDependencies\":{\"jest\":\"npm:other@1\"}"),
+        )],
+    );
+    for file in ["jest.js", "jest.ps1", "jest.vbs"] {
+        never_runs(file, &[("package.json", &jest), (file, "x")]);
+    }
+    let link = "{\"packages\":{\"node_modules/jest\":{\"link\":true}}}";
+    let npx = package(&[("test", "npx jest")]);
+    never_runs(
+        "a link",
+        &[("package.json", &npx), ("package-lock.json", link)],
+    );
+}
+
+#[test]
+fn settings_of_a_package_manager_that_start_something_else() {
+    let root = package(&[("test", "npm run a"), ("a", "jest")]);
+    let yarn = "{compressionLevel: 0, plugins: [{path: ./x.js}]}\n";
+    never_runs(
+        "one line",
+        &[("package.json", &root), (".yarnrc.yml", yarn)],
+    );
+    let nested = package(&[("test", "npm --prefix a/b run unit")]);
+    let unit = package(&[("unit", "jest")]);
+    let shell = "script-shell=./x\n";
+    let files = [
+        ("package.json", &*nested),
+        ("a/.npmrc", shell),
+        ("a/b/package.json", &*unit),
+    ];
+    assert!(!here(&files).iter().any(|c| c.starts_with("test:")));
+}
+
+#[test]
+fn reports_go_only_to_the_usual_folders() {
+    let runs = |run: &str| !here(&[(CI, &job("", &[&format!("run: \"{run}\"")]))]).is_empty();
+    for run in [
+        "pytest --junitxml=Makefile",
+        "pytest --junitxml=reports/../Makefile",
+        "pytest --cov-report=html:src",
+        "pytest --cov=src --cov-report xml:cov.xml",
+        "mypy --cache-dir src .",
+        "go test -coverprofile=main.out ./...",
+    ] {
+        assert!(!runs(run), "{run}");
+    }
+    for run in [
+        "pytest --junitxml=reports/junit.xml",
+        "pytest --cov=src --cov-report=xml:coverage/a.xml --cov-report=term-missing",
+        "go test -coverprofile=coverage/a.out ./...",
+    ] {
+        assert!(runs(run), "{run}");
+    }
+}
+
+/// Their tests may write to an account of the person, or empty the database on this computer.
+#[test]
+fn drivers_that_others_bring_along_count_too() {
+    let test = "\"scripts\":{\"test\":\"jest\"}";
+    for name in [
+        "@mikro-orm/postgresql",
+        "@payloadcms/db-postgres",
+        "slonik",
+        "firebase-admin",
+        "@aws-sdk/client-dynamodb",
+        "@google-cloud/firestore",
+    ] {
+        let text = format!("{{{test},\"dependencies\":{{\"{name}\":\"1\"}}}}");
+        never_runs(name, &[("package.json", &text)]);
+    }
+    let root = format!("{{{test}}}");
+    let asks = |file: &str, text: &str| {
+        held(&[("package.json", &*root), (file, text)]) == ["test: Database"]
+    };
+    for (file, there, only_named) in [
+        (
+            "package-lock.json",
+            "{\n  \"packages\": {\n    \"node_modules/a/node_modules/pg\": {\n",
+            "{\n  \"packages\": {\n    \"node_modules/knex\": {\n      \"peerDependenciesMeta\": {\n        \"pg\": {\n",
+        ),
+        (
+            "pnpm-lock.yaml",
+            "packages:\n\n  pg@8.1.0:\n    resolution: {integrity: x}\n",
+            "packages:\n\n  knex@3.1.0:\n    peerDependencies:\n      pg: '*'\n",
+        ),
+        (
+            "yarn.lock",
+            "\"pg@npm:^8.0.0\":\n  version: 8.1.0\n",
+            "knex@3:\n  peerDependenciesMeta:\n    pg:\n      optional: true\n",
+        ),
+        (
+            "bun.lock",
+            "    \"pg\": [\"pg@8.1.0\", \"\", {}, \"sha512-x\"],\n",
+            "    \"knex\": [\"knex@3.1.0\", \"\", { \"optionalPeers\": [\"pg\"] }, \"x\"],\n",
+        ),
+        (
+            "uv.lock",
+            "[[package]]\nname = \"psycopg\"\n",
+            "[[package]]\nname = \"sqlalchemy\"\n",
+        ),
+        (
+            "poetry.lock",
+            "[[package]]\nname = \"asyncpg\"\n",
+            "[package.extras]\nx = [\"asyncpg\"]\n",
+        ),
+        (
+            "Cargo.lock",
+            "[[package]]\nname = \"tokio-postgres\"\n",
+            "[[package]]\nname = \"tokio\"\n",
+        ),
+        (
+            "Pipfile.lock",
+            "{\n    \"default\": {\n        \"redis\": {\n",
+            "{\n    \"default\": {\n        \"six\": {\n",
+        ),
+        (
+            "Gemfile.lock",
+            "GEM\n  specs:\n    pg (1.5.4)\n",
+            "GEM\n  specs:\n    rails (7.0)\n",
+        ),
+        (
+            "go.sum",
+            "github.com/jackc/pgx/v5 v5.5.0 h1:x=\n",
+            "github.com/jackc/pgx/v5 v5.5.0/go.mod h1:x=\n",
+        ),
+        (
+            "composer.lock",
+            "      \"name\": \"predis/predis\",\n",
+            "      \"name\": \"monolog/monolog\",\n",
+        ),
+    ] {
+        assert!(asks(file, there), "{file}");
+        assert!(!asks(file, only_named), "{file} only names it");
+    }
+}

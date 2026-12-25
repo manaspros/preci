@@ -182,6 +182,8 @@ pub(crate) struct Walked {
     readable: bool,
     /// Other files that can say which database the project uses.
     pub sources: Vec<String>,
+    /// The settings of linters that read one in each folder.
+    settings: Vec<String>,
     /// Nothing was left out.
     pub all: bool,
 }
@@ -192,9 +194,15 @@ impl Walked {
             packages: vec![],
             readable: true,
             sources: vec![],
+            settings: vec![],
             all: true,
         }
     }
+}
+
+fn in_each_folder(name: &str) -> bool {
+    let starts = [".markdownlint-cli2.", ".stylelintrc", "stylelint.config."];
+    starts.iter().any(|s| name.starts_with(s))
 }
 
 /// Opens each of these folders. The answer has the folders in them, too.
@@ -231,6 +239,8 @@ fn open_all(root: &Path, folders: &[String]) -> (Walked, Vec<String>) {
                 }
             } else if crate::database::is_a_source(&name) {
                 out.sources.push(file_in(folder, &name));
+            } else if in_each_folder(&name) {
+                out.settings.push(file_in(folder, &name));
             }
         }
     }
@@ -382,10 +392,18 @@ impl Reader<'_> {
                 && t.call.split(' ').zip(words).all(|(a, b)| a == *b)
         };
         // `cmd` takes a program of this folder before the one that is installed.
-        let ends = ["", ".exe", ".cmd", ".bat", ".com"];
+        let ends = [
+            "", ".exe", ".cmd", ".bat", ".com", ".js", ".vbs", ".wsf", ".ps1",
+        ];
         let own = |end: &&str| self.is_file(folder, &format!("{}{end}", words[0]));
         if !words[0].contains('/') && ends.iter().any(own) {
             return None;
+        }
+        if TOOLS
+            .iter()
+            .any(|t| t.kind == Kind::Js && t.call.split(' ').next() == Some(words[0]))
+        {
+            self.is_the_real_one(words[0])?;
         }
         self.changes_nothing(folder, words)?;
         let takes = |tools: &'static [Tool]| {
@@ -397,76 +415,104 @@ impl Reader<'_> {
         Some(())
     }
 
-    /// The settings of some tools can make them repair files, or start other commands.
-    fn changes_nothing(&self, folder: &str, words: &[&str]) -> Option<()> {
-        let says = |files: &[&str], line: fn(&str) -> bool| {
-            let folders = if folder.is_empty() {
-                vec![""]
-            } else {
-                vec!["", folder]
+    /// No package of the repo has a program of this name, and none is installed under it.
+    fn is_the_real_one(&self, tool: &str) -> Option<()> {
+        let package = package_of(tool).map_or(tool, |(_, package)| package);
+        let stands_in = |(_, json): &(String, Value)| {
+            let name = json.get("name").and_then(Value::as_str).unwrap_or("");
+            let program = match json.get("bin") {
+                Some(Value::Object(all)) => all.contains_key(tool),
+                Some(_) => name.rsplit('/').next() == Some(tool),
+                None => false,
             };
-            folders.iter().any(|folder| {
-                let texts = files.iter().filter_map(|f| self.text(folder, f));
-                let lines = |t: String| t.lines().any(|l| line(&l.replace(' ', "")));
-                texts.into_iter().any(lines)
-            })
+            let lists = ["dependencies", "devDependencies", "optionalDependencies"];
+            let versions = lists
+                .iter()
+                .filter_map(|l| json.get(l)?.get(package)?.as_str());
+            let local = [
+                "npm:",
+                "file:",
+                "link:",
+                "portal:",
+                "git",
+                "http",
+                "workspace:",
+            ];
+            let mut versions = versions.filter(|v| local.iter().any(|l| v.starts_with(l)));
+            program || versions.next().is_some()
         };
-        let fixes: fn(&str) -> bool = |l| l.contains("fix:true") || l.contains("fix\":true");
-        let repairs = match words {
-            ["ruff", ..] => says(&["ruff.toml", ".ruff.toml", "pyproject.toml"], |l| {
-                l.starts_with("fix=true") || l.starts_with("fix-only=true")
-            }),
-            ["golangci-lint", ..] => says(
-                &[
-                    ".golangci.yml",
-                    ".golangci.yaml",
-                    ".golangci.toml",
-                    ".golangci.json",
-                ],
-                |l| {
-                    l.trim_matches('"').starts_with("fix:true")
-                        || l.contains("fix\":true")
-                        || l.starts_with("fix=true")
-                },
+        let there = &self.walked().packages;
+        (!there.iter().any(stands_in)).then_some(())
+    }
+
+    /// The settings of some tools can make them repair files, or start other commands. A file that
+    /// takes its settings from another one is not known, and neither is one that is code.
+    fn changes_nothing(&self, folder: &str, words: &[&str]) -> Option<()> {
+        const RUFF: &str = "ruff.toml .ruff.toml pyproject.toml";
+        const GOLANGCI: &str = ".golangci.yml .golangci.yaml .golangci.toml .golangci.json";
+        let (files, keys, all) = match words[0] {
+            "ruff" => (RUFF, "fix fix-only extend", false),
+            "golangci-lint" => (GOLANGCI, "fix", false),
+            "codespell" => (
+                "setup.cfg .codespellrc pyproject.toml",
+                "write-changes interactive",
+                false,
             ),
-            ["codespell", ..] => says(&["setup.cfg", ".codespellrc", "pyproject.toml"], |l| {
-                l.starts_with("write-changes") || l.starts_with("interactive")
-            }),
-            ["stylelint", ..] => {
-                const FILES: [&str; 10] = [
-                    "package.json",
-                    ".stylelintrc",
-                    ".stylelintrc.json",
-                    ".stylelintrc.yml",
-                    ".stylelintrc.yaml",
-                    ".stylelintrc.js",
-                    ".stylelintrc.cjs",
-                    ".stylelintrc.mjs",
-                    "stylelint.config.js",
-                    "stylelint.config.mjs",
-                ];
-                says(&FILES, fixes) || says(&["stylelint.config.cjs"], fixes)
-            }
-            ["markdownlint-cli2", ..] => {
-                const FILES: [&str; 5] = [
-                    "package.json",
-                    ".markdownlint-cli2.jsonc",
-                    ".markdownlint-cli2.yaml",
-                    ".markdownlint-cli2.cjs",
-                    ".markdownlint-cli2.mjs",
-                ];
-                says(&FILES, fixes)
-            }
-            ["standardrb", ..] => says(&[".standard.yml"], fixes),
+            "stylelint" | "markdownlint-cli2" => ("package.json", "fix", true),
+            "standardrb" => (".standard.yml", "fix", false),
             // The options of every call can stand in a file.
-            ["rubocop", ..] => says(&[".rubocop"], |l| !l.is_empty()),
+            "rubocop" => {
+                let there = |f: &String| self.root.join(file_in(f, ".rubocop")).exists();
+                return (!up(folder).iter().any(there)).then_some(());
+            }
             // `[alias]` can give another meaning to what is no command of cargo itself.
-            ["cargo", ..] => says(&[".cargo/config.toml", ".cargo/config"], |l| {
-                l.contains("alias")
-            }),
-            _ => false,
+            "cargo" => {
+                let alias = |f: &String| {
+                    let files = [".cargo/config.toml", ".cargo/config"];
+                    let mut texts = files.iter().filter_map(|c| self.text(f, c));
+                    texts.any(|t| t.contains("alias"))
+                };
+                return (!up(folder).iter().any(alias)).then_some(());
+            }
+            _ => return Some(()),
         };
-        (!repairs).then_some(())
+        let mut read: Vec<String> = vec![];
+        for folder in up(folder) {
+            read.extend(files.split_whitespace().map(|f| file_in(&folder, f)));
+        }
+        if all {
+            let walked = self.walked();
+            let own = |f: &&String| match words[0] {
+                "stylelint" => f.contains("stylelint"),
+                _ => f.contains("markdownlint"),
+            };
+            walked.all.then_some(())?;
+            read.extend(walked.settings.iter().filter(own).cloned());
+        }
+        read.retain(|f| self.root.join(f).exists());
+        for (i, word) in words.iter().enumerate() {
+            let (option, value) = match word.split_once('=') {
+                Some((option, value)) => (option, Some(value)),
+                None => (*word, None),
+            };
+            if listed("--config -c --toml", option) {
+                let file = value.or(words.get(i + 1).copied())?;
+                let data = [".toml", ".yml", ".yaml", ".json", ".jsonc", ".cfg", "rc"];
+                (!file.contains('=') && data.iter().any(|end| file.ends_with(end))).then_some(())?;
+                read.push(enter(folder, file)?);
+            }
+        }
+        let fine = |file: &String| {
+            let text = self.text("", file);
+            // There a script can be called `fix`, too.
+            let on = if file.ends_with("package.json") {
+                "true"
+            } else {
+                ""
+            };
+            text.is_some_and(|text| !keys.split(' ').any(|key| turns_on(&text, key, on)))
+        };
+        read.iter().all(fine).then_some(())
     }
 
     /// Only what the lock file has, and exactly as it stands there.
@@ -569,7 +615,7 @@ impl Reader<'_> {
                 };
                 let from = entry.get("resolved").and_then(Value::as_str);
                 let own = from.is_none_or(|f| f.contains(&format!("/{name}/-/")));
-                if own && entry.get("name").is_none() {
+                if own && entry.get("name").is_none() && entry.get("link").is_none() {
                     out.insert(name.to_string());
                 }
             }
@@ -627,9 +673,10 @@ impl Reader<'_> {
                     Some(enter(&folder, to)?)
                 }
                 ("npm", "-w" | "--workspace") | ("pnpm", "-F" | "--filter") => {
-                    Some(self.workspace(value.or_else(|| words.next())?)?)
+                    let name = value.or_else(|| words.next())?;
+                    Some(self.workspace(name, manager == "npm")?)
                 }
-                ("yarn", "workspace") => Some(self.workspace(words.next()?)?),
+                ("yarn", "workspace") => Some(self.workspace(words.next()?, false)?),
                 _ => None,
             };
             match place {
@@ -730,18 +777,25 @@ impl Reader<'_> {
     }
 
     /// The folder of the only package of this name. Every other way to choose packages is unknown.
-    fn workspace(&self, name: &str) -> Option<String> {
+    /// npm also takes a folder, and then every package below it too. pnpm takes `@a/web` for `web`.
+    fn workspace(&self, name: &str, folders: bool) -> Option<String> {
         let plain = |c: char| c.is_ascii_alphanumeric() || "-_@/.".contains(c);
         let exact = name.starts_with(|c: char| c == '@' || c.is_ascii_alphanumeric())
             && !name.ends_with('.')
             && name.chars().all(plain);
         exact.then_some(())?;
         let packages = self.packages()?;
-        let mut named = packages.packages.iter().filter(|(folder, package)| {
-            folder == name || package.get("name").and_then(Value::as_str) == Some(name)
+        let mut meant = packages.packages.iter().filter(|(folder, package)| {
+            let own = package.get("name").and_then(Value::as_str).unwrap_or("");
+            let below = folder
+                .strip_prefix(name)
+                .is_some_and(|f| f.is_empty() || f.starts_with('/'));
+            own == name || own.rsplit('/').next() == Some(name) || (folders && below)
         });
-        let only = named.next()?;
-        named.next().is_none().then(|| only.0.clone())
+        let (folder, package) = meant.next()?;
+        let named = package.get("name").and_then(Value::as_str) == Some(name);
+        let good = meant.next().is_none() && (named || (folders && folder == name));
+        good.then(|| folder.clone())
     }
 
     /// Every `package.json` of the repo. `None` when one of them can't be read.
@@ -784,6 +838,7 @@ impl Reader<'_> {
             for (part, below) in parts {
                 out.packages.extend(part.packages);
                 out.sources.extend(part.sources);
+                out.settings.extend(part.settings);
                 out.readable &= part.readable;
                 out.all &= part.all;
                 folders.extend(below);
@@ -822,10 +877,10 @@ impl Reader<'_> {
 
     /// The settings of the package managers can name another shell, or code that they load.
     fn settings(&self, folder: &str) -> Option<()> {
-        for folder in ["", folder] {
+        for folder in up(folder) {
             for file in tools::SETTINGS_OF_MANAGERS {
-                if self.root.join(file_in(folder, file)).exists() {
-                    tools::settings_are_known(file, &self.text(folder, file)?).then_some(())?;
+                if self.root.join(file_in(&folder, file)).exists() {
+                    tools::settings_are_known(file, &self.text(&folder, file)?).then_some(())?;
                 }
             }
         }
@@ -868,6 +923,30 @@ fn package_of(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// The folder and all those above it, down from the root: ``, `a`, `a/b`.
+fn up(folder: &str) -> Vec<String> {
+    let parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    (0..=parts.len()).map(|n| parts[..n].join("/")).collect()
+}
+
+/// Whether some line gives `key` a value that starts with `on` and isn't `false`: `fix = true`, `"fix": true`,
+/// `ruff.fix = true`, `{fix: true}`. It doesn't matter whose key it is.
+fn turns_on(text: &str, key: &str, on: &str) -> bool {
+    let comment = |l: &&str| l.starts_with('#') || l.starts_with("//") || l.starts_with(';');
+    let lines = text.lines().map(str::trim).filter(|l| !comment(l));
+    lines.into_iter().any(|line| {
+        line.match_indices(key).any(|(at, _)| {
+            let part = |c: char| c.is_ascii_alphanumeric() || "-_$".contains(c);
+            let (before, after) = (&line[..at], &line[at + key.len()..]);
+            let value = after.trim_start_matches(['"', '\'', ' ', '\t']);
+            let value = value.strip_prefix([':', '=']).map(str::trim);
+            !before.ends_with(part)
+                && !after.starts_with(part)
+                && value.is_some_and(|v| v.starts_with(on) && !v.starts_with("false"))
+        })
+    })
+}
+
 /// Whether a path or another value stays in the repo, away from the settings of the person who works
 /// here and from those of production.
 fn is_value(value: &str) -> bool {
@@ -887,12 +966,20 @@ const WRITES: &str = "\
     --junitxml --junit-xml --junit-path --log-junit --coverage-clover -coverprofile --cov-report \
     --out-format --cache-location --cache-dir --results-directory";
 
-/// A report or a cache, and not another file of the repo: `reports/junit.xml`, `xml:coverage.xml`,
-/// `.cache/eslint`, but not `pom.xml`.
-fn is_output(value: &str) -> bool {
-    let words = "coverage cover cov junit report reports result results cache";
-    let mut parts = value.split([':', ',']);
-    parts.all(|p| !p.contains(['/', '.']) || p.ends_with(".out") || has(p, words))
+/// Something in one of the folders for what a run makes: `reports/junit.xml`. Some options take a
+/// kind of report, and a place only behind it: `term-missing`, `xml:coverage/a.xml`.
+fn is_output(option: &str, value: &str) -> bool {
+    const FOLDERS: &str = "coverage reports test-results target dist .preci";
+    let place = |path: &str| {
+        let path = path.trim_start_matches("./");
+        let top = path.split('/').next().unwrap_or("");
+        listed(FOLDERS, top) && !path.contains("..")
+    };
+    value.split(',').all(|part| match part.split_once(':') {
+        _ if !listed("--cov-report --out-format", option) => place(part),
+        Some((_, path)) => place(path),
+        None => !part.contains(['/', '\\', '.']),
+    })
 }
 
 const CODE: [&str; 14] = [
@@ -912,7 +999,7 @@ fn names_a_test(path: &str) -> bool {
 impl Tool {
     fn takes(&self, args: &[&str]) -> Option<()> {
         // The tests of the whole app need a browser or the running app.
-        if self.rest.runs_code() && args.iter().any(|a| needs::names_the_app(a)) {
+        if self.rest.runs_code() && needs::picks_the_app(args) {
             return None;
         }
         let end = args.iter().position(|a| *a == "--").unwrap_or(args.len());
@@ -935,6 +1022,23 @@ impl Tool {
         })
     }
 
+    /// Whether the value is one that the tool brings itself. Any other one is a package or a file
+    /// that it would load: `--reporter ./scripts/x`.
+    fn has_own(&self, option: &str, value: &str) -> bool {
+        let tool = self.call.split(' ').next().unwrap_or(self.call);
+        let row = tools::OWN
+            .iter()
+            .find(|(tools, options, _)| listed(tools, tool) && listed(options, option));
+        let plain = |v: &str| {
+            v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        };
+        value.split(',').all(|v| match row {
+            Some((_, _, names)) => listed(names, v),
+            None => !v.is_empty() && plain(v),
+        })
+    }
+
     fn options(&self, args: &[&str], flags: &str, valued: &str) -> Option<()> {
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -953,11 +1057,18 @@ impl Tool {
             let file = value.rsplit('/').next().unwrap_or(value);
             let settings = has(file, "config") || file.contains("rc.");
             let good = listed(valued, option) && is_value(value) && (settings || !is_code(value));
-            let good = good && (!listed(WRITES, option) || is_output(value));
+            let good = good && (!listed(WRITES, option) || is_output(option, value));
+            let good = good && (!listed(tools::NAMED, option) || self.has_own(option, value));
+            let good = good && (self.call != "unittest discover" || is_for_tests(option, value));
             good.then_some(())?;
         }
         Some(())
     }
+}
+
+/// `-p "test_*.py"`: a pattern for files that are called tests.
+fn is_for_tests(option: &str, value: &str) -> bool {
+    !listed("-p --pattern", option) || names_a_test(value)
 }
 
 impl Rest {
@@ -971,7 +1082,11 @@ impl Rest {
                 Rest::None => false,
                 Rest::Reads => true,
                 Rest::Go => word == "." || word.starts_with("./"),
-                Rest::Collects => !is_code(word) || names_a_test(word),
+                // `scripts/x.py::main`
+                Rest::Collects => {
+                    let file = word.split("::").next().unwrap_or(word);
+                    !is_code(file) || names_a_test(file)
+                }
                 Rest::Loads => names_a_test(word),
             }
     }

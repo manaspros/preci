@@ -118,6 +118,7 @@ fn linters_stay_and_do_not_get_the_address() {
         "go vet ./...",
         "mypy src",
         "rubocop",
+        "vendor/bin/phpstan analyse",
     ];
     let checks = jobs(&steps, POSTGRES);
     for (step, check) in steps.iter().zip(&checks) {
