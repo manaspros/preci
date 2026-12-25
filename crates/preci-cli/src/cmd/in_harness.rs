@@ -11,6 +11,7 @@
 //! above it. See `super::approve` for what that stops and what not.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -290,9 +291,10 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     let code = canonical_hash(&(&hash, &hooks));
     let mut end: Vec<String> = Vec::new();
     if !hooks.is_empty() {
-        let files = harmless(&hooks.join(", "));
+        let files: Vec<String> = hooks.iter().map(|file| below_home(file)).collect();
+        let files = harmless(&files.join(", "));
         end.push(format!(
-            "Your hooks could answer the second question for you, so this answer is the one that counts: {files}"
+            "Hooks could answer the second question for you: {files}"
         ));
     }
     end.extend(question.covers());
@@ -342,6 +344,16 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
         hooks,
         parts,
     })
+}
+
+/// `~/.claude/settings.json` for a file in the home folder.
+fn below_home(file: &str) -> String {
+    let home = preci_agents::home_dir();
+    let rest = home.and_then(|home| Some(Path::new(file).strip_prefix(home).ok()?.to_owned()));
+    match rest {
+        Some(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+        None => file.to_string(),
+    }
 }
 
 /// How many lines of the window `line` takes. A character outside of ASCII can be two columns wide.

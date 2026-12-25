@@ -91,7 +91,7 @@ pub(super) fn clean_message(text: &str, max: usize) -> String {
 pub(crate) fn hide_secrets(line: &str) -> String {
     let line = TOKENS.replace_all(line, "[hidden]");
     // What a shell could run stays to be seen.
-    let runs = |value: &str| value.contains(|c| "$`();|&<>".contains(c));
+    let runs = |value: &str| value.contains(|c| "$`(;|&<>".contains(c));
     let hide = |found: &regex::Captures| match runs(&found[0][found[1].len()..]) {
         true => found[0].to_string(),
         false => format!("{}[hidden]", &found[1]),

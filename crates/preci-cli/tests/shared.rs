@@ -459,7 +459,10 @@ fn another_history_under_the_same_name_waits_for_a_person() {
     assert!(said.contains("does not continue"), "{said}");
     assert!(said.contains("preci approve policy"), "{said}");
     let asked = w.approved();
-    assert!(asked.contains("Use the new history of the shared checks"), "{asked}");
+    assert!(
+        asked.contains("Use the new history of the shared checks"),
+        "{asked}"
+    );
     assert!(asked.contains(", by \""), "{asked}");
     let status = text(&w.preci().arg("status").output().unwrap());
     assert!(status.contains("the new history of "), "{status}");

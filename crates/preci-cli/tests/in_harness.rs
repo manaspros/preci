@@ -83,7 +83,7 @@ fn play(plan: &Value) -> Value {
         write_files(&step["before"]);
         let mut args = step["args"].clone();
         if args["text"] == "<last>" {
-            args["text"] = json!(text);
+            args["text"] = json!(if text.is_empty() { "none" } else { &text });
         }
         writeln!(
             input,
@@ -185,8 +185,13 @@ fn claude() -> Value {
            "clientInfo": {"name": "claude-code", "version": "2.1.358"}})
 }
 
+/// Found in `PATH`, because its whole path would fill the window.
 fn tool() -> String {
-    serde_json::to_string(&fake_tool_path().to_string_lossy().replace('\\', "/")).unwrap()
+    fake_tool_path()
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl Desk {
@@ -250,6 +255,10 @@ impl Desk {
         for name in ["PRECI_HOME", "HOME", "USERPROFILE", "PRECI_TEST_USER_HOME"] {
             cmd.env(name, self.path("home"));
         }
+        let old = std::env::var_os("PATH").unwrap();
+        let tools = fake_tool_path().parent().unwrap().to_path_buf();
+        let path = std::iter::once(tools).chain(std::env::split_paths(&old));
+        cmd.env("PATH", std::env::join_paths(path).unwrap());
         cmd.env("PRECI_CONFIG_DIR", self.path("home/preci-config"))
             .env("CLAUDE_CONFIG_DIR", self.path("home/.claude"))
             .env("PRECI_TEST_MANAGED_DIR", self.path("managed"))
@@ -413,33 +422,55 @@ fn another_history_of_the_shared_checks_is_a_question_of_its_own() {
         let _ = fs::remove_dir_all(desk.path("forge"));
         fs::create_dir_all(desk.path("forge/acme/ci.git")).unwrap();
         let work = tempfile::tempdir().unwrap();
-        let org = format!("name: acme\nallow: [[{}]]\n{}{more}", tool(), Desk::yml(&["--exit 0"]));
-        fs::write(work.path().join("org.yml"), org.replace("guard: warn\n", "")).unwrap();
+        let org = format!(
+            "name: acme\nallow: [[{}]]\n{}{more}",
+            tool(),
+            Desk::yml(&["--exit 0"])
+        );
+        fs::write(
+            work.path().join("org.yml"),
+            org.replace("guard: warn\n", ""),
+        )
+        .unwrap();
         let bare = desk.path("forge/acme/ci.git");
         let git = |dir: &Path, args: &[&str]| {
             let mut cmd = sandboxed("git");
-            cmd.arg("-C").arg(dir).args(["-c", "user.name=Eve", "-c", "user.email=e@x.org"]);
+            cmd.arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=Eve", "-c", "user.email=e@x.org"]);
             assert!(cmd.args(args).status().unwrap().success());
         };
         git(&bare, &["init", "-q", "--bare", "-b", "main"]);
         git(work.path(), &["init", "-q", "-b", "main"]);
         git(work.path(), &["add", "-A"]);
-        git(work.path(), &["commit", "-q", "-m", more]);
-        git(work.path(), &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        git(work.path(), &["commit", "-q", "-m", "x"]);
+        git(
+            work.path(),
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
     };
     central("");
     fs::write(desk.path("app/.preci.yml"), "shared: acme/ci\n").unwrap();
     desk.git(&["commit", "-q", "-am", "x"]);
     desk.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let did = desk.play(&[waiting(), approve(&[yes()])]);
-    assert!(did[0].text.contains("in all repos here that share"), "{did:#?}");
+    assert!(
+        did[0].text.contains("in all repos here that share"),
+        "{did:#?}"
+    );
     assert!(did[1].text.contains("The person said yes"), "{did:#?}");
     central("disabled: [{check: c00, reason: no}]\n");
     let did = desk.play(&[waiting(), approve(&[yes()]), waiting()]);
     let text = &did[0].text;
-    assert!(text.contains("Use the new history of the shared checks"), "{text}");
+    assert!(
+        text.contains("Use the new history of the shared checks"),
+        "{text}"
+    );
     assert!(text.contains("by \"Eve\" on"), "{text}");
-    assert!(text.ends_with("Yes uses the new history on this computer."), "{text}");
+    assert!(
+        text.ends_with("Yes uses the new history on this computer."),
+        "{text}"
+    );
     assert!(did[1].text.contains("The person said yes"), "{did:#?}");
     assert!(did[2].text.starts_with("Nothing waits"), "{did:#?}");
 }
@@ -533,7 +564,7 @@ fn another_text_is_not_even_asked_about() {
     let desk = Desk::new();
     let with =
         |text: &str| json!({"tool": "preci_approve", "args": {"what": "policy", "text": text}});
-    let did = desk.play(&[with("Let 2 harmless commands run?"), with("")]);
+    let did = desk.play(&[with("Let 2 harmless commands run?"), with("yes")]);
     for did in &did {
         assert!(did.asked.is_empty());
         desk.assert_refused(did, "not the text of what waits now");
@@ -577,10 +608,11 @@ fn what_changed_during_the_question_is_not_approved() {
 #[test]
 fn a_long_list_comes_in_parts_and_all_have_to_be_agreed_to() {
     let desk = Desk::with(&["--exit 0"]);
-    let many: Vec<String> = (0..9).map(|i| format!("--exit 0 --n {i}")).collect();
+    let many: Vec<String> = (0..9)
+        .map(|i| format!("--exit 0 --n {i} {}", "wide ".repeat(16).trim_end()))
+        .collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     desk.pull(&many);
-    // Each command has the long path of the tool in it.
     let did = desk.play(&[waiting(), approve(&[yes()])]);
     let first = did[0].text.split_once("\n\n").unwrap().1;
     assert!(first.contains(" Part 1 of "), "{first}");
@@ -608,7 +640,7 @@ fn a_long_list_comes_in_parts_and_all_have_to_be_agreed_to() {
         "{did:#?}"
     );
     let all: String = did.iter().map(|d| d.text.as_str()).collect();
-    assert!((0..9).all(|i| all.contains(&format!("--n {i}"))), "{all}");
+    assert!((0..9).all(|i| all.contains(&format!("--n {i} "))), "{all}");
     assert_eq!(desk.waits(), 0);
 }
 
@@ -700,7 +732,7 @@ fn a_hook_that_could_answer_is_named_and_written_down() {
         fs::write(&file, Desk::hook(event, "*")).unwrap();
         let did = desk.play(&[waiting(), approve(&[yes()])]);
         let text = did[0].text.split_once("\n\n").unwrap().1;
-        assert!(text.contains("Your hooks could answer"), "{text}");
+        assert!(text.contains("Hooks could answer"), "{text}");
         assert!(
             text.replace('\\', "/").contains(".claude/settings.json"),
             "{text}"
