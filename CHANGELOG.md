@@ -4,6 +4,9 @@
 
 - Lint, formatting and type errors that the base branch already has only warn: they don't hold a push. preci compares
   each finding with the base, and one that it can't prove old holds the push. A new column on an old line counts as new.
+- Without a `.preci.yml`, preci runs only direct calls of check tools that it knows, and package scripts that are just
+  that. It asks about every other check, with the text that it runs: `preci init` in a terminal, or `--pick NAME@NUMBER`.
+  Tests of a repo with a driver for a database are asked about, too. What visibly deploys or deletes is never offered.
 - A push waits at most 25 minutes. What is not finished by then is named as not checked, and what failed holds the push.
 - `preci ci-only <check>` leaves a slow check to hosted CI. A workflow's plain `paths` filter decides which checks run.
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other

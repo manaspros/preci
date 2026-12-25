@@ -52,11 +52,13 @@ That is a part of its own, with its own rules. See
 
 ## Why a step stays on GitHub
 
-Workflow steps are written for a machine that is thrown away. preci runs a step on your computer only if
-it knows every command in it, and each one is a check or does no harm. Checks are tools for tests, lint,
-formatting, types and builds, and scripts whose name says so, such as `npm run lint`, `make ci` or
-`./scripts/ci.sh`. Installing packages into the repo, as `npm ci` does, is fine too. Actions of others
-(`uses:`) are never run.
+Workflow steps are written for a machine that is thrown away. For each step there are three answers:
+
+- **It runs on your computer without asking** if it is only direct calls of check tools that preci knows, such as
+  `cargo test` or `eslint .`, or a script of a `package.json` that is just that.
+- **preci asks about it** if it looks like a check and is anything else, such as `make ci` or `./scripts/ci.sh`. Until
+  you say yes, it stays on GitHub.
+- **It stays on GitHub** in all other cases. Actions of others (`uses:`) are never run.
 
 These steps stay on GitHub:
 
@@ -93,8 +95,9 @@ and not saved. If a step installs something and then runs a check, such as `pip 
 name and the lines that run when the file is read; scripts of composer and tasks of deno; the settings of tox,
 pre-commit and lefthook; and script files in any language.
 
-If preci can't find a text, or all of it is too long for the screen, the offer says so. Then look into the files
-yourself before you pick it by name.
+If preci can't follow one of the commands to its end, can't find a text, or all of it is too long for the screen, the
+offer says "preci can't see what this starts" and isn't ticked. Then look into the files yourself before you pick it by
+name.
 
 preci looks for harmful commands at every word of these texts, also behind another program, as in
 `retry 3 vercel deploy`. What it finds isn't offered. It can miss something, so read the text before you say yes.
@@ -105,9 +108,9 @@ looks, if nothing else gives the lint.
 **What preci can't see.** It doesn't follow a program into its own code. If your test runner itself publishes
 something, write your own checks in `.preci.yml`.
 
-**Tests and databases.** If a dependency of any package in the repo is a driver for a database server, such as
-`pg`, `mongoose` or `psycopg`, preci asks before it runs the tests, because they could empty a database on
-your computer. The same holds for a compose file, a Prisma schema or an example of a `.env` that names such a
+**Tests and databases.** If a dependency of any package in the repo, or a package in its lock file, is a driver for a
+database server or a cloud database, such as `pg`, `mongoose`, `psycopg` or `firebase-admin`, preci asks before it runs
+the tests, because they could empty a database that you use. The same holds for a compose file, a Prisma schema or an example of a `.env` that names such a
 server. Linters and type checks still run without asking. What `.preci.yml` says is never
 changed or second-guessed.
 

@@ -27,12 +27,14 @@ tool, such as `eslint .`, `tsc --noEmit`, `cargo test` or `ruff check`. Scripts 
 text is such a call, or several joined with `&&`; the same holds for their `pre` and `post` scripts and for
 scripts that they start. Plain installs from the lock file, such as `npm ci`, when no `package.json` in the repo
 runs a script on install. Nothing else of the shell, no option that preci doesn't know, and no tool in a
-mode that writes files, such as `prettier --write`.
+mode that writes files, such as `prettier --write`. A linter whose settings turn on `fix`, or take more settings from
+another file, isn't in this group either. Neither is a reporter that the tool doesn't bring itself, nor a report that
+goes anywhere but `coverage`, `reports`, `test-results`, `target`, `dist` or `.preci`.
 
 **What preci asks about.** Everything else that looks like a check: a Makefile, just, Task, turbo, nx, tox,
 gradle, pre-commit, `bin/ci`, scripts in any language, and tests that need a browser or the running app. Also
-all tests of a repo that has a driver for a database server among its dependencies, such as `pg` or `psycopg`:
-they could empty a database on your computer. These aren't ticked. See [below](#checks-that-you-pick).
+all tests of a repo that has a driver for a database server or a cloud database among its dependencies or in its lock
+file, such as `pg`, `psycopg` or `firebase-admin`: they could empty a database that you use. These aren't ticked. See [below](#checks-that-you-pick).
 
 **What it never runs and doesn't offer.** What visibly publishes, deploys, deletes or resets data, writes outside of
 the repo, installs software, uses real settings or writes over your `.env`. `preci init` names it under "These
@@ -42,14 +44,18 @@ nothing else runs before you say yes.
 ### Checks that you pick
 
 `preci init` shows what it found with the text that each check runs, and asks once: which of these should run before
-each push? Ticked are the checks that run without asking, and tests, linters and type checks whose text is on the screen.
-A text that is too long, or a script that preci can't find, is marked, and you can only pick it by name:
-`preci init --yes --pick <name>`.
+each push? Ticked are the checks that run without asking, and tests, linters and type checks if all that they start is on the
+screen. For any other check preci says "preci can't see what this starts". It isn't ticked, and you can only pick it by
+name. That is so when a command starts something that preci doesn't read to its end, such as tox, gradle, nx or
+`$(CMD)` in a Makefile, when a text is too long, and when a script isn't there. A test file that loads other code counts
+as shown.
+
+preci prints the command for each of them: `preci init --yes --pick <name>@<number>`. The number stands for the text.
 
 `preci setup --agent` lists the same for an agent under `can_pick`, and the steps that were not taken under
 `not_taken`. The agent can propose checks. You decide.
 
-A pick is for the text that was shown. If the text is another one at that moment, preci shows it again. Later
+A pick is for the text that was shown. Without the number, or if the text is another one by then, preci picks nothing and shows it again. Later
 changes don't ask again, because the tests of a branch are code of that branch anyway.
 
 A command that visibly does harm can't be picked: `--pick` says which part it is. If you want it all the same, write
