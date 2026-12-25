@@ -114,7 +114,8 @@ fn all_runs_the_checks_whose_paths_did_not_change_too() {
     let fx = repo();
     let plain = report(&fx, &[]);
     assert_eq!(statuses(&plain), DUE, "control");
-    assert_eq!(plain["checks_chosen"], "changed");
+    // The usual way is not written, so that an old report reads and writes back as it was.
+    assert_eq!(plain["checks_chosen"], Value::Null);
 
     let all = report(&fx, &["--all"]);
     // `api` passed with these files just now, and a check for hosted CI never runs here.

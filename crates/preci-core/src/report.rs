@@ -352,6 +352,12 @@ pub enum Chosen {
     Named,
 }
 
+impl Chosen {
+    fn is_changed(&self) -> bool {
+        *self == Chosen::Changed
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReport {
     pub id: RunId,
@@ -407,7 +413,8 @@ pub struct RunReport {
     /// others.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
-    #[serde(default)]
+    /// Not written when it is the usual way, so that an old report reads and writes back as it was.
+    #[serde(default, skip_serializing_if = "Chosen::is_changed")]
     pub checks_chosen: Chosen,
     /// What the run checked, as [`crate::git::Repo::files_id`] gives it: the tree id that the files
     /// had when the run started. `None` in reports saved before this field existed, and when git
