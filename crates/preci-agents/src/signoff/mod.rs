@@ -11,8 +11,8 @@
 //! The hook handlers call these two functions after a green pushing run. Signoff is
 //! honor-system; see [`TRUST_NOTE`].
 
+use preci_core::proc::{Held, Input};
 use std::path::Path;
-use std::process::Stdio;
 
 use preci_core::config::Config;
 use preci_core::git::{HiddenChange, Repo};
@@ -360,29 +360,14 @@ fn git(repo: &Repo, args: &[&str]) -> Result<String> {
 
 /// git with `stdin`, if there is any.
 fn git_with(repo: &Repo, args: &[&str], stdin: Option<&str>) -> Result<String> {
-    use std::io::Write;
     let failed = |detail: String| Error::CommandFailed {
         command: format!("git {}", args.join(" ")),
         detail,
     };
     let mut cmd = repo.command();
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| failed(e.to_string()))?;
-    // git reads all of a commit message before it prints anything.
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        let _ = pipe.write_all(text.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| failed(e.to_string()))?;
+    cmd.args(args).env("LC_ALL", "C");
+    let input = stdin.map_or(Input::Nothing, |text| Input::Bytes(text.as_bytes()));
+    let out = cmd.held_output(input).map_err(|e| failed(e.to_string()))?;
     if !out.status.success() {
         return Err(failed(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -853,7 +838,7 @@ fn run_gh(gh: &str, argv: &[String], cwd: &Path, sha: &str) -> Result<()> {
     })?;
     let out = command
         .current_dir(cwd)
-        .output()
+        .held_output(Input::Nothing)
         .map_err(|e| Error::CommandFailed {
             command: display.clone(),
             detail: format!(

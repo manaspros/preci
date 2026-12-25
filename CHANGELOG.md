@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A git that the system never let run no longer makes preci wait forever: preci ends it and starts it once more. No git
+  that preci started stays behind when preci is stopped.
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
   approvals stay. Each eval now needs an approval of its own.
 - preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;

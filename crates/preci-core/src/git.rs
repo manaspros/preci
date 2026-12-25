@@ -8,7 +8,7 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-use crate::proc::{command, git_as_called};
+use crate::proc::{Held, Input, NeverStarted, command, git_as_called};
 
 /// Settings that keep `git commit`, `git fetch` and others from cleaning up the user's repo on the
 /// side. That clean-up also forgets worktrees whose folder can't be seen right now.
@@ -64,6 +64,9 @@ pub enum GitError {
         "could not start `git` ({0}). Install git and make sure it is on your PATH, then run `git --version`."
     )]
     Spawn(#[from] std::io::Error),
+    /// See [`crate::proc::Held`].
+    #[error("{0}")]
+    NeverStarted(String),
     #[error(
         "`git {args}` failed (exit {code}): {stderr}. Run that command yourself in the repo to see why."
     )]
@@ -186,13 +189,23 @@ fn in_dir(mut git: Command, dir: &Path) -> Command {
     git
 }
 
-fn run(mut git: Command, args: &[&str]) -> Result<Output> {
+fn run(git: Command, args: &[&str]) -> Result<Output> {
+    run_reading(git, args, Input::Nothing)
+}
+
+fn run_reading(mut git: Command, args: &[&str], input: Input<'_>) -> Result<Output> {
     let out = git
         .args(args)
         // Stable English messages: we match on a few of them below.
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .output()?;
+        .held_output(input)
+        .map_err(
+            |e| match e.get_ref().is_some_and(|e| e.is::<NeverStarted>()) {
+                true => GitError::NeverStarted(e.to_string()),
+                false => e.into(),
+            },
+        )?;
     Ok(Output {
         code: out.status.code().unwrap_or(-1),
         stdout: out.stdout,
@@ -206,7 +219,7 @@ fn run_with(mut git: Command, args: &[&str], stdin: &str) -> Result<Output> {
     file.write_all(stdin.as_bytes())?;
     file.seek(SeekFrom::Start(0))?;
     git.stdin(file);
-    run(git, args)
+    run_reading(git, args, Input::AsSet)
 }
 
 fn failed(args: &[&str], out: &Output) -> GitError {
@@ -922,7 +935,10 @@ impl Repo {
 /// A program that Git for Windows brings along, such as `bin/bash.exe`. Asks git where it is.
 #[cfg(windows)]
 pub fn program_of_git(path: &str) -> Option<PathBuf> {
-    let out = command("git").arg("--exec-path").output().ok()?;
+    let out = command("git")
+        .arg("--exec-path")
+        .held_output(Input::Nothing)
+        .ok()?;
     let exec = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     // `Git\mingw64\libexec\git-core`, or without `mingw64`.
     let found = exec

@@ -4,6 +4,7 @@
 //! `refs/preci/host/<commit>`, which is deleted afterwards. A record next to the repo's other state
 //! says so before the push, so that the next run can clean up after one that was killed.
 
+use preci_core::proc::{Held, Input};
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::Command;
@@ -398,7 +399,10 @@ fn undo(client: &Client, repo: &Repo, record: &Record) -> bool {
             .iter()
             .any(|m| said.contains(m))
     };
-    match cmd.stdin(std::process::Stdio::null()).output() {
+    match cmd
+        .stdin(std::process::Stdio::null())
+        .held_output(Input::Nothing)
+    {
         Ok(out) => out.status.success() || gone(&String::from_utf8_lossy(&out.stderr)),
         Err(_) => false,
     }

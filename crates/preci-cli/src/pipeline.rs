@@ -1,6 +1,7 @@
 //! The run pipeline: resolve, discover, skip, inject reporters, execute, rerun, parse,
 //! fingerprint and classify, guard, save, prune. Rendering is left to the caller.
 
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -1142,7 +1143,7 @@ impl Ctx<'_> {
             .repo
             .command()
             .args(["diff", "--quiet", "--end-of-options", base, "--", &spec])
-            .output();
+            .held_output(Input::Nothing);
         out.is_ok_and(|out| out.status.code() == Some(1))
     }
 
@@ -1183,7 +1184,11 @@ impl Ctx<'_> {
             let mut git = self.repo.command();
             git.args(["--literal-pathspecs", "-c", setting, "diff", "--raw", "-z"]);
             git.args(["--no-ext-diff", "--no-renames", "--ignore-submodules=all"]);
-            let out = git.args([&self.head, "--"]).args(&changed).output().ok()?;
+            let out = git
+                .args([&self.head, "--"])
+                .args(&changed)
+                .held_output(Input::Nothing)
+                .ok()?;
             let text = String::from_utf8(out.stdout).ok()?;
             let mut parts = text.split('\0');
             let mut found = BTreeMap::new();

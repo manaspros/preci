@@ -1,3 +1,4 @@
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, HashMap};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -333,7 +334,12 @@ fn glob_set<'a>(patterns: impl IntoIterator<Item = &'a str>) -> GlobSet {
 }
 
 fn git(repo: &Repo, args: &[&str]) -> Option<Vec<u8>> {
-    let out = repo.command().args(args).env("LC_ALL", "C").output().ok()?;
+    let out = repo
+        .command()
+        .args(args)
+        .env("LC_ALL", "C")
+        .held_output(Input::Nothing)
+        .ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -343,7 +349,7 @@ fn git_with_index(repo: &Repo, args: &[&str], index: Option<&TempDir>) -> Option
     if let Some(index) = index {
         git.env("GIT_INDEX_FILE", index.path().join("index"));
     }
-    let out = git.output().ok()?;
+    let out = git.held_output(Input::Nothing).ok()?;
     out.status.success().then_some(out.stdout)
 }
 

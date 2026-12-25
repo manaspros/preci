@@ -1092,3 +1092,15 @@
 - Decision: what a person approves also holds a check's report format and path, `where`, and for an eval its tool, output, trials, budget, prices and the server its model calls go through. Each eval needs an approval of its own. An approved eval also covers the same one with equal or lower trials, tokens and dollars; each limit is compared by itself, no limit counts as unlimited, and changed prices ask again.
 - Changelog: preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other approvals stay. preci no longer deletes or writes a file at a path that a config names.
 - Decision: a name from a server becomes part of a git command only if it is a branch by git's own rules, and a fetch of it writes no ref. Every git call of preci ignores replacement refs and the `GIT_*_PATHSPECS` variables.
+
+## A git that never starts, and none left behind
+
+- Date: 2026-12-25
+- Problem: on a very busy Windows 11 machine, git processes stayed for hours, frozen before their first step: no processor time, their only thread suspended. preci waited for such a git forever, and left it behind when it was stopped.
+- Decision: git, gh and the version probes are started through `preci_core::proc::Held`. Checks are not.
+- Decision: a program is ended by facts, not by a time limit alone: after 10 seconds it has had no processor time and its only thread is suspended (Windows), or it is stopped and has had at most one clock tick (Unix). It is started once more. When preci started it itself, nothing of it ran, so this is safe for a call that writes, too. When a git that did run started it, only a call that changes nothing is asked again.
+- Decision: Windows puts each of them into one job that is closed with preci. Nothing may leave it, because the shell of git leaves every job that allows it. preci's own commits, pushes and checkouts turn hooks off, so no detached preci is started from inside it.
+- Decision: Unix starts one `/bin/sh` per preci that reads ids from a pipe and kills those that still run when the pipe closes.
+- Limit: Unix ends only the programs that preci started itself, not what those started; they end when they next write to preci's closed pipe. A new process group would cover them, and would take away the terminal for a password.
+- Limit: Windows has a moment of microseconds between the start and the job in which a killed preci leaves the program. A daemon that preci's git starts, such as a credential cache or a file system monitor, ends with preci.
+- Affects: `preci_core::proc`, `preci_core::git`, `held.rs` and `proc.rs` in the tests of `preci-core`.

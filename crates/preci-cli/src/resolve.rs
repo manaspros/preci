@@ -1,6 +1,7 @@
 //! Which checks to run, and whether they are the ones the base branch and the org or the shared
 //! checks define (spec §6.3 and §8).
 
+use preci_core::proc::{Held, Input};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -174,7 +175,10 @@ fn commit_of(repo: &Repo, branch: &str) -> Option<String> {
     let spec = format!("{branch}^{{commit}}");
     let mut ask = repo.command();
     let out = ask.args(["rev-parse", "--verify", "--quiet", &spec]);
-    let out = out.output().ok().filter(|out| out.status.success())?;
+    let out = out
+        .held_output(Input::Nothing)
+        .ok()
+        .filter(|out| out.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -192,7 +196,7 @@ fn tip_of(repo: &Repo, branch: &str) -> String {
     let mut ask = repo.command();
     let passed = ask
         .args(["merge-base", "--is-ancestor", &tip.id, branch])
-        .output();
+        .held_output(Input::Nothing);
     if passed.is_ok_and(|out| out.status.success()) {
         branch.to_string()
     } else {
@@ -492,7 +496,7 @@ fn own_source(repo: &Repo, commands: Vec<crate::trust::Command>) -> Option<Sourc
 /// Without any remote, the default branch is a local one that holds the developer's own commits:
 /// nothing arrived from anyone else. When git can't tell, commands are asked about.
 fn has_remote(repo: &Repo) -> bool {
-    let out = repo.command().arg("remote").output();
+    let out = repo.command().arg("remote").held_output(Input::Nothing);
     out.map_or(true, |o| !o.status.success() || !o.stdout.is_empty())
 }
 

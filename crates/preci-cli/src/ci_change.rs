@@ -9,6 +9,7 @@
 use preci_core::config::parse_config;
 use preci_core::git::Repo;
 use preci_core::policy::PolicySet;
+use preci_core::proc::{Held, Input};
 use preci_guard::GuardConfig;
 
 const REPO_CONFIG: &str = ".preci.yml";
@@ -32,7 +33,7 @@ pub(crate) fn of_head(repo: &Repo) -> Option<Change> {
     let mut cmd = repo.command();
     // Without rename detection, a file that moves is one that goes and one that comes.
     cmd.args(["diff-tree", "-r", "-z", "--raw", "--no-renames"]);
-    let out = cmd.args([&base, "HEAD"]).output().ok()?;
+    let out = cmd.args([&base, "HEAD"]).held_output(Input::Nothing).ok()?;
     if !out.status.success() {
         return None;
     }

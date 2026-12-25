@@ -1,5 +1,6 @@
 //! What this computer runs checks with.
 
+use preci_core::proc::Held;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
@@ -159,7 +160,7 @@ fn ask_once(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn();
+        .held_spawn();
     let mut child = match child {
         Ok(child) => child,
         // Out of memory or processes.
@@ -213,7 +214,9 @@ fn is_real(program: &str) -> bool {
             cmd
         }
     };
-    installed.output().is_ok_and(|o| o.status.success())
+    installed
+        .held_output(Input::Nothing)
+        .is_ok_and(|o| o.status.success())
 }
 
 #[cfg(not(target_os = "macos"))]

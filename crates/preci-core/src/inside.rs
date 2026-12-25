@@ -4,6 +4,7 @@
 //! only reads one, inside the repo and outside git's folders. The files that preci names itself,
 //! below `.preci/`, it also writes and deletes, unless git tracks them.
 
+use crate::proc::{Held, Input};
 use std::path::{Path, PathBuf};
 
 use crate::git::Repo;
@@ -199,7 +200,7 @@ fn git_folders(repo: &Repo) -> Result<[PathBuf; 2], &'static str> {
     let out = repo
         .command()
         .args(["rev-parse", "--absolute-git-dir"])
-        .output();
+        .held_output(Input::Nothing);
     let out = out.ok().filter(|out| out.status.success()).ok_or(UNKNOWN)?;
     let own = String::from_utf8_lossy(&out.stdout);
     let real = |dir: &Path| dir.canonicalize().map_err(|_| UNKNOWN);
@@ -235,7 +236,10 @@ fn own_to_change(repo: &Repo, real: &Path, file: &Path) -> Result<(), &'static s
             }
             None => repo.command(),
         };
-        let out = ask.args(["ls-files", "-z"]).args(args).output();
+        let out = ask
+            .args(["ls-files", "-z"])
+            .args(args)
+            .held_output(Input::Nothing);
         let out = out.ok().filter(|out| out.status.success()).ok_or(UNKNOWN)?;
         let names = String::from_utf8_lossy(&out.stdout);
         let names = names.split('\0').filter(|n| !n.is_empty());

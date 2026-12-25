@@ -52,10 +52,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Product code starts processes through `preci_core::proc::command`, or calls `clear_repo_env`
-/// on the line after it builds the command some other way.
-#[test]
-fn product_code_never_starts_a_process_without_clearing_them() {
+/// The source files of the product, without the unit tests at their ends.
+fn product() -> Vec<(PathBuf, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
     for krate in std::fs::read_dir(crates).unwrap() {
@@ -70,14 +68,68 @@ fn product_code_never_starts_a_process_without_clearing_them() {
         }
     }
     assert!(files.len() > 30, "found only {} files", files.len());
+    files
+        .into_iter()
+        .map(|file| {
+            let text = std::fs::read_to_string(&file).unwrap();
+            // Unit tests sit at the end of a file and may start what they like.
+            let product = text.split("mod tests {").next().unwrap().to_string();
+            (file, product)
+        })
+        .collect()
+}
+
+/// git, gh and the version probes are started with `preci_core::proc::Held`, so that one that
+/// never starts does not stop preci and none stays when preci ends.
+#[test]
+fn product_code_starts_its_programs_in_one_place() {
+    // The place itself, checks (they have jobs and groups of their own), and programs that no
+    // push starts.
+    let elsewhere = [
+        "preci-core/src/proc.rs",
+        "preci-core/src/proc/held.rs",
+        "preci-core/src/proc/held_unix.rs",
+        "preci-runner/src/process.rs",
+        "preci-runner/src/machine.rs",
+        "preci-runner/src/watch.rs",
+        "preci-runner/src/win32.rs",
+        "preci-client/src/login.rs",
+        "preci-agents/src/lib.rs",
+    ];
     let mut bad = Vec::new();
-    for file in files {
+    for (file, text) in product() {
+        if elsewhere.iter().any(|e| file.ends_with(e)) {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            // Another library's child, such as one of tokio, is taken in right after its start.
+            let adopted = lines
+                .iter()
+                .skip(i)
+                .take(4)
+                .any(|l| l.contains("map(adopt)"));
+            if (line.contains(".output()") || line.contains(".spawn()")) && !adopted {
+                bad.push(format!("{}:{}", file.display(), i + 1));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "use `held_output` or `held_spawn` here:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Product code starts processes through `preci_core::proc::command`, or calls `clear_repo_env`
+/// on the line after it builds the command some other way.
+#[test]
+fn product_code_never_starts_a_process_without_clearing_them() {
+    let mut bad = Vec::new();
+    for (file, product) in product() {
         if file.ends_with("preci-core/src/proc.rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&file).unwrap();
-        // Unit tests sit at the end of a file and may start what they like.
-        let product = text.split("mod tests {").next().unwrap();
         let lines: Vec<&str> = product.lines().collect();
         for (i, line) in lines.iter().enumerate() {
             let starts = !line.trim_start().starts_with("//")

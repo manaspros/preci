@@ -6,6 +6,7 @@
 //! copy, and it never comes from a remote. Only one branch and one ref are fetched, by names that
 //! were checked, and always after `--`.
 
+use preci_core::proc::adopt;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -408,12 +409,16 @@ fn git(dir: &Path) -> Command {
 /// Run git to its end. Dropping the future ends git. The inner error is what git said.
 pub(super) async fn output(cmd: Command) -> Result<std::result::Result<String, String>> {
     let mut cmd = tokio::process::Command::from(cmd);
-    let out = cmd
+    let why = "could not start git. Install git, then run `git --version`";
+    let child = cmd
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
-        .context("could not start git. Install git, then run `git --version`")?;
+        .spawn()
+        .context(why)?;
+    let _held = child.id().map(adopt);
+    let out = child.wait_with_output().await.context(why)?;
     if out.status.success() {
         return Ok(Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()));
     }

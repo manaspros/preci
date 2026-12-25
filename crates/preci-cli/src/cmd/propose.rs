@@ -4,11 +4,11 @@
 //! `HEAD`. So the user's working copy, index and branches are never written, and a run that is
 //! killed halfway leaves no branch behind.
 
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use clap::Args;
 use preci_core::config::{CheckDef, parse_config};
@@ -989,8 +989,7 @@ enum RunError {
 /// Run `cmd` and return its output, without the line break at the end.
 fn run_command(mut cmd: std::process::Command) -> Result<String, RunError> {
     let out = cmd
-        .stdin(Stdio::null())
-        .output()
+        .held_output(Input::Nothing)
         .map_err(|e| match e.kind() {
             ErrorKind::NotFound => RunError::NotFound,
             _ => RunError::Failed(e.to_string()),

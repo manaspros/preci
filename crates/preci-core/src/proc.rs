@@ -25,6 +25,10 @@
 //! children is switched off. Unix is unchanged: file descriptors are not inherited past
 //! `Stdio::null()`/`process_group`, and pipes are close-on-exec.
 
+mod held;
+
+pub use held::{Adopted, Held, HeldChild, Input, NeverStarted, adopt};
+
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;

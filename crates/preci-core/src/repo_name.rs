@@ -1,5 +1,6 @@
 //! One name per hosted repo, however its URL is written.
 
+use crate::proc::{Held, Input};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -159,7 +160,7 @@ fn is_name(part: &str) -> bool {
 }
 
 fn git_line(repo: &Repo, args: &[&str]) -> Option<String> {
-    let out = repo.command().args(args).output().ok()?;
+    let out = repo.command().args(args).held_output(Input::Nothing).ok()?;
     let line = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !line.is_empty()).then_some(line)
 }

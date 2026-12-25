@@ -7,6 +7,7 @@
 //! `preci signoff --post --wait-remote <sha> --remote <remote>` that waits for the commit to
 //! reach the remote and then posts. It never blocks the push; failures go to `hook-errors.log`.
 
+use preci_core::proc::Held;
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -155,7 +156,7 @@ pub(crate) fn ask_remote(repo: &Repo, args: &[&str], limit: Duration) -> Option<
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .held_spawn()
         .ok()?;
     // Drain stdout on its own thread so a long ref list cannot fill the pipe and stall git.
     let mut stdout = child.stdout.take()?;
