@@ -12,31 +12,54 @@ use preci_agents::claude::registration::config_dir_var;
 use preci_core::starter::{Process, Starter, everyone_above, process};
 use serde_json::Value;
 
-use super::words::{self, Look};
-use super::wsl;
+use super::pattern::{self, Pattern, simple};
+use super::{policies, words, wsl};
+
+/// Why preci starts nothing.
+pub(super) struct Against {
+    pub why: String,
+    /// A rule is about something that the shell has replaced, as `~`. Claude Code would not know it in
+    /// the words that preci has.
+    pub replaced: bool,
+}
+
+impl From<String> for Against {
+    fn from(why: String) -> Against {
+        Against {
+            why,
+            replaced: false,
+        }
+    }
+}
 
 /// Why the rules don't let preci start `words` in `dir`, if they don't.
-pub(super) fn against(words: &[String], dir: &Path) -> Option<String> {
+pub(super) fn against(words: &[String], dir: &Path) -> Option<Against> {
     match Rules::here(dir) {
         Ok(rules) => rules.against(words, dir),
-        Err(why) => Some(why),
+        Err(why) => Some(why.into()),
     }
 }
 
 /// Whether Claude Code was started with rules or settings on its command line, or nobody can say.
 pub(super) fn told_by_flags() -> bool {
     let starter = Starter::find();
-    let line = starter.program().and_then(|p| p.command_line.as_deref());
-    has_flag(line, &["--allowed", "--setting-sources"]) || forbidden_by_flags(line)
+    let words = starter.program().and_then(Process::words);
+    has_flag(words.as_deref(), &["--allowed", "--setting-sources"])
+        || forbidden_by_flags(words.as_deref())
 }
 
 /// The same for rules that can forbid something.
-fn forbidden_by_flags(line: Option<&str>) -> bool {
-    has_flag(line, &["--disallowed", "--settings", "--managed-settings"])
+fn forbidden_by_flags(words: Option<&[String]>) -> bool {
+    has_flag(words, &["--disallowed", "--settings", "--managed-settings"])
 }
 
-fn has_flag(line: Option<&str>, flags: &[&str]) -> bool {
-    line.is_none_or(|line| flags.iter().any(|flag| line.contains(flag)))
+/// A question to Claude is one word with spaces in it.
+fn has_flag(words: Option<&[String]>, flags: &[&str]) -> bool {
+    let is_flag = |word: &String| {
+        let name = word.split('=').next().unwrap_or_default();
+        !name.contains(' ') && flags.iter().any(|flag| name.starts_with(flag))
+    };
+    words.is_none_or(|words| words.iter().any(is_flag))
 }
 
 /// Where settings can be.
@@ -49,7 +72,8 @@ pub(super) struct Places {
 
 impl Places {
     /// What the system says and what this process says. When Claude Code is above it, also what that
-    /// one says: nothing typed in a command can change its folder and its environment.
+    /// one says: nothing typed in a command can change its folder and its environment. A system that
+    /// doesn't show the environment leaves that of this process, which comes from there.
     pub fn here(dir: &Path) -> Result<Places, String> {
         let project = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
         let settings = [
@@ -83,12 +107,12 @@ impl Places {
         let told = told.and_then(|id| process(id.parse().ok()?));
         let above = everyone_above(Process::is_claude).into_iter().chain(told);
         for claude in above.filter(Process::is_claude) {
-            if forbidden_by_flags(claude.command_line.as_deref()) {
+            if forbidden_by_flags(claude.words().as_deref()) {
                 return Err("Claude Code was started with rules or settings on its command line, and preci can't read those".into());
             }
             let (folder, variables) = claude
                 .folder_and(&["CLAUDE_CONFIG_DIR", "USERPROFILE", "HOME"])
-                .ok_or("the system doesn't say in which folder and with which settings Claude Code runs")?;
+                .ok_or("the system doesn't say in which folder Claude Code runs")?;
             for (name, value) in variables {
                 self.settings.push(match name {
                     "CLAUDE_CONFIG_DIR" => folder.join(value),
@@ -101,10 +125,31 @@ impl Places {
     }
 }
 
-/// A deny or ask rule.
+/// All settings that count in `dir`, each with its name, and where they were looked for. The reason when
+/// there are some that can't be read.
+pub(super) fn settings_in(dir: &Path) -> Result<(Places, Vec<(String, Value)>), String> {
+    let places = Places::here(dir)?;
+    let mut found = Vec::new();
+    let mut files = settings_files(&places);
+    files.sort();
+    files.dedup();
+    let files = files.iter().map(|file| policies::file(file));
+    for (name, text) in files.chain(policies::places()) {
+        let broken = || format!("the settings in {name} can't be read");
+        if let Some(text) = text.map_err(|()| broken())? {
+            let settings: Value = serde_json::from_str(&text).map_err(|_| broken())?;
+            found.push((name, settings));
+        }
+    }
+    if places.has_claude() {
+        found.extend(wsl::policies()?);
+    }
+    Ok((places, found))
+}
+
+/// A deny or ask rule about commands.
 struct Rule {
-    /// What is in its brackets, for one about commands.
-    pattern: String,
+    commands: Vec<Pattern>,
     /// With the file, as the person is told.
     shown: String,
 }
@@ -116,8 +161,8 @@ pub(super) struct Rules {
     ask: Vec<Rule>,
     allow: Vec<String>,
     /// The deny and ask rules about reading or changing files. Claude Code also applies them to
-    /// commands that it knows, such as `cat`.
-    files: Vec<Rule>,
+    /// commands that it knows, such as `cat`. Each with what is [shown](Rule::shown).
+    files: Vec<(String, String)>,
     /// Then a command that isn't the expected one can run outside of it.
     pub sandbox: bool,
 }
@@ -125,67 +170,40 @@ pub(super) struct Rules {
 impl Rules {
     /// All rules that count in `dir`. The reason when there are settings that can't be read.
     pub fn here(dir: &Path) -> Result<Rules, String> {
-        let places = Places::here(dir)?;
+        let (_, found) = settings_in(dir)?;
         let mut rules = Rules::default();
-        let mut files = settings_files(&places)
-            .ok_or("an organization has settings for Claude Code where preci can't read them")?;
-        if places.has_claude() {
-            for (file, settings) in wsl::policies()? {
-                rules
-                    .add(&settings, &file)
-                    .ok_or_else(|| format!("the settings in {file} can't be read"))?;
-            }
-        }
-        files.sort();
-        files.dedup();
-        for file in files {
-            let broken = || format!("the settings in {} can't be read", file.display());
-            let text = match std::fs::read_to_string(&file) {
-                Ok(text) => text,
-                Err(e) if is_absent(&e) => continue,
-                Err(_) => return Err(broken()),
-            };
-            let text = text.trim_start_matches('\u{feff}');
-            if !text.trim().is_empty() {
-                let settings = serde_json::from_str(text).ok();
-                let name = file.display().to_string();
-                settings
-                    .and_then(|s| rules.add(&s, &name))
-                    .ok_or_else(broken)?;
-            }
+        for (name, settings) in found {
+            rules
+                .add(&settings, &name)
+                .ok_or_else(|| format!("the settings in {name} can't be read"))?;
         }
         Ok(rules)
     }
 
     /// Why these rules are against `words`, if they could be.
-    pub fn against(&self, words: &[String], dir: &Path) -> Option<String> {
+    pub fn against(&self, words: &[String], dir: &Path) -> Option<Against> {
         let look = words::look(words);
+        let is_about = |p: &&Pattern| {
+            p.is_about(&look.whole)
+                || p.is_about(&look.inside)
+                || look.code.iter().any(|code| p.is_named_in(code))
+        };
+        let mut all = self.deny.iter().chain(&self.ask).flat_map(|r| &r.commands);
+        let replaced = all.any(|p| p.replaced && is_about(&p));
         for (name, list) in [("a deny", &self.deny), ("an ask", &self.ask)] {
-            if let Some(rule) = list.iter().find(|rule| is_about(&rule.pattern, &look)) {
-                return Some(format!("{name} rule ({}) could be about this", rule.shown));
+            let mut list = list.iter();
+            if let Some(rule) = list.find(|r| r.commands.iter().any(|p| is_about(&p))) {
+                let why = format!("{name} rule ({}) could be about this", rule.shown);
+                return Some(Against { why, replaced });
             }
         }
         if look.unsure && !(self.deny.is_empty() && self.ask.is_empty()) {
-            return Some(
-                "it isn't certain what this starts, and there are deny or ask rules".into(),
-            );
+            let why = "it isn't certain what this starts, and there are deny or ask rules";
+            return Some(why.to_string().into());
         }
-        let first = self.files.first()?;
-        let root = dir.ancestors().find(|d| d.join(".git").exists());
-        if !words::is_known(root.unwrap_or(dir), dir, words) {
-            return Some(format!(
-                "there is a rule about files ({}), and preci doesn't know which ones this uses",
-                first.shown
-            ));
-        }
-        let rule = self
-            .files
-            .iter()
-            .find(|rule| names_a_file_of(&rule.pattern, words, dir))?;
-        Some(format!(
-            "a rule about files ({}) could be about this",
-            rule.shown
-        ))
+        let mut files = self.files.iter();
+        let (_, shown) = files.find(|(rule, _)| names_a_file_of(rule, words, dir))?;
+        Some(format!("a rule about files ({shown}) could be about this").into())
     }
 
     fn add(&mut self, settings: &Value, file: &str) -> Option<()> {
@@ -206,32 +224,37 @@ impl Rules {
             };
             for rule in rules.as_array()? {
                 let rule = rule.as_str()?;
-                let as_rule = |pattern: String| Rule {
-                    pattern,
-                    shown: format!("`{rule}` in {file}"),
-                };
-                let pattern = about_commands(rule);
-                match name {
-                    "deny" => self.deny.extend(pattern.map(as_rule)),
-                    "ask" => self.ask.extend(pattern.map(as_rule)),
-                    _ => self.allow.extend(pattern),
-                }
                 let tool = rule.split('(').next().unwrap_or_default().trim();
+                let shown = format!("`{rule}` in {file}");
                 if name != "allow" && ["Read", "Edit", "Write"].contains(&tool) {
-                    self.files.push(as_rule(rule.to_string()));
+                    self.files.push((rule.to_string(), shown));
+                    continue;
+                }
+                let Some(text) = about_commands(rule) else {
+                    continue;
+                };
+                if name == "allow" {
+                    self.allow.push(text);
+                    continue;
+                }
+                let commands = pattern::read(&text, tool != "Bash");
+                if !commands.is_empty() {
+                    let list = if name == "deny" {
+                        &mut self.deny
+                    } else {
+                        &mut self.ask
+                    };
+                    list.push(Rule { commands, shown });
                 }
             }
         }
         Some(())
     }
 
-    /// Whether a deny or ask rule could be about one of `forms`, by its start alone.
+    /// Whether a deny or ask rule could be about one of `forms`.
     pub fn stand_against(&self, forms: &[String]) -> bool {
-        let mut against = self.deny.iter().chain(&self.ask);
-        against.any(|rule| {
-            let mut parts = commands_in(&rule.pattern).into_iter();
-            parts.any(|part| could_match(&part, forms))
-        })
+        let mut rules = self.deny.iter().chain(&self.ask);
+        rules.any(|rule| rule.commands.iter().any(|p| p.is_about(forms)))
     }
 
     /// Whether the person gets the same questions for the new command as for the old one.
@@ -245,11 +268,6 @@ impl Rules {
     }
 }
 
-pub(super) fn is_absent(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    [NotFound, NotADirectory].contains(&e.kind())
-}
-
 /// What is in the brackets of `Bash(npm test *)`. `None` for a rule about other tools, and for one
 /// about all commands: that one treats the old and the new command alike.
 fn about_commands(rule: &str) -> Option<String> {
@@ -257,12 +275,6 @@ fn about_commands(rule: &str) -> Option<String> {
     let pattern = rest.strip_suffix(')').unwrap_or(rest).trim();
     let shell = ["Bash", "PowerShell"].contains(&tool.trim()) || tool.contains('*');
     (shell && !["", "*", ":*"].contains(&pattern)).then(|| pattern.to_string())
-}
-
-fn simple(text: &str) -> String {
-    let text = text.replace(['\'', '"'], "");
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words.join(" ").to_lowercase()
 }
 
 /// Whether the text of the pattern before its first `*` fits. In doubt it is true: `\*` and `\\` in a
@@ -277,112 +289,9 @@ fn could_match(pattern: &str, forms: &[String]) -> bool {
         .any(|form| simple(form).trim_start_matches("& ").starts_with(start))
 }
 
-/// The same, and all other parts of the pattern are there too, in their order.
-fn could_be_about(pattern: &str, forms: &[String]) -> bool {
-    let mut parts = vec![String::new()];
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '*' => parts.push(String::new()),
-            // What it stands for is left open.
-            '\\' => {
-                chars.next();
-                parts.push(String::new());
-            }
-            c => parts.last_mut().expect("never empty").push(c),
-        }
-    }
-    let parts: Vec<String> = parts
-        .iter()
-        .map(|p| simple(p.trim_end().trim_end_matches(':')))
-        .collect();
-    let fits = |form: &String| {
-        let form = simple(form);
-        let mut rest = form.as_str();
-        parts
-            .iter()
-            .all(|part| match rest.split_once(part.as_str()) {
-                Some((_, after)) => {
-                    rest = after;
-                    true
-                }
-                None => false,
-            })
-    };
-    could_match(pattern, forms) && forms.iter().any(fits)
-}
-
-/// The commands that a pattern is about, without what a shell keeps to itself: `CI=1` in front,
-/// `> x`, and `&&` or `|` between two. preci sees none of these.
-fn commands_in(pattern: &str) -> Vec<String> {
-    let mut parts = vec![String::new()];
-    let mut chars = pattern.chars().peekable();
-    while let Some(c) = chars.next() {
-        let part = parts.last_mut().expect("never empty");
-        match c {
-            '\\' => {
-                part.push(c);
-                part.extend(chars.next());
-            }
-            '|' | '&' | ';' | '\n' if chars.peek() != Some(&'>') => parts.push(String::new()),
-            '>' | '<' | '&' | '|' => {
-                // `2>&1`: the number in front belongs to it, and so does the next word.
-                part.truncate(part.trim_end_matches(|c: char| c.is_ascii_digit()).len());
-                while chars.next_if(|c| "<>&| ".contains(*c)).is_some() {}
-                while chars.next_if(|c| !" |&;<>\n".contains(*c)).is_some() {}
-            }
-            c => part.push(c),
-        }
-    }
-    let mut found: Vec<String> = parts.iter().map(|p| without_variables(p)).collect();
-    let first = found.remove(0);
-    // `x && *` is about `x`.
-    found.retain(|p| !["", "*"].contains(&p.as_str()));
-    found.insert(0, first);
-    found
-}
-
-/// `npm test` for `CI=1 X='a b' npm test`.
-fn without_variables(part: &str) -> String {
-    let mut rest = part.trim();
-    while let Some((name, value)) = rest.split_once('=') {
-        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        if name.is_empty() || !name.chars().all(is_name) {
-            break;
-        }
-        let end = match value.chars().next() {
-            Some(quote @ ('"' | '\'')) => value[1..].find(quote).map(|at| at + 2),
-            _ => value.find(' '),
-        };
-        rest = end.map_or("*", |at| value[at..].trim_start());
-        if rest.is_empty() {
-            rest = "*";
-        }
-    }
-    rest.to_string()
-}
-
-fn is_about(rule: &str, look: &Look) -> bool {
-    commands_in(rule)
-        .iter()
-        .any(|part| is_about_one(part, look))
-}
-
-fn is_about_one(rule: &str, look: &Look) -> bool {
-    could_be_about(rule, &look.whole)
-        || look.inside.iter().any(|form| {
-            // There any word can be the start, so `rm` must not be found in `rmdir`.
-            let start = rule.split(['*', '\\']).next().unwrap_or_default();
-            let whole_word = start.len() == rule.len() || start.ends_with([' ', ':']);
-            let start = simple(start.trim_end().trim_end_matches(':'));
-            let rest = simple(form).strip_prefix(start.as_str()).map(String::from);
-            rest.is_some_and(|r| !whole_word || r.is_empty() || r.starts_with(' '))
-                && could_be_about(rule, std::slice::from_ref(form))
-        })
-}
-
-/// Whether one of `words` is a path that `rule` could be about, such as `Read(./.env)`. The folder
-/// that the pattern starts from doesn't count, so this finds too many rather than too few.
+/// Whether one of `words` names a file that `rule` could be about, such as `Read(./.env)`. The folder
+/// that the pattern starts from doesn't count, so this finds too many rather than too few. What a
+/// program opens without such a word, Claude Code doesn't see either.
 fn names_a_file_of(rule: &str, words: &[String], dir: &Path) -> bool {
     let pattern = rule
         .split_once('(')
@@ -416,6 +325,25 @@ fn names_a_file_of(rule: &str, words: &[String], dir: &Path) -> bool {
             Some(glob.ok()?.compile_matcher())
         })
         .collect();
+    // These take a file in ways of their own, as in `sed -n r.env`.
+    let knows = ["cat", "head", "tail", "sed", "tee", "grep"];
+    if words
+        .iter()
+        .any(|w| knows.contains(&words::program_of(w).as_str()))
+    {
+        let name = pattern
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        let name = name
+            .split(['*', '?', '[', '{'])
+            .max_by_key(|part| part.len());
+        let name = name.filter(|name| !name.is_empty());
+        if name.is_some_and(|name| words[1..].iter().any(|w| w.to_lowercase().contains(name))) {
+            return true;
+        }
+    }
     let mut paths = words[1..].iter().flat_map(|w| paths_in(w, dir));
     match globs {
         Some(globs) => paths.any(|path| globs.iter().any(|glob| glob.is_match(&path))),
@@ -423,15 +351,17 @@ fn names_a_file_of(rule: &str, words: &[String], dir: &Path) -> bool {
     }
 }
 
-/// The paths that a word can name: itself, or a part of `--config=x`, `-cx`, `a:b` and `@x`. A plain
-/// word such as `test` is one when the file is there.
+/// The paths that a word can name: itself, or a part of `--config=x`, `-cx`, `a:b`, `cat x` and `@x`.
+/// A plain word such as `test` is one when the file is there.
 fn paths_in(word: &str, dir: &Path) -> Vec<String> {
-    let mut parts: Vec<&str> = word.split(['=', ',', '@', ';']).collect();
-    parts.extend(word.split(':'));
+    let is_between = |c: char| c.is_whitespace() || "=:,;'\"`@()|&<>".contains(c);
+    let mut parts: Vec<&str> = word.split(is_between).collect();
     parts.push(word);
-    if word.starts_with('-') && !word.starts_with("--") {
-        parts.extend(word.get(2..));
-    }
+    let short = parts
+        .iter()
+        .filter(|p| p.starts_with('-') && !p.starts_with("--"));
+    let values: Vec<&str> = short.filter_map(|p| p.get(2..)).collect();
+    parts.extend(values);
     let mut found = Vec::new();
     for part in parts
         .into_iter()
@@ -487,9 +417,8 @@ fn surely_matches(pattern: &str, form: &str) -> bool {
     }
 }
 
-/// Every settings file that Claude Code may read. `None` when an organization's settings are
-/// somewhere that preci doesn't read.
-pub(super) fn settings_files(places: &Places) -> Option<Vec<PathBuf>> {
+/// Every settings file that Claude Code may read, without those of [`policies`].
+fn settings_files(places: &Places) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for folder in &places.settings {
         files.push(folder.join("settings.json"));
@@ -512,28 +441,7 @@ pub(super) fn settings_files(places: &Places) -> Option<Vec<PathBuf>> {
         files.push(folder.join("settings.json"));
         files.push(folder.join("settings.local.json"));
     }
-    files.extend(files_of_an_organization(&managed_folder()?)?);
-    Some(files)
-}
-
-/// The files with settings of an organization in `folder`, there or not. `None` when nobody can say.
-pub(super) fn files_of_an_organization(folder: &Path) -> Option<Vec<PathBuf>> {
-    let mut files = vec![folder.join("managed-settings.json")];
-    match std::fs::read_dir(folder.join("managed-settings.d")) {
-        Ok(entries) => {
-            for entry in entries {
-                let file = entry.ok()?.path();
-                files.extend(
-                    file.extension()
-                        .is_some_and(|e| e == "json")
-                        .then_some(file),
-                );
-            }
-        }
-        Err(e) if is_absent(&e) => {}
-        Err(_) => return None,
-    }
-    Some(files)
+    files
 }
 
 /// The main checkout of the worktree around `dir`, from its `.git` file:
@@ -547,39 +455,6 @@ fn main_checkout(dir: &Path) -> Option<PathBuf> {
     Some(common.parent()?.to_path_buf())
 }
 
-/// The folder with the organization's settings files.
-fn managed_folder() -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
-    if let Some(dir) = std::env::var_os("PRECI_TEST_MANAGED_DIR") {
-        return Some(dir.into());
-    }
-    #[cfg(windows)]
-    {
-        if preci_core::proc::windows::registry_has(r"SOFTWARE\Policies\ClaudeCode", "Settings") {
-            return None;
-        }
-        let programs = std::env::var_os("ProgramFiles");
-        Some(
-            PathBuf::from(programs.unwrap_or_else(|| r"C:\Program Files".into()))
-                .join("ClaudeCode"),
-        )
-    }
-    #[cfg(target_os = "macos")]
-    {
-        const PLIST: &str = "com.anthropic.claudecode.plist";
-        let managed = Path::new("/Library/Managed Preferences");
-        let user = preci_agents::system_user_name()?;
-        if managed.join(PLIST).exists() || managed.join(user).join(PLIST).exists() {
-            return None;
-        }
-        Some("/Library/Application Support/ClaudeCode".into())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        Some("/etc/claude-code".into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_is_about_a_command_when_its_start_fits() {
+    fn an_allow_rule_could_be_or_surely_is_about_a_command() {
         for (rule, command, could, surely) in [
             ("Bash(npm test)", "npm test", true, true),
             ("Bash(npm test)", "npm test -- x", true, false),
@@ -613,55 +488,29 @@ mod tests {
             assert_eq!(could_match(&pattern, &forms(command)), could, "{rule}");
             assert_eq!(surely_matches(&pattern, command), surely, "{rule}");
         }
-        for (pattern, form, about) in [
-            ("* --force", "npm test", false),
-            ("* --force", "npm test --force", true),
-            ("npm * x:*", "npm test x y", true),
-            (r"npm \* x", "npm test", false),
-            ("npm test", "npm test -- a", true),
-        ] {
-            assert_eq!(could_be_about(pattern, &forms(form)), about, "{pattern}");
-        }
         for rule in ["Bash", "Bash(*)", "Bash(:*)", "*", "Read(./x)", "WebFetch"] {
             assert_eq!(about_commands(rule), None, "{rule}");
         }
     }
 
     #[test]
-    fn a_rule_is_compared_without_what_a_shell_keeps_to_itself() {
-        for (rule, commands) in [
-            ("npm test", &["npm test"][..]),
-            ("CI=1 npm test", &["npm test"]),
-            ("CI=1 X='a b' npm *", &["npm *"]),
-            ("CI=1 *", &["*"]),
-            ("CI=1", &["*"]),
-            ("npm * > *", &["npm *"]),
-            ("npm test 2>&1*", &["npm test"]),
-            ("npm test &> x", &["npm test"]),
-            ("npm test > a b", &["npm test  b"]),
-            ("npm test >> a | tee *", &["npm test", "tee *"]),
-            ("cd web && npm test", &["cd web", "npm test"]),
-            ("cd web; *", &["cd web"]),
-            ("npm run a=b", &["npm run a=b"]),
-            (r"echo \> x", &[r"echo \> x"]),
-        ] {
-            let found: Vec<String> = commands_in(rule);
-            assert_eq!(found, commands, "{rule}");
-        }
-    }
-
-    #[test]
-    fn inside_of_a_command_a_rule_needs_whole_words() {
-        let about = |rule: &str, words: &str| {
-            let words: Vec<String> = words.split(' ').map(String::from).collect();
-            is_about(rule, &words::look(&words))
+    fn only_a_command_can_be_one_inside_of_a_command() {
+        let about = |rule: &str, text: &str| {
+            let mut rules = Rules::default();
+            let settings = serde_json::json!({"permissions": {"deny": [format!("Bash({rule})")]}});
+            rules.add(&settings, "x").unwrap();
+            let words: Vec<String> = text.split(' ').map(String::from).collect();
+            rules.against(&words, Path::new(".")).is_some()
         };
         assert!(about("rm *", "timeout 9 rm x"));
         assert!(about("rm:*", "timeout 9 rm"));
         assert!(about("rm*", "timeout 9 rmdir x"));
         assert!(about("* --force", "timeout 9 git push --force"));
-        assert!(!about("rm *", "cargo test rmdir"));
+        assert!(!about("rm *", "timeout 9 rmdir x"));
+        assert!(!about("rm *", "cargo test rm"));
         assert!(!about("npm test", "cargo npm tests"));
+        assert!(about("rm *", "python -c system('rm')"));
+        assert!(!about("rm *", "python -c print(1)"));
     }
 
     #[test]
@@ -687,6 +536,8 @@ mod tests {
             ("Read(**)", "src"),
             ("Read", "a.txt"),
             ("Read(a[)", "a.txt"),
+            ("Read(./.env)", "a .env"),
+            ("Read(./.env)", "X=$(shell cat .env)"),
         ] {
             assert!(names(rule, word), "{rule}: {word}");
         }

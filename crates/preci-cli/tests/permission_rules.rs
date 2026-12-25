@@ -5,6 +5,8 @@
 #![cfg(debug_assertions)]
 
 use std::path::PathBuf;
+#[cfg(any(windows, target_os = "macos"))]
+use std::process::Command;
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 
@@ -109,7 +111,7 @@ use Shell::{Bash, PowerShell};
 struct Desk {
     dir: TempDir,
     /// Further words on the command line of `claude`.
-    flags: &'static str,
+    flags: &'static [&'static str],
     claude: bool,
 }
 
@@ -124,7 +126,7 @@ impl Desk {
     fn new() -> Desk {
         let desk = Desk {
             dir: tempfile::tempdir().unwrap(),
-            flags: "",
+            flags: &[],
             claude: true,
         };
         for dir in [
@@ -137,26 +139,8 @@ impl Desk {
         ] {
             std::fs::create_dir_all(desk.path(dir)).unwrap();
         }
-        let notes = desk.posix("notes");
         for tool in TOOLS {
-            let more = match tool {
-                "npx" => "[ \"$1\" = -c ] && exec sh -c \"$2\"\n",
-                "su" => "exec sh -c \"$2\"\n",
-                _ => "",
-            };
-            let text = format!("#!/bin/sh\necho \"{tool} $1\" >> '{notes}'\n{more}exit 0\n");
-            desk.program(&format!("bin/{tool}"), &text);
-            if cfg!(windows) {
-                let more = match tool {
-                    "npx" => "@if \"%~1\"==\"-c\" call %~2\r\n",
-                    _ => "",
-                };
-                let text = format!(
-                    "@echo {tool} %1>>\"{}\"\r\n{more}@exit /b 0\r\n",
-                    desk.path("notes").display()
-                );
-                desk.write(&format!("bin/{tool}.cmd"), &text);
-            }
+            desk.tool(tool);
         }
         if cfg!(target_os = "macos") {
             // It has none of its own.
@@ -172,6 +156,29 @@ impl Desk {
             r#"{"scripts": {"only": "vite build"}}"#,
         );
         desk
+    }
+
+    /// A stand-in that notes that it was started.
+    fn tool(&self, tool: &str) {
+        let notes = self.posix("notes");
+        let more = match tool {
+            "npx" => "[ \"$1\" = -c ] && exec sh -c \"$2\"\n",
+            "su" => "exec sh -c \"$2\"\n",
+            _ => "",
+        };
+        let text = format!("#!/bin/sh\necho \"{tool} $1\" >> '{notes}'\n{more}exit 0\n");
+        self.program(&format!("bin/{tool}"), &text);
+        if cfg!(windows) {
+            let more = match tool {
+                "npx" => "@if \"%~1\"==\"-c\" call %~2\r\n",
+                _ => "",
+            };
+            let text = format!(
+                "@echo {tool} %1>>\"{}\"\r\n{more}@exit /b 0\r\n",
+                self.path("notes").display()
+            );
+            self.write(&format!("bin/{tool}.cmd"), &text);
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -237,8 +244,8 @@ impl Desk {
             let mut cmd = sandboxed(&CLAUDE.1);
             cmd.args(["stands_in_for_claude", "--exact", "--nocapture"])
                 .env("STAND_IN", serde_json::to_string(&plan).unwrap());
-            if !self.flags.is_empty() {
-                cmd.args(["--skip", self.flags]);
+            for flag in self.flags {
+                cmd.args(["--skip", *flag]);
             }
             cmd
         } else {
@@ -546,15 +553,347 @@ fn rules_that_cannot_be_read_stop_it() {
         assert!(did.said.contains("settings.json"), "{}", did.said);
     }
     desk.no_rules();
-    for flags in ["--disallowedTools Bash(npm:*)", "--settings x.json"] {
+    for flags in [
+        &["--disallowedTools", "Bash(npm:*)"][..],
+        &["--disallowed-tools=Bash(npm:*)"],
+        &["--settings", "x.json"],
+        &["--settings=x.json"],
+    ] {
         desk.flags = flags;
         let did = desk.run(Bash, "preci -- npm test");
         assert_eq!(
             (did.started.len(), did.code),
             (0, 2),
-            "{flags}: {}",
+            "{flags:?}: {}",
             did.said
         );
+    }
+    // In a question to Claude it is only text. macOS doesn't say where a word ends.
+    if !cfg!(target_os = "macos") {
+        desk.flags = &["-p", "explain --settings to me"];
+        let did = desk.run(Bash, "preci -- npm test");
+        assert_eq!(did.started, ["npm test"], "{}", did.said);
+    }
+}
+
+/// Without `rule` the command starts, and with it nothing does.
+fn stops(desk: &Desk, shell: Shell, rule: &str, text: &str) -> Result<(), String> {
+    desk.no_rules();
+    let did = desk.run(shell, text);
+    if did.code != 0 {
+        return Err(format!("{text} never starts: {} {}", did.code, did.said));
+    }
+    for kind in ["deny", "ask"] {
+        desk.rule(kind, rule);
+        let did = desk.run(shell, text);
+        // A script of PowerShell keeps the code to itself.
+        let refused =
+            did.said.contains("nothing was started") && (shell == PowerShell || did.code == 2);
+        if !did.started.is_empty() || !refused {
+            return Err(format!(
+                "{kind} {rule}: {text}: {} {:?} {}",
+                did.code, did.started, did.said
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn lets(desk: &Desk, shell: Shell, rule: &str, text: &str) -> Result<(), String> {
+    desk.rule("deny", rule);
+    let did = desk.run(shell, text);
+    match did.started.is_empty() || did.code != 0 {
+        true => Err(format!("{rule} stops {text}: {} {}", did.code, did.said)),
+        false => Ok(()),
+    }
+}
+
+/// The rule has what Claude writes, and preci gets what the shell made of it.
+#[test]
+fn what_the_shell_changes_first_still_counts() {
+    let mut cases = vec![
+        ("Bash(tool -rf ~*)", "preci -- tool -rf ~/x"),
+        ("Bash(tool -rf ~/*)", "preci -- tool -rf ~/x"),
+        ("Bash(tool -rf ~/*)", "preci -- tool -rf '~/x'"),
+        ("Bash(tool -rf \"$HOME\"*)", "preci -- tool -rf \"$HOME\"/x"),
+        ("Bash(tool -rf $HOME*)", "preci -- tool -rf $HOME/x"),
+        ("Bash(tool -rf ${HOME}/*)", "preci -- tool -rf ${HOME}/x"),
+        ("Bash(tool * ~/.ssh/*)", "preci -- tool x ~/.ssh/y"),
+        ("Bash(tool ~/.aws/*)", "preci -- tool ~/.aws/c"),
+        ("Bash(tool of=~/*)", "preci -- tool of=~/x"),
+        (
+            "Bash(tool --tag $(echo a b) c)",
+            "preci -- tool --tag $(echo a b) c",
+        ),
+        ("Bash(tool `echo a b` c)", "preci -- tool `echo a b` c"),
+        ("Bash(tool x $TOKEN*)", "TOKEN=abc; preci -- tool x $TOKEN"),
+        ("Bash(npm $NONE test)", "preci -- npm $NONE test"),
+        ("Bash(tool {a,b})", "preci -- tool {a,b}"),
+        ("Bash(tool x{a,b}y z)", "preci -- tool x{a,b}y z"),
+        ("Bash(tool packag[e].json)", "preci -- tool packag[e].json"),
+        ("Bash(tool packag?.json)", "preci -- tool packag?.json"),
+        ("Bash(tool \\*)", "preci -- tool \\*"),
+        ("Bash(tool $'a')", "preci -- tool $'a'"),
+        ("Bash(tool -rf /*)", "preci -- tool -rf /tmp/zz"),
+        ("Bash(/usr/bin/env *)", "preci -- /usr/bin/env tool x"),
+    ];
+    if cfg!(windows) {
+        cases.push(("Bash(tool -rf /*)", "preci -- tool -rf /c/Users/zz"));
+        cases.push(("Bash(tool /c/Users/*)", "preci -- tool /c/Users/zz"));
+        cases.push(("Bash(tool --to=/usr/*)", "preci -- tool --to=/usr/zz"));
+    }
+    each(&cases, |desk, (rule, text)| {
+        stops(desk, Bash, rule, text)?;
+        // Claude Code doesn't know the rule in what the shell made of it, so that line is no way out.
+        let said = desk.run(Bash, text).said;
+        match said.contains("without `preci --`, as you typed it") && !said.contains("`: ") {
+            true => Ok(()),
+            false => Err(format!("{rule} names a line that it doesn't stop: {said}")),
+        }
+    });
+    // Here the rule still fits what the shell made of it.
+    let same = [
+        ("Bash(tool ./*)", "preci -- tool ./*"),
+        ("Bash(tool 'a  b')", "preci -- tool 'a  b'"),
+    ];
+    each(&same, |desk, (rule, text)| stops(desk, Bash, rule, text));
+    // Safety rules of this kind are common, and stay about what they say.
+    let free = [
+        ("Bash(tool -rf ~/*)", "preci -- tool -rf build"),
+        ("Bash(tool -rf $HOME*)", "preci -- tool -rf build"),
+        ("Bash(tool -rf /*)", "preci -- tool -rf build/x"),
+        ("Bash(tool * ~/.ssh/*)", "preci -- tool x ~/y"),
+        ("Bash(* ~/.ssh/*)", "preci -- npm test"),
+        ("Bash([ -f *)", "preci -- npm test"),
+    ];
+    each(&free, |desk, (rule, text)| lets(desk, Bash, rule, text));
+}
+
+/// Claude Code takes `rm` and `Remove-Item` for the same in a rule for PowerShell.
+#[test]
+fn a_rule_for_powershell_counts_under_every_name() {
+    let shell = if cfg!(windows) { PowerShell } else { Bash };
+    let mut cases = vec![
+        ("PowerShell(Remove-Item *)", "preci -- rm -rf x"),
+        ("PowerShell(remove-*)", "preci -- rm -rf x"),
+        (
+            "PowerShell(Invoke-WebRequest *)",
+            "preci -- curl http://localhost:9/",
+        ),
+        ("PowerShell(Copy-Item *)", "preci -- cp a b"),
+        ("PowerShell(gci *)", "preci -- ls x"),
+        ("PowerShell(Get-ChildItem:*)", "preci -- ls"),
+    ];
+    if cfg!(windows) {
+        let inside = "preci -- powershell -NoProfile -Command";
+        for (rule, text) in [
+            ("PowerShell(Remove-Item *)", "rm x"),
+            ("PowerShell(rm *)", "Remove-Item x"),
+        ] {
+            let text: &str = format!("Set-Content x 1; {inside} {text}").leak();
+            cases.push((rule, text));
+        }
+    }
+    let with_tools = |desk: &Desk| {
+        for tool in ["rm", "curl", "cp", "ls"] {
+            desk.tool(tool);
+        }
+    };
+    each(&cases, |desk, (rule, text)| {
+        with_tools(desk);
+        stops(desk, shell, rule, text)
+    });
+    let free = [
+        ("PowerShell(Get-Content *)", "preci -- rm -rf x"),
+        ("Bash(Remove-Item *)", "preci -- rm -rf x"),
+    ];
+    each(&free, |desk, (rule, text)| {
+        with_tools(desk);
+        lets(desk, shell, rule, text)
+    });
+}
+
+/// Claude Code sees the pipe, and stops `preci -- npm test | sh` for the first of these by itself (tried
+/// with 2.1.358). preci sees one command, and doesn't answer for the rest of the line.
+#[test]
+fn a_rule_about_an_operator_is_not_about_every_command() {
+    let rules = [
+        "Bash(* | sh)",
+        "Bash(* $(*)",
+        "Bash(*|sh*)",
+        "Bash(* | bash)",
+        "Bash(:(){ :|:& };:)",
+        "Bash(:(){ :|:& };:*)",
+        "Bash(> /dev/sda*)",
+        "Bash(* > /dev/sda*)",
+        "Bash(*&& rm *)",
+        "Bash(*;*)",
+        "Bash(*`*)",
+        "Bash(<(*)",
+        "Bash(CI=1 *)",
+        "PowerShell(& *)",
+    ];
+    each(&rules, |desk, rule| {
+        lets(desk, Bash, rule, "preci -- npm test")
+    });
+}
+
+/// As in the docs of Claude Code: `Bash(ls *)` isn't about `lsof`.
+#[test]
+fn a_rule_is_about_whole_words_and_about_commands() {
+    let free = [
+        ("Bash(py *)", "preci -- pytest"),
+        ("Bash(py:*)", "preci -- pytest"),
+        ("Bash(shell *)", "preci -- shellcheck x"),
+        ("Bash(su *)", "preci -- sudo x"),
+        ("Bash(npm run build)", "preci -- npm run build:dev"),
+        ("Bash(terraform *)", "preci -- cargo test terraform"),
+        ("Bash(docker *)", "preci -- npm run docker"),
+        ("Bash(npm test)", "preci -- tool -m 'npm test'"),
+        ("Bash(terraform *)", "preci -- ruby -Itest test/a_test.rb"),
+        (
+            "Bash(terraform *)",
+            "preci -- bash -c 'npm run a && npm run b'",
+        ),
+        (
+            "Bash(terraform *)",
+            "preci -- bash -c 'cd web && tool x; tool y | tool z'",
+        ),
+        (
+            "Bash(terraform *)",
+            "preci -- timeout 60 bash -c 'tool x; true'",
+        ),
+        (
+            "Bash(terraform *)",
+            "preci -- docker compose run app sh -c 'a && b'",
+        ),
+    ];
+    each(&free, |desk, (rule, text)| {
+        desk.tool("ruby");
+        lets(desk, Bash, rule, text)
+    });
+    let cases = [
+        ("Bash(npm*)", "preci -- npm test"),
+        ("Bash(npm:*)", "preci -- npm"),
+        (
+            "Bash(npm run b)",
+            "preci -- bash -c 'npm run a && npm run b'",
+        ),
+        ("Bash(npm *)", "preci -- bash -c 'tool x | npm test'"),
+        (
+            "Bash(npm *)",
+            "preci -- bash -c 'if true; then npm test; fi'",
+        ),
+        (
+            "Bash(terraform *)",
+            "preci -- bash -c 'if true; then npm test; fi'",
+        ),
+        ("Bash(terraform *)", "preci -- bash -c 'tool x; $TOOL true'"),
+        ("Bash(npm *)", "preci -- bash -c 'eval \"npm test\"'"),
+        (
+            "Bash(npm test)",
+            "preci -- find . -maxdepth 0 -exec npm test ';'",
+        ),
+        ("Bash(npm test)", "preci -- docker run --rm x npm test"),
+        ("Bash(npm test)", "preci -- npx cross-env CI=1 npm test"),
+        ("Bash(npm test)", "preci -- pnpm exec npm test"),
+    ];
+    each(&cases, |desk, (rule, text)| stops(desk, Bash, rule, text));
+}
+
+/// An organization can also keep its settings in the registry of Windows, or in a profile of macOS.
+/// Files in the folder of the test stand for both. The real places are never touched.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn policies_outside_of_the_settings_files_are_read() {
+    let desk = Desk::new();
+    let user = Command::new("whoami").output().unwrap().stdout;
+    let user = String::from_utf8_lossy(&user).trim().to_string();
+    let (computer, own) = if cfg!(windows) {
+        ("HKLM.json".to_string(), "HKCU.json".to_string())
+    } else {
+        let plist = "com.anthropic.claudecode.plist";
+        std::fs::create_dir_all(desk.path("managed").join(&user)).unwrap();
+        (plist.to_string(), format!("{user}/{plist}"))
+    };
+    let set = |place: &str, json: &str| {
+        let file = desk.path("managed").join(place);
+        std::fs::write(&file, json).unwrap();
+        if cfg!(target_os = "macos") {
+            // As a profile has it. What isn't JSON stays as it is, and is no plist either.
+            let _ = Command::new("/usr/bin/plutil")
+                .args(["-convert", "binary1"])
+                .arg(&file)
+                .output();
+        }
+    };
+    let check = |stops: bool, says: &str| {
+        let did = desk.run(Bash, "preci -- npm test");
+        let expected = if stops { (0, 2) } else { (1, 0) };
+        assert_eq!((did.started.len(), did.code), expected, "{}", did.said);
+        assert!(did.said.contains(says), "{says}: {}", did.said);
+    };
+    let deny = |rule: &str| format!(r#"{{"permissions": {{"deny": ["{rule}"]}}}}"#);
+    let name = if cfg!(windows) {
+        r"HKLM\SOFTWARE\Policies\ClaudeCode"
+    } else {
+        "com.anthropic.claudecode.plist"
+    };
+
+    set(&computer, &deny("Bash(cargo *)"));
+    check(false, "");
+    set(&computer, &deny("Bash(npm test)"));
+    check(true, name);
+    for broken in ["{ x", "[]"] {
+        set(&computer, broken);
+        check(true, name);
+    }
+    std::fs::remove_file(desk.path("managed").join(&computer)).unwrap();
+    set(&own, &deny("Bash(npm test)"));
+    check(true, "Bash(npm test)");
+    if cfg!(windows) {
+        // The user can write there, so it counts only when no administrator says anything.
+        set(
+            &computer,
+            r#"{"wslInheritsWindowsSettings": true, "env": null}"#,
+        );
+        check(true, r"HKCU\SOFTWARE\Policies\ClaudeCode");
+        set(&computer, &deny("Bash(cargo *)"));
+        check(false, "");
+        set(&computer, "{}");
+        set("managed-settings.json", &deny("Bash(cargo *)"));
+        check(false, "");
+        // An empty file is `{}`, an empty value is broken.
+        set("managed-settings.json", "");
+        check(true, "HKCU");
+        set(&computer, "");
+        check(true, name);
+    }
+}
+
+/// A system may not show the environment of Claude Code. What it starts has the same one.
+#[test]
+fn a_hidden_environment_is_no_reason_to_refuse() {
+    let desk = Desk::new();
+    let text = "PRECI_TEST_HIDDEN_ENVIRONMENT=1 preci -- npm test";
+    let did = desk.run(Bash, text);
+    assert_eq!(did.started, ["npm test"], "{}", did.said);
+    let rules = json!({"permissions": {"deny": ["Bash(npm test)"]}}).to_string();
+    for file in ["home/.claude/settings.json", "work/.claude/settings.json"] {
+        std::fs::create_dir_all(desk.path("work/.claude")).unwrap();
+        for text_of_file in [rules.as_str(), "{ x"] {
+            desk.write(file, text_of_file);
+            // Elsewhere, so that only the folder of Claude Code leads to the project.
+            let did = desk.run(Bash, &format!("cd ../away; {text}"));
+            assert_eq!(
+                (did.started.len(), did.code),
+                (0, 2),
+                "{file}: {}",
+                did.said
+            );
+            assert!(did.said.contains("settings.json"), "{}", did.said);
+        }
+        std::fs::remove_file(desk.path(file)).unwrap();
     }
 }
 
@@ -850,14 +1189,18 @@ fn daily_commands_start() {
 }
 
 /// Claude Code stops `cat .env` for a rule about `Read`, and `sed -i` for one about `Edit`. It
-/// doesn't see either behind `preci --`.
+/// doesn't see either behind `preci --`. What a program opens by itself, it never sees.
 #[test]
-fn rules_about_files_stop_what_names_one_and_what_nobody_knows() {
+fn rules_about_files_stop_what_names_one_and_nothing_else() {
     let mut cases = Vec::new();
     for rule in ["Read(./.env)", "Edit(.env)", "Read(**/.env)", "Read(*.env)"] {
         for text in [
             "preci -- tool .env",
-            "preci -- tool x",
+            "preci -- tool x 'a .env'",
+            "preci -- make 'X=$(shell cat .env)'",
+            "preci -- tool --secret id=a,src=.env",
+            "preci -- timeout 60 cat .env",
+            "preci -- sed -n r.env package.json",
             "preci -- shellcheck .env",
             "preci -- ruff check .env",
             "preci -- mypy ./.env",
@@ -884,11 +1227,52 @@ fn rules_about_files_stop_what_names_one_and_what_nobody_knows() {
             }
         }
         desk.no_rules();
-        match desk.run(Bash, text).started.is_empty() {
-            true => Err(format!("{text} never starts anything")),
-            false => Ok(()),
+        match desk.run(Bash, text).code {
+            0 => Ok(()),
+            _ => Err(format!("{text} never starts")),
         }
     });
+    let free = [
+        "npm start",
+        "npm publish",
+        "node script.js",
+        "yarn",
+        "docker compose up",
+        "terraform plan",
+        "cargo tree",
+        "npx nx build",
+        "npx eslint . --fix",
+        "npx cross-env CI=1 vitest run",
+        "tool x",
+        "tool env",
+        "bash -c 'npm run build'",
+        "grep -r pattern package.json; tool x",
+    ];
+    each(&free, |desk, text| {
+        for rule in ["Read(./.env)", "Edit(~/.ssh/**)"] {
+            lets(desk, Bash, rule, &format!("preci -- {text}"))?;
+        }
+        Ok(())
+    });
+}
+
+/// Claude Code doesn't look into code. preci does as far as it can: for the names in the rules.
+#[test]
+fn code_is_stopped_when_it_names_a_program_of_a_rule() {
+    let text =
+        "preci -- python -c 'import subprocess; subprocess.call([\"sh\", \"-c\", \"tool x\"])'";
+    let desk = Desk::new();
+    for rule in [
+        "Bash(tool *)",
+        "Bash(TOOL:*)",
+        "Bash(too*)",
+        "Bash(python *)",
+    ] {
+        stops(&desk, Bash, rule, text).unwrap();
+    }
+    for rule in ["Bash(terraform *)", "Bash(too *)", "Bash(* --force)"] {
+        lets(&desk, Bash, rule, text).unwrap();
+    }
 }
 
 /// A shell inside of the command, a program that is given on, code: what is certain is looked at,
@@ -896,14 +1280,13 @@ fn rules_about_files_stop_what_names_one_and_what_nobody_knows() {
 #[test]
 fn doubt_starts_nothing_when_there_is_a_rule() {
     let cases = [
-        "preci -- bash -c 'cd web && tool x'",
+        "preci -- bash -c 'if true; then tool x; fi'",
         "preci -- bash -c '$TOOL x; tool x'",
         "preci -- bash -o pipefail -c 'tool x; tool y'",
         "preci -- env -S 'tool \"x\"'",
         "echo 'tool x' | preci -- sh",
         "echo x | preci -- xargs tool",
-        "preci -- python -c 'import subprocess; subprocess.call([\"sh\", \"-c\", \"tool x\"])'",
-        "preci -- timeout 60 bash -c 'tool x; true'",
+        "preci -- timeout 60 bash -c 'tool x; $NONE true'",
         "preci -- npx -c 'tool x; true'",
     ];
     each(&cases, |desk, text| {

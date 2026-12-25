@@ -5,29 +5,18 @@
 //! only when that one sets it as well. Source: <https://code.claude.com/docs/en/managed-settings>.
 //! Never tried in a real WSL.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::rules::files_of_an_organization;
+use super::policies::{Place, files_in};
 
 const SWITCH: &str = "wslInheritsWindowsSettings";
-
-/// One place: its name, and its text when there is one. `Err` when nobody can say.
-type Place = (String, Result<Option<String>, ()>);
 
 /// The settings that count, each with the name of its place. Empty outside of WSL.
 pub(super) fn policies() -> Result<Vec<(String, Value)>, String> {
     let Some(drive) = windows_drive() else {
         return Ok(Vec::new());
-    };
-    let folder = drive.join("Program Files/ClaudeCode");
-    let files = match files_of_an_organization(&folder) {
-        Some(files) => files
-            .into_iter()
-            .map(|file| (file.display().to_string(), read(&file)))
-            .collect(),
-        None => vec![(folder.display().to_string(), Err(()))],
     };
     let registry = |root: &str| {
         let key = format!(r"{root}\SOFTWARE\Policies\ClaudeCode");
@@ -36,16 +25,8 @@ pub(super) fn policies() -> Result<Vec<(String, Value)>, String> {
         let said = preci_core::proc::answer_of(&mut cmd);
         (key, value_of(said))
     };
+    let files = files_in(&drive.join("Program Files/ClaudeCode"));
     decide(files, registry("HKLM"), || registry("HKCU"))
-}
-
-fn read(file: &Path) -> Result<Option<String>, ()> {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    match std::fs::read_to_string(file) {
-        Ok(text) => Ok(Some(text.trim_start_matches('\u{feff}').to_string())),
-        Err(e) if [NotFound, NotADirectory].contains(&e.kind()) => Ok(None),
-        Err(_) => Err(()),
-    }
 }
 
 /// What `reg.exe query` says. It ends with 1 when there is no such value.

@@ -3,8 +3,6 @@
 //! These are the real words, after every shell. So nothing is read cleverly here: a command inside
 //! of the command is looked at when it is as plain as can be, and any other one is a doubt.
 
-use std::path::Path;
-
 use preci_discover::typed::{self, Syntax};
 
 #[derive(Debug, Default)]
@@ -13,6 +11,8 @@ pub(super) struct Look {
     pub whole: Vec<String>,
     /// What stands further inside, such as `npm test` in `timeout 60 npm test`.
     pub inside: Vec<String>,
+    /// Code for an interpreter such as Python. Claude Code doesn't look into it.
+    pub code: Vec<String>,
     /// It starts something that is not certain from its words.
     pub unsure: bool,
 }
@@ -40,6 +40,46 @@ const PASS_ON: [&str; 21] = [
     "npx",
     "bunx",
     "preci",
+];
+
+/// So do these, but not only: `docker run x npm test`, `find . -exec npm test`.
+const CAN_PASS_ON: [&str; 36] = [
+    "find",
+    "docker",
+    "podman",
+    "nerdctl",
+    "kubectl",
+    "uv",
+    "uvx",
+    "poetry",
+    "pipx",
+    "pipenv",
+    "pdm",
+    "hatch",
+    "bundle",
+    "direnv",
+    "devbox",
+    "mise",
+    "asdf",
+    "nix",
+    "dotenv",
+    "dotenvx",
+    "cross-env",
+    "concurrently",
+    "ssh",
+    "ssh-agent",
+    "strace",
+    "ltrace",
+    "gdb",
+    "valgrind",
+    "perf",
+    "hyperfine",
+    "xvfb-run",
+    "nodemon",
+    "watchexec",
+    "start",
+    "call",
+    "eval",
 ];
 
 /// What they start comes from elsewhere, or their words are read once more.
@@ -90,7 +130,9 @@ fn add(words: &[String], depth: usize, look: &mut Look) {
         look.unsure = true;
         return;
     }
-    for start in 0..words.len() {
+    // Behind any other program a word is only a word, as in `cargo test curl`.
+    let commands = if passes_on(words) { words.len() } else { 1 };
+    for start in 0..commands {
         let mut rest = words[start..].to_vec();
         let forms = if depth + start == 0 {
             &mut look.whole
@@ -101,31 +143,40 @@ fn add(words: &[String], depth: usize, look: &mut Look) {
         rest[0] = program_of(&rest[0]);
         forms.push(rest.join(" "));
     }
-    // `npx -c "npm test"`, `concurrently "npm test"`: one word that is a command.
-    for word in words
-        .iter()
-        .skip(1)
-        .filter(|w| w.contains(char::is_whitespace))
-    {
-        if let Some(inner) = typed::one_command(word, Syntax::Posix) {
+    let mut passed_on = true;
+    for (at, word) in words[..commands].iter().enumerate() {
+        // `npx -c "npm test"`, `concurrently "npm test"`: one word that is a command.
+        if at > 0
+            && word.contains(char::is_whitespace)
+            && let Some(inner) = typed::one_command(word, Syntax::Posix)
+        {
             add(&inner, depth + 1, look);
         }
-    }
-    let mut passed_on = true;
-    for (at, word) in words.iter().enumerate() {
         let name = program_of(word);
         match inner(&name, &words[at + 1..], passed_on) {
             Inner::None => {}
-            Inner::Command(inner) => add(&inner, depth + 1, look),
+            Inner::Commands(all) => all.iter().for_each(|inner| add(inner, depth + 1, look)),
+            Inner::Code => look.code.push(words[at + 1..].join(" ")),
             Inner::Unsure => look.unsure = true,
         }
         passed_on &= PASS_ON.contains(&name.as_str()) || at > 0;
     }
 }
 
+fn passes_on(words: &[String]) -> bool {
+    let name = program_of(&words[0]);
+    let has = |list: &[&str]| list.contains(&name.as_str());
+    let runs = |w: &String| ["exec", "dlx", "x"].contains(&w.as_str());
+    has(&PASS_ON)
+        || has(&CAN_PASS_ON)
+        || has(&NEVER_CERTAIN)
+        || has(&["npm", "pnpm", "yarn", "bun"]) && words.iter().skip(1).take(3).any(runs)
+}
+
 enum Inner {
     None,
-    Command(Vec<String>),
+    Commands(Vec<Vec<String>>),
+    Code,
     Unsure,
 }
 
@@ -151,10 +202,28 @@ fn inner(name: &str, after: &[String], sure: bool) -> Inner {
     }
 }
 
+/// The commands in `code`, when each is a plain one. A word of the shell itself is none.
 fn plain(code: &str, syntax: Syntax) -> Inner {
-    match typed::one_command(code, syntax) {
-        Some(words) => Inner::Command(words),
-        None => Inner::Unsure,
+    const OF_THE_SHELL: &str = " if then elif else fi while until for select do done case esac function time coproc trap alias ";
+    let parts: Vec<&str> = match syntax {
+        // A part of a text in quotes has one quote too many, so it is no command.
+        Syntax::Posix => code
+            .split(['\n', ';', '|'])
+            .flat_map(|p| p.split("&&"))
+            .collect(),
+        Syntax::PowerShell => vec![code],
+    };
+    let parts = parts.into_iter().filter(|p| !p.trim().is_empty());
+    let commands: Option<Vec<_>> = parts
+        .map(|part| {
+            let words = typed::one_command(part, syntax)?;
+            let first = format!(" {} ", words[0]);
+            (!OF_THE_SHELL.contains(&first)).then_some(words)
+        })
+        .collect();
+    match commands {
+        Some(commands) if !commands.is_empty() => Inner::Commands(commands),
+        _ => Inner::Unsure,
     }
 }
 
@@ -202,12 +271,15 @@ fn cmd(after: &[String]) -> Inner {
     let code = format!("{} {}", &after[at][2..], after[at + 1..].join(" "));
     let fine = |c: char| c.is_ascii_alphanumeric() || " _-./:\\".contains(c);
     match after[..at].iter().all(|w| w.starts_with('/')) && code.chars().all(fine) {
-        true => Inner::Command(
-            code.split(' ')
-                .filter(|w| !w.is_empty())
-                .map(String::from)
-                .collect(),
-        ),
+        true => {
+            let words = code.split_whitespace().map(String::from);
+            let words: Vec<String> = words.collect();
+            if words.is_empty() {
+                Inner::Unsure
+            } else {
+                Inner::Commands(vec![words])
+            }
+        }
         false => Inner::Unsure,
     }
 }
@@ -236,8 +308,14 @@ fn language(name: &str, after: &[String], sure: bool) -> Inner {
     let passes_on = PASS_ON.contains(name);
     let mut words = after.iter();
     while let Some(word) = words.next() {
-        if is_short(word, code) || LONG.iter().any(|long| word.starts_with(long)) {
-            return Inner::Unsure;
+        let long =
+            LONG.iter().any(|long| word.starts_with(long)) || (*name == "deno" && word == "eval");
+        if is_short(word, code) || long {
+            return if passes_on {
+                Inner::Unsure
+            } else {
+                Inner::Code
+            };
         }
         // A module, or nothing but a few words about itself.
         if ["-m", "--version", "--help"].contains(&word.as_str()) || word.starts_with("--test") {
@@ -245,7 +323,7 @@ fn language(name: &str, after: &[String], sure: bool) -> Inner {
         }
         if is_short(word, values) && word.len() == 2 {
             words.next();
-        } else if is_input(word) || (*name == "deno" && word == "eval") {
+        } else if is_input(word) {
             return Inner::Unsure;
         } else if !word.starts_with('-') && !word.contains('=') {
             return Inner::None;
@@ -264,8 +342,10 @@ fn is_short(word: &str, letters: &str) -> bool {
     let Some(short) = word.strip_prefix('-').filter(|w| !w.starts_with('-')) else {
         return false;
     };
-    // `-W` and `-X` of Python hold a word of their own.
-    !short.starts_with(['W', 'X']) && short.contains(|c| letters.contains(c))
+    // `-W` and `-X` of Python hold a word of their own, and so does `-I` of Ruby and Perl.
+    let holds_a_word =
+        short.starts_with(['W', 'X']) || (short.starts_with('I') && !letters.contains('c'));
+    !holds_a_word && short.contains(|c| letters.contains(c))
         || (short.len() == 1 && letters.contains(short))
 }
 
@@ -284,81 +364,6 @@ pub(super) fn program_of(word: &str) -> String {
     let ends = [".exe", ".cmd", ".bat", ".com", ".ps1"];
     let short = ends.iter().find_map(|end| name.strip_suffix(end));
     short.unwrap_or(&name).to_string()
-}
-
-/// Whether this is a build, a test, a lint or an install, whose files are those of the project. The
-/// rules about files let these run, unless one of their words names such a file.
-///
-/// `cargo run`, `npm run x` and `make` run what the project says, as its tests do.
-pub(super) fn is_known(root: &Path, dir: &Path, words: &[String]) -> bool {
-    const ANY: &str = "";
-    const PACKAGES: &str = "ci install i add update run run-script test t rebuild build lint";
-    const TOOLS: [(&str, &str); 29] = [
-        ("npm", PACKAGES),
-        ("pnpm", PACKAGES),
-        ("yarn", PACKAGES),
-        ("bun", PACKAGES),
-        (
-            "cargo",
-            "build b test t check c clippy fmt doc run r bench nextest install fetch update",
-        ),
-        ("make", ANY),
-        ("gmake", ANY),
-        ("cmake", ANY),
-        ("ctest", ANY),
-        ("ninja", ANY),
-        ("meson", ANY),
-        ("bazel", "build test run"),
-        ("go", "build test vet fmt generate install mod run"),
-        ("mvn", ANY),
-        ("mvnw", ANY),
-        ("gradle", ANY),
-        ("gradlew", ANY),
-        ("dotnet", "build test restore format run"),
-        ("docker", "build buildx compose"),
-        ("pip", "install"),
-        ("uv", "sync lock pip build"),
-        ("poetry", "install lock build check"),
-        ("bundle", "install"),
-        ("composer", "install"),
-        ("mix", "test compile format deps.get"),
-        ("swift", "build test"),
-        ("sbt", ANY),
-        ("tox", ANY),
-        ("nox", ANY),
-    ];
-    let name = program_of(&words[0]);
-    // The program behind it decides.
-    let behind = match (name.as_str(), words.get(1).map(String::as_str)) {
-        ("npx" | "bunx", _) => 1,
-        ("npm" | "pnpm" | "yarn" | "bun", Some("exec" | "x" | "dlx")) => 2,
-        ("uv" | "poetry", Some("run")) => 2,
-        _ => 0,
-    };
-    // `timeout -k 5 600 npm test`. A value that is no number is a doubt.
-    if ["timeout", "nice", "nohup", "time", "stdbuf"].contains(&name.as_str()) {
-        let own = |w: &&String| w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit());
-        let at = 1 + words[1..].iter().take_while(own).count();
-        return at < words.len() && is_known(root, dir, &words[at..]);
-    }
-    if behind > 0 && words.len() > behind {
-        return is_known(root, dir, &words[behind..]);
-    }
-    let known = |verbs: &str| {
-        // `pnpm -r test` and `npm --prefix web ci`.
-        verbs == ANY
-            || words[1..]
-                .iter()
-                .take(4)
-                .any(|w| verbs.split(' ').any(|verb| verb == w))
-    };
-    let docker =
-        |words: &[String]| words[1] == "build" || words.get(2).is_some_and(|w| w == "build");
-    typed::known(root, dir, words).is_some()
-        || TOOLS
-            .iter()
-            .any(|(tool, verbs)| *tool == name && known(verbs))
-            && (name != "docker" || docker(words))
 }
 
 #[cfg(test)]
@@ -381,6 +386,8 @@ mod tests {
             ("powershell|-NoProfile|-Command|npm|test", "npm test"),
             ("docker|compose|exec|app|npm|test", "npm test"),
             ("concurrently|npm test|x", "npm test"),
+            ("bash|-c|a && b x; npm test\nc", "npm test"),
+            ("docker|run|x|sh|-c|a; npm test", "npm test"),
         ] {
             let look = look(&words(text));
             assert!(
@@ -399,8 +406,11 @@ mod tests {
             "bash|-s",
             "bash|-",
             "sh|/dev/stdin",
-            "bash|-c|a; b",
             "bash|-c|$X",
+            "bash|-c|a; $X",
+            "bash|-c|a 'b; c'",
+            "bash|-c|if a; then b; fi",
+            "bash|-c|",
             "bash|-c|-e|a",
             "bash|-o|pipefail|-c|a",
             "bash|--rcfile|x|-c|a",
@@ -413,15 +423,8 @@ mod tests {
             "powershell|npm",
             "powershell|-enc|xx",
             "pwsh|-c|a; b",
-            "python|-c|x",
-            "python3.12|-Ic|x",
             "python",
             "python|-",
-            "node|-e|x",
-            "node|-r|x|-pe|y",
-            "node|--eval=x",
-            "perl|-ne|x",
-            "deno|eval|x",
             "xargs|npm",
             "su|x",
             "env|-S|a b",
@@ -430,7 +433,6 @@ mod tests {
             "sudo|python",
             "npx|-c|a; b",
             "npx|-p|x|-c|a",
-            "docker|run|x|sh|-c|a; b",
             "timeout|5|xargs|a",
         ] {
             assert!(look(&words(text)).unsure, "{text}");
@@ -456,57 +458,29 @@ mod tests {
             "powershell|-File|x.ps1",
             "python|--version",
             "env|A=b c|npm|test",
+            "ruby|-Itest|test/a.rb",
+            "bash|-c|a; b",
         ] {
             assert!(!look(&words(text)).unsure, "{text}");
         }
     }
 
     #[test]
-    fn knows_builds_tests_lints_and_installs() {
-        let dir = tempfile::tempdir().unwrap();
-        let known = |text: &str| is_known(dir.path(), dir.path(), &words(text));
+    fn code_is_kept_apart() {
         for text in [
-            "npm|ci",
-            "npm|run|x",
-            "pnpm|-r|test",
-            "npm|--prefix|web|install",
-            "make",
-            "make|all",
-            "cmake|--build|build",
-            "docker|build|.",
-            "docker|compose|build",
-            "docker|buildx|build|.",
-            "cargo|run",
-            "cargo|doc",
-            "cargo|fmt",
-            "cargo|test|-p|preci|--|my_test",
-            "npx|tsc|--noEmit",
-            "uv|run|pytest",
-            "eslint|src",
-            "pnpm|exec|eslint|src",
-            "timeout|600|npm|test",
-            "timeout|-k|5|600s|npm|test",
-            "nice|-n|5|cargo|build",
-            "nohup|make",
+            "python|-c|x",
+            "python3.12|-Ic|x",
+            "node|-e|x",
+            "node|-r|x|-pe|y",
+            "node|--eval=x",
+            "perl|-ne|x",
+            "deno|eval|x",
+            "timeout|9|ruby|-e|x",
         ] {
-            assert!(known(text), "{text}");
+            let look = look(&words(text));
+            assert!(!look.unsure && !look.code.is_empty(), "{text}: {look:?}");
         }
-        for text in [
-            "cat|x",
-            "npm|publish",
-            "cargo|publish",
-            "docker|run|x",
-            "docker|compose|up",
-            "npx|cat|x",
-            "uv|run|cat|x",
-            "tool",
-            "bash|-c|npm test",
-            "git|status",
-            "docker",
-            "timeout|600|cat|x",
-            "timeout|600",
-        ] {
-            assert!(!known(text), "{text}");
-        }
+        assert!(look(&words("ruby|-Itest|x.rb")).code.is_empty());
+        assert!(look(&words("cargo|test|rm")).inside.is_empty());
     }
 }

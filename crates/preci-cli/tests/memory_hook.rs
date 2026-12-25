@@ -342,6 +342,9 @@ fn deny_and_ask_rules_keep_working() {
     // Rules about something else, and those that treat both commands alike, are no reason.
     for rule in [
         "Bash(git push *)",
+        "Bash(* | sh)",
+        "Bash(* --force)",
+        "Bash(rm -rf ~/*)",
         "Bash(preci run *)",
         "Bash",
         "Bash(*)",
@@ -539,16 +542,22 @@ fn rules_on_the_command_line_leave_the_command_alone() {
     let path = std::env::var_os("PATH").unwrap();
     let all = [desk.path("bin"), preci_exe().parent().unwrap().into()].into_iter();
     let path = std::env::join_paths(all.chain(std::env::split_paths(&path))).unwrap();
-    for (note, expected) in [
-        ("nothing special", safe("npm test")),
-        ("--disallowedTools Bash(npm:*)", Did::Nothing),
-        ("--allowed-tools x", Did::Nothing),
-        ("--settings x.json", Did::Nothing),
+    for (flags, expected) in [
+        (["nothing", "special"], safe("npm test")),
+        (["-p", "what is --settings?"], safe("npm test")),
+        (["--disallowedTools", "Bash(npm:*)"], Did::Nothing),
+        (["--allowed-tools", "x"], Did::Nothing),
+        (["--settings", "x.json"], Did::Nothing),
     ] {
+        // macOS doesn't say where a word ends.
+        if cfg!(target_os = "macos") && flags[0] == "-p" {
+            continue;
+        }
         let mut cmd = desk.command();
         cmd.env("PATH", &path);
-        let script = format!(": {note:?}; '{preci}' hook claude memory; exit $?");
-        cmd.args(["--", "bash", "-c", &script])
+        let script = format!("'{preci}' hook claude memory; exit $?");
+        cmd.args(["--", "bash", "-c", &script, "_"])
+            .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -558,8 +567,8 @@ fn rules_on_the_command_line_leave_the_command_alone() {
         drop(stdin);
         let out = child.wait_with_output().unwrap();
         let did = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert_eq!(out.status.code(), Some(0), "{note}");
-        assert_eq!(did.is_empty(), expected == Did::Nothing, "{note}: {did}");
+        assert_eq!(out.status.code(), Some(0), "{flags:?}");
+        assert_eq!(did.is_empty(), expected == Did::Nothing, "{flags:?}: {did}");
     }
 }
 

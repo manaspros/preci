@@ -130,6 +130,7 @@ pub fn system(name: &str) -> Command {
     let at = match name {
         "ps" => "/bin/ps",
         "lsof" => "/usr/sbin/lsof",
+        "plutil" => "/usr/bin/plutil",
         "sysctl" => "/usr/sbin/sysctl",
         other => other,
     };
@@ -186,7 +187,8 @@ pub mod windows {
     };
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+        RegGetValueW,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -280,7 +282,7 @@ pub mod windows {
 
     /// The folder a process is in, and its environment as `NAME=value`. Windows has no call for
     /// this, so it is read where every process keeps it: the process environment block names its
-    /// parameters, and these name both.
+    /// parameters, and these name both. No variables when only they can't be read.
     #[cfg(target_pointer_width = "64")]
     pub(crate) fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
         const PARAMETERS: usize = 0x20;
@@ -298,12 +300,11 @@ pub mod windows {
             read(&process, parameters + FOLDER, 2)?.try_into().ok()?,
         ));
         let folder = read(&process, address(parameters + FOLDER + 8)?, length)?;
-        let size = usize::try_from(number(parameters + VARIABLES_SIZE)?).ok()?;
-        let variables = read(
-            &process,
-            address(parameters + VARIABLES)?,
-            size.min(1 << 20),
-        )?;
+        let variables = || {
+            let size = usize::try_from(number(parameters + VARIABLES_SIZE)?).ok()?;
+            let at = address(parameters + VARIABLES)?;
+            read(&process, at, size.min(1 << 20))
+        };
         let text = |bytes: Vec<u8>| {
             let letters: Vec<u16> = bytes
                 .as_chunks::<2>()
@@ -313,7 +314,10 @@ pub mod windows {
                 .collect();
             String::from_utf16_lossy(&letters)
         };
-        let variables = text(variables).split('\0').map(String::from).collect();
+        let variables = text(variables().unwrap_or_default())
+            .split('\0')
+            .map(String::from)
+            .collect();
         Some((text(folder).into(), variables))
     }
 
@@ -340,27 +344,46 @@ pub mod windows {
         (ok != 0 && done == length).then_some(bytes)
     }
 
-    /// Whether the registry has the value `name` under `key`, for the computer or for the user.
-    /// Anything but a plain "no" counts as yes.
-    pub fn registry_has(key: &str, name: &str) -> bool {
+    /// The text of the value `name` under `key` in the registry of the computer, or in that of the
+    /// user. An error also when it is there and is no text.
+    pub fn registry_text(of_user: bool, key: &str, name: &str) -> std::io::Result<Option<String>> {
         let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let (key, name) = (wide(key), wide(name));
-        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].iter().any(|root| {
-            // SAFETY: both names end in a zero and outlive the call; no data is asked for, only
-            // whether the value is there.
-            let error = unsafe {
+        let root = if of_user {
+            HKEY_CURRENT_USER
+        } else {
+            HKEY_LOCAL_MACHINE
+        };
+        let ask = |letters: *mut u16, bytes: &mut u32| {
+            // SAFETY: both names end in a zero and outlive the call. `letters` is null, or writable
+            // for `bytes` bytes, and `bytes` is writable.
+            unsafe {
                 RegGetValueW(
-                    *root,
+                    root,
                     key.as_ptr(),
                     name.as_ptr(),
-                    RRF_RT_ANY,
+                    RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
                     std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    letters.cast(),
+                    bytes,
                 )
-            };
-            error != ERROR_FILE_NOT_FOUND
-        })
+            }
+        };
+        let mut bytes = 0;
+        let mut error = ask(std::ptr::null_mut(), &mut bytes);
+        if error == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        let mut letters = vec![0u16; bytes as usize / 2 + 1];
+        if error == 0 {
+            error = ask(letters.as_mut_ptr(), &mut bytes);
+        }
+        if error != 0 {
+            return Err(std::io::Error::from_raw_os_error(error.cast_signed()));
+        }
+        letters.truncate(bytes as usize / 2);
+        let text = String::from_utf16_lossy(&letters);
+        Ok(Some(text.trim_end_matches('\0').to_string()))
     }
 
     /// Make this process's stdin, stdout and stderr handles non-inheritable. Best effort: a
@@ -379,5 +402,29 @@ pub mod windows {
             // The call neither closes the handle nor touches memory.
             let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows::registry_text;
+
+    /// Only values that every Windows has, and only read.
+    #[test]
+    fn reads_text_from_the_registry() {
+        const VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        let root = registry_text(false, VERSION, "SystemRoot").unwrap();
+        let expected = std::env::var("SystemRoot").unwrap();
+        assert!(root.unwrap().eq_ignore_ascii_case(&expected));
+        // REG_EXPAND_SZ.
+        let temp = registry_text(true, "Environment", "TEMP").unwrap().unwrap();
+        assert!(temp.contains('%') || temp.contains('\\'), "{temp}");
+        assert_eq!(registry_text(false, VERSION, "preci-none").unwrap(), None);
+        assert_eq!(
+            registry_text(false, r"SOFTWARE\preci-none", "x").unwrap(),
+            None
+        );
+        // A number.
+        assert!(registry_text(false, VERSION, "InstallDate").is_err());
     }
 }

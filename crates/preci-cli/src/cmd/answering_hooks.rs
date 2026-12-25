@@ -9,54 +9,36 @@ use std::path::{Path, PathBuf};
 use preci_core::starter::{Process, everyone_above};
 use serde_json::Value;
 
-use super::rules::{Places, settings_files};
-use super::wsl;
+use super::policies;
+use super::rules::settings_in;
 
 /// The files with such hooks that count in `dir`. `Err` says why nobody can tell.
 pub(super) fn files(dir: &Path) -> Result<Vec<String>, String> {
-    let places = Places::here(dir)?;
-    let mut found = Vec::new();
-    let mut look = |file: PathBuf| -> Result<(), String> {
-        let name = file.display().to_string();
-        match read(&file) {
-            Ok(Some(settings)) if could_answer(&settings) => found.push(name),
-            Ok(_) => {}
-            Err(()) => return Err(format!("the settings in {name} can't be read")),
-        }
-        Ok(())
-    };
-    let settings = settings_files(&places);
-    let settings = settings
-        .ok_or("an organization has settings for Claude Code where preci can't read them")?;
-    for file in settings {
-        look(file)?;
-    }
+    let (places, settings) = settings_in(dir)?;
+    let mut plugins = Vec::new();
     for folder in &places.settings {
-        for plugin in installed(&folder.join("plugins"))? {
-            files_of_plugin(&plugin)
-                .into_iter()
-                .try_for_each(&mut look)?;
-        }
+        plugins.extend(installed(&folder.join("plugins"))?);
     }
     for claude in everyone_above(Process::is_claude) {
-        let line = claude.command_line.as_deref().unwrap_or_default();
-        if line.contains("--plugin-url") {
+        let words = claude.words().filter(|_| claude.is_claude());
+        let words = words.unwrap_or_default();
+        if words.iter().any(|w| w.starts_with("--plugin-url")) {
             return Err(
                 "Claude Code was started with a plugin from the network, and preci can't read that"
                     .into(),
             );
         }
-        for plugin in plugin_dirs(line) {
-            files_of_plugin(&plugin)
-                .into_iter()
-                .try_for_each(&mut look)?;
+        plugins.extend(plugin_dirs(&words));
+    }
+    let mut all = settings;
+    for file in plugins.iter().flat_map(|p| files_of_plugin(p)) {
+        let broken = || format!("the settings in {} can't be read", file.display());
+        if let Some(hooks) = read(&file).map_err(|()| broken())? {
+            all.push((file.display().to_string(), hooks));
         }
     }
-    for (name, settings) in wsl::policies()? {
-        if could_answer(&settings) {
-            found.push(name);
-        }
-    }
+    let answering = all.into_iter().filter(|(_, s)| could_answer(s));
+    let mut found: Vec<String> = answering.map(|(name, _)| name).collect();
     found.sort();
     found.dedup();
     Ok(found)
@@ -64,14 +46,9 @@ pub(super) fn files(dir: &Path) -> Result<Vec<String>, String> {
 
 /// `Ok(None)` when there is no such file, or an empty one.
 fn read(file: &Path) -> Result<Option<Value>, ()> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => match text.trim_start_matches('\u{feff}').trim() {
-            "" => Ok(None),
-            text => serde_json::from_str(text).map(Some).map_err(|_| ()),
-        },
-        Err(e) if super::rules::is_absent(&e) => Ok(None),
-        Err(_) => Err(()),
-    }
+    let text = policies::file(file).1?;
+    text.map(|text| serde_json::from_str(&text).map_err(|_| ()))
+        .transpose()
 }
 
 /// Where the plugins of `folder` (`~/.claude/plugins`) are, turned off or not.
@@ -106,19 +83,14 @@ fn files_of_plugin(plugin: &Path) -> Vec<PathBuf> {
 }
 
 /// The folders behind each `--plugin-dir` of a command line.
-fn plugin_dirs(line: &str) -> Vec<PathBuf> {
-    let after = line.split("--plugin-dir").skip(1);
-    after
-        .map(|rest| {
-            let rest = rest.trim_start_matches(['=', ' ', '\0']);
-            // Windows keeps the quotes. Elsewhere they are gone, and the next option ends the folder.
-            let folder = match rest.strip_prefix('"') {
-                Some(quoted) => quoted.split('"').next(),
-                None => rest.split(" --").next(),
-            };
-            PathBuf::from(folder.unwrap_or_default().trim())
-        })
-        .collect()
+fn plugin_dirs(words: &[String]) -> Vec<PathBuf> {
+    let dirs = words.iter().enumerate().filter_map(|(i, word)| {
+        match word.strip_prefix("--plugin-dir")? {
+            "" => words.get(i + 1).map(PathBuf::from),
+            same => same.strip_prefix('=').map(PathBuf::from),
+        }
+    });
+    dirs.collect()
 }
 
 /// Whether hooks in `settings` could answer a question of preci.
@@ -175,12 +147,19 @@ mod tests {
 
     #[test]
     fn the_folders_of_plugins_are_found_in_a_command_line() {
-        let line = r#""C:\a b\claude.exe" --plugin-dir "C:\x y\one" --plugin-dir=C:\two --model x"#;
+        let words = |all: &[&str]| -> Vec<String> { all.iter().map(|w| w.to_string()).collect() };
+        let line = [
+            "claude",
+            "--plugin-dir",
+            r"C:\x y\one",
+            r"--plugin-dir=C:\two",
+            "--model",
+        ];
         assert_eq!(
-            plugin_dirs(line),
+            plugin_dirs(&words(&line)),
             [PathBuf::from(r"C:\x y\one"), PathBuf::from(r"C:\two")]
         );
-        assert!(plugin_dirs("claude -p hi").is_empty());
+        assert!(plugin_dirs(&words(&["claude", "-p", "hi"])).is_empty());
     }
 
     #[test]
