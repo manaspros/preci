@@ -22,6 +22,9 @@ struct Knob {
 }
 
 const CARGO_JOBS: &str = "CARGO_BUILD_JOBS";
+/// The variables that preci set itself, and to what: `NAME=value;NAME=value`. A preci inside a
+/// check may lower one of them while it still has that value.
+const SET: &str = "PRECI_SET";
 const CARGO: &[&str] = &[".cargo/config.toml", ".cargo/config"];
 const VITEST: &[&str] = &[
     "vitest.config.ts",
@@ -107,7 +110,8 @@ pub struct Limits {
 impl Limits {
     /// For the report: `CARGO_BUILD_JOBS=4`.
     pub fn shown(&self) -> Vec<String> {
-        let env = self.env.iter().map(|(k, v)| format!("{k}={v}"));
+        let env = self.env.iter().filter(|(k, _)| *k != SET);
+        let env = env.map(|(k, v)| format!("{k}={v}"));
         env.chain(self.args.iter().cloned()).collect()
     }
 }
@@ -122,7 +126,18 @@ pub fn limits(
     get: impl Fn(&str) -> Option<String>,
 ) -> Limits {
     let mut limits = Limits::default();
-    let set = |name: &str| def.env.contains_key(name) || get(name).is_some();
+    // What an outer preci set, and nobody changed since.
+    let note = get(SET).unwrap_or_default();
+    let mut outer: BTreeMap<&str, &str> = note
+        .split(';')
+        .filter_map(|entry| entry.split_once('='))
+        .filter(|(name, value)| get(name).as_deref() == Some(*value))
+        .collect();
+    let outer_workers =
+        |name: &str| -> Option<usize> { outer.get(name).and_then(|v| v.parse().ok()) };
+    // The person's variables: all but those.
+    let theirs = |name: &str| get(name).filter(|_| outer_workers(name).is_none());
+    let set = |name: &str| def.env.contains_key(name) || theirs(name).is_some();
     let cwd = def
         .cwd
         .as_ref()
@@ -132,10 +147,12 @@ pub fn limits(
             // A name in the command itself, such as `CARGO_BUILD_JOBS=2 cargo test`.
             let in_command = def.run.iter().any(|a| a.contains(knob.name));
             let own = match knob.name {
-                CARGO_JOBS => own_cargo_jobs(def, root, cores, &get).is_some(),
+                CARGO_JOBS => own_cargo_jobs(def, root, cores, theirs).is_some(),
                 _ => set(knob.name) || in_command || chosen(&cwd, root, knob.files, knob.words),
             };
-            if !own {
+            // Never more than an outer preci gave.
+            let raises = outer_workers(knob.name).is_some_and(|most| workers >= most);
+            if !own && !raises {
                 limits.env.insert(knob.name.into(), workers.to_string());
             }
         }
@@ -157,6 +174,18 @@ pub fn limits(
                 .env
                 .insert("NODE_OPTIONS".into(), options.trim().to_string());
         }
+    }
+    // Say what is preci's, the outer one's as well. What the check's `env` sets is the person's.
+    let before = outer.len();
+    outer.retain(|name, _| !def.env.contains_key(*name));
+    let new: BTreeMap<&str, &str> = KNOBS
+        .iter()
+        .filter_map(|k| Some((k.name, limits.env.get(k.name)?.as_str())))
+        .collect();
+    if !new.is_empty() || outer.len() != before {
+        outer.extend(new);
+        let entries: Vec<String> = outer.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        limits.env.insert(SET.into(), entries.join(";"));
     }
     limits
 }

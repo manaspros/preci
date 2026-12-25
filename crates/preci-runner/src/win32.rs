@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -28,8 +28,9 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    QueryFullProcessImageNameW, SetPriorityClass,
 };
 use windows_sys::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
@@ -138,6 +139,48 @@ pub(crate) fn limit_job(job: &impl AsHandle, bytes: u64) -> bool {
         info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
         info.JobMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
     })
+}
+
+/// Whether a job around this process sets its priority, as the job of a lifted check does.
+/// `None`: Windows doesn't say.
+pub(crate) fn priority_is_limited() -> Option<bool> {
+    // One at a time: the second would take the first one's try for the priority to restore.
+    static ONE: Mutex<()> = Mutex::new(());
+    let own = limits_of(std::ptr::null_mut());
+    if own
+        .is_some_and(|i| i.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PRIORITY_CLASS != 0)
+    {
+        return Some(true);
+    }
+    // That was the innermost job only, and cargo and others make one of their own inside. So try:
+    // under a limit of any job around, asking for another priority changes nothing.
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: the handle of this process needs no closing, and the calls take no pointers.
+    unsafe {
+        let me = GetCurrentProcess();
+        let was = GetPriorityClass(me);
+        let other = match was {
+            IDLE_PRIORITY_CLASS => BELOW_NORMAL_PRIORITY_CLASS,
+            _ => IDLE_PRIORITY_CLASS,
+        };
+        if was == 0 || SetPriorityClass(me, other) == 0 {
+            return None;
+        }
+        let now = GetPriorityClass(me);
+        SetPriorityClass(me, was);
+        (now != 0).then_some(now == was)
+    }
+}
+
+/// Under a limit from outside, a creation flag counts for nothing. A limit of `job` itself does:
+/// below normal, for all of it, until it is lifted. A program in it can then set no other priority,
+/// not a lower one either, so without a limit from outside `job` gets none.
+pub(crate) fn hold_low(job: &impl AsHandle, limited_outside: bool) -> bool {
+    limited_outside
+        && change_limits(job, |info| {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+            info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        })
 }
 
 /// Normal priority for all of `job`, and for what it starts later. Its other limits stay.
@@ -298,4 +341,48 @@ fn committed_by(process: &OwnedHandle) -> Option<u64> {
         )
     };
     (ok != 0).then_some(counters.PrivateUsage as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use process_wrap::tokio::{CommandWrap, JobObject, JobObjectChild, KillOnDrop};
+    use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_lift_changes_the_priority_and_leaves_the_other_limits() {
+        let mut wrap = CommandWrap::with_new("cmd", |cmd| {
+            cmd.args(["/c", "ping -n 30 127.0.0.1 >nul"]);
+        });
+        wrap.wrap(KillOnDrop);
+        wrap.wrap(JobObject);
+        let child = wrap.spawn().unwrap();
+        let child: &dyn std::any::Any = child.as_ref();
+        let job = child.downcast_ref::<JobObjectChild>().unwrap().job_handle();
+        let limits = || limits_of(job.as_handle().as_raw_handle()).unwrap();
+
+        assert!(limit_job(job, 512 << 20));
+        // Without a limit from outside, a program in the job stays free to choose its priority.
+        assert!(!hold_low(job, false));
+        let free = limits().BasicLimitInformation.LimitFlags;
+        assert_eq!(free & JOB_OBJECT_LIMIT_PRIORITY_CLASS, 0);
+        assert!(hold_low(job, true));
+        let both = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        let low = limits();
+        assert_eq!(low.BasicLimitInformation.LimitFlags & both, both);
+        assert_eq!(
+            low.BasicLimitInformation.PriorityClass,
+            BELOW_NORMAL_PRIORITY_CLASS
+        );
+
+        assert!(lift_job(job));
+        let lifted = limits();
+        assert_eq!(lifted.BasicLimitInformation.LimitFlags & both, both);
+        assert_eq!(lifted.JobMemoryLimit, 512 << 20);
+        assert_eq!(
+            lifted.BasicLimitInformation.PriorityClass,
+            NORMAL_PRIORITY_CLASS
+        );
+    }
 }

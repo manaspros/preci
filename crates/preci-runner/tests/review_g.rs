@@ -547,7 +547,8 @@ async fn checks_run_with_a_low_priority() {
 }
 
 /// A program outside of the check asks. Beside other builds the check itself can get nothing done
-/// before preci lifts it.
+/// before preci lifts it. It asks once the program runs: where a job around preci sets the priority,
+/// a new process has that one for the few milliseconds until its own job has its limit.
 #[cfg(windows)]
 #[tokio::test]
 async fn checks_run_with_a_low_priority() {
@@ -557,9 +558,11 @@ async fn checks_run_with_a_low_priority() {
     let name = format!("preci-low-{}", std::process::id());
     let copy = room.file(&format!("{name}.exe"));
     preci_testkit::install_program(fake_tool_path(), &copy);
+    let started = room.file("started");
     let ask = format!(
-        "Set-Content '{}' x; while (-not ($p = Get-Process {name} -ErrorAction Ignore)) {{ Start-Sleep -Milliseconds 20 }}; $p.PriorityClass",
-        ready.display()
+        "Set-Content '{}' x; while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}; (Get-Process {name}).PriorityClass",
+        ready.display(),
+        started.display()
     );
     let asks = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", &ask])
@@ -569,11 +572,104 @@ async fn checks_run_with_a_low_priority() {
     while !ready.exists() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let check = def(&[&copy.to_string_lossy(), "--sleep-ms", "5000"]);
+    let (copy, started) = (copy.to_string_lossy(), started.to_string_lossy());
+    let check = def(&[&copy, "--touch-file", &started, "--sleep-ms", "5000"]);
     let (done, _) = room.run(vec![("t", check)]).await;
     assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
     let told = asks.wait_with_output().unwrap();
     assert_eq!(String::from_utf8_lossy(&told.stdout).trim(), "BelowNormal");
+}
+
+/// Puts this PowerShell into a job with a normal priority limit, which is what a preci outside
+/// does to a check that it lifts, and then runs the test binary in it.
+#[cfg(windows)]
+const IN_A_NORMAL_JOB: &str = r#"
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Job {
+    [StructLayout(LayoutKind.Sequential)] struct Basic {
+        public long a, b; public uint Flags; public UIntPtr c, d; public uint e; public UIntPtr f;
+        public uint Priority, g; }
+    [StructLayout(LayoutKind.Sequential)] struct Extended {
+        public Basic B; public ulong a, b, c, d, e, f; public UIntPtr g, h, i, j; }
+    [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr a, string n);
+    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr j, int c, ref Extended i, int n);
+    [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    public static bool Enter() {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        var info = new Extended();
+        info.B.Flags = 0x20; info.B.Priority = 0x20;
+        return SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(info))
+            && AssignProcessToJobObject(job, GetCurrentProcess());
+    }
+}
+'@
+if (-not [Job]::Enter()) { exit 9 }
+& $env:PRECI_TEST_EXE --exact $env:PRECI_TEST_NAME --nocapture
+exit $LASTEXITCODE
+"#;
+
+/// preci inside a check that the outer preci has lifted: its own checks still start low, and are
+/// lifted when they get nothing done themselves.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_check_in_a_lifted_job_starts_low_and_is_lifted_after_its_own_wait() {
+    let name = "a_check_in_a_lifted_job_starts_low_and_is_lifted_after_its_own_wait";
+    if std::env::var_os("PRECI_TEST_EXE").is_none() {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", IN_A_NORMAL_JOB])
+            .env("PRECI_TEST_EXE", std::env::current_exe().unwrap())
+            .env("PRECI_TEST_NAME", name)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let room = Room::new(None);
+    // It waits, so it gets next to no processor time: after 10 to 20 seconds preci lifts it.
+    let asks = def(&[
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "(Get-Process -Id $PID).PriorityClass; Start-Sleep 35; (Get-Process -Id $PID).PriorityClass",
+    ]);
+    let (done, _) = room.run(vec![("t", asks)]).await;
+    assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
+    let told = room.text("run/t.log");
+    let told: Vec<&str> = told.split_whitespace().collect();
+    assert_eq!(told, ["BelowNormal", "Normal"]);
+}
+
+/// A program in a check may still choose a lower priority, as any program here may. Where a job
+/// around the test forbids that, the check is held below normal instead.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_check_can_set_itself_to_idle_unless_a_limit_outside_forbids_it() {
+    let asks = [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "$me = Get-Process -Id $PID; $me.PriorityClass = 'Idle'; $me.Refresh(); $me.PriorityClass",
+    ];
+    let here = std::process::Command::new(asks[0])
+        .args(&asks[1..])
+        .output()
+        .unwrap();
+    let expected = match String::from_utf8_lossy(&here.stdout).trim() {
+        "Idle" => "Idle",
+        _ => "BelowNormal",
+    };
+    let room = Room::new(None);
+    let (done, _) = room.run(vec![("t", def(&asks))]).await;
+    assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
+    assert_eq!(room.text("run/t.log").trim(), expected);
 }
 
 /// Another process holds the folder and hangs. A check starts all the same.
