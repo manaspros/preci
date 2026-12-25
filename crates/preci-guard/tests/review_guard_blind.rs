@@ -198,3 +198,32 @@ fn new_files_that_git_does_not_name_are_said() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("CouldNotLook"), "{said}");
 }
+
+fn blind(flags: &[preci_core::report::GuardFlag]) -> bool {
+    flags.iter().any(|f| f.rule == GuardRule::CouldNotLook)
+}
+
+/// Without a commit there is nothing to compare with. git has nothing to answer, which is not the
+/// same as giving no answer.
+#[test]
+fn a_repo_without_a_commit_is_not_one_that_git_cannot_read() {
+    let fx = fixture("empty");
+    git(&fx.repo, &["checkout", "-q", "--orphan", "unborn"]);
+    fx.write("a.test.js", SKIPPED);
+    fx.write("pyproject.toml", "[tool.pytest]\naddopts = \"-q\"\n");
+    git(&fx.repo, &["add", "pyproject.toml"]);
+    for base in [None, Some("HEAD"), Some("no-such-branch")] {
+        let flags = evaluate(&fx.repo, base, &GuardConfig::default(), None, None);
+        assert!(!blind(&flags), "{base:?}: {flags:?}");
+    }
+}
+
+#[test]
+fn a_file_that_this_change_adds_has_no_older_form_and_that_is_an_answer() {
+    let fx = repo_with("a.test.js");
+    fx.write("pyproject.toml", "[tool.pytest]\naddopts = \"-q\"\n");
+    git(&fx.repo, &["add", "pyproject.toml"]);
+    fx.write("b.test.js", TEST);
+    let flags = evaluate(&fx.repo, Some("HEAD"), &GuardConfig::default(), None, None);
+    assert!(!blind(&flags), "{flags:?}");
+}

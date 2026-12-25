@@ -58,7 +58,7 @@ impl BaseWorktree {
         if !out.status.success() {
             bail!(
                 "git could not check out the base commit: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                preci_core::git::said(&String::from_utf8_lossy(&out.stderr))
             );
         }
         let mut wt = BaseWorktree {

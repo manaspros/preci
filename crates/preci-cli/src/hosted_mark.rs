@@ -11,14 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use preci_agents::claude::hook::LeftOut;
+use preci_agents::claude::hook::{LeftOut, Verdict as Answer};
 use preci_agents::signoff::{is_pushed, other_files};
 use preci_core::config::{Config, Os, PullRequests};
-use preci_core::git::Repo;
+use preci_core::git::{self, GitError, Repo, with_next_step};
 use preci_core::paths::PreciPaths;
 use preci_core::proc::{Held, Input, command};
 use preci_core::repo_name::RepoName;
 use preci_core::report::{CheckResult, CheckStatus, RunReport, SkipReason, name_some};
+use preci_core::retry::PAUSE;
 use preci_discover::skip::{self, Computer, Event, Now, VARIABLE, Verdict};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -88,33 +89,39 @@ pub(crate) fn default_branch(repo: &Repo) -> Option<(String, String)> {
 }
 
 /// The workflow files of `rev`, by name.
-pub(crate) fn workflow_files(repo: &Repo, rev: &str) -> Vec<(String, String)> {
+pub(crate) fn workflow_files(repo: &Repo, rev: &str) -> git::Result<Vec<(String, String)>> {
     const FOLDER: &str = ".github/workflows/";
-    let out = repo
-        .command()
-        .args(["ls-tree", "--name-only", "-z", rev, "--", FOLDER])
-        .held_output(Input::Nothing);
-    let Ok(out) = out else { return vec![] };
-    let listed = String::from_utf8_lossy(&out.stdout).into_owned();
-    listed
-        .split('\0')
-        .filter(|path| path.ends_with(".yml") || path.ends_with(".yaml"))
-        .filter_map(|path| {
-            let text = repo.show(rev, path).ok()??;
-            Some((path.strip_prefix(FOLDER)?.to_string(), text))
-        })
-        .collect()
+    let listed = repo.git_ok(&["ls-tree", "--name-only", "-z", rev, "--", FOLDER])?;
+    let mut files = Vec::new();
+    for path in listed.split('\0') {
+        let Some(name) = path.strip_prefix(FOLDER) else {
+            continue;
+        };
+        if !name.ends_with(".yml") && !name.ends_with(".yaml") {
+            continue;
+        }
+        match repo.show(rev, path) {
+            Ok(Some(text)) => files.push((name.to_string(), text)),
+            // preci never prepared such a file.
+            Ok(None) | Err(GitError::NotUtf8 { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(files)
 }
 
 /// Whether some workflow of `HEAD` asks for a mark. Without one there is nothing to do or to say.
-pub(crate) fn wanted(repo: &Repo) -> bool {
-    asks(repo, "HEAD")
+pub(crate) fn wanted(repo: &Repo) -> git::Result<bool> {
+    match repo.head_if_any()? {
+        Some(head) => asks(repo, &head),
+        None => Ok(false),
+    }
 }
 
 /// Whether some workflow of commit `rev` asks for a mark.
-pub(crate) fn asks(repo: &Repo, rev: &str) -> bool {
+pub(crate) fn asks(repo: &Repo, rev: &str) -> git::Result<bool> {
     let has = |(_, text): &(String, String)| text.contains(VARIABLE);
-    workflow_files(repo, rev).iter().any(has)
+    Ok(workflow_files(repo, rev)?.iter().any(has))
 }
 
 /// For a person: how far the skipping is set up. `None` when no workflow of `HEAD` asks for it.
@@ -126,13 +133,10 @@ pub(crate) struct State {
 
 impl State {
     pub fn of(repo: &Repo) -> Option<State> {
-        if !wanted(repo) {
+        if !wanted(repo).unwrap_or(false) {
             return None;
         }
-        let there = default_branch(repo).filter(|(rev, _)| {
-            let mut files = workflow_files(repo, rev).into_iter();
-            !files.any(|(_, text)| text.contains(VARIABLE))
-        });
+        let there = default_branch(repo).filter(|(rev, _)| !asks(repo, rev).unwrap_or(false));
         Some(State {
             waits_for: there.map(|(_, name)| name),
             last: Mark::last(repo),
@@ -329,21 +333,65 @@ pub(crate) fn looked() -> bool {
 
 static LOOKED: AtomicBool = AtomicBool::new(false);
 
+/// The answer to a push when GitHub may have an old mark of its commit, and nothing here says that the
+/// commit passed. GitHub would skip jobs that fail, so the push is held.
+pub(crate) fn not_sure(why: &str) -> Box<Answer> {
+    let why = with_next_step(why, "Push again. If it happens again, run `preci doctor`.");
+    let text = format!(
+        "preci: this push was blocked. GitHub may skip jobs that did not pass here, because preci couldn't look for an old mark of this commit: {why}\n"
+    );
+    Box::new(Answer {
+        stuck: true,
+        ..Answer::held(text)
+    })
+}
+
 /// `commits` are about to be pushed, and nothing here says that they passed. So GitHub runs all jobs,
-/// also when an earlier try to push them left a mark. Returns what to say when that isn't certain.
-pub(crate) fn forget(repo: &Repo, commits: &[String], remote: Option<&str>) -> Option<String> {
-    let time = Time::new();
-    let (of, commits) = (repo.clone(), commits.to_vec());
-    let remote = remote.unwrap_or("origin").to_string();
-    time.limit(move |time| {
-        let name = RepoName::of_remote(&of, &remote).filter(|n| n.host() == "github.com")?;
-        for commit in commits.iter().filter(|c| asks(&of, c)) {
-            let gh = Gh::new(&of, &name, "git push").with_limit(time.left());
-            take_away(&of, &gh, name.slug(), commit, time);
+/// also when an earlier try to push them left a mark. `Err`: that isn't certain, so the push is held.
+pub(crate) fn forget(
+    repo: &Repo,
+    commits: &[String],
+    remote: Option<&str>,
+) -> Result<(), Box<Answer>> {
+    let unsure = |e: GitError| not_sure(&e.in_short());
+    let mut asking = Vec::new();
+    for commit in commits {
+        if asks(repo, commit).map_err(unsure)? {
+            asking.push(commit.clone());
         }
-        Some(())
+    }
+    if asking.is_empty() {
+        return Ok(());
+    }
+    let name = RepoName::read_of_remote(repo, remote.unwrap_or("origin")).map_err(unsure)?;
+    let Some(name) = name.filter(|n| n.host() == "github.com") else {
+        return Ok(());
+    };
+    // Only GitHub is asked now, and it has a limit. What it doesn't answer in time stays open.
+    let time = Time::new();
+    for commit in &asking {
+        time.may_have(commit, name.slug(), false);
+    }
+    let of = repo.clone();
+    time.limit(move |time| {
+        for commit in &asking {
+            let gh = Gh::new(&of, &name, "git push");
+            take_away(&of, &gh.with_limit(time.left()), name.slug(), commit, time);
+            if time.has_open(commit) && !time.is_over() {
+                std::thread::sleep(PAUSE);
+                let gh = Gh::new(&of, &name, "git push").with_limit(time.left());
+                take_away(&of, &gh, name.slug(), commit, time);
+            }
+        }
     });
-    time.and_open(None)
+    let open = time.open.lock().map(|o| o.clone()).unwrap_or_default();
+    match open.first() {
+        None => Ok(()),
+        Some(first) => Err(Box::new(Answer::held(format!(
+            "preci: this push was blocked, because GitHub may skip jobs that did not pass here. {}\n",
+            first.text()
+        )))),
+    }
 }
 
 /// Set the mark for `HEAD`, which is about to be pushed to `branches` of `remote` and whose checks
@@ -353,15 +401,19 @@ pub(crate) fn before_push(
     branches: &[String],
     remote: Option<&str>,
 ) -> Option<String> {
-    LOOKED.store(true, Ordering::SeqCst);
     let time = Time::new();
     let (repo, branches) = (repo.clone(), branches.to_vec());
     let remote = remote.unwrap_or("origin").to_string();
-    let said = time.limit(move |time| set_mark(&repo, &branches, &remote, time));
-    let said = said.unwrap_or_else(|| {
-        let wanted = time.wanted.load(Ordering::SeqCst);
-        wanted.then(|| runs_all(TOO_LONG))
-    });
+    let said = match time.limit(move |time| set_mark(&repo, &branches, &remote, time)) {
+        Some(Ok(said)) => said,
+        // git can't tell, so [`forget`] has to look for an old mark.
+        Some(Err(_)) => return None,
+        None => {
+            let wanted = time.wanted.load(Ordering::SeqCst);
+            wanted.then(|| runs_all(TOO_LONG))
+        }
+    };
+    LOOKED.store(true, Ordering::SeqCst);
     time.and_open(said)
 }
 
@@ -369,19 +421,30 @@ fn runs_all(why: &str) -> String {
     format!("preci: GitHub runs all jobs of this push: {why}")
 }
 
-fn set_mark(repo: &Repo, branches: &[String], remote: &str, time: &Time) -> Option<String> {
-    let files = workflow_files(repo, "HEAD");
+fn set_mark(
+    repo: &Repo,
+    branches: &[String],
+    remote: &str,
+    time: &Time,
+) -> git::Result<Option<String>> {
+    let files = workflow_files(repo, "HEAD")?;
     if !files.iter().any(|(_, text)| text.contains(VARIABLE)) {
-        return None;
+        return Ok(None);
     }
-    let (rev, default) = default_branch(repo)?;
+    let Some(rev) = repo.default_branch()? else {
+        return Ok(None);
+    };
+    let default = rev.strip_prefix("origin/").unwrap_or(&rev).to_string();
     // The default branch always runs in full.
     let branches: Vec<&String> = branches.iter().filter(|b| **b != default).collect();
     if branches.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let name = RepoName::of_remote(repo, remote).filter(|n| n.host() == "github.com")?;
-    let head = repo.head().ok()?;
+    let name = RepoName::read_of_remote(repo, remote)?;
+    let Some(name) = name.filter(|n| n.host() == "github.com") else {
+        return Ok(None);
+    };
+    let head = repo.head()?;
     time.wanted.store(true, Ordering::SeqCst);
     let gh = Gh::new(repo, &name, "git push").with_limit(time.left());
     // A mark from before is about another look: `main` may have moved since then, or a check may fail
@@ -392,10 +455,10 @@ fn set_mark(repo: &Repo, branches: &[String], remote: &str, time: &Time) -> Opti
     });
     let ready = match found {
         Ok(ready) => ready,
-        Err(said) => return said,
+        Err(said) => return Ok(said),
     };
     if time.is_over() {
-        return Some(runs_all(TOO_LONG));
+        return Ok(Some(runs_all(TOO_LONG)));
     }
     // All questions share the time that a push waits.
     let gh = gh.with_limit(time.left());
@@ -422,14 +485,14 @@ fn set_mark(repo: &Repo, branches: &[String], remote: &str, time: &Time) -> Opti
         } else if refused {
             time.close(&head);
         }
-        return Some(runs_all(&match e {
+        return Ok(Some(runs_all(&match e {
             GhError::NoRight | GhError::NotFound => format!(
                 "your `gh` login may not write to {}, so preci can't tell it what passed here. Ask for write access, or run `gh auth status`.",
                 name.slug()
             ),
             _ if time.is_over() => TOO_LONG.into(),
             e => gh.explain(&e),
-        }));
+        })));
     }
     // It has the new value now, whatever became of the old one.
     time.close(&head);
@@ -444,7 +507,7 @@ fn set_mark(repo: &Repo, branches: &[String], remote: &str, time: &Time) -> Opti
         let _ = preci_core::atomic::write(&Mark::file(repo), text);
     }
     clean_later(repo, remote);
-    Some(ready.said)
+    Ok(Some(ready.said))
 }
 
 /// A mark that can be set.
@@ -481,7 +544,10 @@ fn look(
     if let Some(why) = not_whole(repo, "HEAD") {
         return all(format!("{why}."));
     }
-    let there = workflow_files(repo, rev);
+    let there = match workflow_files(repo, rev) {
+        Ok(there) => there,
+        Err(e) => return all(with_next_step(&e.in_short(), "Run `git status`.")),
+    };
     let verdicts = skip::judge(
         &repo.root,
         files,
@@ -714,11 +780,24 @@ pub(crate) fn wants_newest(gh: &Gh, branch: &str) -> bool {
 pub(crate) fn before_pull_request(repo: &Repo) -> Option<LeftOut> {
     let time = Time::new();
     let of = repo.clone();
-    let done = time.limit(move |time| take_back(&of, time));
+    let done = match time.limit(move |time| take_back(&of, time)) {
+        Some(Err(e)) => {
+            let why = with_next_step(
+                &e.in_short(),
+                "Run your command again. If it happens again, run `preci doctor`.",
+            );
+            let text = format!(
+                "preci: this was blocked. GitHub may skip jobs of this pull request that nobody ran with the newest commits of the default branch, and preci couldn't look for that: {why}\n"
+            );
+            return Some(LeftOut { text, holds: true });
+        }
+        Some(Ok(done)) => Some(done),
+        None => None,
+    };
     let done = done.unwrap_or_else(|| {
         // Whether there is such a mark is known only for one from here.
         let last = Mark::last(repo).filter(|m| m.pulls);
-        let commits = [repo.head().ok(), tracked(repo)];
+        let commits = [repo.head().ok(), tracked(repo).ok().flatten()];
         let last = last.filter(|m| commits.contains(&Some(m.commit.clone())));
         let name = RepoName::of_remote(repo, "origin");
         let why = "GitHub took more than 5 seconds.".to_string();
@@ -778,25 +857,30 @@ enum Taken {
 }
 
 /// The commit of the current branch that was pushed last, as far as this clone knows.
-fn tracked(repo: &Repo) -> Option<String> {
-    let branch = repo.current_branch().ok()??;
-    repo.commit_of(&format!("refs/remotes/origin/{branch}"))
-        .ok()
-        .flatten()
+fn tracked(repo: &Repo) -> git::Result<Option<String>> {
+    match repo.current_branch()? {
+        Some(branch) => repo.commit_of(&format!("refs/remotes/origin/{branch}")),
+        None => Ok(None),
+    }
 }
 
 /// The pull request is about what GitHub has of the branch, and there may be a newer commit here, which
 /// `gh` pushes first.
-fn take_back(repo: &Repo, time: &Time) -> Vec<Taken> {
-    let head = repo.head().ok();
-    let local: Vec<String> = head.into_iter().chain(tracked(repo)).collect();
-    if !local.iter().any(|commit| asks(repo, commit)) {
-        return vec![];
+fn take_back(repo: &Repo, time: &Time) -> git::Result<Vec<Taken>> {
+    let head = repo.head_if_any()?;
+    let local: Vec<String> = head.into_iter().chain(tracked(repo)?).collect();
+    let mut asked = false;
+    for commit in &local {
+        asked = asked || asks(repo, commit)?;
     }
-    let name = RepoName::of_remote(repo, "origin").filter(|n| n.host() == "github.com");
-    let (Some(name), Some((_, default))) = (name, default_branch(repo)) else {
-        return vec![];
+    if !asked {
+        return Ok(vec![]);
+    }
+    let name = RepoName::read_of_remote(repo, "origin")?.filter(|n| n.host() == "github.com");
+    let (Some(name), Some(rev)) = (name, repo.default_branch()?) else {
+        return Ok(vec![]);
     };
+    let default = rev.strip_prefix("origin/").unwrap_or(&rev);
     let mut commits = local;
     if let Ok(Some(branch)) = repo.current_branch() {
         let gh = Gh::new(repo, &name, "gh pr create").with_limit(time.left());
@@ -807,13 +891,13 @@ fn take_back(repo: &Repo, time: &Time) -> Vec<Taken> {
     }
     commits.sort();
     commits.dedup();
-    std::thread::scope(|scope| {
+    Ok(std::thread::scope(|scope| {
         let all: Vec<_> = commits
             .iter()
-            .map(|commit| scope.spawn(|| take_back_one(repo, &name, &default, commit, time)))
+            .map(|commit| scope.spawn(|| take_back_one(repo, &name, default, commit, time)))
             .collect();
         all.into_iter().filter_map(|t| t.join().ok()?).collect()
-    })
+    }))
 }
 
 fn take_back_one(
@@ -913,7 +997,7 @@ fn has_main(repo: &Repo, gh: &Gh, default: &str, commit: &str) -> Result<(), Str
 
 /// The run that vouches for `HEAD`, or why there is none.
 fn passing_run(repo: &Repo, rev: &str, default: &str) -> Result<(RunReport, Config), String> {
-    let git = |e: preci_core::git::GitError| format!("{e}. Run `git status`.");
+    let git = |e: GitError| with_next_step(&e.in_short(), "Run `git status`.");
     if is_pushed(repo, "HEAD").map_err(|e| e.to_string())? {
         // A run there may have failed, and a skipped job would hide that behind a success.
         return Err("this commit was on GitHub before.".into());

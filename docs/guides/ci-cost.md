@@ -199,7 +199,8 @@ are not changed.
 
 Before each new look preci takes away what GitHub still has about the same commit from an earlier
 try. When that fails, or when GitHub doesn't answer in time, preci says so and names the command that
-does it: `gh variable delete`. A push with `git push --no-verify` asks preci nothing, so a commit
+does it: `gh variable delete`. If the commit didn't pass this time, the push is held until that is
+done, also with `mode: warn`, because GitHub would skip jobs that fail. A push with `git push --no-verify` asks preci nothing, so a commit
 that passed before is still skipped then.
 
 GitHub gives a run at most 256 KB of variables, and leaves out the last ones in the alphabet above

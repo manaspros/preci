@@ -314,7 +314,9 @@ fn section_changed(
 ) -> bool {
     let before_path = c.old_path.as_deref().unwrap_or(&c.path);
     let before = repo.show(from, before_path).unwrap_or_else(|e| {
-        blind.get_or_insert_with(|| e.in_short());
+        if !no_commit(repo) {
+            blind.get_or_insert_with(|| e.in_short());
+        }
         None
     });
     let before = before.unwrap_or_default();
@@ -356,6 +358,12 @@ fn glob_set<'a>(patterns: impl IntoIterator<Item = &'a str>) -> GlobSet {
         }
     }
     b.build().unwrap_or_else(|_| GlobSet::empty())
+}
+
+/// A repo without a commit has nothing to compare with: git then has no diff and no old file to
+/// give, which is not the same as giving no answer.
+fn no_commit(repo: &Repo) -> bool {
+    matches!(repo.head_if_any(), Ok(None))
 }
 
 fn git(repo: &Repo, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -432,7 +440,9 @@ fn collect_changes(repo: &Repo, from: &str, blind: &mut Option<String>) -> Vec<F
             }
         }
         Err(why) => {
-            blind.get_or_insert(why);
+            if !no_commit(repo) {
+                blind.get_or_insert(why);
+            }
         }
     }
     let mut untracked = Vec::new();

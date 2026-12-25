@@ -303,7 +303,7 @@ pub(crate) fn as_committed(mut cmd: Command) -> Command {
     for setting in [
         "core.hooksPath=/dev/null",
         "core.sparseCheckout=false",
-        "core.fsmonitor=false",
+        "core.fsmonitor=",
         "core.untrackedCache=false",
         "core.ignoreStat=false",
         "submodule.recurse=false",
@@ -328,10 +328,10 @@ fn succeeded(out: &Output, what: &str) -> Result<()> {
     if out.status.success() {
         return Ok(());
     }
-    bail!(
-        "git could not {what}: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    )
+    let why = preci_core::git::said(&String::from_utf8_lossy(&out.stderr));
+    let step = "Try again. If it happens again, run `preci doctor`.";
+    let text = preci_core::git::with_next_step(&format!("git could not {what}: {why}"), step);
+    bail!("{}", text.trim_end_matches('.'))
 }
 
 fn line(bytes: &[u8]) -> String {

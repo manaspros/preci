@@ -66,7 +66,7 @@ pub fn hosted(args: HostedArgs) -> i32 {
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     if let Some(What::Clean { remote }) = &args.what {
         return match crate::hosted_mark::clean(&repo, remote) {
@@ -120,7 +120,7 @@ pub(crate) fn undecided(repo: &Repo) -> bool {
     GitHub::of(repo).is_ok()
         && !plan::workflow_texts(repo).is_empty()
         && Off::of(repo).is_none()
-        && !crate::hosted_mark::wanted(repo)
+        && !crate::hosted_mark::wanted(repo).unwrap_or(true)
         && hook.is_ok_and(|now| now.part("git-hook").works)
 }
 

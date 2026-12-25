@@ -6,7 +6,10 @@
 //! With the file `fail-at` beside it, the call with that number fails, counted from 1, and so does the
 //! same question later, as when a file stays locked. The calls in between work. With the file `once`
 //! only the one call fails. `fail-with` has the exit code in its first line, then what git says.
-//! `call-1` and so on hold each call as JSON.
+//! `call-1` and so on hold each call as JSON. `fail-on` is a text: every call that has it fails.
+//!
+//! With the file `like-2.30` it is as old as preci takes it: `rev-parse` prints an option that it
+//! doesn't know, and goes on. `--path-format` came with git 2.31.
 
 use std::io::Write;
 use std::path::Path;
@@ -17,12 +20,14 @@ fn main() -> ExitCode {
     let me = std::env::current_exe().expect("own path");
     let beside = me.parent().expect("own folder");
     let real = std::fs::read_to_string(beside.join("real-git")).expect("read real-git");
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Ok(at) = std::fs::read_to_string(beside.join("fail-at")) {
         let call = format!("{args:?}");
         let number = number(beside, &call).to_string();
         let failing = std::fs::read_to_string(beside.join(format!("call-{}", at.trim())));
+        let text = std::fs::read_to_string(beside.join("fail-on"));
         if at.trim() == number
+            || text.is_ok_and(|text| call.contains(&text))
             || (!beside.join("once").exists() && failing.is_ok_and(|failing| failing == call))
         {
             let answer = std::fs::read_to_string(beside.join("fail-with")).unwrap_or_default();
@@ -32,6 +37,15 @@ fn main() -> ExitCode {
             eprintln!("{said}");
             return ExitCode::from(code.parse::<u8>().expect("an exit code"));
         }
+    }
+    if beside.join("like-2.30").exists() && args.iter().any(|a| a == "rev-parse") {
+        args.retain(|arg| {
+            let unknown = arg.to_string_lossy().starts_with("--path-format");
+            if unknown {
+                println!("{}", arg.to_string_lossy());
+            }
+            !unknown
+        });
     }
     let status = Command::new(real.trim())
         .args(&args)

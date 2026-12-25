@@ -17,6 +17,7 @@ use preci_agents::cursor::CursorPart;
 use preci_agents::verify::{EditState, edit_state};
 use preci_agents::{Edit, InstallCtx, Part, codex, copilot, cursor};
 use preci_core::config::{Mode, Trigger};
+use preci_core::git::{GitError, Repo};
 
 use super::{CliBackend, OutputMode, emit, force_panic_for_tests, log_error, payload_cwd};
 use super::{NOT_HEAD_NOTE, others_note, quiet_panics, read_stdin};
@@ -435,9 +436,9 @@ pub fn git_hook(args: GitHookArgs) -> i32 {
         // It goes out without a good word about it, so an old one doesn't count any more.
         if verdict.goes.is_some()
             && !crate::hosted_mark::looked()
-            && let Some(line) = forget(&refs, remote.as_deref())
+            && let Err(held) = forget(&refs, remote.as_deref())
         {
-            verdict.text.push_str(&format!("{line}\n"));
+            verdict = *held;
         }
         verdict
     })
@@ -676,8 +677,9 @@ fn check_head(mode: Mode, remote: Option<&str>, refs: &str) -> Result<Verdict, B
     })
 }
 
-/// Take away what GitHub has about the commits that `refs` sends to branches.
-fn forget(refs: &str, remote: Option<&str>) -> Option<String> {
+/// Take away what GitHub has about the commits that `refs` sends to branches. `Err`: it may still
+/// have something.
+fn forget(refs: &str, remote: Option<&str>) -> Result<(), Box<Verdict>> {
     let commits: Vec<String> = refs
         .lines()
         .filter_map(|line| {
@@ -690,9 +692,14 @@ fn forget(refs: &str, remote: Option<&str>) -> Option<String> {
         })
         .collect();
     if commits.is_empty() {
-        return None;
+        return Ok(());
     }
-    crate::hosted_mark::forget(&super::repo_at(None).ok()??, &commits, remote)
+    match super::dir_of(None).map(|dir| Repo::discover(&dir)) {
+        Ok(Ok(Some(repo))) => crate::hosted_mark::forget(&repo, &commits, remote),
+        // preci never sent a mark for a repo that git refuses.
+        Ok(Ok(None) | Err(GitError::NotTrusted { .. })) | Err(_) => Ok(()),
+        Ok(Err(e)) => Err(crate::hosted_mark::not_sure(&e.in_short())),
+    }
 }
 
 /// Tell GitHub which hosted jobs passed here, for the branches that get HEAD.

@@ -6,6 +6,7 @@
 //! Debug builds only: approving, polling and the wait for a push are shortened by test hooks.
 #![cfg(debug_assertions)]
 
+mod failing_git;
 #[path = "../../preci-client/tests/support/mod.rs"]
 mod support;
 
@@ -15,6 +16,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use failing_git::FailingGit;
 use preci_attest::dsse::Envelope;
 use preci_attest::keys::{PublicKey, SecretKey};
 use preci_attest::statement::{Outcome, RunResult, RunStatement, open_run};
@@ -2216,35 +2218,7 @@ fn without_a_base_nothing_is_signed() {
 
 // ---- what can't be read ---------------------------------------------------------------------
 
-/// A git that notes its calls and lets one question fail, first on `PATH`.
-struct FailingGit(TempDir);
-
 impl FailingGit {
-    /// The call with the number `at`, counted from 1, ends with `answer`: an exit code and what git
-    /// says. The same question later does, too.
-    fn new(at: usize, (code, said): (i32, &str)) -> FailingGit {
-        let dir = tempfile::tempdir().unwrap();
-        let name = format!("git{}", std::env::consts::EXE_SUFFIX);
-        let path = std::env::var_os("PATH").unwrap();
-        let real = std::env::split_paths(&path)
-            .map(|d| d.join(&name))
-            .find(|p| p.is_file())
-            .unwrap();
-        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-        write("real-git", real.to_str().unwrap());
-        write("fail-with", &format!("{code}\n{said}"));
-        write("fail-at", &at.to_string());
-        preci_testkit::install_program(preci_stubs::git_path(), dir.path().join(&name));
-        FailingGit(dir)
-    }
-
-    fn put_on_path(&self, cmd: &mut Command) {
-        let path = std::env::var_os("PATH").unwrap();
-        let folders =
-            std::iter::once(self.0.path().to_path_buf()).chain(std::env::split_paths(&path));
-        cmd.env("PATH", std::env::join_paths(folders).unwrap());
-    }
-
     /// The questions so far, without the options that are for all of git.
     fn questions(&self) -> Vec<Vec<String>> {
         let read = |at: usize| std::fs::read(self.0.path().join(format!("call-{at}"))).ok();
@@ -2408,8 +2382,16 @@ fn sweep(c: &Clone, who: &str, turn: usize) -> (Vec<String>, usize) {
             .map(|(at, (code, said), question)| (at, code, question, run(*at, (*code, said))))
             .collect();
         for (at, code, question, (_git, child)) in runs {
-            if let (true, said) = passed(child) {
-                wrong.push(format!("call {at}, `git {question}` ends {code}: {said}"));
+            let (passes, said) = passed(child);
+            let what = format!("call {at}, `git {question}` ends {code}");
+            // Without a run there is one line that ends with the next command.
+            if ["verify", "run"].contains(&who) && said.starts_with("preci: ") {
+                let waits = "preci: waiting for another verified run";
+                let error = said.lines().filter(|line| !line.starts_with(waits));
+                has_one_next_step(&what, &error.collect::<Vec<_>>().join("\n"));
+            }
+            if passes {
+                wrong.push(format!("{what}: {said}"));
             }
         }
     }
@@ -2662,13 +2644,7 @@ fn an_old_policy_that_warns_does_not_let_an_error_through() {
 /// The files that preci only searches for checks belong to other tools.
 #[test]
 fn a_repo_that_does_not_use_preci_is_never_held_by_what_it_searches() {
-    let bare = || {
-        let c = Clone::new("version: 1\n");
-        git(c.path(), &["rm", "-q", ".preci.yml"]);
-        git(c.path(), &["commit", "-q", "-m", "no preci here"]);
-        git(c.path(), &["push", "-q", "origin", "HEAD:main"]);
-        c
-    };
+    let bare = repo_without_preci;
     let latin = b"# caf\xe9\nhello:\n\techo hello\n";
     let as_before = |c: &Clone| {
         for who in ["git", "claude"] {
@@ -2756,6 +2732,170 @@ fn half_a_saved_policy_holds_the_push_also_with_checks_of_its_own() {
     std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
     c.preci(&["doctor"]).output().unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), whole);
+}
+
+/// Such a repo doesn't use preci.
+fn repo_without_preci() -> Clone {
+    let c = Clone::new("version: 1\n");
+    git(c.path(), &["rm", "-q", ".preci.yml"]);
+    git(c.path(), &["commit", "-q", "-m", "no preci here"]);
+    git(c.path(), &["push", "-q", "origin", "HEAD:main"]);
+    c
+}
+
+/// It is what `preci doctor` and the docs ask for.
+#[test]
+fn git_2_30_is_enough() {
+    let old = || {
+        let git = FailingGit::new(0, (0, ""));
+        std::fs::write(git.0.path().join("like-2.30"), "").unwrap();
+        git
+    };
+    let with_old = |c: &Clone, who: &str| {
+        let git = old();
+        let answer = c.passes(who, |cmd| git.put_on_path(cmd));
+        // There it is the name of a program that git starts.
+        for at in 1..=git.questions().len() {
+            let call = std::fs::read_to_string(git.0.path().join(format!("call-{at}"))).unwrap();
+            assert!(!call.contains("core.fsmonitor=false"), "{call}");
+        }
+        answer
+    };
+    let c = repo_without_preci();
+    let red = repo_with_a_red_check();
+    let green = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+    for who in ["git", "claude"] {
+        assert_eq!(with_old(&c, who), (true, String::new()), "{who}");
+        let (passes, said) = with_old(&red, who);
+        assert!(!passes && said.contains("test"), "{who}: {said}");
+        assert!(!said.contains("nothing could be checked"), "{who}: {said}");
+        let (passes, said) = with_old(&green, who);
+        assert!(passes, "{who}: {said}");
+        assert!(!said.contains("nothing was checked"), "{who}: {said}");
+    }
+    // From a subfolder, also of a linked worktree: all of them have one place for the runs.
+    let runs = || std::fs::read_dir(green.path().join(".git/preci/runs")).map_or(0, |d| d.count());
+    let place = tempfile::tempdir().unwrap();
+    let linked = place.path().join("linked");
+    let args = [
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+    ];
+    git(green.path(), &args);
+    for root in [green.path(), &linked] {
+        let sub = root.join("some/folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let before = runs();
+        let git = old();
+        let mut cmd = green.preci(&["run"]);
+        git.put_on_path(cmd.current_dir(&sub));
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        assert!(runs() > before, "{}: {}", sub.display(), text(&out));
+        assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+    }
+}
+
+/// git works without them, and says so next to each answer.
+#[test]
+fn a_broken_helper_file_of_git_holds_nothing() {
+    let dead_alternates = |c: &Clone| {
+        c.write(".git/objects/info/alternates", "/no/such/folder/objects\n");
+    };
+    let cut_graph = |c: &Clone| {
+        git(c.path(), &["commit-graph", "write", "--reachable"]);
+        let graph = c.path().join(".git/objects/info/commit-graph");
+        let start = std::fs::read(&graph).unwrap()[..100].to_vec();
+        std::fs::remove_file(&graph).unwrap();
+        std::fs::write(&graph, start).unwrap();
+    };
+    let breaks: [&dyn Fn(&Clone); 2] = [&dead_alternates, &cut_graph];
+    for (i, break_it) in breaks.into_iter().enumerate() {
+        let c = repo_without_preci();
+        let red = repo_with_a_red_check();
+        let green = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+        for c in [&c, &red, &green] {
+            break_it(c);
+        }
+        for who in ["git", "claude"] {
+            assert_eq!(c.passes(who, |_| {}), (true, String::new()), "{i} {who}");
+            let (passes, said) = red.passes(who, |_| {});
+            assert!(!passes && said.contains("test"), "{i} {who}: {said}");
+            assert!(!said.contains("nothing could be"), "{i} {who}: {said}");
+            let (passes, said) = green.passes(who, |_| {});
+            assert!(passes, "{i} {who}: {said}");
+            assert!(!said.contains("nothing was checked"), "{i} {who}: {said}");
+        }
+        // What is really missing is still missed.
+        let id = git(red.path(), &["rev-parse", "origin/main^{tree}"]);
+        let object = red.path().join(".git/objects");
+        std::fs::remove_file(object.join(&id[..2]).join(&id[2..])).unwrap();
+        for who in ["git", "claude", "verify"] {
+            let (passes, said) = red.passes(who, |_| {});
+            assert!(!passes, "{i} {who}: {said}");
+        }
+    }
+}
+
+/// One reason and one command. For a person, git's own way around the hook is no second one.
+#[track_caller]
+fn has_one_next_step(what: &str, said: &str) {
+    let own: Vec<&str> = said
+        .lines()
+        .filter(|line| !line.contains("git push --no-verify"))
+        .collect();
+    assert_eq!(own.len(), 1, "{what}: {said}");
+    assert!(!own[0].contains(".."), "{what}: {said}");
+    let commands = own[0].matches("un `").count();
+    assert_eq!(commands, 1, "{what}: {said}");
+    let last = own[0].rsplit(". ").next().unwrap();
+    assert!(last.contains("un `"), "{what}: {said}");
+}
+
+/// Which files the commit would have, only that program knows.
+#[test]
+fn a_filter_whose_program_is_missing_is_named() {
+    let c = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+    git(c.path(), &["config", "filter.strip.clean", "no-such-strip"]);
+    c.write(".gitattributes", "*.txt filter=strip\n");
+    c.write("feature.txt", "two\n");
+    for who in ["git", "claude"] {
+        let (passes, said) = c.passes(who, |_| {});
+        assert!(!passes, "{who}: {said}");
+        assert!(said.contains("the filter `no-such-strip`"), "{who}: {said}");
+        has_one_next_step(who, &said);
+    }
+}
+
+#[test]
+fn what_is_locked_gives_one_next_step() {
+    let (_org, org) = org_repo_with_a_red_check();
+    // Only the checks of its own come from the file.
+    let own = repo_with_a_red_check();
+    let mut without_a_run = 0;
+    for (c, file) in [
+        (&org, ".git/index"),
+        (&org, ".git/HEAD"),
+        (&own, ".preci.yml"),
+    ] {
+        for who in ["git", "claude", "verify", "run"] {
+            let (cmd, input) = c.asked(who);
+            let _held = preci_testkit::hold(&c.path().join(file));
+            let (passes, said) = passed(start(cmd, &input));
+            assert!(!passes, "{who}, {file}: {said}");
+            println!("{who}, {file}: {said}");
+            // `verify` checks a clean copy, which doesn't need the index. A push is checked with the
+            // approved config, which doesn't need the file.
+            if said.starts_with("preci: ") {
+                has_one_next_step(&format!("{who}, {file}"), &said);
+                without_a_run += 1;
+            }
+        }
+    }
+    assert!(without_a_run > 6, "{without_a_run}");
 }
 
 /// Two histories without a common commit, and a git that also writes a trace.
