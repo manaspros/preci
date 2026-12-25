@@ -89,11 +89,28 @@ One such command is enough for the whole step. A step that is known to check not
 and then runs a check, such as `pip install` and `pytest`, `preci init` names the check, and you can add
 it as a check of its own.
 
-For `npm run lint` and the like, preci also reads the script in `package.json`, with its `pre` and `post`
-scripts and those that it runs, also in other packages of a workspace and behind `run-s`, `concurrently`,
-`turbo` or `nx`. A script that changes files or publishes doesn't run here: for `eslint . --fix`, preci takes
-`npx eslint .`, which only looks. Targets of a Makefile, justfile, Taskfile or mise, scripts of composer and
-script files such as `bin/test` are read in the same way.
+### What preci reads in your scripts
+
+`npm run lint` says little, so preci reads what it runs, through every level, by the same rule as a step.
+What it can't read or doesn't know doesn't run here. `preci init` offers it, with the text.
+
+| Source | Read | Not read, so only offered |
+|---|---|---|
+| `package.json` | the script, its `pre` and `post` scripts, scripts in other packages of a workspace, `run-s`, `run-p`, `concurrently`, `turbo` with `dependsOn` | `nx`, `moon`, a workspace with more than 1000 packages |
+| Makefile | targets with what they need, variables with one value, files that it includes from the repo | functions such as `$(shell ...)`, a variable with several values, targets with `%`, `make -f` |
+| justfile | recipes with what they need, files that it imports from the repo | `mod`, `set dotenv-load`, values that just works out, recipes in another language |
+| Taskfile | `cmds`, `deps`, `status` and plain `vars` | `includes`, `dotenv`, loops, templates with functions |
+| mise | `run` and `depends` in `mise.toml` | task files in a folder |
+| composer | scripts as text, `@other` scripts | scripts that are PHP classes |
+| pre-commit, lefthook | the hooks of the repo itself, the commands | hooks in containers, `extends`, `remotes` |
+| Script files | those for `sh` and `bash` | files that aren't UTF-8 or are bigger than 512 KB |
+
+A script in another language, such as `node scripts/check.js`, counts by its name, as in a workflow. preci
+looks for harmful commands in its text, but that isn't the same as reading it. `tox`, `nox`, `rake`,
+`gradle` and `mvn` read files of their own, which preci doesn't follow either.
+
+A script that changes files doesn't run here: for `eslint . --fix`, preci takes `npx eslint .`, which only
+looks, if nothing else gives the lint.
 
 **What preci can't see.** It doesn't follow a program into its own code. If your test runner itself publishes
 something or opens a database, write your own checks in `.preci.yml`. What that file says is never changed
@@ -104,8 +121,13 @@ or second-guessed.
 `always()`, `success()` and `!cancelled()` are no conditions, because the step runs whenever nothing goes
 wrong. Conditions that hold for an ordinary push or pull request, such as `github.event_name == 'push'`, or a
 filter for changed files, don't hold a step back either. For a matrix preci takes the values that fit this
-computer, once for each tool or package, and not once for each version. A step for `failure()` is left out. If an environment variable has a value that only GitHub knows
-and the step's text doesn't mention it, the check runs without that variable, and `preci init` says so.
+computer, once for each tool or package, and not once for each version. If another leg runs another command,
+it is listed as a check of hosted CI. A step for `failure()` is left out.
+
+If an environment variable has a value that only GitHub knows, a linter or type check runs without it, and
+`preci init` says so. A test doesn't: without its settings it could find your own accounts, such as those of
+the AWS command line. It is offered instead, and preci doesn't run the same test from your scripts either.
+Tokens for a cache or a coverage service, such as `TURBO_TOKEN`, make no difference to a check.
 
 A step with several lines runs in bash and ends at the first line that fails, as on GitHub. See
 [Shell commands](../concepts.md#shell-commands).

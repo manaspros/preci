@@ -20,8 +20,16 @@ Without one, preci looks in this order:
    Makefile, justfile, Taskfile, mise, composer) and then the usual command of the language, such as
    `cargo test`, `go test ./...`, `pytest` or `./gradlew test`.
 
-A command that looks like a check but may need a database, a browser or the running app is not run. preci
-[offers](#checks-that-you-pick) it.
+Wherever a command comes from, preci runs it unasked only if it knows every command in it, also in the
+scripts that it starts, and each one is a check or does no harm. So there are three answers:
+
+| What preci sees | What happens |
+|---|---|
+| Every command is known, and is a check or does no harm. | It runs. |
+| Something isn't known: a program, an option, a script that isn't there, a file that preci can't read. Or it may need a database, a browser or the running app. | It doesn't run. preci [offers](#checks-that-you-pick) it, with its scripts. |
+| A part publishes, deploys, deletes or resets data, writes outside of the repo, installs software or uses real settings. | It neither runs nor is offered. `preci init` names it, with that part, under "These stay out". |
+
+[What preci reads, and where that ends](guides/github-actions.md#what-preci-reads-in-your-scripts)
 
 ### Checks that you pick
 
@@ -29,6 +37,10 @@ A command that looks like a check but may need a database, a browser or the runn
 it asks which ones to run, and none is ticked. Without a terminal, name them:
 `preci init --yes --pick <name>`. `preci setup --agent` lists the same for an agent under `can_pick`, and the
 steps that were not taken under `not_taken`. The agent can propose checks. You decide.
+
+Each offer comes with the text of the scripts that it would run. A command that does harm can't be picked,
+by nobody: `--pick` says which part it is. If you want it all the same, write it into `.preci.yml` by hand.
+A pick changes where a check runs. What you wrote into its entry, such as `paths` or `timeout`, stays.
 
 If nothing can run here, preci says that pushes are not checked: in the setup, in `preci init`, in
 `preci doctor` and at each push.
