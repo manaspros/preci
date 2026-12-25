@@ -27,6 +27,8 @@ fn looks_blank(c: char) -> bool {
     matches!(
         c,
         '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{fffc}' | '\u{1d159}'
+            // Signs that only place hieroglyphs.
+            | '\u{13430}'..='\u{1345f}'
     )
 }
 
@@ -41,7 +43,7 @@ pub struct Via {
     /// Files with hooks that could have given the second answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<String>,
-    /// Files with hooks that could have changed the first window.
+    /// Files with hooks that could have changed the text of the first window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changing_hooks: Vec<String>,
 }

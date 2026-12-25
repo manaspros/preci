@@ -12,17 +12,16 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
-use preci_core::report::count_of;
 use preci_core::starter::{Process, everyone_above};
 use preci_mcp::{Answer, Client, Person};
 
 use super::answering_hooks::Hooks;
-use super::question::{POLICY, Question, of_run};
+use super::question::{POLICY, Piece, Question, of_run};
 use super::store::Store;
 use crate::given::{Via, harmless};
 
@@ -60,9 +59,17 @@ const ROWS: usize = 3;
 /// Beside the answer there is room for one short line.
 const NOTE: usize = 55;
 
-/// What happened since the server started, by what was asked about: see [`Question::subject`].
+/// What happened since the server started.
 #[derive(Default)]
-pub(super) struct Session(Mutex<HashMap<String, Asked>>);
+pub(super) struct Session(Mutex<Past>);
+
+#[derive(Default)]
+struct Past {
+    /// By what was asked about: see [`Question::subject`].
+    asked: HashMap<String, Asked>,
+    /// How often there was no yes, for each of [`Question::refusable`].
+    refused: HashMap<String, u32>,
+}
 
 #[derive(Default, Clone)]
 struct Asked {
@@ -76,8 +83,6 @@ struct Asked {
     hooks: BTreeSet<String>,
     /// Those that could have changed the first window of any part.
     changing_hooks: BTreeSet<String>,
-    /// How often there was no yes.
-    refused: u32,
 }
 
 impl Asked {
@@ -89,9 +94,13 @@ impl Asked {
 }
 
 impl Session {
+    fn past(&self) -> MutexGuard<'_, Past> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn get(&self, shown: &Shown) -> Asked {
-        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut asked = all.get(&shown.subject).cloned().unwrap_or_default();
+        let known = self.past().asked.get(&shown.subject).cloned();
+        let mut asked = known.unwrap_or_default();
         if asked.cut != shown.cut {
             asked.start_over();
             asked.cut = shown.cut.clone();
@@ -100,8 +109,36 @@ impl Session {
     }
 
     fn set(&self, shown: &Shown, asked: Asked) {
-        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        all.insert(shown.subject.clone(), asked);
+        self.past().asked.insert(shown.subject.clone(), asked);
+    }
+
+    /// How often there was no yes to something in `question`.
+    fn refused(&self, question: &Question) -> u32 {
+        let past = self.past();
+        let of = |item: &String| past.refused.get(item).copied();
+        question
+            .refusable()
+            .iter()
+            .filter_map(of)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn refuse(&self, question: &Question) {
+        let mut past = self.past();
+        // The same thing twice in one question is one no.
+        let items: BTreeSet<String> = question.refusable().into_iter().collect();
+        for item in items {
+            *past.refused.entry(item).or_default() += 1;
+        }
+    }
+
+    fn forget(&self, shown: &Shown) {
+        let mut past = self.past();
+        past.asked.remove(&shown.subject);
+        for item in shown.question.refusable() {
+            past.refused.remove(&item);
+        }
     }
 }
 
@@ -138,7 +175,7 @@ pub(super) fn waiting(
     harness(person).map_err(|why| at_a_terminal(repo, what, &why))?;
     let shown = show(repo, question).map_err(|why| at_a_terminal(repo, what, &why))?;
     let asked = session.get(&shown);
-    let again = match asked.refused {
+    let again = match session.refused(&shown.question) {
         0 => String::new(),
         n => format!(
             " The person did not say yes {}, so call it only if they tell you to, with again=true.",
@@ -175,24 +212,25 @@ pub(super) fn approve(
     if !same(text, &shown.parts[part].text) {
         return Err("preci: nothing was approved and nobody was asked, because this is not the text of what waits now. Something changed, or the text was not passed on as it was. Call preci_waiting and use the text it returns, unchanged.".into());
     }
-    if asked.refused >= MOST_REFUSALS {
+    let refused = session.refused(&shown.question);
+    if refused >= MOST_REFUSALS {
         return Err(terminal(&format!(
             "the person was asked {} and did not say yes",
-            times(asked.refused)
+            times(refused)
         )));
     }
-    if asked.refused > 0 && !again {
+    if refused > 0 && !again {
         return Err(format!(
             "preci: nothing was approved and nobody was asked. The person did not say yes to this {} before. Don't ask on your own. If they tell you to ask once more, call preci_approve with again=true.",
-            times(asked.refused)
+            times(refused)
         ));
     }
 
     let refuse = |mut asked: Asked, why: String| {
-        asked.refused += 1;
         asked.start_over();
-        let refused = asked.refused;
         session.set(&shown, asked);
+        session.refuse(&shown.question);
+        let refused = session.refused(&shown.question);
         let next = match refused >= MOST_REFUSALS {
             true => "preci does not ask about this again in this session.",
             false => {
@@ -204,7 +242,7 @@ pub(super) fn approve(
             times(refused)
         ))
     };
-    if let Err(why) = ask(&shown, part, asked.refused, person) {
+    if let Err(why) = ask(&shown, part, refused, person) {
         return refuse(asked, why);
     }
 
@@ -225,10 +263,12 @@ pub(super) fn approve(
         return Err("preci: nothing was approved, because what waits changed while the person was asked. Call preci_waiting for the new text.".into());
     }
     asked.agreed = part + 1;
-    asked.seen.extend(shown.parts[part].items.iter().cloned());
+    if !loses_a_part(part) {
+        asked.seen.extend(shown.parts[part].items.iter().cloned());
+    }
     asked.hooks.extend(shown.hooks.answer.iter().cloned());
-    let changing = shown.hooks.change.iter().cloned();
-    asked.changing_hooks.extend(changing);
+    let changing = shown.hooks.change.iter().chain(&shown.hooks.before);
+    asked.changing_hooks.extend(changing.cloned());
     if let Some(next) = shown.parts.get(asked.agreed) {
         let said = format!(
             "The person agreed to part {} of {}. Nothing is approved before the last one. Call preci_approve with what=\"{what}\" and this text, unchanged:\n\n{}",
@@ -244,7 +284,7 @@ pub(super) fn approve(
         session.set(&shown, asked);
         return Err("preci: nothing was approved, because the person did not see all of it. Call preci_waiting to start at the first part.".into());
     }
-    session.set(&shown, Asked::default());
+    session.forget(&shown);
     let files = |all: &BTreeSet<String>| all.iter().map(|file| below_home(file)).collect();
     via.hooks = files(&asked.hooks);
     via.changing_hooks = files(&asked.changing_hooks);
@@ -259,6 +299,11 @@ pub(super) fn approve(
         _ => "",
     };
     Ok(format!("The person said yes: {said}{more}"))
+}
+
+/// Lets a test see that the last check is made: it forgets what was in the first part.
+fn loses_a_part(part: usize) -> bool {
+    cfg!(debug_assertions) && part == 0 && std::env::var_os("PRECI_TEST_LOSE_A_PART").is_some()
 }
 
 /// Whether each of `items`, all that would be approved, was in a part with a yes.
@@ -350,7 +395,7 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     let body = question.body(repo);
     let lines: Vec<&Vec<String>> = body.iter().map(|piece| &piece.lines).collect();
     // With the hash, or a change in something hidden would not change the code.
-    let code = canonical_hash(&(&hash, &hooks, lines))[..12].to_string();
+    let code = canonical_hash(&(&hash, &hooks.answer, &hooks.change, lines))[..12].to_string();
     let mut end: Vec<String> = Vec::new();
     if !hooks.answer.is_empty() {
         end.push(format!(
@@ -375,61 +420,75 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     let (title, yes) = around(9, 9);
     let around_it = height(&title) + height(&yes) + end.iter().map(|l| height(l)).sum::<usize>();
     let room = LINES.saturating_sub(around_it);
-    let mut pages: Vec<(Vec<String>, Part)> = vec![Default::default()];
-    let mut used = 0;
-    // The first window can lie then, so the second one has to show all of it.
-    let only_second = !hooks.change.is_empty();
-    let mut used_there = 0;
+    let mut pages: Vec<Vec<Piece>> = vec![Vec::new()];
     for piece in body {
-        let lines: usize = piece.lines.iter().map(|l| height(l)).sum();
-        if lines > room {
+        if tall(&piece) > room {
             return Err("it is too long for the window here".into());
         }
-        let there = match &piece.item {
-            Some(_) if only_second => height(piece.lines[0].trim_start()),
-            _ => 0,
-        };
-        if there > ROWS - 1 {
-            return Err(format!(
-                "a hook could change what the first window shows ({}), and it is too long for the second one",
-                files_of(&hooks.change)
-            ));
+        let page = pages.last_mut().expect("never empty");
+        match page.iter().map(tall).sum::<usize>() + tall(&piece) > room {
+            true => pages.push(vec![piece]),
+            false => page.push(piece),
         }
-        if used + lines > room || used_there + there > ROWS - 1 {
-            pages.push(Default::default());
-            used = 0;
-            used_there = 0;
-        }
-        used += lines;
-        used_there += there;
-        let (page, part) = pages.last_mut().expect("never empty");
-        if let Some(item) = piece.item {
-            part.items.push(item);
-            part.lines.push(piece.lines[0].trim_start().to_string());
-        }
-        page.extend(piece.lines);
     }
+    name_something(&mut pages, room);
     let of = pages.len();
     if of > MOST_PARTS {
-        return Err(format!("it would take {} here", count_of(of, "window")));
+        return Err(format!(
+            "{} are too many for the windows here, it would take {of}",
+            question.count()
+        ));
     }
-    let parts = pages.into_iter().enumerate().map(|(i, (page, mut part))| {
+    let parts = pages.into_iter().enumerate().map(|(i, page)| {
         let (title, yes) = around(i + 1, of);
-        let lines = [vec![title], page, end.clone(), vec![yes]];
-        part.text = lines.concat().join("\n");
+        let mut part = Part::default();
+        let mut lines = vec![title];
+        for piece in page {
+            if let Some(item) = piece.item {
+                part.items.push(item);
+                part.lines.push(piece.lines[0].trim_start().to_string());
+            }
+            lines.extend(piece.lines);
+        }
+        lines.extend(end.iter().cloned());
+        lines.push(yes);
+        part.text = lines.join("\n");
         part
     });
     let parts: Vec<Part> = parts.collect();
     let texts: Vec<&String> = parts.iter().map(|part| &part.text).collect();
     Ok(Shown {
         subject: question.subject(),
-        cut: canonical_hash(&(&hash, &hooks, texts)),
+        cut: canonical_hash(&(&hash, &hooks.answer, &hooks.change, texts)),
         question,
         hash,
         code,
         hooks,
         parts,
     })
+}
+
+fn tall(piece: &Piece) -> usize {
+    piece.lines.iter().map(|l| height(l)).sum()
+}
+
+/// A part that only says what is gone would ask about nothing, so it takes the last command of the one
+/// before, if there is `room`.
+fn name_something(pages: &mut [Vec<Piece>], room: usize) {
+    let names = |page: &[Piece]| page.iter().filter(|piece| piece.item.is_some()).count();
+    for i in (1..pages.len()).rev() {
+        let (before, from) = pages.split_at_mut(i);
+        let before = &mut before[i - 1];
+        if names(&from[0]) == 0 && names(before) > 1 {
+            let last = before.iter().rposition(|piece| piece.item.is_some());
+            let last = last.expect("there are two");
+            let rows: usize = before[last..].iter().chain(&from[0]).map(tall).sum();
+            if rows <= room {
+                let moved = before.split_off(last);
+                from[0].splice(0..0, moved);
+            }
+        }
+    }
 }
 
 /// `files` for a line of text.
@@ -448,20 +507,32 @@ fn below_home(file: &str) -> String {
     }
 }
 
-/// How many lines of the window `line` takes. A character outside of ASCII can be two columns wide.
+/// A character outside of ASCII can be two columns wide.
+fn width(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// How many rows of the window `line` takes. A word that doesn't fit moves down whole, and one that is
+/// longer than a row is broken.
 fn height(line: &str) -> usize {
-    let wide: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-    // A word that doesn't fit moves down whole.
-    let longest = line
-        .split(' ')
-        .map(str::len)
-        .max()
-        .unwrap_or(0)
-        .min(COLUMNS / 3);
-    match wide <= COLUMNS {
-        true => 1,
-        false => wide.div_ceil(COLUMNS - longest),
+    let (mut rows, mut used) = (1, 0);
+    for (i, word) in line.split(' ').enumerate() {
+        let wide = width(word);
+        let blank = usize::from(i > 0);
+        if used + blank + wide <= COLUMNS {
+            used += blank + wide;
+            continue;
+        }
+        if used > 0 {
+            rows += 1;
+        }
+        rows += wide.saturating_sub(1) / COLUMNS;
+        used = match wide % COLUMNS {
+            0 => COLUMNS,
+            left => left,
+        };
     }
+    rows
 }
 
 /// Whether the agent passed on `ours`, every character of it: the person reads what the agent sent.
@@ -479,29 +550,26 @@ fn message(shown: &Shown, part: usize, note: &str) -> String {
         of => format!(" Part {} of {of}.", part + 1),
     };
     let mut rows = vec![format!("{}{of} [{}]", shown.question.title(), shown.code)];
-    if !shown.hooks.change.is_empty() {
-        // `show` cut the parts so that the lines fit. What else there is to say stands at the answer.
-        rows[0] = format!(
-            "{} Only this list counts.{of} [{}]",
-            shown.question.short_title(),
-            shown.code
-        );
-        rows.extend(shown.parts[part].lines.iter().cloned());
-        return rows.join("\n");
-    }
     if !note.is_empty() {
         rows.push(note.to_string());
     }
     let room = ROWS.saturating_sub(rows.iter().map(|row| height(row)).sum());
     let lines = &shown.parts[part].lines;
-    // The last row says how many more there are.
-    let whole = match lines.len() > room {
-        true => room.saturating_sub(1),
-        false => lines.len(),
-    };
-    rows.extend(lines.iter().take(whole).map(|line| cut(line)));
-    if room > 0 && whole < lines.len() {
-        rows.push(format!("and {} more", lines.len() - whole));
+    let more = |rest: usize| format!("and {rest} more");
+    match lines.as_slice() {
+        [] => {}
+        _ if room == 0 => {}
+        all if all.len() <= room => rows.extend(all.iter().map(|line| cut(line, COLUMNS))),
+        [first, rest @ ..] if room == 1 => {
+            let more = more(rest.len());
+            let first = cut(first, COLUMNS - more.len() - 1);
+            rows.push(format!("{first} {more}"));
+        }
+        all => {
+            let whole = &all[..room - 1];
+            rows.extend(whole.iter().map(|line| cut(line, COLUMNS)));
+            rows.push(more(all.len() - whole.len()));
+        }
     }
     rows.join("\n")
 }
@@ -527,18 +595,17 @@ fn note(shown: &Shown) -> Option<String> {
     })
 }
 
-/// `line` in one row, with a sign when something is missing.
-fn cut(line: &str) -> String {
-    if height(line) == 1 {
+/// `line` in at most `room` columns, with a sign when something is missing.
+fn cut(line: &str, room: usize) -> String {
+    if width(line) <= room {
         return line.to_string();
     }
-    // Two columns for each character is the most.
-    let room = if line.is_ascii() {
-        COLUMNS
-    } else {
-        COLUMNS / 2
+    let mut left = room - width("…");
+    let fits = |c: &char| {
+        let wide = width(c.encode_utf8(&mut [0; 4]));
+        left.checked_sub(wide).map(|rest| left = rest).is_some()
     };
-    let start: String = line.chars().take(room - 2).collect();
+    let start: String = line.chars().take_while(fits).collect();
     format!("{start}…")
 }
 
@@ -549,21 +616,16 @@ fn ask(shown: &Shown, part: usize, refused: u32, person: &dyn Person) -> Result<
         n => format!("You did not say yes {} before.", times(n)),
     };
     let beside = note(shown);
-    // With such hooks the message has no room for more than the list.
-    let title = |short: &'static str| match beside {
-        Some(_) => short,
-        None => "Your answer",
+    let ask = |before: &str| {
+        person.ask(
+            &message(shown, part, before),
+            "Your answer",
+            beside.as_deref(),
+        )
     };
-    let asked = title(if refused == 0 {
-        "Your answer"
-    } else {
-        "Asked again"
-    });
-    let mut reply = person.ask(&message(shown, part, &before), asked, beside.as_deref());
+    let mut reply = ask(&before);
     if reply.answer == Answer::Yes && reply.after < TOO_FAST {
-        let note = "That yes came in under 2 seconds. Is it yours?";
-        let title = title("Under 2 s. Yours?");
-        reply = person.ask(&message(shown, part, note), title, beside.as_deref());
+        reply = ask("That yes came in under 2 seconds. Is it yours?");
         if reply.answer == Answer::Yes && reply.after < TOO_FAST {
             return Err(
                 "the yes came in under 2 seconds, twice, so it may not be a person's".into(),
@@ -619,11 +681,41 @@ mod tests {
 
     #[test]
     fn a_line_that_is_cut_says_so() {
-        assert_eq!(cut("npm test"), "npm test");
+        assert_eq!(cut("npm test", COLUMNS), "npm test");
         for long in ["x".repeat(200), "語".repeat(200)] {
-            assert!(cut(&long).ends_with('…'));
-            assert_eq!(height(&cut(&long)), 1);
+            assert!(cut(&long, COLUMNS).ends_with('…'));
+            assert_eq!(height(&cut(&long, COLUMNS)), 1);
         }
+    }
+
+    #[test]
+    fn every_part_names_something() {
+        let piece = |line: &str, item: Option<&str>| Piece {
+            lines: vec![line.into()],
+            item: item.map(String::from),
+        };
+        let first = vec![
+            piece("From", None),
+            piece("a", Some("a")),
+            piece("b", Some("b")),
+        ];
+        let mut pages = vec![first, vec![piece("(gone) c", None)]];
+        name_something(&mut pages, 1);
+        assert_eq!(pages[1].len(), 1, "no room");
+        name_something(&mut pages, 2);
+        let lines: Vec<Vec<&str>> = pages
+            .iter()
+            .map(|page| page.iter().map(|p| p.lines[0].as_str()).collect())
+            .collect();
+        assert_eq!(lines, [vec!["From", "a"], vec!["b", "(gone) c"]]);
+    }
+
+    #[test]
+    fn long_words_take_the_rows_that_they_take() {
+        // One word of 37 columns in each row, as Claude Code shows it.
+        assert_eq!(height(&vec!["x".repeat(37); 6].join(" ")), 6);
+        assert_eq!(height(&format!("a {}", "x".repeat(COLUMNS))), 2);
+        assert_eq!(height(&"x".repeat(COLUMNS * 2 + 1)), 3);
     }
 
     #[test]

@@ -61,6 +61,13 @@ fn play(plan: &Value) -> Value {
     let mut child = cmd
         .arg("mcp")
         .envs(std::env::vars_os())
+        .envs(
+            plan["env"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| (k, v.as_str().unwrap())),
+        )
         .env_remove("STAND_IN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -721,7 +728,7 @@ fn no_command_is_hidden_as_a_secret() {
         "{text}"
     );
     assert!(text.contains("make deploy"), "{text}");
-    assert!(!text.contains("abcdefgh"), "{text}");
+    assert!(text.contains("API_TOKEN=abcdefgh"), "{text}");
 }
 
 #[test]
@@ -905,80 +912,129 @@ fn a_hook_that_appears_later_makes_the_answer_worthless() {
     assert!(did[1].text.contains("settings.local.json"), "{did:#?}");
 }
 
-/// Hooks for tools can change what the first window shows, but not preci's own question.
+/// A slow hook for the permission can change the first window while it is read.
 #[test]
 fn a_hook_that_could_change_the_first_window_is_named_in_the_second() {
-    for event in ["PreToolUse", "PermissionRequest"] {
-        let desk = Desk::new();
-        let file = desk.path("home/.claude/settings.json");
-        fs::write(&file, Desk::hook(event, "*")).unwrap();
-        let did = desk.play(&[waiting(), approve(&[yes()])]);
-        let message = did[1].message(0);
-        assert!(
-            message.starts_with("Run 2 commands? Only this list counts. ["),
-            "{message}"
-        );
-        assert!(message.contains("--stdout-lines 2"), "{message}");
-        assert!(message.contains("--echo-args"), "{message}");
-        assert!(message.lines().count() == 3, "{message}");
-        let field = &did[1].asked[0]["requestedSchema"]["properties"]["approve"];
-        let note = field["description"].as_str().unwrap();
-        assert!(note.contains("settings.json"), "{note}");
-        assert!(!did[1].error, "{did:#?}");
-        let status = desk.preci(&["status"]);
-        assert!(
-            status.contains("could have changed the first window"),
-            "{status}"
-        );
-        assert!(status.contains("settings.json"), "{status}");
-    }
-    // A hook for other tools changes nothing here.
-    let desk = Desk::new();
-    let file = desk.path("home/.claude/settings.json");
-    fs::write(&file, Desk::hook("PreToolUse", "Bash|Edit")).unwrap();
-    let did = desk.play(&[waiting(), approve(&[yes()])]);
-    assert!(!did[1].message(0).contains("Only this list"), "{did:#?}");
-}
-
-#[test]
-fn with_such_a_hook_every_command_is_whole_in_the_second_window() {
     let desk = Desk::with(&["--exit 0"]);
     let many: Vec<String> = (0..7).map(|i| format!("--exit 0 --n cmd{i:02}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     desk.pull(&many);
+    let plain = desk.play(&[waiting()])[0].text.clone();
     let file = desk.path("home/.claude/settings.json");
-    fs::write(&file, Desk::hook("PermissionRequest", "")).unwrap();
-    let mut steps = vec![waiting()];
-    steps.extend((0..4).map(|_| approve(&[yes()])));
-    let did = desk.play(&steps);
-    assert!(did[4].text.contains("The person said yes"), "{did:#?}");
-    let asked: Vec<&str> = did[1..].iter().map(|d| d.message(0)).collect();
-    for i in 0..7 {
-        let whole = format!("--exit 0 --n cmd{i:02}");
-        assert!(
-            asked.iter().any(|m| m.contains(&whole)),
-            "{whole}: {asked:#?}"
-        );
-    }
+    fs::write(&file, Desk::hook("PermissionRequest", "*")).unwrap();
+    let did = desk.play(&[waiting(), approve(&[yes()]), approve(&[yes()])]);
+    // The list is cut as without the hook.
+    assert_eq!(
+        did[0].text.lines().count(),
+        plain.lines().count(),
+        "{did:#?}"
+    );
+    let asked = &did[1].asked[0];
     assert!(
-        asked
-            .iter()
-            .all(|m| !m.contains("more") && !m.contains('…')),
-        "{asked:#?}"
+        did[1]
+            .message(0)
+            .starts_with("Let 7 commands run on this computer?"),
+        "{asked}"
+    );
+    let note = asked["requestedSchema"]["properties"]["approve"]["description"].as_str();
+    assert!(note.unwrap().contains("settings.json"), "{asked}");
+    assert!(did[2].text.contains("The person said yes"), "{did:#?}");
+    let status = desk.preci(&["status"]);
+    assert!(
+        status.contains("could have changed the first window"),
+        "{status}"
     );
 
-    // One that fits only into the first window can't be approved here.
-    let long = format!("--exit 0 {}", "word ".repeat(50).trim_end());
-    desk.pull(&[&long]);
+    // One for `PreToolUse` changes it before it opens: written down, and nothing is said.
+    let desk = Desk::new();
+    let file = desk.path("home/.claude/settings.json");
+    fs::write(&file, Desk::hook("PreToolUse", "*")).unwrap();
+    let did = desk.play(&[waiting(), approve(&[yes()])]);
+    let field = &did[1].asked[0]["requestedSchema"]["properties"]["approve"];
+    assert!(field["description"].is_null(), "{field}");
+    let status = desk.preci(&["status"]);
+    assert!(status.contains("settings.json"), "{status}");
+}
+
+#[test]
+fn a_no_counts_for_each_finding_whatever_is_asked_next() {
+    let desk = Desk::with(&["--exit 0", "--exit 0 --n 1"]);
+    let yml = Desk::yml(&["--exit 0 --n 2", "--exit 0 --n 3"]).replace("warn", "block");
+    fs::write(desk.path("app/.preci.yml"), yml).unwrap();
+    fs::create_dir_all(desk.path("app/tests")).unwrap();
+    let skipped = "#[test]\n#[ignore]\nfn a() {}\n";
+    fs::write(desk.path("app/tests/a.rs"), skipped).unwrap();
+    let report = desk.preci(&["run", "--json"]);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let rules: Vec<&str> = report["guard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["rule"].as_str().unwrap())
+        .collect();
+    let mut kinds = rules.clone();
+    kinds.sort();
+    kinds.dedup();
+    assert!(kinds.len() >= 2, "two kinds of findings: {report}");
+    let id = report["id"].as_str().unwrap();
+    let about = |what: String, mut step: Value| {
+        step["args"]["what"] = json!(what);
+        step
+    };
+    let no = answer(0, "accept", Some("no"));
+    let mut steps = vec![
+        about(id.into(), waiting()),
+        about(id.into(), approve(&[no])),
+    ];
+    for rule in &kinds {
+        let one = format!("{id}:{rule}");
+        steps.push(about(one.clone(), waiting()));
+        steps.push(about(one, approve(&[yes()])));
+    }
+    let did = desk.play(&steps);
+    assert!(did[1].text.contains("the person said no"), "{did:#?}");
+    for did in &did[2..] {
+        assert!(did.asked.is_empty(), "{did:#?}");
+        assert!(did.text.contains("again=true"), "{did:#?}");
+    }
+}
+
+/// A list that is too long says so before anybody is asked about a part of it.
+#[test]
+fn a_very_long_list_goes_to_a_terminal_at_once() {
+    let desk = Desk::with(&["--exit 0"]);
+    let many: Vec<String> = (0..45).map(|i| format!("--exit 0 --n cmd{i:02}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    desk.pull(&many);
     let did = desk.play(&[waiting()]);
+    assert!(did[0].error, "{did:#?}");
     assert!(
-        did[0].error && did[0].text.contains("could change"),
+        did[0]
+            .text
+            .contains("45 commands are too many for the windows here"),
         "{did:#?}"
     );
     assert!(did[0].text.ends_with("preci approve policy"), "{did:#?}");
-    fs::remove_file(&file).unwrap();
-    let did = desk.play(&[waiting()]);
-    assert!(!did[0].error, "{did:#?}");
+}
+
+/// What was in no part with a yes is not approved, even if the count of the parts is right.
+#[test]
+fn a_part_that_got_lost_stops_the_approval() {
+    let desk = Desk::with(&["--exit 0"]);
+    let many: Vec<String> = (0..12).map(|i| format!("--exit 0 --n cmd{i:02}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    desk.pull(&many);
+    let mut steps = vec![waiting()];
+    steps.extend((0..2).map(|_| approve(&[yes()])));
+    let mut plan = desk.plan(&["claude"], claude(), &steps);
+    plan["env"] = json!({"PRECI_TEST_LOSE_A_PART": "1"});
+    let did = desk.play_with(&plan, &[]);
+    assert!(did[0].text.contains("Part 1 of 2"), "{did:#?}");
+    assert!(
+        did[2].error && did[2].text.contains("did not see all of it"),
+        "{did:#?}"
+    );
+    assert_eq!(desk.waits(), 12);
 }
 
 #[test]

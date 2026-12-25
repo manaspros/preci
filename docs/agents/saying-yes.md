@@ -16,9 +16,11 @@ Your agent calls two tools of preci's [MCP server](../reference/mcp.md). `preci 
 Both need a yes. A long list comes in parts, with both windows for each. If a line above the text says that there is more,
 scroll up. The text is made for a window of at least 24 lines and 80 columns.
 
-preci takes only its own text, character for character, so the agent can't add anything to it. Values that look like a
-password are shown as `[hidden]`, and of a key you see the start and the length. A path, a file of the repo or a program on
-your `PATH` is shown whole, even if its name looks like a key. preci can't know the names of packages in a registry.
+preci takes only its own text, character for character, so the agent can't add anything to it. What waits is shown as
+it is, with two exceptions: of a word that has the whole shape of a known key, such as a GitHub token, you see the start and
+the length, and the password in a URL like `https://user:password@host` is hidden. preci doesn't guess from names: the value
+after `--token` or `X_PASSWORD=` is shown, because it can be a command. So don't write secrets into a config. Everyone with the
+repo can read them there anyway.
 
 A yes in under 2 seconds is asked about once more. After a no, the agent may only ask again when you tell it to, and after
 three times preci stops asking in that session.
@@ -52,10 +54,12 @@ can answer for you, just as one with a terminal of its own can type the code.
 Hooks for `Elicitation` and `ElicitationResult` can answer the second window. If you have some, for whichever server, the
 first window names their files, and `preci status` says so later. If one appears while you are asked, nothing is approved.
 
-Hooks for `PreToolUse` and `PermissionRequest` can change the text of the first window, even while you read it. If you have
-some that could mean preci's tool, the second window says so, names the file and shows every command whole: only that list
-counts. The parts are smaller then, up to two commands each. What doesn't fit goes to a terminal. `preci status` names these
-files too.
+A hook for `PermissionRequest` can change the text of the first window, even while you read it. If you have one that could
+mean preci's tool, the second window names its file. Compare the code in brackets and the commands there with what you read.
+A `PreToolUse` hook changes the text before the window opens, so you read what preci gets. `preci status` names both later.
+
+A word that looks like a key can be the name of something that runs. preci shows it whole if a file in the repo or a program on
+your `PATH` has that name. It doesn't look for packages in a registry.
 
 Trusting a server on a [build host](../build-hosts.md) stays in a terminal: it lets the host run whatever an org's policy
 says from then on, and you compare keys for it.

@@ -7,7 +7,7 @@
 //! <https://code.claude.com/docs/en/hooks#elicitation>
 //!
 //! `PreToolUse` and `PermissionRequest` hooks can change the input of a tool, and so the text in the
-//! permission window. One that takes its time does so while the person reads.
+//! permission window. Only a `PermissionRequest` hook can do so while the person reads.
 
 use std::path::{Path, PathBuf};
 
@@ -23,15 +23,17 @@ use super::rules::settings_in;
 pub(super) struct Hooks {
     /// Could give the second answer.
     pub answer: Vec<String>,
-    /// Could change the text of the first window.
+    /// Could change the text of the first window while it is open.
     pub change: Vec<String>,
+    /// Could change it before it opens. The person then reads what preci gets.
+    pub before: Vec<String>,
 }
 
 impl Hooks {
-    /// The files that `before` doesn't have for the same thing.
-    pub fn new_since(&self, before: &Hooks) -> Vec<String> {
-        let answer = self.answer.iter().filter(|f| !before.answer.contains(f));
-        let change = self.change.iter().filter(|f| !before.change.contains(f));
+    /// The files that `old` doesn't have for something that matters while the person is asked.
+    pub fn new_since(&self, old: &Hooks) -> Vec<String> {
+        let answer = self.answer.iter().filter(|f| !old.answer.contains(f));
+        let change = self.change.iter().filter(|f| !old.change.contains(f));
         let mut new: Vec<String> = answer.chain(change).cloned().collect();
         new.sort();
         new.dedup();
@@ -73,7 +75,8 @@ pub(super) fn files(dir: &Path) -> Result<Hooks, String> {
     };
     Ok(Hooks {
         answer: with(could_answer),
-        change: with(could_change),
+        change: with(|s| could_change(s, "PermissionRequest")),
+        before: with(|s| could_change(s, "PreToolUse")),
     })
 }
 
@@ -131,9 +134,9 @@ fn could_answer(settings: &Value) -> bool {
     has_hook(settings, &["Elicitation", "ElicitationResult"], |_| true)
 }
 
-/// Whether hooks in `settings` could change the input of `preci_approve`.
-fn could_change(settings: &Value) -> bool {
-    has_hook(settings, &["PreToolUse", "PermissionRequest"], |group| {
+/// Whether hooks for `event` in `settings` could change the input of `preci_approve`.
+fn could_change(settings: &Value, event: &str) -> bool {
+    has_hook(settings, &[event], |group| {
         could_mean_us(group["matcher"].as_str())
     })
 }
@@ -198,7 +201,7 @@ mod tests {
         ] {
             for event in ["PreToolUse", "PermissionRequest"] {
                 let settings = json!({"hooks": {event: [{"matcher": matcher, "hooks": []}]}});
-                assert_eq!(could_change(&settings), could, "{settings}");
+                assert_eq!(could_change(&settings, event), could, "{settings}");
                 assert!(!could_answer(&settings));
             }
         }

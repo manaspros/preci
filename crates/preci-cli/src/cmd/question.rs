@@ -94,6 +94,26 @@ impl Question {
         }
     }
 
+    /// What a no counts for: each command or finding, whatever it is asked about with.
+    pub fn refusable(&self) -> Vec<String> {
+        match self {
+            Question::Commands(pending) => {
+                let commands = pending.sets.iter().flat_map(|set| &set.commands);
+                commands.map(canonical_hash).collect()
+            }
+            _ => self.items(),
+        }
+    }
+
+    /// How much is asked about, in words.
+    pub fn count(&self) -> String {
+        match self {
+            Question::Replaced { .. } => "this".into(),
+            Question::Commands(p) => count_of(p.count(), "command"),
+            Question::Flags { flags, .. } => count_of(flags.len(), "guard finding"),
+        }
+    }
+
     /// Everything that a yes approves, one by one.
     pub fn items(&self) -> Vec<String> {
         match self {
@@ -116,27 +136,10 @@ impl Question {
                 "Use the new history of the shared checks {}?",
                 crate::shared::shown(name)
             ),
-            Question::Commands(p) => {
-                format!(
-                    "Let {} run on this computer?",
-                    count_of(p.count(), "command")
-                )
+            Question::Commands(_) => {
+                format!("Let {} run on this computer?", self.count())
             }
-            Question::Flags { run, flags, .. } => format!(
-                "Let {} of run {run} pass?",
-                count_of(flags.len(), "guard finding")
-            ),
-        }
-    }
-
-    /// The same where there is little room.
-    pub fn short_title(&self) -> String {
-        match self {
-            Question::Replaced { .. } => "Use the new history?".into(),
-            Question::Commands(p) => format!("Run {}?", count_of(p.count(), "command")),
-            Question::Flags { flags, .. } => {
-                format!("Pass {}?", count_of(flags.len(), "guard finding"))
-            }
+            Question::Flags { run, .. } => format!("Let {} of run {run} pass?", self.count()),
         }
     }
 
@@ -168,7 +171,7 @@ impl Question {
             Question::Flags { flags, .. } => flags
                 .iter()
                 .map(|f| {
-                    let message = harmless(&secrets::in_script(&f.message, &|word| {
+                    let message = harmless(&secrets::in_text(&f.message, &|word| {
                         secrets::is_name(repo, word)
                     }));
                     Piece {
@@ -395,18 +398,24 @@ mod tests {
 
     #[test]
     fn no_character_moves_the_text_and_no_secret_is_in_it() {
-        let new = "checks: { a: { run: [\"x\\u202Etset\\u001b[2J\\nYes\", ghp_abcdefghijklmnopqrstuvwxyz], env: { API_TOKEN: hunter2hunter2 } } }";
+        let new = "checks: { a: { run: [\"x\\u202Etset\\u001b[2J\\nYes\", ghp_abcdefghijklmnopqrstuvwxyz0123456789], env: { API_TOKEN: AKIAABCDEFGHIJKLMNOP } } }";
         let set = set("checks: {}", new);
         let text = lines(&set).join("\n");
         assert_eq!(text.lines().count(), 2, "{text}");
         let bad = |c: char| c.is_control() && c != '\n' || ('\u{202a}'..='\u{202e}').contains(&c);
         assert!(!text.contains(bad), "{text:?}");
-        assert!(
-            !text.contains("ghp_a") && !text.contains("hunter2"),
-            "{text}"
-        );
+        assert!(!text.contains("ghp_a") && !text.contains("AKIAA"), "{text}");
         assert_eq!(harmless("a\u{2067}\u{200b}\tb"), r"a\u{2067}\u{200b}\tb");
-        for blank in ['\u{3164}', '\u{2800}', '\u{ffa0}', '\u{a0}', '\u{2003}'] {
+        for blank in [
+            '\u{3164}',
+            '\u{13441}',
+            '\u{13442}',
+            '\u{13430}',
+            '\u{2800}',
+            '\u{ffa0}',
+            '\u{a0}',
+            '\u{2003}',
+        ] {
             let shown = crate::trust::quoted(&format!("a{blank}b"));
             assert!(!shown.contains(blank), "{shown}");
             assert!(!harmless(&format!("a{blank}b")).contains(blank));
@@ -422,7 +431,7 @@ mod tests {
         let mut other = set.clone();
         other.commands[0]
             .env
-            .insert("API_TOKEN".into(), "hunter3hunter3".into());
+            .insert("API_TOKEN".into(), "AKIAPONMLKJIHGFEDCBA".into());
         assert_eq!(lines(&other).join("\n"), text);
         assert_ne!(hash(&other), hash(&set));
     }
