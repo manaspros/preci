@@ -52,6 +52,7 @@ fn config(checks: &str) -> String {
 }
 
 /// A workflow whose job `test` has these steps.
+/// preci runs a step that it finds here only when it knows the command, such as `node --test`.
 fn workflow(steps: &[&str]) -> String {
     let mut text =
         "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n".to_string();
@@ -83,6 +84,9 @@ impl World {
         git(&w.app(), &["config", "user.name", "t"]);
         git(&w.app(), &["config", "user.email", "t@example.com"]);
         write(&w.app(), "src/a.txt", "one\n");
+        for test in ["version", "files", "html", "exec", "man"] {
+            write(&w.app(), &format!("{test}.test.js"), "\n");
+        }
         for (path, text) in files {
             write(&w.app(), path, text);
         }
@@ -433,54 +437,66 @@ fn the_first_file_on_main_waits_as_well() {
 /// Without a `.preci.yml`, the workflows say what to run.
 #[test]
 fn checks_that_are_detected_come_from_the_workflows_on_main() {
-    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
-    w.merged(&[(WORKFLOW, &workflow(&["git --version", "git ls-files"]))]);
+    let w = World::new(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
+    w.merged(&[(
+        WORKFLOW,
+        &workflow(&["node --test version.test.js", "node --test files.test.js"]),
+    )]);
     // There is no `.preci.yml` that could run as it was approved, so nothing runs.
     for (code, said) in [w.git_push(), w.run(&["run"])] {
         assert_ne!(code, 0, "{said}");
-        assert!(said.contains("git ls-files"), "{said}");
+        assert!(said.contains("node --test files.test.js"), "{said}");
         assert!(said.contains("preci approve policy"), "{said}");
     }
     w.approve();
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(w.passed(), ["test/git-version", "test/git-ls-files"]);
+    assert_eq!(
+        w.passed(),
+        [
+            "test/node-test-version-test-js",
+            "test/node-test-files-test-js"
+        ]
+    );
 }
 
 #[test]
 fn a_workflow_that_main_removed_does_not_run_on_and_its_first_one_counts() {
     let w = World::new(&[
-        (WORKFLOW, &workflow(&["git ls-files"])),
-        (".github/workflows/b.yml", &workflow(&["git --version"])),
+        (WORKFLOW, &workflow(&["node --test files.test.js"])),
+        (
+            ".github/workflows/b.yml",
+            &workflow(&["node --test version.test.js"]),
+        ),
     ]);
     fs::remove_file(w.tmp.path().join("other").join(WORKFLOW)).unwrap();
     w.merged(&[]);
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(w.checks(), ["test/git-version"], "{said}");
+    assert_eq!(w.checks(), ["test/node-test-version-test-js"], "{said}");
 
     let w = World::new(&[]);
-    w.merged(&[(WORKFLOW, &workflow(&["git ls-files"]))]);
+    w.merged(&[(WORKFLOW, &workflow(&["node --test files.test.js"]))]);
     let (_, said) = w.git_push();
-    assert!(said.contains("git ls-files"), "{said}");
+    assert!(said.contains("node --test files.test.js"), "{said}");
     assert!(said.contains("preci approve policy"), "{said}");
     w.approve();
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(w.passed(), ["test/git-ls-files"], "{said}");
+    assert_eq!(w.passed(), ["test/node-test-files-test-js"], "{said}");
 }
 
 #[test]
 fn a_branch_that_edits_a_workflow_runs_its_own_and_says_so() {
-    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
-    write(&w.app(), WORKFLOW, &workflow(&["git --html-path"]));
+    let w = World::new(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
+    write(&w.app(), WORKFLOW, &workflow(&["node --test html.test.js"]));
     w.commit("edit");
     write(&w.app(), "src/a.txt", "two\n");
     w.commit("more");
-    w.merged(&[(WORKFLOW, &workflow(&["git --exec-path"]))]);
+    w.merged(&[(WORKFLOW, &workflow(&["node --test exec.test.js"]))]);
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(w.checks(), ["test/git-html-path"]);
+    assert_eq!(w.checks(), ["test/node-test-html-test-js"]);
     assert!(said.contains("its own workflows"), "{said}");
 }
 
@@ -490,15 +506,18 @@ fn a_step_on_main_is_judged_by_the_scripts_that_would_run() {
     let scripts = |go: &str| format!("{{\"scripts\": {{\"go\": \"{go}\"}}}}\n");
     let w = World::new(&[
         ("package.json", &scripts("npm publish")),
-        (WORKFLOW, &workflow(&["git --version"])),
+        (WORKFLOW, &workflow(&["node --test version.test.js"])),
     ]);
     w.merged(&[
         ("package.json", &scripts("echo hi")),
-        (WORKFLOW, &workflow(&["git --version", "npm run go"])),
+        (
+            WORKFLOW,
+            &workflow(&["node --test version.test.js", "npm run go"]),
+        ),
     ]);
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
-    assert_eq!(w.passed(), ["test/git-version"], "{said}");
+    assert_eq!(w.passed(), ["test/node-test-version-test-js"], "{said}");
     assert!(!said.contains("preci approve policy"), "{said}");
 }
 
@@ -507,11 +526,15 @@ fn a_step_on_main_is_judged_by_the_scripts_that_would_run() {
 fn a_first_file_with_a_mistake_does_not_stop_older_branches() {
     let org = "org: { server: \"https://preci.test\", bundle_keys: [\"x\"] }\n";
     for more in ["", org, "shared: acme/ci\n"] {
-        let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+        let w = World::new(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
         w.merged(&[(".preci.yml", &format!("version: 1\n{more}checks: [\n"))]);
         let (code, said) = w.git_push();
         assert_eq!(code, 0, "{more}: {said}");
-        assert_eq!(w.passed(), ["test/git-version"], "{more}: {said}");
+        assert_eq!(
+            w.passed(),
+            ["test/node-test-version-test-js"],
+            "{more}: {said}"
+        );
         assert!(said.contains("can't be read"), "{said}");
     }
 }
@@ -565,12 +588,12 @@ fn a_newest_commit_that_was_deleted_here_is_fetched_again_or_said_to_be_gone() {
 fn a_partial_clone_gets_the_checks_and_never_waits_for_a_file() {
     let w = World::new(&[
         (".preci.yml", &config(&marks("known"))),
-        (WORKFLOW, &workflow(&["git --version"])),
+        (WORKFLOW, &workflow(&["node --test version.test.js"])),
     ]);
     w.partial();
     w.merged(&[
         (".preci.yml", &config(&(marks("known") + &marks("fresh")))),
-        (WORKFLOW, &workflow(&["git --exec-path"])),
+        (WORKFLOW, &workflow(&["node --test exec.test.js"])),
     ]);
     let (_, said) = w.git_push();
     assert!(said.contains(&waits_for("fresh")), "{said}");
@@ -578,7 +601,7 @@ fn a_partial_clone_gets_the_checks_and_never_waits_for_a_file() {
     // Now the commit is here, and its files are not.
     w.merged(&[
         (".preci.yml", &config(&(marks("known") + &marks("later")))),
-        (WORKFLOW, &workflow(&["git --html-path"])),
+        (WORKFLOW, &workflow(&["node --test html.test.js"])),
     ]);
     git(&w.app(), &["fetch", "-q", "origin"]);
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -604,7 +627,7 @@ fn a_partial_clone_gets_the_checks_and_never_waits_for_a_file() {
 /// A push must not get to choose its own checks because nobody can read the approved ones.
 #[test]
 fn a_file_that_nobody_can_read_is_not_taken_for_none() {
-    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+    let w = World::new(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
     w.partial();
     w.merged(&[(".preci.yml", &config(&check("unit", 1)))]);
     git(&w.app(), &["fetch", "-q", "origin"]);
@@ -882,9 +905,9 @@ fn a_long_fetch_ends_in_the_background_and_leaves_nothing_half_done() {
 #[test]
 fn the_stop_hook_does_not_do_more_because_main_moved() {
     let count = |moved: bool| {
-        let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+        let w = World::new(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
         if moved {
-            w.merged(&[(WORKFLOW, &workflow(&["git --exec-path"]))]);
+            w.merged(&[(WORKFLOW, &workflow(&["node --test exec.test.js"]))]);
         }
         w.git_push();
         let stop = || {
@@ -1024,14 +1047,17 @@ fn about_drift(said: &str) -> &str {
 
 fn drifted() -> World {
     let file = format!(
-        "# Ours\nversion: 1\nchecks:\n  \"test/git-version\":\n    run: \"git --version\"\n    shell: true\n{}mode: block # keep\n",
+        "# Ours\nversion: 1\nchecks:\n  \"test/node-test-version-test-js\":\n    run: \"node --test version.test.js\"\n    shell: true\n{}mode: block # keep\n",
         check("unit", 0)
     );
     let w = World::new(&[
         (".preci.yml", &file),
-        (WORKFLOW, &workflow(&["git --version"])),
+        (WORKFLOW, &workflow(&["node --test version.test.js"])),
     ]);
-    w.merged(&[(WORKFLOW, &workflow(&["git --version", "git --exec-path"]))]);
+    w.merged(&[(
+        WORKFLOW,
+        &workflow(&["node --test version.test.js", "node --test exec.test.js"]),
+    )]);
     w
 }
 
@@ -1041,8 +1067,8 @@ fn a_new_check_in_a_workflow_is_named_once() {
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
     let line = about_drift(&said);
-    assert!(line.contains("test/git-exec-path"), "{said}");
-    assert!(!line.contains("test/git-version"), "{said}");
+    assert!(line.contains("test/node-test-exec-test-js"), "{said}");
+    assert!(!line.contains("test/node-test-version-test-js"), "{said}");
     let (_, said) = w.git_push();
     assert!(!said.contains(UPDATE), "{said}");
     // Another commit on main doesn't make it news.
@@ -1056,10 +1082,13 @@ fn a_new_check_in_a_workflow_is_named_once() {
 #[test]
 fn a_check_that_only_the_file_here_has_is_still_named() {
     let w = drifted();
-    let own = "  \"test/git-exec-path\":\n    run: \"git --exec-path\"\n    shell: true\n";
+    let own = "  \"test/node-test-exec-test-js\":\n    run: \"node --test exec.test.js\"\n    shell: true\n";
     write(&w.app(), ".preci.yml", &config(&(check("unit", 0) + own)));
     let (_, said) = w.run(&["run"]);
-    assert!(about_drift(&said).contains("test/git-exec-path"), "{said}");
+    assert!(
+        about_drift(&said).contains("test/node-test-exec-test-js"),
+        "{said}"
+    );
 }
 
 /// The result of a background run may never be read, so it doesn't use up the line.
@@ -1079,12 +1108,15 @@ fn a_new_check_counts_as_named_only_after_somebody_saw_it() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let (_, said) = w.git_push();
-    assert!(about_drift(&said).contains("test/git-exec-path"), "{said}");
+    assert!(
+        about_drift(&said).contains("test/node-test-exec-test-js"),
+        "{said}"
+    );
 }
 
 #[test]
 fn a_changed_step_replaces_the_old_command_only_if_nobody_edited_it() {
-    let own = "  \"test/first\":\n    run: \"git --version\"\n    shell: true\n  \"test/second\":\n    run: \"git ls-files\"\n    shell: true\n";
+    let own = "  \"test/first\":\n    run: \"node --test version.test.js\"\n    shell: true\n  \"test/second\":\n    run: \"node --test files.test.js\"\n    shell: true\n";
     let steps = |first: &str, second: &str| {
         format!(
             "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: first\n        run: {first}\n      - name: second\n        run: {second}\n"
@@ -1092,9 +1124,15 @@ fn a_changed_step_replaces_the_old_command_only_if_nobody_edited_it() {
     };
     let w = World::new(&[
         (".preci.yml", &config(own)),
-        (WORKFLOW, &steps("git --version", "git --html-path")),
+        (
+            WORKFLOW,
+            &steps("node --test version.test.js", "node --test html.test.js"),
+        ),
     ]);
-    w.merged(&[(WORKFLOW, &steps("git --exec-path", "git --man-path"))]);
+    w.merged(&[(
+        WORKFLOW,
+        &steps("node --test exec.test.js", "node --test man.test.js"),
+    )]);
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
     let line = about_drift(&said);
@@ -1102,8 +1140,8 @@ fn a_changed_step_replaces_the_old_command_only_if_nobody_edited_it() {
     assert!(!line.contains("test/second"), "{said}");
     let (code, said) = w.run(&["propose", "--update", "--dry-run"]);
     assert_eq!(code, 0, "{said}");
-    assert!(said.contains("git --version → "), "{said}");
-    assert!(said.contains("git --exec-path"), "{said}");
+    assert!(said.contains("node --test version.test.js → "), "{said}");
+    assert!(said.contains("node --test exec.test.js"), "{said}");
     assert!(!said.contains("test/second"), "{said}");
 }
 
@@ -1111,14 +1149,17 @@ fn a_changed_step_replaces_the_old_command_only_if_nobody_edited_it() {
 #[test]
 fn checks_that_were_left_out_or_turned_off_are_not_named() {
     let file = format!(
-        "{}disabled:\n  - check: test/git-exec-path\n    reason: slow\n",
+        "{}disabled:\n  - check: test/node-test-exec-test-js\n    reason: slow\n",
         config(&check("unit", 0))
     );
     let w = World::new(&[
         (".preci.yml", &file),
-        (WORKFLOW, &workflow(&["git --version"])),
+        (WORKFLOW, &workflow(&["node --test version.test.js"])),
     ]);
-    w.merged(&[(WORKFLOW, &workflow(&["git --version", "git --exec-path"]))]);
+    w.merged(&[(
+        WORKFLOW,
+        &workflow(&["node --test version.test.js", "node --test exec.test.js"]),
+    )]);
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
     assert!(!said.contains(UPDATE), "{said}");
@@ -1379,7 +1420,7 @@ fn a_remote_whose_head_names_no_branch_is_asked_for_the_known_one() {
 fn a_file_that_main_removed_does_not_run_on_in_an_older_branch() {
     let w = World::new(&[
         (".preci.yml", &config(&marks("stale"))),
-        (WORKFLOW, &workflow(&["git --version"])),
+        (WORKFLOW, &workflow(&["node --test version.test.js"])),
     ]);
     let other = w.tmp.path().join("other");
     fs::remove_file(other.join(".preci.yml")).unwrap();
@@ -1387,22 +1428,22 @@ fn a_file_that_main_removed_does_not_run_on_in_an_older_branch() {
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
     assert!(!w.app().join("stale").exists(), "{said}");
-    assert!(said.contains("git-version"), "{said}");
+    assert!(said.contains("node-test-version"), "{said}");
 }
 
 #[test]
 fn workflows_that_can_not_be_compared_with_main_are_said_to_be_the_own_ones() {
-    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+    let w = World::new(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
     git(&w.app(), &["checkout", "-q", "--orphan", "alone"]);
     w.commit("alone");
-    w.merged(&[(WORKFLOW, &workflow(&["git ls-files"]))]);
+    w.merged(&[(WORKFLOW, &workflow(&["node --test files.test.js"]))]);
     let (_, said) = w.git_push();
     assert!(said.contains("no commit in common"), "{said}");
 }
 
 #[test]
 fn a_first_file_that_is_gone_again_is_said_to_be_unknown() {
-    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+    let w = World::new(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
     w.merged(&[(".preci.yml", &config(&marks("fresh")))]);
     let (_, said) = w.git_push();
     assert!(said.contains("git init -q fresh"), "{said}");
