@@ -146,10 +146,11 @@ pub(crate) fn limit_job(job: &impl AsHandle, bytes: u64) -> bool {
     })
 }
 
-/// Let what is left in `job` live on when the last handle to it closes.
+/// Let what is left in `job` live on when the last handle to it closes, with a priority of its choice.
 pub(crate) fn release_job(job: &impl AsHandle) -> bool {
     change_limits(job, |info| {
-        info.BasicLimitInformation.LimitFlags &= !JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags &=
+            !(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS);
     })
 }
 
@@ -627,5 +628,11 @@ exit $LASTEXITCODE
             lifted.BasicLimitInformation.PriorityClass,
             NORMAL_PRIORITY_CLASS
         );
+
+        // What is left behind lives on, and is free to choose its priority.
+        assert!(release_job(job));
+        let left = limits().BasicLimitInformation.LimitFlags;
+        let gone = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        assert_eq!(left & gone, 0, "{left:#x}");
     }
 }

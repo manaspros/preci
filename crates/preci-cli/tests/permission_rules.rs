@@ -739,6 +739,53 @@ fn a_rule_about_an_operator_is_not_about_every_command() {
     });
 }
 
+/// Between quotes or behind a backslash it is a letter like any other.
+#[test]
+fn a_quoted_operator_does_not_end_a_command() {
+    let shell = if cfg!(windows) { PowerShell } else { Bash };
+    let cases = [
+        (Bash, r#"Bash(tool "a|b" *)"#, r#"preci -- tool "a|b" x"#),
+        (
+            Bash,
+            r#"Bash(curl -d "a=1&b=2" *)"#,
+            r#"preci -- curl -d "a=1&b=2" http://h"#,
+        ),
+        (shell, "PowerShell(tool 'a|b' *)", "preci -- tool 'a|b' x"),
+        (
+            Bash,
+            r#"Bash(psql -c "DROP TABLE x; COMMIT")"#,
+            r#"preci -- psql -c "DROP TABLE x; COMMIT""#,
+        ),
+        (Bash, r"Bash(tool a\|b *)", r"preci -- tool a\|b x"),
+        (
+            Bash,
+            r#"Bash(tool "a > b" *)"#,
+            r#"preci -- tool "a > b" x"#,
+        ),
+        (
+            Bash,
+            r#"Bash(tool "a\"|b" *)"#,
+            r#"preci -- tool "a\"|b" x"#,
+        ),
+        // It can close in what the `*` stands for.
+        (Bash, r#"Bash(tool -m "*)"#, r#"preci -- tool -m "x""#),
+        // Nobody can say where this one ends.
+        (Bash, r#"Bash(tool "a | b)"#, "preci -- npm test"),
+    ];
+    each(&cases, |desk, (shell, rule, text)| {
+        for tool in ["curl", "psql"] {
+            desk.tool(tool);
+        }
+        stops(desk, *shell, rule, text)
+    });
+    let free = [
+        (r#"Bash(tool "a|b" *)"#, "preci -- tool c"),
+        (r#"Bash(tool "a|b" | sh)"#, "preci -- npm test"),
+        (r#"Bash(tool -m "*)"#, "preci -- npm test"),
+    ];
+    each(&free, |desk, (rule, text)| lets(desk, Bash, rule, text));
+}
+
 /// As in the docs of Claude Code: `Bash(ls *)` isn't about `lsof`.
 #[test]
 fn a_rule_is_about_whole_words_and_about_commands() {
