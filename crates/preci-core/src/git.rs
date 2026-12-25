@@ -1118,7 +1118,13 @@ fn compare_lines(before: &[u8], now: &[u8], algorithm: &str) -> Result<Moved> {
             })
             .collect();
         for at in 0..length {
-            lines[new + at] = match anchors.iter().any(|anchor| *anchor != at) {
+            // One above and one below. Where the finding's line is the first or the last of both
+            // files, there is none, and the edge stands for it. So does the old end for a last
+            // line that didn't move: lines were only added after it.
+            let above = (old + at == 0 && new + at == 0) || anchors.iter().any(|a| *a < at);
+            let last = old + at + 1 == before.len() && (new + at + 1 == now.len() || old == new);
+            let below = last || anchors.iter().any(|a| *a > at);
+            lines[new + at] = match above && below {
                 true => Line::Was(number(old + at)),
                 false => Line::Unsure,
             };

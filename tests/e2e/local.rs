@@ -687,7 +687,10 @@ fn weakened(w: &World, api: &Path, wrong: &mut Wrong) {
 /// Part 3 of the central checks: what a push does to CI files counts once it is merged.
 fn ci_files(w: &World, api: &Path, wrong: &mut Wrong) {
     let laptop = &w.laptop;
-    let audit = check("audit", "console.error('the audit ran'); process.exit(1)");
+    // `style` was approved in this repo, so it stays: with an approved command gone, a new check
+    // could be that one renamed, and would hold the push.
+    let style = check("style", "process.exit(0)");
+    let audit = style.clone() + &check("audit", "console.error('the audit ran'); process.exit(1)");
     let not_approved = "a person has not approved these commands";
 
     wrong.case("part 3. a push of only CI files", || {
@@ -752,14 +755,26 @@ fn ci_files(w: &World, api: &Path, wrong: &mut Wrong) {
         assert_eq!(aside(&["remove", "signoff"]).code, Some(0));
         laptop.says(api, 2, &["run"]);
         let report = laptop.report(api);
-        assert_eq!(names(&report), ["lint", "unit", "audit"]);
-        let status = &report["checks"][2]["status"];
+        assert_eq!(names(&report), ["lint", "unit", "style", "audit"]);
+        let status = &report["checks"][3]["status"];
         assert_eq!(*status, json!({"skipped": "not_approved"}), "{report:#}");
 
         laptop.approve(api);
         w.branch(api, "approved", &[("src/approved.js", GOOD)]);
         w.is_blocked(api, "approved", "the audit ran");
-        assert_eq!(names(&laptop.report(api)), ["lint", "unit", "audit"]);
+        assert_eq!(
+            names(&laptop.report(api)),
+            ["lint", "unit", "style", "audit"]
+        );
+
+        // A check that was approved and then changed is not new: it holds the push until a
+        // person approves the change. Here the changed one is the broken one.
+        let changed = style.clone() + &check("audit", "process.exit(3)");
+        w.merge(api, &[(".preci.yml", &api_yml(&changed))]);
+        w.branch(api, "changed", &[("src/changed.js", GOOD)]);
+        let held = "The push is held until a person approves what waits for `audit`";
+        w.is_blocked(api, "changed", held);
+        laptop.says(api, 2, &["run"]);
     });
     wrong.case("part 3. nothing at all may run", || {
         let alone = check("alone", "console.log('alone')");

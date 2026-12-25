@@ -173,6 +173,7 @@ impl Ctx<'_> {
             program: name.to_string(),
             reason: reason.to_string(),
             fix: fix.to_string(),
+            new_check: false,
         });
         ran
     }

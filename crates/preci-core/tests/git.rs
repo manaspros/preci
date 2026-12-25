@@ -383,24 +383,25 @@ fn a_line_is_followed_back_to_the_commit() {
     let lines = |all: &[&str]| all.join("\n") + "\n";
     std::fs::write(
         dir.join("a [1].txt"),
-        lines(&["1", "2", "3", "4", "5", "6"]),
+        lines(&["1", "2", "3", "4", "5", "6", "7"]),
     )
     .unwrap();
     std::fs::write(dir.join("same.txt"), "x\n").unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", "lines"]);
     // Two before, `2` edited, `4` gone, one more at the end. Not staged.
-    let now = lines(&["a", "b", "1", "-- x", "3", "5", "6", "7"]);
+    let now = lines(&["a", "b", "1", "-- x", "3", "5", "6", "7", "8"]);
     std::fs::write(dir.join("a [1].txt"), now).unwrap();
     // The end of the last line and the kind of the line ends are no change.
     std::fs::write(dir.join("same.txt"), "x\r\n").unwrap();
     let repo = Repo::discover(dir).unwrap().unwrap();
     let files = ["a [1].txt", "same.txt"].map(String::from);
     let moved = repo.moved_lines("HEAD", &files.into()).unwrap();
-    let lines: Vec<Line> = (1..=8).map(|l| moved["a [1].txt"].line(l)).collect();
-    // `1` and `3` stand alone between two changes, so nothing shows that they are the old ones.
+    let lines: Vec<Line> = (1..=9).map(|l| moved["a [1].txt"].line(l)).collect();
+    // `1` and `3` stand alone between two changes, and `5` and `7` have nothing above or below in
+    // their part, so nothing shows that they are the old ones. `6` has both.
     let (w, u) = (Line::Written, Line::Unsure);
-    let expected = [w, w, u, w, u, Line::Was(5), Line::Was(6), w];
+    let expected = [w, w, u, w, u, u, Line::Was(6), u, w];
     assert_eq!(lines, expected);
     assert_eq!(moved["same.txt"].line(1), Line::Was(1));
     std::fs::write(dir.join("same.txt"), "x\ry\n").unwrap();

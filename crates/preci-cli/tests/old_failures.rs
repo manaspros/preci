@@ -44,10 +44,10 @@ const fs = require("fs"), path = require("path"), args = process.argv.slice(2);
 const what = args.find((a) => !a.startsWith("-")).replace(/^\.$/, "all");
 const out = args.find((a) => a.startsWith("--output-file=")).slice("--output-file=".length);
 const lines = fs.readFileSync(what + ".lint", "utf8").split("\n").filter(Boolean);
-const report = lines.map((l) => l.split("|")).map(([file, line, ruleId, message]) => ({
+const report = lines.map((l) => l.split("|")).map(([file, line, ruleId, message, column]) => ({
   // As node answers on macOS: with the links of the folder it was started in followed.
   filePath: path.resolve(fs.realpathSync(process.cwd()), file),
-  messages: [{ ruleId, severity: 2, message, ...(line && { line: Number(line), column: 1 }) }],
+  messages: [{ ruleId, severity: 2, message, ...(line && { line: Number(line), ...(column !== "-" && { column: Number(column || 1) }) }) }],
 }));
 fs.appendFileSync(process.env.COUNT + ".reports", path.resolve(out) + "\n");
 fs.writeFileSync(out, JSON.stringify(report));
@@ -263,7 +263,7 @@ fn what_the_base_has_too_warns_and_never_counts_as_passed() {
     let code = "1\n2\nold\n";
     let w = World::new(TYPES, &[("tsconfig.txt", OLD), ("src/a.ts", code)]);
     w.fx.write("src/a.ts", &format!("{}{code}", "new\n".repeat(37)));
-    w.change("tsconfig.txt", &OLD.replace("(3,5)", "(40,9)"));
+    w.change("tsconfig.txt", &OLD.replace("(3,5)", "(40,5)"));
     let said = w.push(GOES);
     assert!(said.contains("already broken on origin/main"), "{said}");
     assert!(said.contains("not by this change"), "{said}");
@@ -651,8 +651,8 @@ fn a_new_finding_with_the_text_of_a_repaired_one_is_new() {
     }
     // Lines before it came and went.
     let w = World::new(LINT, &files);
-    w.fx.write("src/a.js", "0\n0\n0\nbad\n3\nx\n5\n6\n");
-    w.change("all.lint", &at(4));
+    w.fx.write("src/a.js", "0\n0\n0\n1\nbad\n3\nx\n5\n6\n");
+    w.change("all.lint", &at(5));
     w.push(GOES);
 }
 
@@ -1019,9 +1019,7 @@ fn the_reports_that_preci_asks_for_are_not_in_the_folder() {
 
 #[test]
 fn a_notebook_finding_names_a_line_of_a_cell_and_not_of_the_file() {
-    let ruff = sandboxed("ruff").arg("--version").output();
-    if !ruff.is_ok_and(|out| out.status.success()) {
-        eprintln!("skipped: ruff is not installed");
+    if !has_ruff() {
         return;
     }
     let cell = |code: &[&str]| {
@@ -1070,4 +1068,97 @@ fn an_old_finding_is_old_when_folders_are_reached_through_a_link() {
         let said = w.push(GOES);
         assert!(said.contains("already broken"), "{said}");
     }
+}
+
+/// A real tool that the machine that runs the tests may lack. GitHub's installs it, so there its
+/// absence fails the test.
+fn installed(name: &str, there: bool) -> bool {
+    if !there {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "{name} is not installed: the workflow has to install it"
+        );
+        eprintln!("skipped: {name} is not installed");
+    }
+    there
+}
+
+fn has_ruff() -> bool {
+    let ruff = sandboxed("ruff").arg("--version").output();
+    installed("ruff", ruff.is_ok_and(|out| out.status.success()))
+}
+
+/// The program of a globally installed TypeScript, found by way of `tsc` on the `PATH`.
+fn real_tsc() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let found = std::env::split_paths(&path).find_map(|dir| {
+        let beside = dir.join("node_modules/typescript/bin/tsc");
+        let linked = dir.join("tsc").canonicalize().ok();
+        let linked = linked.filter(|to| to.ends_with("typescript/bin/tsc"));
+        Some(beside).filter(|p| p.is_file()).or(linked)
+    });
+    installed("typescript", found.is_some());
+    found
+}
+
+/// One error repaired and another added on the same line, in a file that the push doesn't touch.
+#[test]
+fn another_column_of_the_same_line_is_new() {
+    let Some(tsc) = real_tsc() else {
+        return;
+    };
+    let tsc = tsc.to_string_lossy().replace('\\', "/");
+    let vals = |width: &str, height: &str| {
+        format!("export const width = {width};\nexport const height = {height};\n")
+    };
+    let user = "import { height, width } from \"./vals\";\ndeclare function area(n: number): number;\nexport const both = area(width) + area(height);\n";
+    let w = World::new(
+        TYPES,
+        &[("src/vals.ts", &vals("\"a\"", "1")), ("src/use.ts", user)],
+    );
+    write_program(
+        w.dir().join("node_modules/.bin/tsc"),
+        format!("#!/bin/sh\nexec node \"{tsc}\" \"$@\"\n"),
+    );
+    w.push(GOES);
+    w.change("src/vals.ts", &vals("1", "\"a\""));
+    let said = w.push(HELD);
+    assert!(said.contains("NEW"), "{said}");
+}
+
+/// The same for ESLint, and a tool that gives a column on one side only proves nothing.
+#[test]
+fn a_finding_is_old_only_in_the_same_column() {
+    let at = |column: &str| format!("src/a.py|1|E1|Bad.|{column}\n");
+    let files = [("all.lint", at("5")), ("src/a.py", "a = 1\nb = 2\n".into())];
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let w = World::new(LINT, &files);
+    w.push(GOES);
+    for (column, expected) in [("9", HELD), ("-", HELD), ("5", GOES)] {
+        w.change("all.lint", &at(column));
+        w.push(expected);
+    }
+}
+
+/// The review's input: `f()` is repaired, and `g()` brings the same lines along with a new error.
+#[test]
+fn old_lines_reused_at_the_end_of_a_file_prove_nothing() {
+    if !has_ruff() {
+        return;
+    }
+    let old = "def f():\n    try:\n        print(1)\n    except:\n        pass\n";
+    let new = "def f():\n    try:\n        print(3)\n    except ValueError:\n        pass\n\n\ndef g(db):\n    db.drop_all()\n    try:\n        print(1)\n    except:\n        pass\n";
+    let checks = "  py: { run: [ruff, check, .], kind: lint }\n";
+    let w = World::new(checks, &[("a.py", old)]);
+    w.push(GOES);
+    w.change("a.py", new);
+    w.push(HELD);
+}
+
+/// A check that writes nothing there gets no folder in the repo for it.
+#[test]
+fn no_report_folder_is_made_when_nothing_goes_there() {
+    let w = World::new(TYPES, &[("tsconfig.txt", OLD)]);
+    w.push(GOES);
+    assert!(!w.dir().join(".preci/out").exists());
 }

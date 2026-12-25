@@ -156,13 +156,20 @@ it. The first `.preci.yml` that preci sees in a repo needs no approval.
 
 One new check doesn't stop the others:
 
-- The checks that a person approved before run as always, and a failure holds the push.
-- The new check doesn't run, and neither does one that needs it. One line names the command, and the
-  command that approves it: `preci approve policy`. A person runs that in a terminal. An agent can't.
-- If all others pass, the push goes ahead. The new check counts as not run, never as passed. The commit
-  isn't marked as checked, so hosted CI runs. `preci run` exits with 2.
-- A new check that shared checks or an org's policy require holds the push until a person approved it.
-  With `required: false` it doesn't.
+- The checks that may run without the approval run, and a failure holds the push.
+- The check with the new command doesn't run, and neither does one that needs it. One line names the command,
+  and the command that approves it: `preci approve policy`. A person runs that in a terminal. An agent can't.
+- The push goes ahead without a check only when preci can prove that the check is new: no check of this name
+  and no check with this command was ever approved here, no command of your last approval has gone from the
+  checks, a remote has the base commit, and another check could run on this computer. It counts as not run,
+  never as passed. The commit isn't marked as checked, so hosted CI runs. `preci run` exits with 2.
+- Everything else that waits holds the push until a person approved it: a check that changed, one that was
+  renamed, one that needs something new, and one whose approval was given apart from the others. Approvals
+  from before preci noted the names can't prove anything new.
+- A new check that shared checks or an org's policy require holds the push. With `required: false` it doesn't.
+
+A check that you removed counts as gone until the next approval. So a check that is added after it holds
+the push until a person approved it.
 
 This stays strict: nothing runs that nobody approved. If a command in `setup` is new, or if no check is
 left that may run, preci runs nothing. While something waits, a check that you changed only in your copy
@@ -245,15 +252,17 @@ An old failure is still no pass. The check stays failed, `preci run` exits with 
 marked as checked, so hosted CI runs.
 
 preci has to prove that all the check found is old. It runs the check on the base commit, in a temporary
-worktree, and compares finding by finding: the file, the rule, the whole message and the line. One finding
+worktree, and compares finding by finding: the file, the rule, the whole message, the line and the column. One finding
 that is not proven to be on the base holds the push.
 
 - The file has to be a file that the base commit has under exactly the name that the tool gave, not a
   link and not reached through one. Upper and lower case count.
-- A file that your change doesn't touch: the finding is old if the base has it on the same line.
-- A file that your change touches: the finding's line has to be in a part that didn't change, and that part
-  needs one more line that the file had exactly once before and has exactly once now. Without it a copy of
-  old code could not be told from the old code.
+- A file that your change doesn't touch: the finding is old if the base has it on the same line, in the
+  same column.
+- A file that your change touches: the finding's line has to be in a part that didn't change. That part
+  needs a line above the finding and a line below it that the file had exactly once before and has exactly
+  once now. For a finding on the first or the last line, that end of the file stands for the missing one.
+  Without them a copy of old code could not be told from the old code.
 - A line that your change added or edited is new, even if you repaired a finding with the same text
   elsewhere in the file.
 - A file that you renamed and didn't edit keeps its findings. After a rename with edits they count as new.
@@ -280,6 +289,10 @@ folder. An npm script such as `npm run lint` is fine if it has no `prelint` or `
 With any doubt the push is held, and the report says why:
 
 - The check runs another tool, a script with several commands, or a flag that preci doesn't know.
+- The check has `shell: true` and is a tool that writes a report only when asked, such as `ruff check`:
+  preci asks for none in a shell, so what it finds is never old.
+- A message names a line number, such as ruff's F811 or `no-shadow`. A line added above it changes the
+  text, so the finding counts as new.
 - Warnings count toward the result (`--max-warnings`).
 - The tool stopped early, for example at a syntax error, or printed a line that preci doesn't know.
 - A finding depends on other files that may be missing on the base, such as `import/no-unresolved`, a rule

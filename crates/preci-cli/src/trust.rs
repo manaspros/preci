@@ -18,7 +18,7 @@
 //! tamper-proof: whoever can write it can also recompute a hash. What it keeps out is an agent
 //! that goes through preci, because approving needs a person at a terminal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -235,6 +235,29 @@ struct Entry {
     commands: Vec<Command>,
     how: How,
     at: String,
+    /// The checks of these commands, by name, with their `run`. `None`: from before preci noted
+    /// it, so nobody can say which names were approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checks: Option<BTreeMap<String, Command>>,
+}
+
+/// The checks of `config` whose command is among `commands`.
+fn checks_of(config: &Config, commands: &[Command]) -> BTreeMap<String, Command> {
+    let checks = config.checks.iter();
+    checks
+        .map(|(name, def)| (name.clone(), check_command(def, &def.run, false)))
+        .filter(|(_, command)| commands.contains(command))
+        .collect()
+}
+
+/// The sets of an approval file that have the content that their hash says.
+fn valid(file: &TrustFile, key: &str) -> Vec<Entry> {
+    let sets = file.repos.get(key).into_iter().flatten();
+    sets.filter_map(|(hash, value)| {
+        let entry: Entry = serde_json::from_value(value.clone()).ok()?;
+        (canonical_hash(&entry.commands) == *hash).then_some(entry)
+    })
+    .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,18 +309,12 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         Saved::Missing => (TrustFile::default(), false),
         Saved::Damaged => (TrustFile::default(), true),
     };
-    let entries = file.repos.get(&key_of(repo, source.shared.as_ref()));
+    let key = key_of(repo, source.shared.as_ref());
+    let entries = file.repos.get(&key);
     if entries.is_none() && source.baseline && !damaged && !file.lost_entries {
         return Ok(Standing::FirstSight);
     }
-    let valid: Vec<Entry> = entries
-        .into_iter()
-        .flatten()
-        .filter_map(|(hash, value)| {
-            let entry: Entry = serde_json::from_value(value.clone()).ok()?;
-            (canonical_hash(&entry.commands) == *hash).then_some(entry)
-        })
-        .collect();
+    let valid = valid(&file, &key);
     // One set has to have them all: a person saw those together.
     if valid
         .iter()
@@ -344,12 +361,141 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
             Standing::Pending(set) => waiting.sets.push(set),
             Standing::FirstSight if about_to_run => {
                 // Without a place to write, the next run sees this repo for the first time again.
-                let _ = record(repo, None, source.commands.clone(), How::Baseline);
+                let commands = source.commands.clone();
+                let _ = record(repo, None, commands, &r.config, How::Baseline);
             }
             Standing::Approved | Standing::FirstSight => {}
         }
     }
+    if about_to_run {
+        // Without a place to write, the names are noted by the next run.
+        let _ = note_names(repo, r);
+    }
     Ok((!waiting.sets.is_empty()).then_some(waiting))
+}
+
+/// Every place whose approvals count in this run.
+fn keys(repo: &Repo, r: &Resolved) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = r
+        .sources
+        .iter()
+        .map(|source| key_of(repo, source.shared.as_ref()))
+        .collect();
+    keys.insert(repo_key(repo));
+    keys
+}
+
+/// A check can come with a command that is approved already. Its name is approved with it.
+fn note_names(repo: &Repo, r: &Resolved) -> Result<()> {
+    let path = trust_file()?;
+    let missing = |file: &mut TrustFile, write: bool| {
+        let mut found = false;
+        for key in keys(repo, r) {
+            let Some(sets) = file.repos.get_mut(&key) else {
+                continue;
+            };
+            for value in sets.values_mut() {
+                let Ok(mut entry) = serde_json::from_value::<Entry>(value.clone()) else {
+                    continue;
+                };
+                let new = checks_of(&r.config, &entry.commands);
+                // One without any names stays so: it can't be completed.
+                let Some(checks) = entry.checks.as_mut() else {
+                    continue;
+                };
+                let before = checks.len();
+                for (name, command) in new {
+                    checks.entry(name).or_insert(command);
+                }
+                if checks.len() != before {
+                    found = true;
+                    if write && let Ok(changed) = serde_json::to_value(entry) {
+                        *value = changed;
+                    }
+                }
+            }
+        }
+        found
+    };
+    // Almost always there is nothing to add, and then nothing is locked or written.
+    let Saved::Found(mut file) = read_json::<TrustFile>(&path) else {
+        return Ok(());
+    };
+    if !missing(&mut file, false) {
+        return Ok(());
+    }
+    let _lock = lock(&path)?;
+    let Saved::Found(mut file) = read_json::<TrustFile>(&path) else {
+        return Ok(());
+    };
+    missing(&mut file, true);
+    preci_core::atomic::write(&path, serde_json::to_vec_pretty(&file)?)?;
+    Ok(())
+}
+
+/// What was approved before, for telling a new check from a changed one.
+struct Before {
+    /// Nobody can say: the approvals are damaged, or one of them has no names.
+    unsure: bool,
+    names: BTreeSet<String>,
+    commands: Vec<Command>,
+    /// A command of the last approval is nowhere any more: a new check may be that one, renamed
+    /// and reworded.
+    gone: bool,
+}
+
+fn before(repo: &Repo, r: &Resolved) -> Before {
+    let mut seen = Before {
+        unsure: false,
+        names: BTreeSet::new(),
+        commands: Vec::new(),
+        gone: false,
+    };
+    let file = match trust_file().map(|path| read_json::<TrustFile>(&path)) {
+        Ok(Saved::Found(file)) if !file.lost_entries => file,
+        Ok(Saved::Missing) => return seen,
+        _ => {
+            seen.unsure = true;
+            return seen;
+        }
+    };
+    let now: Vec<&Command> = r.sources.iter().flat_map(|s| &s.commands).collect();
+    // A check that is turned off has not been renamed.
+    let off: Vec<String> = r.off_checks().into_iter().map(|off| off.name).collect();
+    for key in keys(repo, r) {
+        let sets = valid(&file, &key);
+        for set in &sets {
+            seen.commands.extend(set.commands.iter().cloned());
+            match &set.checks {
+                Some(checks) => seen.names.extend(checks.keys().cloned()),
+                None => seen.unsure = true,
+            }
+        }
+        let at = |set: &&Entry| {
+            let format = &time::format_description::well_known::Rfc3339;
+            time::OffsetDateTime::parse(&set.at, format).ok()
+        };
+        let Some(last) = sets.iter().max_by_key(at) else {
+            continue;
+        };
+        let turned_off = |command: &Command| {
+            let checks = last.checks.iter().flatten();
+            let mut names = checks.filter(|(_, c)| *c == command).map(|(name, _)| name);
+            names.any(|name| off.contains(name))
+        };
+        seen.gone |= last
+            .commands
+            .iter()
+            .any(|c| !c.fix && !now.contains(&c) && !turned_off(c));
+    }
+    seen
+}
+
+impl Before {
+    /// True only when it is proven that neither the name nor the command was approved here.
+    fn is_new(&self, name: &str, command: &Command) -> bool {
+        !self.unsure && !self.gone && !self.names.contains(name) && !self.commands.contains(command)
+    }
 }
 
 /// What may run while something waits for a person.
@@ -406,7 +552,7 @@ pub const APPROVE: &str = "preci approve policy";
 /// that only the working copy has.
 pub fn admit(repo: &Repo, r: &Resolved) -> Result<Admission> {
     match gate(repo, r)? {
-        Some(pending) => Ok(sort_out(r, pending)),
+        Some(pending) => Ok(sort_out(repo, r, pending)),
         None => Ok(Admission::All),
     }
 }
@@ -414,7 +560,7 @@ pub fn admit(repo: &Repo, r: &Resolved) -> Result<Admission> {
 /// [`admit`] for a caller that only tells. Reads only.
 pub fn admission(repo: &Repo, r: &Resolved) -> Result<Admission> {
     match pending(repo, r)? {
-        Some(pending) => Ok(sort_out(r, pending)),
+        Some(pending) => Ok(sort_out(repo, r, pending)),
         None => Ok(Admission::All),
     }
 }
@@ -449,7 +595,7 @@ impl Admission {
     }
 }
 
-fn sort_out(r: &Resolved, pending: Pending) -> Admission {
+fn sort_out(repo: &Repo, r: &Resolved, pending: Pending) -> Admission {
     let refused: Vec<&Command> = pending
         .sets
         .iter()
@@ -491,6 +637,7 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
         let checks = r.config.checks.iter();
         checks.filter(|(_, def)| def.r#where != Where::Remote)
     };
+    let seen = before(repo, r);
     let mut checks: BTreeMap<String, NotStarted> = BTreeMap::new();
     for (name, def) in here() {
         let command = check_command(def, &def.run, false);
@@ -502,6 +649,7 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
                     program: format!("{mark}{}", command.describe()),
                     reason: NotStarted::waiting(&from(std::slice::from_ref(&command))),
                     fix: format!("Ask the user to run in a terminal: {APPROVE}"),
+                    new_check: seen.is_new(name, &command),
                 },
             );
         }
@@ -515,6 +663,8 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
         let Some((name, needs)) = more else { break };
         let why = NotStarted {
             program: format!("needs {needs}"),
+            // Its own command is approved: it is not new.
+            new_check: false,
             ..checks[&needs].clone()
         };
         checks.insert(name, why);
@@ -560,6 +710,7 @@ pub(crate) fn record(
     repo: &Repo,
     shared: Option<&RepoName>,
     commands: Vec<Command>,
+    config: &Config,
     how: How,
 ) -> Result<()> {
     let path = trust_file()?;
@@ -590,7 +741,13 @@ pub(crate) fn record(
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
     let hash = canonical_hash(&commands);
-    let entry = Entry { commands, how, at };
+    let checks = Some(checks_of(config, &commands));
+    let entry = Entry {
+        commands,
+        how,
+        at,
+        checks,
+    };
     sets.insert(hash, serde_json::to_value(entry)?);
     preci_core::atomic::write(&path, serde_json::to_vec_pretty(&file)?).map_err(failed)
 }

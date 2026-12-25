@@ -236,6 +236,7 @@ fn mixed() -> NotStarted {
         program: "bash".into(),
         reason: "the line starts bash and also has a `%NAME%`, which only cmd reads".into(),
         fix: "Write `$NAME` instead of `%NAME%`, or put a text with `%` in single quotes".into(),
+        new_check: false,
     }
 }
 
@@ -245,6 +246,7 @@ fn no_bash() -> NotStarted {
         reason: "this check is written for bash, and the bash that comes with Git for Windows was not found"
             .into(),
         fix: "Install Git for Windows, which has it: `winget install Git.Git`".into(),
+        new_check: false,
     }
 }
 

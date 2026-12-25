@@ -72,8 +72,11 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.x"
-      - name: Install pytest
-        run: python -m pip install pytest
+      - name: Install pytest and ruff
+        run: python -m pip install pytest ruff==0.12.7
+      # The tests that compare findings run the real tools, and fail here without them.
+      - name: Install TypeScript
+        run: npm install -g typescript@5.6.3
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable

@@ -89,12 +89,20 @@ pub(crate) fn push_line(report: &RunReport) -> Option<String> {
     let says = report.waiting().next().is_some()
         || report.missing_central().next().is_some()
         || report.checks.iter().any(old);
-    if !says || !matches!(report.mode, None | Some(Mode::Block)) {
+    // A check that waits holds the push in every mode.
+    let held = report.held_by_waiting();
+    if !says || (held.is_empty() && !matches!(report.mode, None | Some(Mode::Block))) {
         return None;
     }
     let missing: Vec<&str> = report.missing_central().map(|c| c.name.as_str()).collect();
     Some(if report.lets_push_through() {
         "The push goes ahead.".into()
+    } else if missing.is_empty() && !held.is_empty() {
+        let names: Vec<String> = held.iter().map(|n| format!("`{n}`")).collect();
+        format!(
+            "The push is held until a person approves what waits for {}: `preci approve policy`. Don't edit the check to get around this.",
+            names.join(", ")
+        )
     } else if missing.is_empty() {
         "The push is held.".into()
     } else {

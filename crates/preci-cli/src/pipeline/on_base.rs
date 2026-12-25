@@ -30,7 +30,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use super::known_tool::{self, Finding, Known, known};
-use super::progress::Progress;
 use super::tries::{Found, Tries};
 use super::{Ctx, Ran, run_single};
 use crate::prep::{self, Prepared};
@@ -45,8 +44,8 @@ const FORMAT: u32 = 3;
 
 const OTHER: &str = "preci can compare only eslint, prettier, tsc and ruff, and the command has to be one of them and nothing else";
 
-/// The lines on which each finding is.
-type Places = BTreeMap<String, Vec<Option<u32>>>;
+/// The lines and columns at which each finding is.
+type Places = BTreeMap<String, Vec<(Option<u32>, Option<u32>)>>;
 
 fn key(file: &str, what: &str) -> String {
     format!("{file}\n{what}")
@@ -58,7 +57,7 @@ fn places(findings: &[Finding]) -> Places {
         places
             .entry(key(&f.file, &f.what))
             .or_default()
-            .push(f.line);
+            .push((f.line, f.column));
     }
     places
 }
@@ -147,7 +146,8 @@ fn compare(here: &Here, proof: &Proof) -> Vec<Is> {
                 }
             },
         };
-        match lines.iter().position(|l| *l == line) {
+        // Where the line is the same, the column is too: another one is another finding.
+        match lines.iter().position(|place| *place == (line, f.column)) {
             Some(at) => {
                 lines.swap_remove(at);
                 Is::Old
@@ -341,7 +341,6 @@ impl Ctx<'_> {
         prepared: &HashMap<String, Prepared>,
         history: Option<&History>,
         mut asked: Asked,
-        progress: &Progress,
         notes: &mut Vec<String>,
     ) {
         let Some(base) = self.base_to_ask() else {
@@ -394,10 +393,6 @@ impl Ctx<'_> {
                 }
             };
             self.label(r, &here, &answer);
-            // Only now is it known that no file changed while the base was asked.
-            if r.on_base == Some(OnBase::Same) {
-                progress.old(&r.name);
-            }
             if let Some(h) = history {
                 for f in &r.failures {
                     // When the check fails there too, a new finding is not saved as passed: one more

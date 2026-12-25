@@ -36,7 +36,8 @@ stranger's pull request: if you check it out and run `preci run`, its commands r
 | `.preci.yml` on the base branch, when a command is new | yes, in a repo with a remote |
 | [shared checks](concepts.md#shared-checks) or an org's policy | yes, before the first run and for each new command |
 
-While something waits for an answer, nothing runs. A person agrees with `preci approve policy` in a terminal and types
+While something waits for an answer, it doesn't run. The other checks do, and most of the time the push waits
+too: see [New commands](concepts.md#new-commands). A person agrees with `preci approve policy` in a terminal and types
 back a code. An agent can't.
 
 ## What it writes
@@ -44,7 +45,7 @@ back a code. An agent can't.
 | Where | What |
 |---|---|
 | `preci/` in the repo's git folder | Logs, reports (also those that preci asks tools to write) and the search index of the last 50 runs, up to 500 MB. Also saved passes, the history of tests, approvals and the log of hook errors |
-| `.preci/out/` in the repo | An empty folder for checks that write their report there, as `report.path` in `.preci.yml` says. git doesn't see it: preci adds a line to `.git/info/exclude` |
+| `.preci/out/` in the repo | Only where a check writes its report there: its command names it, or `report.path` in `.preci.yml` does. git doesn't see it: preci adds a line to `.git/info/exclude` |
 | `preci/` in your config folder | What preci installed, your switches, copies of files it replaced, approved commands, copies of shared checks, the memory budget and, if you turned it on, the counts of `stats` |
 | `preci/` in your cache folder | Clean copies of a commit, for the base branch and `preci verify` |
 | Settings of your coding agents, `.git/hooks/pre-push` | Only with `preci add` or the guided setup. `preci remove` takes it out again |

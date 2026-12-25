@@ -18,6 +18,8 @@ pub(crate) struct Finding {
     /// From the root of the repo, with `/`.
     pub file: String,
     pub line: Option<u32>,
+    /// Where the tool says it. `None`: it gives none.
+    pub column: Option<u32>,
     /// `line` counts in a part of the file only.
     pub in_cell: bool,
     /// The rule and the whole message.
@@ -482,6 +484,7 @@ impl Output<'_> {
         Ok(Finding {
             file,
             line,
+            column: None,
             what,
             in_cell: false,
         })
@@ -590,7 +593,10 @@ fn eslint(out: &Output) -> Result<Vec<Finding>, String> {
                     "`{rule}` can depend on files that are not in the commit"
                 ));
             }
-            found.push(out.finding(path, number(&message["line"]), format!("{rule}: {text}"))?);
+            let mut finding =
+                out.finding(path, number(&message["line"]), format!("{rule}: {text}"))?;
+            finding.column = number(&message["column"]);
+            found.push(finding);
         }
     }
     Ok(found)
@@ -623,21 +629,22 @@ fn prettier(out: &Output) -> Result<Vec<Finding>, String> {
 }
 
 static TSC_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?P<file>[^\s(].*?)\((?P<line>\d+),\d+\): error TS(?P<code>\d+): (?P<text>.*)$")
+    Regex::new(r"^(?P<file>[^\s(].*?)\((?P<line>\d+),(?P<column>\d+)\): error TS(?P<code>\d+): (?P<text>.*)$")
         .expect("tsc pattern")
 });
 static CUT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\.\.\. \d+ more|\.\.\.$").expect("cut pattern"));
 
 fn tsc(out: &Output) -> Result<Vec<Finding>, String> {
-    // The file, the line and the code of a finding, and its text, which can go on for some lines.
-    let mut open: Vec<(String, Option<u32>, u32, String)> = Vec::new();
+    // The file, the place and the code of a finding, and its text, which can go on for some lines.
+    type Place = (Option<u32>, Option<u32>);
+    let mut open: Vec<(String, Place, u32, String)> = Vec::new();
     for line in &out.lines {
         if let Some(parts) = TSC_LINE.captures(line) {
             let code = parts["code"].parse().unwrap_or(0);
             open.push((
                 parts["file"].to_string(),
-                parts["line"].parse().ok(),
+                (parts["line"].parse().ok(), parts["column"].parse().ok()),
                 code,
                 parts["text"].to_string(),
             ));
@@ -651,7 +658,7 @@ fn tsc(out: &Output) -> Result<Vec<Finding>, String> {
         }
     }
     let mut found = Vec::new();
-    for (file, line, code, text) in open {
+    for (file, (line, column), code, text) in open {
         match code {
             2307 | 2688 | 2732 | 2792 | 7016 => {
                 return Err(format!(
@@ -665,7 +672,9 @@ fn tsc(out: &Output) -> Result<Vec<Finding>, String> {
         if CUT.is_match(&text) {
             return Err("it shortens a message".into());
         }
-        found.push(out.finding(&file, line, format!("TS{code}: {text}"))?);
+        let mut finding = out.finding(&file, line, format!("TS{code}: {text}"))?;
+        finding.column = column;
+        found.push(finding);
     }
     Ok(found)
 }
@@ -692,6 +701,7 @@ fn ruff_check(out: &Output) -> Result<Vec<Finding>, String> {
             number(&one["location"]["row"]),
             format!("{rule}: {text}"),
         )?;
+        finding.column = number(&one["location"]["column"]);
         // In a notebook, the row is one in a cell.
         finding.in_cell = !one["cell"].is_null();
         found.push(finding);

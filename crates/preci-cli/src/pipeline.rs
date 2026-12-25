@@ -922,7 +922,7 @@ impl Ctx<'_> {
         }
         if valid && !changes.invalidates() {
             let history = history.as_ref();
-            self.compare_with_base(&mut ran, &prepared, history, asked, &progress, &mut notes)
+            self.compare_with_base(&mut ran, &prepared, history, asked, &mut notes)
                 .await;
         }
         // Nothing is spent on a run that is red anyway. What was already broken doesn't make it so.
@@ -1024,6 +1024,11 @@ impl Ctx<'_> {
         }
         changes.settle(&known_writes);
         changes.executable = self.only_became_executable(&changes);
+        // Only now is it known that no file changed while the base was asked.
+        if !changes.invalidates() {
+            let old = ran.iter().filter(|r| r.on_base == Some(OnBase::Same));
+            old.for_each(|r| progress.old(&r.name));
+        }
         let wrote = !changes.invalidates() && !changes.is_empty();
         let tree_after = (wrote && self.opts.at.is_none())
             .then(|| self.files_id(&mut notes))
@@ -1715,11 +1720,15 @@ fn share_fingerprints(org: &OrgContext, head: &str, exact: bool, ran: &mut [Ran]
 
 /// Make the folder reports go to and remove an old report. A working folder that does not exist
 /// is left missing: the check then cannot start, which is how a wrong `cwd` gets reported.
-fn make_room(cwd: &Path, report: Option<&ReportSpec>) {
+fn make_room(cwd: &Path, run: &[String], report: Option<&ReportSpec>) {
     if !cwd.is_dir() {
         return;
     }
-    let _ = std::fs::create_dir_all(cwd.join(".preci").join("out"));
+    // Only for a command that says it writes there: nothing else is put into the repo.
+    let writes_there = |arg: &String| arg.replace('\\', "/").contains(".preci/out");
+    if run.iter().any(writes_there) {
+        let _ = std::fs::create_dir_all(cwd.join(".preci").join("out"));
+    }
     if let Some(spec) = report {
         prep::clear_report(cwd, spec);
     }

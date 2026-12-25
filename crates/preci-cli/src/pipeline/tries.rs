@@ -101,7 +101,7 @@ impl Tries {
             }
             report => (def.clone(), report.clone()),
         };
-        make_room(&prep::cwd_of(&self.root, &def), report.as_ref());
+        make_room(&prep::cwd_of(&self.root, &def), &def.run, report.as_ref());
         let mut tries = self.tries.lock().unwrap_or_else(PoisonError::into_inner);
         let all = tries.entry(name.to_string()).or_default();
         all.push(Try { report, read: None });

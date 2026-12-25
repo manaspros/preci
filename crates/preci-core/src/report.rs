@@ -98,6 +98,10 @@ pub struct NotStarted {
     pub reason: String,
     /// What to do about it, as an instruction without a full stop.
     pub fix: String,
+    /// It waits for a person, and it is proven that neither its name nor its command was ever
+    /// approved here. Only such a check doesn't hold a push.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_check: bool,
 }
 
 /// Around the name of the source in [`NotStarted::waiting`].
@@ -122,6 +126,7 @@ impl NotStarted {
             program: program.to_string(),
             reason: format!("`{program}` is not installed, or not on your PATH"),
             fix: "Install it, or install the project's dependencies if it is one of them".into(),
+            new_check: false,
         }
     }
 }
@@ -606,10 +611,29 @@ impl RunReport {
             return false;
         }
         (bad.peek().is_some() || self.waiting().next().is_some())
+            && self.held_by_waiting().is_empty()
             && bad.all(goes)
             && (self.missing_central().next().is_none() || !holds)
             && !self.guard_blocked()
             && !self.changed_during_run.invalidates()
+    }
+
+    /// The waiting checks that hold the push. A check goes without the approval only when it is
+    /// new, the base is on a remote, and something else can be checked here.
+    pub fn held_by_waiting(&self) -> Vec<&str> {
+        let cannot = [
+            SkipReason::OsMismatch,
+            SkipReason::RemoteOnly,
+            SkipReason::NotApproved,
+        ]
+        .map(CheckStatus::Skipped);
+        let checks_something = self.checks.iter().any(|c| !cannot.contains(&c.status));
+        let proven = self.base_pushed && checks_something;
+        let new = |c: &CheckResult| c.not_started.as_ref().is_some_and(|why| why.new_check);
+        self.waiting()
+            .filter(|c| !(proven && new(c)))
+            .map(|c| c.name.as_str())
+            .collect()
     }
 
     /// True when a push goes ahead although checks failed, because the base fails in the same way.
