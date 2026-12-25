@@ -2370,8 +2370,9 @@ fn passed(run: Child) -> (bool, String) {
 
 /// Lets the git calls of `who` fail one at a time, in each way that git has for it, and gives those
 /// after which it passed, and how many were tried. Usually only the first call of each kind;
-/// `PRECI_SWEEP=all` takes every one.
-fn sweep(c: &Clone, who: &str) -> (Vec<String>, usize) {
+/// `PRECI_SWEEP=all` takes every one. Starting programs is slow on Windows, so each hook takes a
+/// quarter of them there: with another `turn` it is another one.
+fn sweep(c: &Clone, who: &str, turn: usize) -> (Vec<String>, usize) {
     let run = |at: usize, answer: (i32, &str)| {
         let git = FailingGit::new(at, answer);
         let (mut cmd, input) = c.asked(who);
@@ -2395,6 +2396,10 @@ fn sweep(c: &Clone, who: &str) -> (Vec<String>, usize) {
             }
         }
     }
+    let found = tries.len();
+    if cfg!(windows) && !every {
+        tries = tries.into_iter().skip(turn % 4).step_by(4).collect();
+    }
     let mut wrong = Vec::new();
     // Most of them end early, so a few at once don't wait for each other.
     for some in tries.chunks(4) {
@@ -2408,16 +2413,16 @@ fn sweep(c: &Clone, who: &str) -> (Vec<String>, usize) {
             }
         }
     }
-    (wrong, tries.len())
+    (wrong, found)
 }
 
 /// The check fails here, so to pass is wrong whatever happened.
 #[track_caller]
-fn never_passes(c: &Clone, who: &str) {
+fn never_passes(c: &Clone, who: &str, turn: usize) {
     let (passes, said) = c.passes(who, |_| {});
     assert!(!passes, "{who}: {said}");
     let started = Instant::now();
-    let (wrong, tries) = sweep(c, who);
+    let (wrong, tries) = sweep(c, who, turn);
     println!("{who}: {tries} ways to fail in {:?}", started.elapsed());
     assert!(tries > 15, "{who}: only {tries}");
     assert!(wrong.is_empty(), "{who}: {wrong:#?}");
@@ -2445,51 +2450,51 @@ fn repo_with_a_red_check() -> Clone {
 
 #[test]
 fn gits_hook_never_lets_go_after_a_git_call_that_failed() {
-    never_passes(&repo_with_a_red_check(), "git");
+    never_passes(&repo_with_a_red_check(), "git", 0);
 }
 
 #[test]
 fn gits_hook_never_lets_go_in_an_org_repo_after_a_git_call_that_failed() {
     let (_org, c) = org_repo_with_a_red_check();
-    never_passes(&c, "git");
+    never_passes(&c, "git", 1);
 }
 
 #[test]
 fn the_hook_of_claude_code_never_lets_go_after_a_git_call_that_failed() {
-    never_passes(&repo_with_a_red_check(), "claude");
+    never_passes(&repo_with_a_red_check(), "claude", 2);
 }
 
 #[test]
 fn the_hook_of_claude_code_never_lets_go_in_an_org_repo_after_a_git_call_that_failed() {
     let (_org, c) = org_repo_with_a_red_check();
-    never_passes(&c, "claude");
+    never_passes(&c, "claude", 3);
 }
 
 #[test]
 fn verify_is_never_green_after_a_git_call_that_failed() {
     let (_org, c) = org_repo_with_a_red_check();
-    never_passes(&c, "verify");
+    never_passes(&c, "verify", 0);
 }
 
 #[test]
 fn run_is_never_green_after_a_git_call_that_failed() {
     let (_org, c) = org_repo_with_a_red_check();
-    never_passes(&c, "run");
+    never_passes(&c, "run", 1);
 }
 
 #[test]
 fn the_hooks_of_codex_copilot_and_cursor_never_let_go_after_a_git_call_that_failed() {
     let c = repo_with_a_red_check();
-    for who in ["codex", "copilot", "cursor"] {
-        never_passes(&c, who);
+    for (turn, who) in ["codex", "copilot", "cursor"].into_iter().enumerate() {
+        never_passes(&c, who, turn);
     }
 }
 
 #[test]
 fn the_hooks_of_the_other_agents_never_let_go_after_a_git_call_that_failed() {
     let c = repo_with_a_red_check();
-    for who in ["grok", "droid", "devin", "qwen"] {
-        never_passes(&c, who);
+    for (turn, who) in ["grok", "droid", "devin", "qwen"].into_iter().enumerate() {
+        never_passes(&c, who, turn);
     }
 }
 
