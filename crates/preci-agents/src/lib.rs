@@ -49,7 +49,9 @@ use preci_core::paths::shown;
 pub use owned::{program_exists, same_program};
 
 use claude::registration::{Home, Registration};
-pub use config_dir::{cache_dir, config_dir, home_dir};
+#[cfg(unix)]
+pub use config_dir::system_user_name;
+pub use config_dir::{cache_dir, config_dir, home_dir, home_of_the_tester, system_home_dir};
 use manifest::sha256_hex;
 pub use manifest::{Edit, EditKind, Manifest, ManifestEntry};
 use owned::{FlatHook, HookId};

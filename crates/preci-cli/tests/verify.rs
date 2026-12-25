@@ -1628,11 +1628,7 @@ fn signoff_is_off_in_an_org_repo() {
     assert!(out.status.success(), "{}", text(&out));
     let head = c.head();
     c.hook(0);
-    assert_eq!(
-        c.head(),
-        head,
-        "no trailer: the signed commit must stay as it is"
-    );
+    assert_eq!(c.head(), head, "the signed commit must stay as it is");
     let status = c.status();
     assert!(status.contains("signoff: off"), "{status}");
     c.push();
@@ -1663,27 +1659,10 @@ fn repo_without_org_keeps_phase1_hook() {
 
 // ---- the real server ------------------------------------------------------------------------
 
-/// `preci-server`, built in a target folder of its own: the shared one may be in use by tests that
-/// run it, and on Windows a running program can't be replaced.
+/// `preci-server`, built where the other tests and checks keep it, not in the folder that this run's
+/// own programs are in: on Windows a running program can't be replaced.
 fn server_exe() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // `<target>/debug/preci`
-    let exe = preci_exe();
-    let target = exe.ancestors().nth(2).unwrap().join("preci-cli-server");
-    let out = Command::new("cargo")
-        .args(["build", "-p", "preci-server", "--bin", "preci-server"])
-        .args(["--message-format=json-render-diagnostics", "--target-dir"])
-        .arg(target)
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|m| m["target"]["name"] == "preci-server")
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .expect("cargo names the program")
+    preci_testkit::built_server()
 }
 
 struct Server {

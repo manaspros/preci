@@ -24,8 +24,9 @@ hooks of Claude Code and Codex have no such switch: push from your own terminal.
 A required check failed. The last line of the report names the next command. Fix what it shows, commit,
 push again.
 
-- `NEW` is yours. `BASE-FAILING` was broken before you, and still stops the push.
-  [What the labels mean](concepts.md#the-digest)
+- `NEW` is yours. `BASE-FAILING` was broken before you. Lint, formatting and type errors of that kind only warn. Tests
+  and builds still hold the push. The line `The push goes ahead.` or `The push is held.` says what happens:
+  [Old failures](concepts.md#old-failures)
 - To let failing pushes through for everyone, set `mode: warn`. See [Modes](concepts.md#modes).
 
 ### `blocked by <n> guard flag`
@@ -69,7 +70,7 @@ then push.
 If a check itself writes a file that is in git, such as a coverage report, the next run accepts it. To stop
 this for good, take the file out of git: `git rm --cached <file>`, then add it to `.gitignore`.
 
-### ``the checks passed only with what `preci fix` changed``
+### ``the checks ran with what `preci fix` changed``
 
 `preci fix` repaired files that you haven't committed. Run the `git add` and `git commit` that the message
 shows, then push again.
@@ -94,12 +95,20 @@ programs and run `preci run`. If the push is held, the report says why. The tabl
 
 ### `internal error, not blocking (see preci doctor)`
 
-preci itself broke, took longer than 25 minutes, or the program that the hook calls is gone. It never
+preci itself broke, or the program that the hook calls is gone. It never
 holds a push for its own mistakes. Run `preci doctor`. The cause is in `preci/hook-errors.log` in the repo's
 git folder.
 
 If the program has moved, for example after a new Node version, put the hook back with
-`preci add git-hook`. If the checks need more than 25 minutes, see [Slow checks](guides/slow-tests.md).
+`preci add git-hook`.
+
+### `not checked: over 25 minutes`
+
+The push went ahead, because nothing had failed by then. The named checks were not finished. What passed is saved, so
+the next run goes on from there. [Slow checks](guides/slow-tests.md)
+
+If the report says `The push is held: the shared rules require ...`, that check was not finished either. Run
+`preci run`, which has no such limit, then push again.
 
 ### `this push changes only CI files`
 
@@ -293,16 +302,22 @@ people who own it. If the new one is right, a person runs `preci approve policy`
 
 ### `preci: not marked:`
 
-The push goes ahead and hosted CI runs as always. The rest of the line says why this commit can't skip it, and
-mostly how to change that. [The rules](guides/ci-cost.md#when-a-commit-is-marked)
+The push goes ahead and hosted CI runs as always. Reviewers see no commit status `preci`. The rest of the line says why,
+and mostly how to change that.
 
-### `this push was stopped. <commit> says`
+## Jobs that GitHub should skip
 
-The commit carries a `Preci-Verified:` line that is about other files, for example after a rebase. Hosted CI
-would skip it unchecked. Do what the end of the message says, mostly this:
+### `preci: GitHub runs all jobs of this push`
+
+The push goes ahead, only nothing is saved. The rest of the line says why and what to do.
+[When GitHub runs everything](guides/ci-cost.md#when-github-runs-everything)
+
+### `runs, because`
+
+The line names one job that GitHub runs all the same. This shows the plan for every job, with the reasons:
 
 ```sh
-preci signoff --clear
+preci hosted
 ```
 
 ## `preci ci`

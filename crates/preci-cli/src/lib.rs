@@ -13,6 +13,7 @@ mod fix;
 mod foreign;
 mod hint;
 pub mod host;
+mod hosted_mark;
 mod install_state;
 mod machine;
 pub mod output;

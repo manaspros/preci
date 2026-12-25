@@ -67,6 +67,7 @@ impl World {
             .args(args)
             .env("PRECI_CONFIG_DIR", self.cfg.path())
             .env("PRECI_TEST_POLL_MS", "100")
+            .env("PRECI_TEST_POLLER_LOG", self.cfg.path().join("posters.txt"))
             .env("PRECI_TEST_GITHUB_REPO", "octo/repo")
             .env("PATH", self.path_with_stub())
             .env("GIT_AUTHOR_NAME", "t")
@@ -142,8 +143,14 @@ impl World {
         )
     }
 
-    fn message(&self) -> String {
-        git_out(self.dir(), &["log", "-1", "--format=%B"])
+    /// Whether a commit status was asked for, for the last commit in `dir`.
+    fn marked_in(&self, dir: &Path) -> bool {
+        let log = std::fs::read_to_string(self.cfg.path().join("posters.txt")).unwrap_or_default();
+        log.contains(&git_out(dir, &["rev-parse", "HEAD"]))
+    }
+
+    fn marked(&self) -> bool {
+        self.marked_in(self.dir())
     }
 }
 
@@ -151,18 +158,32 @@ impl World {
 const NEEDS_FILE: &str =
     "version: 1\nmode: block\nchecks:\n  fast:\n    run: [git, hash-object, needed.txt]\n";
 
-const TRAILER: &str = "Preci-Verified";
-
 #[test]
 fn control_signoff_marks_a_checked_commit() {
     let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n")]);
     w.signoff();
     let (code, said) = w.agent("git push origin feat");
     assert_eq!(code, 0, "{said}");
-    assert!(w.message().contains(TRAILER), "{}", w.message());
+    assert!(w.marked(), "{said}");
 }
 
-/// The trailer makes the printed workflow skip every hosted job, also the one that runs `e2e`.
+/// Marked when it passed, then amended so that it fails. `mode: warn` lets the push go on.
+#[test]
+fn a_failing_commit_does_not_get_the_mark_of_the_one_it_replaced() {
+    let config = NEEDS_FILE.replace("block", "warn");
+    let w = World::new(&config, &[("needed.txt", "x\n")]);
+    w.signoff();
+    let (code, said) = w.agent("git push origin feat");
+    assert_eq!(code, 0, "{said}");
+    assert!(w.marked(), "{said}");
+
+    git_out(w.dir(), &["rm", "-q", "needed.txt"]);
+    git_out(w.dir(), &["commit", "-q", "--amend", "--no-edit"]);
+    let (_, said) = w.agent("git push origin feat");
+    assert!(said.contains("failed") && !w.marked(), "{said}");
+}
+
+/// Nobody ran `e2e`, so the commit is not all right yet.
 #[test]
 fn signoff_does_not_mark_a_commit_whose_hosted_check_ran_nowhere() {
     let config = format!("{NEEDS_FILE}  e2e:\n    run: [npm, run, e2e]\n    where: remote\n");
@@ -170,7 +191,7 @@ fn signoff_does_not_mark_a_commit_whose_hosted_check_ran_nowhere() {
     w.signoff();
     let (code, said) = w.agent("git push origin feat");
     assert_eq!(code, 0, "{said}");
-    assert!(!w.message().contains(TRAILER), "{}", w.message());
+    assert!(!w.marked(), "{said}");
 }
 
 /// `git add needed.txt` was forgotten: the pushed commit fails everywhere else.
@@ -181,28 +202,7 @@ fn signoff_does_not_mark_a_commit_that_passed_with_a_file_it_lacks() {
     w.signoff();
     let (code, said) = w.agent("git push origin feat");
     assert_eq!(code, 0, "{said}");
-    assert!(!w.message().contains(TRAILER), "{}\n{said}", w.message());
-}
-
-/// Marked when it passed, then amended so that it fails. `mode: warn` lets the push go on.
-#[test]
-fn a_failing_commit_does_not_keep_the_mark_of_the_one_it_replaced() {
-    let config = NEEDS_FILE.replace("block", "warn");
-    let w = World::new(&config, &[("needed.txt", "x\n")]);
-    w.signoff();
-    let (code, said) = w.agent("git push origin feat");
-    assert_eq!(code, 0, "{said}");
-    assert!(w.message().contains(TRAILER), "{}", w.message());
-
-    git_out(w.dir(), &["rm", "-q", "needed.txt"]);
-    git_out(w.dir(), &["commit", "-q", "--amend", "--no-edit"]);
-    let (code, said) = w.agent("git push origin feat");
-    assert!(said.contains("failed"), "{said}");
-    assert!(
-        code != 0 || !w.message().contains(TRAILER) || said.contains(TRAILER),
-        "the push goes ahead, hosted CI skips it, and nobody is told: {}\n{said}",
-        w.message()
-    );
+    assert!(!w.marked(), "{said}");
 }
 
 /// The repo the agent works in passes, the one it pushes fails.
@@ -337,12 +337,6 @@ fn ref_line(w: &World, branch: &str) -> String {
     )
 }
 
-/// Give the last commit other files and keep its message.
-fn change_and_keep_message(w: &World) {
-    w.fx.write("work.txt", "other\n");
-    git_out(w.dir(), &["commit", "-q", "-a", "--amend", "--no-edit"]);
-}
-
 #[test]
 fn the_reason_for_no_mark_is_said_with_what_to_do() {
     let config = format!("{NEEDS_FILE}  docs:\n    run: [npm, run, docs]\n    where: remote\n");
@@ -376,100 +370,7 @@ fn a_hosted_check_that_is_not_required_does_not_stop_the_mark() {
     w.signoff();
     let (code, said) = w.agent("git push origin feat");
     assert_eq!(code, 0, "{said}");
-    assert!(w.message().contains(TRAILER), "{said}");
-}
-
-#[test]
-fn a_mark_of_other_files_does_not_go_out_with_a_background_run() {
-    let config = NEEDS_FILE.replace("block", "async");
-    let w = World::new(&config, &[("needed.txt", "x\n")]);
-    w.signoff();
-    git_out(
-        w.dir(),
-        &[
-            "commit",
-            "-q",
-            "--amend",
-            "-m",
-            "work\n\nPreci-Verified: r_0123abcd",
-        ],
-    );
-    let (code, said) = w.agent("git push origin feat");
-    assert_eq!(code, 0, "{said}");
-    assert!(
-        said.contains("took an old") && said.contains("in the background"),
-        "{said}"
-    );
-    assert_eq!(w.message(), "work");
-}
-
-#[test]
-fn a_mark_that_cannot_be_taken_off_holds_the_push() {
-    let config = NEEDS_FILE.replace("block", "warn");
-    let w = World::new(&config, &[("needed.txt", "x\n")]);
-    w.signoff();
-    let (code, said) = w.agent("git push origin feat");
-    assert_eq!(code, 0, "{said}");
-    change_and_keep_message(&w);
-    w.fx.write("notes.txt", "new\n");
-    let (code, said) = w.agent("git push origin feat");
-    assert_eq!(code, 2, "{said}");
-    assert!(
-        said.contains("notes.txt") && said.contains("preci signoff --clear"),
-        "{said}"
-    );
-    let (code, said) = git_hook(&w, &ref_line(&w, "feat"));
-    assert_eq!(code, 1, "{said}");
-    assert!(said.contains("preci signoff --clear"), "{said}");
-
-    let out = w.preci_in(w.dir(), &["signoff", "--clear"], "");
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(w.message(), "work");
-    let (code, said) = git_hook(&w, &ref_line(&w, "feat"));
-    assert_eq!(code, 0, "{said}");
-    let (code, said) = w.agent("git push origin feat");
-    assert_eq!(code, 0, "{said}");
-}
-
-/// HEAD is fine, the other branch in the same push is not.
-#[test]
-fn a_mark_on_another_branch_holds_the_push() {
-    let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n")]);
-    git_out(w.dir(), &["checkout", "-q", "-b", "other"]);
-    w.fx.write("more.txt", "x\n");
-    git_out(w.dir(), &["add", "-A"]);
-    git_out(
-        w.dir(),
-        &["commit", "-q", "-m", "more\n\nPreci-Verified: r_0123abcd"],
-    );
-    git_out(w.dir(), &["checkout", "-q", "feat"]);
-    let (code, said) = w.agent("git push origin feat other");
-    assert_eq!(code, 2, "{said}");
-    assert!(said.contains("git switch other"), "{said}");
-    let refs = ref_line(&w, "feat") + &ref_line(&w, "other");
-    let (code, said) = git_hook(&w, &refs);
-    assert_eq!(code, 1, "{said}");
-    assert!(said.contains("git switch other"), "{said}");
-}
-
-/// A squash merge on GitHub can leave one on the main branch. That commit has gone out already.
-#[test]
-fn a_mark_that_is_on_a_remote_already_holds_nothing() {
-    let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n")]);
-    git_out(
-        w.dir(),
-        &[
-            "commit",
-            "-q",
-            "--amend",
-            "-m",
-            "work\n\nPreci-Verified: r_0123abcd",
-        ],
-    );
-    git_out(w.dir(), &["push", "-q", "origin", "feat"]);
-    let (code, said) = w.agent("git push origin feat");
-    assert_eq!(code, 0, "{said}");
-    assert_eq!(git_hook(&w, &ref_line(&w, "feat")).0, 0);
+    assert!(w.marked(), "{said}");
 }
 
 /// Here git can't add a new file, because its filter fails. No run can have an id then, so to ask for

@@ -98,7 +98,8 @@ fn product_code_starts_its_programs_in_one_place() {
     ];
     let mut bad = Vec::new();
     for (file, text) in product() {
-        if elsewhere.iter().any(|e| file.ends_with(e)) {
+        // A module named `tests` is one of unit tests.
+        if file.ends_with("tests.rs") || elsewhere.iter().any(|e| file.ends_with(e)) {
             continue;
         }
         let lines: Vec<&str> = text.lines().collect();

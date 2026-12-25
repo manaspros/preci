@@ -203,6 +203,14 @@
       ],
       "type": "string"
     },
+    "PullRequests": {
+      "description": "What GitHub does with the jobs of a pull request whose checks passed before the push. GitHub\ntests a pull request together with the default branch as it is when the pull request opens.",
+      "enum": [
+        "run",
+        "skip"
+      ],
+      "type": "string"
+    },
     "RawBudget": {
       "additionalProperties": false,
       "properties": {
@@ -334,7 +342,7 @@
         },
         "replaces": {
           "default": [],
-          "description": "Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`.",
+          "description": "Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. With a step, as in `ci.yml/test: npm test`, it says that this check does the same as that step, so that GitHub can skip the job after a passing run here (`preci hosted`).",
           "items": {
             "type": "string"
           },
@@ -603,6 +611,11 @@
         "$ref": "#/$defs/HostedJob"
       },
       "type": "array"
+    },
+    "hosted_pull_requests": {
+      "$ref": "#/$defs/PullRequests",
+      "default": "run",
+      "description": "What GitHub does with the jobs of a pull request that `preci hosted` can skip. `run` runs them, unless the default branch only takes branches that are up to date. `skip` skips them always: a pull request that is opened after the default branch moved is then not tested with the newest one."
     },
     "mode": {
       "$ref": "#/$defs/Mode",

@@ -6,6 +6,7 @@ mod compiler;
 pub mod fallback;
 mod log_tests;
 pub mod not_found;
+pub mod old;
 pub mod parse;
 pub mod render_agent;
 pub mod render_human;
@@ -13,7 +14,7 @@ pub mod shortage;
 
 pub use budget::{MAX_CHARS, estimate_tokens};
 pub use compiler::compiler_errors;
-pub use fallback::fallback_failures;
+pub use fallback::{fallback_failures, without_colors};
 pub use log_tests::log_tests;
 pub use not_found::{missing_program, real_failures};
 pub use parse::{ParseInput, Parsed, inject_reporter, parse, parse_in};

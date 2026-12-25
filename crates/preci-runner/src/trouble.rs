@@ -50,6 +50,7 @@ pub fn measured(e: &Evidence, of: Resource) -> bool {
                 || e.own_limit.is_some_and(|limit| e.peak >= limit)
         }
         Resource::Disk => e.log_lost || e.least_disk.is_some_and(|free| free < LOW_DISK),
+        Resource::Time => false,
     }
 }
 

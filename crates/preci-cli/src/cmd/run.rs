@@ -39,6 +39,10 @@ pub struct RunArgs {
     /// Print the run report as JSON.
     #[arg(long)]
     pub json: bool,
+    // A command belongs to `Cli::typed`. This is only here to say so.
+    /// Not taken: `preci run` starts no command.
+    #[arg(hide = true, trailing_var_arg = true)]
+    pub command: Vec<String>,
     /// Used by `--detach` to give the background run its id.
     #[arg(long, hide = true)]
     pub run_id: Option<String>,
@@ -54,6 +58,9 @@ pub struct RunArgs {
 }
 
 pub fn run(args: RunArgs) -> i32 {
+    if !args.command.is_empty() {
+        return super::run_command::not_with_run(&args.command);
+    }
     if args.all && !args.only.is_empty() {
         eprintln!(
             "preci: `--all` runs every check and `--only` runs just the ones you name, so use one of the two. For every check, run `preci run --all`."
@@ -161,6 +168,8 @@ async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Sa
         at: None,
         approved: args.approved,
         fresh: args.fresh,
+        deadline: None,
+        failed_there: None,
     };
     match run_pipeline_full(repo, opts).await {
         Ok(outcome) => {

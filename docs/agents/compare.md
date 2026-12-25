@@ -15,6 +15,7 @@ terminal, Factory Droid, Devin and Qwen Code see [any other agent](any-agent.md)
 | Agent gets a short report | yes, as the output of `git push` | yes | yes | yes | yes |
 | Reminds the agent to check before it stops | no | yes | yes | yes | yes |
 | Tells the agent about warnings | yes | yes | yes | no, only the terminal | no |
+| Its own builds and tests [share the memory budget](../concepts.md#your-own-commands) | with `preci --` | with `preci add memory` | with `preci --` | with `preci --` | with `preci --` |
 | [Search tools](../reference/mcp.md) | with `preci add mcp` | included | included | included | included |
 | Beta, not tried in a real session | | | | yes | yes |
 

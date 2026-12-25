@@ -23,6 +23,13 @@ Workflow steps are written for a machine that is thrown away. preci runs a step 
 command in it, and each one is a check or does no harm. All others get `where: remote`: only hosted CI runs them.
 [Which steps run here, and why](guides/github-actions.md#why-a-step-stays-on-github)
 
+A workflow that only starts for some files (`on.push.paths`) gives that list to its checks here, as
+their `when`. This happens only if GitHub skips the workflow in the same cases: every trigger for a push
+or a pull request must have the same plain list. With `paths-ignore`, with a `!` or another special
+sign, or with different lists, the checks always run. `*` also matches a `/` here, so a check can run
+more often than on GitHub. The list only says whether a check runs. A saved pass still depends on all
+files, because a test can read others than those in the list.
+
 ### Shell commands
 
 A check with `shell: true` is a text for a shell:
@@ -162,7 +169,7 @@ another check runs the same command under a new name, preci says so.
 
 | `mode` | On a failing push |
 |---|---|
-| `block` | The push is stopped. |
+| `block` | The push is stopped, unless the base [fails in the same way](#old-failures). |
 | `warn` | The failure is reported. The push goes ahead. |
 | `async` | The checks start in the background. The push goes ahead at once. |
 
@@ -192,7 +199,9 @@ then flaky tests. Its last line says how to get more.
 - `NEW`: caused by your change, as far as preci knows. The check or the test passed on base, or
   there is no base to compare with.
 - No label: preci has not seen how base does, so the failure may be older than your change.
-- `BASE-FAILING`: the same failure was seen on the base branch. It still fails the run.
+- `BASE-FAILING`: the same failure was seen on the base branch. The label alone doesn't let a push
+  through: the line `The push goes ahead.` or `The push is held.` says what happens. See
+  [Old failures](#old-failures).
 - `FLAKY`: the test has both passed and failed on the same inputs. preci reruns failed tests to
   find this out. [What that means for the push](guides/flaky-tests.md)
 
@@ -205,16 +214,162 @@ program.
 A label is only as good as the history preci has. It runs up to five failing tests on a clean copy of the base
 branch to learn about them.
 
+## Old failures
+
+Lint, formatting and type errors that were already there on the base branch only warn. The push goes
+ahead if nothing else fails. The warning names the check, and the commands to look at it and to repair
+it. Agents are told to leave it alone unless someone asks. This holds in every agent's hook and in the
+git hook.
+
+A failed test or build always holds the push, also when it fails on the base too. `BASE-FAILING` then
+tells you that it is not from your change, and nothing more.
+
+An old failure is still no pass. The check stays failed, `preci run` exits with 1, and the commit isn't
+marked as checked, so hosted CI runs.
+
+preci has to prove that all the check found is old. It runs the check on the base commit, in a temporary
+worktree, and compares finding by finding: the file, the rule, the whole message, the line and the column. One finding
+that is not proven to be on the base holds the push.
+
+- The file has to be a file that the base commit has under exactly the name that the tool gave, not a
+  link and not reached through one. Upper and lower case count.
+- A file that your change doesn't touch: the finding is old if the base has it on the same line, in the
+  same column.
+- A file that your change touches: the finding's line has to be in a part that didn't change. That part
+  needs a line above the finding and a line below it that the file had exactly once before and has exactly
+  once now. For a finding on the first or the last line, that end of the file stands for the missing one.
+  Without them a copy of old code could not be told from the old code.
+- A line that your change added or edited is new, even if you repaired a finding with the same text
+  elsewhere in the file.
+- A file that you renamed and didn't edit keeps its findings. After a rename with edits they count as new.
+
+So an old finding can hold the push although you didn't write it, when everything around it is repeated
+elsewhere or was changed. One limit remains: if you repair code in one place and write the same lines
+again in another, and after that they are the only such lines, preci takes them for the old ones, moved.
+
+Formatting has a limit. Prettier and `ruff format` only say that a file is not formatted. So a file that
+was already unformatted keeps warning, also when your change makes its formatting worse.
+
+The comparison works for a check that runs one of these tools and nothing else:
+
+| Tool | Command | It also needs |
+| --- | --- | --- |
+| ESLint | `eslint` | rules that look at one file only |
+| Prettier | `prettier --check` | |
+| TypeScript | `tsc --noEmit` | no `declaration`, no `--build` |
+| Ruff | `ruff check`, `ruff format --check` | |
+
+For ESLint, Prettier and TypeScript, the program has to be in the `node_modules` of the repo's main
+folder. An npm script such as `npm run lint` is fine if it has no `prelint` or `postlint`.
+
+With any doubt the push is held, and the report says why:
+
+- The check runs another tool, a script with several commands, or a flag that preci doesn't know.
+- The check has `shell: true` and is a tool that writes a report only when asked, such as `ruff check`:
+  preci asks for none in a shell, so what it finds is never old.
+- A message names a line number, such as ruff's F811 or `no-shadow`. A line added above it changes the
+  text, so the finding counts as new.
+- Warnings count toward the result (`--max-warnings`).
+- The tool stopped early, for example at a syntax error, or printed a line that preci doesn't know.
+- A finding depends on other files that may be missing on the base, such as `import/no-unresolved`, a rule
+  with type information, or a module that TypeScript can't find.
+- The change edits the settings of the tool, or a file such as `package.json` or a lockfile. The base uses
+  the packages that are installed now.
+- An installed package is really a folder of this repo, as in a workspace. The base would read the code of
+  your change.
+- The check needs another check that makes files for it, or it ran on a build host.
+- No remote has the base commit. It goes out with this push then, and so does what it broke.
+- A finding names no line of its file, such as one in a notebook, and the change touches that file.
+- A touched file ends lines with something else than LF or CRLF. Some tools count those as lines and git
+  doesn't.
+- Two checks that can run at the same time write one report file, because `report.path` in `.preci.yml` is the
+  same for both. Give each its own. Reports that preci asks for by itself are always apart.
+- It doesn't finish on the base. All checks together get five minutes there. In a push, preci asks the base
+  while the slower checks still run. That answer counts only when the run sees at its end that no file changed.
+
+A passing run never waits for this, nor does one that fails for something known to be new. A proven
+answer for a base commit is kept for an hour. `preci run --fresh` asks again.
+
+When lint, formatting or types fail, the checks that need them (`depends_on`) still run. After any other
+failure they are skipped, and then the push is held.
+
+A check that an org's or a central repo's rules require counts as before: it holds the push, even if
+the base fails too.
+
 ## Memory
 
 All preci runs of your user share one memory budget. A check that doesn't fit waits for its turn. When memory runs out,
 the report says `NOT CHECKED`, which is never a pass. [Memory](guides/memory.md) has the rules, and the table that says
 when the push goes ahead.
 
+### Your own commands
+
+`preci -- <command>` runs any one command with the same protection, also outside a git repo:
+
+```sh
+preci -- cargo test --workspace
+```
+
+- It shares the budget and the line with all checks, gets the same limits for its workers and the same
+  lower priority. preci remembers how much memory it needed.
+- Input, output and exit code are those of the command. In Git Bash a program that a signal ended gives 128 plus the
+  number of the signal, as it does there without preci. preci writes only to stderr, and only when the
+  command has to wait, gets fewer workers or is stopped.
+- When memory runs out, preci stops the command and ends with exit code 3. It says that this is no
+  failure of the code, what used most of the memory, and what to run next. That is never a pass.
+- A build, test or lint that preci knows then runs once more, alone and with fewer workers. That happens only
+  if the first try can't change the second: no input from a pipe or a file, and nothing written yet to a file.
+  If stdout or stderr is a pipe, preci can't tell, so there is no second try. Any other command can have
+  changed something, so it never runs twice. Without a second try the next run gets fewer workers.
+- If the command fails by itself while little memory was left, its own exit code stays, with a hint.
+- It is no run of the checks: it isn't in `preci status`, and doesn't count for a push, a saved pass
+  or a signoff.
+- The command ends when the shell or the agent that started it does. preci says so, with exit code 3. With
+  `nohup` in front the command goes on. If you started the agent itself with `nohup`, preci can't see
+  another `nohup` on macOS and Linux, and stops the command when the agent ends.
+- On Windows, preci can miss that the agent was killed when one Git Bash runs inside of another. Windows
+  doesn't know there who started what. Then the command goes on to its end. End it in the Task Manager.
+- When the command has ended by itself, preci leaves alone what it left running, such as the servers of Gradle,
+  MSBuild or sccache.
+- Both ends of a pipe may use preci: `preci -- a | preci -- b` don't wait for each other.
+- Nothing waits for a dev server or a watcher that preci knows, such as `npm run dev`. preci can't know every
+  server, so start servers without it. If something waits for one, the line says so at once.
+- The time in the line, up to 10 minutes, counts for the time limit of an agent's shell tool. If the agent
+  gives up, the command ends too.
+- On macOS and Linux the command gets a session of its own. It can read what you type, and Ctrl C reaches
+  it. It can't open `/dev/tty`, so a program that asks for a password there fails at once, and Ctrl Z
+  doesn't pause it.
+- `preci run` never takes a command. It runs the checks of the repo and nothing else.
+
+The permission rules of an agent are about the command as it is typed. A rule for `npm test` says nothing
+about `preci -- npm test`. For Claude Code, preci
+[keeps to your rules by itself](agents/claude-code.md#your-permission-rules), and starts nothing when one could be about
+the command. It can't read the rules of other agents, so there allow only whole commands behind `preci --`.
+
+`preci add memory` lets [Claude Code](agents/claude-code.md#safe-builds) do this by itself.
+
 ## Long runs
 
 When a coding agent's shell is about to stop waiting, the run goes on in the background, and `preci wait` takes it up.
 [When an agent is cut off](guides/long-runs.md)
+
+A hook holds a push for at most 25 minutes. Then it stops the checks that still run. What was done
+by then counts: a check that failed stops the push, unless the failure is [old](#old-failures). So does one
+that isn't finished, if an org's or a central repo's rules require it. Otherwise the push goes ahead, and preci says
+`not checked: over 25 minutes` with the names of the checks that were not finished. They never count
+as passed, and the commit gets no signoff mark.
+
+Each pass is saved the moment its check is done. So when a run is stopped, by this limit, by an agent
+or by you, the next one goes on where it stopped. preci also names the check that took longest. If it
+is always too slow for a push, leave it to hosted CI:
+
+```sh
+preci ci-only e2e          # sets `where: remote` in .preci.yml
+preci ci-only e2e --undo
+```
+
+For a push that counts once `.preci.yml` is merged to the default branch, which `preci propose` can
+ask for.
 
 ## Logs and search
 
@@ -270,14 +425,26 @@ turns it off and deletes the history of this repo.
 
 | Level | How a local pass reaches the PR | What it proves |
 |---|---|---|
-| `signoff` | A `Preci-Verified:` commit trailer and a `preci` commit status posted with your `gh` login | Only that the person who pushed says the checks passed. It is an honor system. |
+| `signoff` | A `preci` commit status posted with your `gh` login | Only that the person who pushed says the checks passed. It is an honor system. |
 | `verified` | `preci verify` checks a clean copy of the commit and signs the result. Your [org server](getting-started/org-self-host.md) checks the signature and posts `preci/verified`. | Who claimed which result, for which commit, with which approved checks. Not that the run was honest: the developer controls the computer. |
 
-How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twice).
+How to use them is in [Stop paying twice](guides/ci-cost.md#stop-paying-twice).
+
+With signoff on (`preci add signoff`), a push gets the status if every required check passed or wasn't
+needed, and the checks ran with exactly the files of the commit. Files that are new and not ignored
+count as uncommitted. It needs the `gh` CLI and a GitHub remote.
+
+`preci hosted` is on the same level. It lets GitHub skip the jobs whose checks passed here, for one
+commit at a time. The mark is a repo variable `PRECI_PASSED_<commit>`, which each job looks up in its
+`if:`. Everyone who can write to the repo can set it. preci deletes marks after 3 days and keeps at
+most 300. A mark that is gone means that GitHub runs the job.
+
+One case is not covered: you run a skipped job again by hand on GitHub and it fails, and then a new
+event starts the workflow for the same commit, such as a pull request that is opened later. GitHub
+then skips the job again. Push a fix, and the new commit is checked as always.
 
 ## Other limits
 
-- A failure that already exists on base still stops the push.
 - The git hook does not check a push of a commit other than `HEAD`.
 - An agent's `cd <path> && git push` and `git -C <path> push` are checked in that folder. With a
   variable in the path, or a `cd` that may not happen (in an `if`, after `||`), preci checks the
@@ -287,7 +454,8 @@ How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twi
   hook (`preci add git-hook`) sees all of these.
 - The git hook checks your working tree as it is, including uncommitted changes.
 - `git push --no-verify` skips the git hook.
-- Hooks fail open: if preci itself breaks or runs past 25 minutes, the push goes ahead.
+- Hooks fail open: if preci itself breaks, the push goes ahead.
+- A push waits at most 25 minutes for its checks. See [Long runs](#long-runs).
 - Checks run directly on your machine, not in a sandbox.
 - A local pass says nothing about other operating systems.
 

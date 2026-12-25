@@ -1,15 +1,8 @@
 //! Signoff: tell reviewers that checks passed locally.
 //!
-//! After a green run in a pushing hook, preci can
-//! 1. add a `Preci-Verified: <run id> <tree id>` trailer to HEAD ([`maybe_add_trailer`]), only when
-//!    the run vouches for it ([`why_not`]), HEAD is not yet on any remote and the working tree is
-//!    clean, and
-//! 2. after the push, post the `preci` commit status to GitHub through `gh`
-//!    ([`post_status`]).
-//!
-//! The tree id tells a mark from an old one that an amend or a rebase carried along ([`mark_of`]).
-//! The hook handlers call these two functions after a green pushing run. Signoff is
-//! honor-system; see [`TRUST_NOTE`].
+//! After a green run in a pushing hook that vouches for the commit ([`why_not`]), and once the push
+//! has landed, preci posts the `preci` commit status to GitHub through `gh` ([`post_status`]). It
+//! is information and skips nothing. Signoff is honor-system; see [`TRUST_NOTE`].
 
 use preci_core::proc::{Held, Input};
 use std::path::Path;
@@ -21,27 +14,15 @@ use preci_core::report::{CheckStatus, RunReport, SkipReason, name_some};
 use crate::process::command_for;
 use crate::{Edit, Error, InstallCtx, Part, Result};
 
-/// The snippet `preci add signoff` prints.
-const SNIPPET: &str = include_str!("workflow_snippet.yml");
-
-/// The honest-trust note printed next to the snippet.
+/// The honest-trust note.
 pub const TRUST_NOTE: &str =
     "signoff is honor-system: it tells reviewers that the pusher says checks passed.";
 
-/// The trailer key preci writes.
-pub const TRAILER_KEY: &str = "Preci-Verified";
-
-/// The GitHub workflow snippet that skips CI for commits carrying the trailer.
-pub fn workflow_snippet() -> &'static str {
-    SNIPPET
-}
-
-/// What `preci add signoff` prints: what it does, the snippet and the trust note.
+/// What `preci add signoff` prints.
 pub fn add_text() -> String {
     format!(
-        "preci signoff adds a `{TRAILER_KEY}: <run id> <tree id>` trailer to your last unpushed commit after a green run of all required checks, \
-         and posts a `preci` commit status to GitHub after the push (needs the `gh` CLI, logged in).\n\n\
-         To skip your CI for those commits, add this to your GitHub workflow:\n\n{SNIPPET}\n{TRUST_NOTE}\n"
+        "preci signoff posts a `preci` commit status to GitHub after a push whose required checks all passed here (needs the `gh` CLI, logged in). It is information for reviewers and skips nothing.\n\n\
+         To have GitHub skip jobs that passed here, run `preci hosted`.\n\n{TRUST_NOTE}\n"
     )
 }
 
@@ -55,7 +36,7 @@ impl Part for SignoffPart {
     }
 
     fn describe(&self) -> &'static str {
-        "Add a Preci-Verified trailer to unpushed commits and post a preci commit status after a green push."
+        "Post a preci commit status to GitHub after a green push."
     }
 
     fn detect(&self) -> bool {
@@ -122,7 +103,7 @@ impl WhyNot {
                     1 => ("its job", "it"),
                     _ => ("their jobs", "them"),
                 };
-                // The mark would make hosted CI skip the only place where they run.
+                // They run nowhere else.
                 let hosted = match checks.iter().any(|c| c.ends_with(ONLY_HOSTED)) {
                     true => format!(", so hosted CI is still needed for {them}"),
                     false => String::new(),
@@ -179,10 +160,10 @@ fn not_run(status: CheckStatus) -> Option<&'static str> {
     }
 }
 
-/// Whether `run` is a reason to mark `commit` as checked: `None` when it is. The one rule for the
-/// trailer, the commit status and the git hook.
+/// Whether `run` is a reason to mark `commit` as checked: `None` when it is. The rule for
+/// the commit status.
 ///
-/// The hosted jobs skip a marked commit, so each required check of `config` has to have passed (now
+/// Each required check of `config` has to have passed (now
 /// or before, from the cache) or not be needed for this change, and the run has to be about exactly
 /// the files of the commit.
 pub fn why_not(
@@ -246,6 +227,11 @@ pub fn why_not(
             }));
         }
     }
+    other_files(repo, run, commit)
+}
+
+/// Whether `run` checked other files than those of `commit`: `None` when they are the same.
+pub fn other_files(repo: &Repo, run: &RunReport, commit: &str) -> Result<Option<WhyNot>> {
     let files = tree_of(repo, commit)?;
     if files.is_some() && run.tree == files {
         return Ok(None);
@@ -276,66 +262,14 @@ fn failed(e: preci_core::git::GitError) -> Error {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrailerOutcome {
-    Added,
-    SkippedNotGreen,
-    /// Required checks did not run, or the run is about other files.
-    SkippedNotVouched(WhyNot),
-    SkippedAlreadyPushed,
-    /// Files that are not committed, also new ones.
-    SkippedDirtyTree(Vec<String>),
-    SkippedAlreadyPresent,
-    /// The run checked a different commit than HEAD, so the trailer would vouch for code the
-    /// run never saw.
-    SkippedCommitMismatch,
-    /// A rebase, merge or cherry-pick is in progress; amending would corrupt it.
-    SkippedInProgress,
-    /// git has no author identity, so it cannot amend.
-    SkippedNoIdentity,
-    /// The run vouches for the commit, but an amend would break something.
-    SkippedTied(Tied),
-}
-
-impl TrailerOutcome {
-    /// One line for human output; `None` when the commit has the trailer, and when the run itself
-    /// says what is wrong.
-    pub fn note(&self) -> Option<String> {
-        let text = match self {
-            TrailerOutcome::Added | TrailerOutcome::SkippedAlreadyPresent => return None,
-            TrailerOutcome::SkippedNotGreen => {
-                "preci: not marked: the run was not green. To see why, run `preci digest`."
-            }
-            TrailerOutcome::SkippedNotVouched(why) => return why.note(),
-            TrailerOutcome::SkippedAlreadyPushed => {
-                "preci: not marked: this commit is already on a remote."
-            }
-            TrailerOutcome::SkippedDirtyTree(files) => {
-                return Some(format!(
-                    "preci: not marked: {} not in the commit, but the checks saw {}. Commit, remove or ignore {}, then run `git push`.",
-                    are(files),
-                    them(files),
-                    them(files)
-                ));
-            }
-            TrailerOutcome::SkippedCommitMismatch => {
-                "preci: not marked: the run checked a different commit than HEAD. Run `preci run` again."
-            }
-            TrailerOutcome::SkippedInProgress => {
-                "preci: not marked: a rebase or merge is in progress. Finish it, then run `preci run`."
-            }
-            TrailerOutcome::SkippedTied(tied) => {
-                return Some(format!(
-                    "preci: the commit got no `{TRAILER_KEY}` line, because {}. Hosted CI checks it.",
-                    tied.why()
-                ));
-            }
-            TrailerOutcome::SkippedNoIdentity => {
-                "preci: not marked: git does not know who you are, so it cannot amend the commit. Run `git config --global user.email you@example.com`."
-            }
-        };
-        Some(text.to_string())
-    }
+/// What to say when `files` are not in the commit that is pushed.
+pub fn not_committed_note(files: &[String]) -> String {
+    format!(
+        "preci: not marked: {} not in the commit, but the checks saw {}. Commit, remove or ignore {}, then run `git push`.",
+        are(files),
+        them(files),
+        them(files)
+    )
 }
 
 /// `a.txt is`, `a.txt, b.txt are`.
@@ -355,41 +289,22 @@ fn them(files: &[String]) -> &'static str {
 }
 
 fn git(repo: &Repo, args: &[&str]) -> Result<String> {
-    git_with(repo, args, None)
-}
-
-/// git with `stdin`, if there is any.
-fn git_with(repo: &Repo, args: &[&str], stdin: Option<&str>) -> Result<String> {
     let failed = |detail: String| Error::CommandFailed {
         command: format!("git {}", args.join(" ")),
         detail,
     };
-    let mut cmd = repo.command();
-    cmd.args(args).env("LC_ALL", "C");
-    let input = stdin.map_or(Input::Nothing, |text| Input::Bytes(text.as_bytes()));
-    let out = cmd.held_output(input).map_err(|e| failed(e.to_string()))?;
+    let out = repo
+        .command()
+        .args(args)
+        .env("LC_ALL", "C")
+        .held_output(Input::Nothing)
+        .map_err(|e| failed(e.to_string()))?;
     if !out.status.success() {
         return Err(failed(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// True while a rebase, merge or cherry-pick is underway in this repo.
-fn operation_in_progress(repo: &Repo) -> Result<bool> {
-    let dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
-    let dir = Path::new(dir.trim());
-    Ok([
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-    ]
-    .iter()
-    .any(|name| dir.join(name).exists()))
 }
 
 /// Whether `rev` is on a branch of a remote, as far as this clone knows.
@@ -402,297 +317,6 @@ pub fn is_pushed(repo: &Repo, rev: &str) -> Result<bool> {
         "refs/remotes",
     ];
     Ok(!git(repo, &args)?.trim().is_empty())
-}
-
-/// What an amend of HEAD would break.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Tied {
-    /// This tag names HEAD, and would stay on the old commit.
-    Tag(String),
-    /// HEAD has a signature, and git isn't told to sign the new commit.
-    Signed,
-    /// The push names HEAD by something that doesn't move with it, such as its id.
-    Named,
-}
-
-impl Tied {
-    fn why(&self) -> String {
-        match self {
-            Tied::Tag(tag) => format!("the tag `{tag}` would stay on the old commit"),
-            Tied::Signed => "it is signed, and git would not sign it again".into(),
-            Tied::Named => "the push doesn't name it as `HEAD` or by its branch".into(),
-        }
-    }
-
-    /// How to get an old mark off all the same.
-    fn how(&self) -> String {
-        let next = match self {
-            Tied::Tag(tag) => {
-                format!("Run `preci signoff --clear`, then `git tag -f {tag}`, then push again")
-            }
-            Tied::Signed => {
-                "To have git sign it again, run `git config commit.gpgsign true`, then push again"
-                    .into()
-            }
-            Tied::Named => "Push it by the name of its branch: `git push origin HEAD`".into(),
-        };
-        format!(
-            "preci leaves the commit alone, because {}. {next}",
-            self.why()
-        )
-    }
-}
-
-/// `sources`: how the push names what it sends, see [`crate::claude::TriggerMatch::sources`].
-fn tied(repo: &Repo, sources: &[String]) -> Result<Option<Tied>> {
-    let branch = repo.current_branch().map_err(failed)?;
-    let moves = |name: &String| {
-        matches!(name.as_str(), "HEAD" | "@")
-            || branch
-                .as_deref()
-                .is_some_and(|b| name == b || name.strip_prefix("refs/heads/") == Some(b))
-    };
-    if !sources.iter().all(moves) {
-        return Ok(Some(Tied::Named));
-    }
-    let args = [
-        "for-each-ref",
-        "--count=1",
-        "--points-at=HEAD",
-        "--format=%(refname:short)",
-        "refs/tags",
-    ];
-    let tag = git(repo, &args)?.trim().to_string();
-    if !tag.is_empty() {
-        return Ok(Some(Tied::Tag(tag)));
-    }
-    Ok((is_signed(repo)? && !signs_commits(repo)).then_some(Tied::Signed))
-}
-
-fn is_signed(repo: &Repo) -> Result<bool> {
-    let commit = git(repo, &["cat-file", "commit", "HEAD"])?;
-    let mut head = commit.lines().take_while(|line| !line.is_empty());
-    Ok(head.any(|line| line.starts_with("gpgsig")))
-}
-
-fn signs_commits(repo: &Repo) -> bool {
-    git(repo, &["config", "--type=bool", "--get", "commit.gpgSign"])
-        .is_ok_and(|set| set.trim() == "true")
-}
-
-/// What the message of a commit says about its checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mark {
-    None,
-    /// A mark with the id of the files that the commit has.
-    Current,
-    /// A mark that is about other files, or that doesn't say about which. An amend, a rebase, a
-    /// squash, a cherry-pick and `git commit -C` keep the message and change the files.
-    Old,
-}
-
-/// Whether the whole line is a mark: `Preci-Verified: <run id> [<tree id>]`. Text about one is not.
-/// GitHub's `contains` ignores the case and finds it anywhere, so where it stands doesn't matter: a
-/// squash indents the messages it takes along, and other text can follow.
-fn is_mark(line: &str) -> bool {
-    let hex = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
-    let Some((key, value)) = line.split_once(':') else {
-        return false;
-    };
-    let mut ids = value.split_whitespace();
-    key.trim().eq_ignore_ascii_case(TRAILER_KEY)
-        && ids
-            .next()
-            .and_then(|run| run.strip_prefix("r_"))
-            .is_some_and(hex)
-        && ids.next().is_none_or(hex)
-        && ids.next().is_none()
-}
-
-fn message_of(repo: &Repo, rev: &str) -> Result<String> {
-    git(repo, &["log", "-1", "--format=%B", rev, "--"])
-}
-
-pub fn mark_of(repo: &Repo, rev: &str) -> Result<Mark> {
-    let message = message_of(repo, rev)?;
-    let mut marks = message.lines().filter(|line| is_mark(line)).peekable();
-    if marks.peek().is_none() {
-        return Ok(Mark::None);
-    }
-    let Some(files) = tree_of(repo, rev)? else {
-        return Ok(Mark::Old);
-    };
-    // One current mark is enough: next to it, an old one changes nothing.
-    let current = marks.any(|line| line.split_whitespace().any(|word| word == files));
-    Ok(if current { Mark::Current } else { Mark::Old })
-}
-
-/// The run that a commit says it was checked by, when hosted jobs skip the commit for that. `None`
-/// when they don't, and an empty id when the message names no run for these files. The condition is
-/// the one in `workflow_snippet.yml`, so it also holds for text that is no whole mark. A mark for
-/// other files counts too: workflows from before the snippet had the tree id skip for any mark.
-pub fn claimed_run(message: &str, files: &str) -> Option<String> {
-    let old = message.lines().any(is_mark).then(String::new);
-    let low = message.to_ascii_lowercase();
-    let key = format!("{}:", TRAILER_KEY.to_ascii_lowercase());
-    if files.is_empty() || !low.contains(&key) || !low.contains(&files.to_ascii_lowercase()) {
-        return old;
-    }
-    let id = message
-        .lines()
-        .filter(|line| is_mark(line) && line.contains(files))
-        .flat_map(str::split_whitespace)
-        .find(|word| word.starts_with("r_") && word.len() <= 40);
-    Some(id.unwrap_or_default().to_string())
-}
-
-/// [`claimed_run`] for a commit of this clone.
-pub fn marked_run(repo: &Repo, rev: &str) -> Result<Option<String>> {
-    let files = tree_of(repo, rev)?.unwrap_or_default();
-    Ok(claimed_run(&message_of(repo, rev)?, &files))
-}
-
-/// The local branches whose last commit has a mark, current or old. One question to git, however many
-/// branches there are.
-pub fn marked_branches(repo: &Repo) -> Result<Vec<String>> {
-    let format = "--format=%(refname:lstrip=2)%00%(contents)%00";
-    let listed = git(repo, &["for-each-ref", format, "refs/heads"])?;
-    let mut fields = listed.split('\0');
-    let mut branches = Vec::new();
-    while let (Some(name), Some(message)) = (fields.next(), fields.next()) {
-        if message.lines().any(is_mark) {
-            branches.push(name.trim_start().to_string());
-        }
-    }
-    Ok(branches)
-}
-
-/// Give HEAD a message without old marks, and with `mark` if there is one. Its files, the index and
-/// the working tree stay as they are: `--only` leaves out what is staged.
-fn write_message(repo: &Repo, mark: Option<&str>) -> Result<()> {
-    let message = message_of(repo, "HEAD")?;
-    let kept: Vec<&str> = message.lines().filter(|line| !is_mark(line)).collect();
-    let text = format!("{}\n", kept.join("\n").trim_end());
-    let mut args = vec![
-        "-c",
-        "i18n.commitEncoding=UTF-8",
-        "commit",
-        "--quiet",
-        "--amend",
-        "--only",
-        "--allow-empty",
-        "--allow-empty-message",
-        "--no-verify",
-        "--cleanup=verbatim",
-        "--file=-",
-    ];
-    if let Some(mark) = mark {
-        args.extend(["--trailer", mark]);
-    }
-    git_with(repo, &args, Some(&text)).map(drop)
-}
-
-/// Whether git refused because it doesn't know who commits.
-fn no_identity(e: &Error) -> bool {
-    matches!(e, Error::CommandFailed { detail, .. }
-        if detail.contains("identity unknown")
-            || detail.contains("unable to auto-detect")
-            || detail.contains("empty ident"))
-}
-
-/// Add `Preci-Verified: <run id> <tree id>` to HEAD with `git commit --amend`, but only for a run
-/// that vouches for this exact commit (see [`why_not`]), when HEAD is on no remote branch, nothing
-/// is left uncommitted, no rebase or merge is in progress and the amend breaks nothing ([`Tied`]).
-/// An old mark is replaced. Anything else is skipped and reported in the returned outcome.
-/// `sources` is how the push names what it sends; empty when it names nothing.
-///
-/// This rewrites HEAD, so it must run **before** `git push` starts (from the agent's
-/// pre-push step, for example the `PreToolUse` hook on a push command), never from a git
-/// `pre-push` hook: by then git has already decided which commit to send.
-pub fn maybe_add_trailer(
-    repo: &Repo,
-    run: &RunReport,
-    config: &Config,
-    sources: &[String],
-) -> Result<TrailerOutcome> {
-    if !is_green(run) {
-        return Ok(TrailerOutcome::SkippedNotGreen);
-    }
-    if operation_in_progress(repo)? {
-        return Ok(TrailerOutcome::SkippedInProgress);
-    }
-    if git(repo, &["rev-parse", "HEAD"])?.trim() != run.commit {
-        return Ok(TrailerOutcome::SkippedCommitMismatch);
-    }
-    if is_pushed(repo, "HEAD")? {
-        return Ok(TrailerOutcome::SkippedAlreadyPushed);
-    }
-    let why = why_not(repo, run, config, "HEAD")?;
-    if let Some(why @ (WhyNot::NotGreen | WhyNot::NotRun(_) | WhyNot::LeftOut(_))) = why {
-        return Ok(TrailerOutcome::SkippedNotVouched(why));
-    }
-    let left = repo.not_committed().map_err(failed)?;
-    if !left.is_empty() {
-        return Ok(TrailerOutcome::SkippedDirtyTree(left));
-    }
-    if let Some(why) = why {
-        return Ok(TrailerOutcome::SkippedNotVouched(why));
-    }
-    if mark_of(repo, "HEAD")? == Mark::Current {
-        return Ok(TrailerOutcome::SkippedAlreadyPresent);
-    }
-    if let Some(tied) = tied(repo, sources)? {
-        return Ok(TrailerOutcome::SkippedTied(tied));
-    }
-    let files = run.tree.as_deref().unwrap_or_default();
-    let mark = format!("{TRAILER_KEY}: {} {files}", run.id.0);
-    match write_message(repo, Some(&mark)) {
-        Ok(()) => Ok(TrailerOutcome::Added),
-        Err(e) if no_identity(&e) => Ok(TrailerOutcome::SkippedNoIdentity),
-        Err(e) => Err(e),
-    }
-}
-
-/// What became of a mark on HEAD that has to go.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OffOutcome {
-    Off,
-    /// Hosted CI has seen the commit already.
-    Pushed,
-    /// HEAD still has it: why, and what to do.
-    Stuck(String),
-}
-
-/// Take every mark off the message of HEAD, under the same conditions as adding one. `asked` is for
-/// a person who asks for it, with files that are not committed (they are not touched) or a tag.
-pub fn take_mark_off(repo: &Repo, sources: &[String], asked: bool) -> Result<OffOutcome> {
-    let stuck = |text: String| Ok(OffOutcome::Stuck(text));
-    if operation_in_progress(repo)? {
-        return stuck("Finish the rebase or merge that is in progress, then run `git push`".into());
-    }
-    if is_pushed(repo, "HEAD")? {
-        return Ok(OffOutcome::Pushed);
-    }
-    let left = repo.not_committed().map_err(failed)?;
-    if !left.is_empty() && !asked {
-        return stuck(format!(
-            "preci leaves the commit alone because {} not committed. To take the mark off, run `preci signoff --clear`, then `git push`",
-            are(&left)
-        ));
-    }
-    match tied(repo, sources)? {
-        Some(Tied::Tag(_)) if asked => {}
-        Some(tied) => return stuck(tied.how()),
-        None => {}
-    }
-    match write_message(repo, None) {
-        Ok(()) => Ok(OffOutcome::Off),
-        Err(e) if no_identity(&e) => stuck(
-            "git does not know who you are, so it cannot amend the commit. Run `git config --global user.email you@example.com`, then `git push`"
-                .into(),
-        ),
-        Err(e) => Err(e),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

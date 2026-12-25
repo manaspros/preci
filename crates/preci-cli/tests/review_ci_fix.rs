@@ -223,15 +223,12 @@ fn an_undo_after_a_new_start_of_the_part_keeps_the_older_copies() {
     assert_eq!(fs::read_to_string(&first).unwrap(), "somebody's work\n");
 }
 
-/// Signoff makes hosted CI skip a commit that passed here. That is what it is for, and no failure.
+/// A mark makes hosted CI skip a commit that passed here. That is what it is for, and no failure.
 #[test]
-fn a_run_that_signoff_made_skip_is_not_called_unchecked() {
+fn a_run_that_a_mark_made_skip_is_not_called_unchecked() {
     let w = World::new(PLAIN, &[]);
     assert_eq!(w.preci(&["add", "ci"]).0, Some(0));
-    let tree = w.git(&["rev-parse", "HEAD^{tree}"]);
-    let message = format!("work\n\nPreci-Verified: r_0123abcd {tree}");
-    w.git(&["commit", "-q", "--amend", "-m", &message]);
-    w.git(&["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+    w.marked(Some("r_0123abcd"));
     w.runs(&[run(41, "completed", Some("skipped"))]);
     w.suites(&[suite(41, "completed", Some("skipped"))]);
     for args in [vec!["ci"], vec!["ci", "--wait"]] {
@@ -246,10 +243,7 @@ fn a_run_that_signoff_made_skip_is_not_called_unchecked() {
 fn a_claim_beside_a_workflow_that_passed_is_no_pass_either() {
     let w = World::new(PLAIN, &[]);
     assert_eq!(w.preci(&["add", "ci"]).0, Some(0));
-    let tree = w.git(&["rev-parse", "HEAD^{tree}"]);
-    let message = format!("work\n\nPreci-Verified: r_0123abcd {tree}");
-    w.git(&["commit", "-q", "--amend", "-m", &message]);
-    w.git(&["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+    w.marked(Some("r_0123abcd"));
     let (skipped, passed) = (Some("skipped"), Some("success"));
     w.runs(&[run(41, "completed", skipped), run(42, "completed", passed)]);
     w.suites(&[
@@ -313,10 +307,29 @@ fn a_run_of_another_check_does_not_make_it_say_that_nothing_failed() {
 }
 
 impl World {
-    /// HEAD, pushed, with this message and one run of each `(id, conclusion, jobs)`.
-    fn hosted(&self, message: &str, runs: &[(u64, &str, &[&str])]) {
-        self.git(&["commit", "-q", "--amend", "-m", message]);
-        self.git(&["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+    /// HEAD, pushed, in a repo whose workflow asks for a mark. The mark names the run `id`.
+    fn marked(&self, id: Option<&str>) {
+        const WORKFLOW: &str = ".github/workflows/ci.yml";
+        if !self.dir().join(WORKFLOW).exists() {
+            self.fx.write(WORKFLOW, "# PRECI_PASSED_\n");
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", "ci"]);
+            // It is on the default branch too, so the guard has nothing to say.
+            self.git(&["branch", "-f", "main"]);
+            self.git(&["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+        }
+        if let Some(id) = id {
+            let path = format!(
+                "actions/variables/PRECI_PASSED_{}",
+                self.git(&["rev-parse", "HEAD"])
+            );
+            let value = json!({"value": format!("refs/heads/feat:ci.yml/test; {id}")});
+            self.answer(&path, "", &value.to_string());
+        }
+    }
+
+    /// One run of HEAD for each `(id, conclusion, jobs)`.
+    fn hosted(&self, runs: &[(u64, &str, &[&str])]) {
         let listed = |make: fn(u64, &str, Option<&str>) -> Value| -> Vec<Value> {
             let all = runs.iter();
             all.map(|(id, end, _)| {
@@ -362,42 +375,44 @@ const SOME: &[&str] = &["skipped", "success"];
 const ALL: &[&str] = &["skipped"];
 const NONE: &[&str] = &["success", "success"];
 
-/// Most repos never heard of signoff, and their workflows skip jobs all the time.
+/// Most repos don't ask for marks, and their workflows skip jobs all the time.
 #[test]
 fn without_a_mark_skipped_jobs_are_an_ordinary_pass_and_cost_no_question() {
+    let runs: [&[(u64, &str, &[&str])]; 3] = [
+        &[(41, "success", SOME)],
+        &[(41, "success", SOME), (42, "skipped", ALL)],
+        &[(41, "success", NONE)],
+    ];
     let w = with_ci(PLAIN);
-    for message in ["work", "docs: how Preci-Verified: works"] {
-        for runs in [
-            &[(41, "success", SOME)][..],
-            &[(41, "success", SOME), (42, "skipped", ALL)],
-            &[(41, "success", NONE)],
-        ] {
-            w.hosted(message, runs);
-            let said = w.both_say(0);
-            assert!(said.contains("hosted CI passed"), "{message}: {said}");
-        }
+    w.git(&["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+    for runs in runs {
+        w.hosted(runs);
+        let said = w.both_say(0);
+        assert!(said.contains("hosted CI passed"), "{said}");
     }
     let calls = fs::read_to_string(w.gh.path().join("calls.log")).unwrap();
-    assert!(!calls.contains("/jobs"), "{calls}");
+    assert!(
+        !calls.contains("/jobs") && !calls.contains("variables"),
+        "{calls}"
+    );
+    // The workflow asks, and nobody marked this commit.
+    w.marked(None);
+    w.hosted(&[(41, "success", SOME)]);
+    w.both_say(0);
 }
 
-/// Made up here, or real on another computer: from here both look the same.
+/// Made up, or real on another computer: from here both look the same.
 #[test]
 fn a_mark_whose_run_is_not_here_is_no_pass_when_it_skipped_something() {
     let w = with_ci(PLAIN);
-    let tree = w.git(&["rev-parse", "HEAD^{tree}"]);
-    for message in [
-        format!("work\n\nPreci-Verified: r_0123abcd {tree}"),
-        // The condition of the workflow finds these, too.
-        format!("work\n\nsee preci-verified: and {tree}"),
-        format!("Preci-Verified: r_0123abcd {tree} and more"),
-    ] {
-        w.hosted(&message, &[(41, "success", SOME)]);
+    for id in ["r_0123abcd", "", "r_../../x"] {
+        w.marked(Some(id));
+        w.hosted(&[(41, "success", SOME)]);
         w.both_say(3);
-        w.hosted(&message, &[(41, "skipped", ALL), (42, "success", NONE)]);
+        w.hosted(&[(41, "skipped", ALL), (42, "success", NONE)]);
         w.both_say(3);
-        // Hosted CI did all of it, whatever the message says.
-        w.hosted(&message, &[(41, "success", NONE)]);
+        // Hosted CI did all of it, whatever the mark says.
+        w.hosted(&[(41, "success", NONE)]);
         w.both_say(0);
     }
 }
@@ -405,27 +420,17 @@ fn a_mark_whose_run_is_not_here_is_no_pass_when_it_skipped_something() {
 #[test]
 fn a_mark_with_its_green_run_here_is_a_pass() {
     let w = with_ci(PLAIN);
+    w.marked(None);
     let (code, said) = w.preci(&["run", "--json"]);
     assert_eq!(code, Some(0), "{said}");
     let id = said.split('"').find(|part| part.starts_with("r_")).unwrap();
-    let tree = w.git(&["rev-parse", "HEAD^{tree}"]);
-    let message = format!("work\n\nPreci-Verified: {id} {tree}");
+    w.marked(Some(id));
     for runs in [
         &[(41, "success", SOME)][..],
         &[(41, "skipped", ALL)],
         &[(41, "skipped", ALL), (42, "success", NONE)],
     ] {
-        w.hosted(&message, runs);
+        w.hosted(runs);
         assert!(w.both_say(0).contains(id));
     }
-}
-
-/// A workflow with the condition from before the tree id skips for a mark of other files as well.
-#[test]
-fn a_mark_of_other_files_that_an_old_workflow_skipped_for_is_no_pass() {
-    let w = with_ci(PLAIN);
-    let old = format!("work\n\nPreci-Verified: r_0123abcd {}", "1".repeat(40));
-    w.hosted(&old, &[(41, "success", SOME)]);
-    let (code, said) = w.preci(&["ci"]);
-    assert_ne!(code, Some(0), "{said}");
 }

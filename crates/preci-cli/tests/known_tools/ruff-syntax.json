@@ -1,0 +1,36 @@
+[
+  {
+    "cell": null,
+    "code": null,
+    "end_location": {
+      "column": 8,
+      "row": 1
+    },
+    "filename": "@ROOT@\\pybad\\s.py",
+    "fix": null,
+    "location": {
+      "column": 7,
+      "row": 1
+    },
+    "message": "SyntaxError: Expected a parameter or the end of the parameter list",
+    "noqa_row": null,
+    "url": null
+  },
+  {
+    "cell": null,
+    "code": null,
+    "end_location": {
+      "column": 1,
+      "row": 2
+    },
+    "filename": "@ROOT@\\pybad\\s.py",
+    "fix": null,
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "SyntaxError: unexpected EOF while parsing",
+    "noqa_row": null,
+    "url": null
+  }
+]

@@ -52,6 +52,15 @@ pub fn fix(check: &str) -> String {
     }
 }
 
+/// Leaves `check` to hosted CI.
+pub fn ci_only(check: &str) -> String {
+    match quote(check) {
+        Some(name) if check.starts_with('-') => format!("preci ci-only -- {name}"),
+        Some(name) => format!("preci ci-only {name}"),
+        None => "preci ci-only --help".to_string(),
+    }
+}
+
 pub fn explain(run: &str) -> String {
     format!("preci explain {run}")
 }

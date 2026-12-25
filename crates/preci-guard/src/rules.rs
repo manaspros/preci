@@ -353,12 +353,13 @@ fn git_with_index(repo: &Repo, args: &[&str], index: Option<&TempDir>) -> Option
     out.status.success().then_some(out.stdout)
 }
 
-/// A copy of the index without the marks that keep an edited file out of every diff, if there are any.
+/// A copy of the index without the marks that keep an edited file out of every diff. A diff also
+/// writes to the index, whose lock would make a `git add` fail that runs right now.
 fn index_that_hides_nothing(repo: &Repo) -> Option<TempDir> {
     let place = tempfile::tempdir().ok()?;
     let index = place.path().join("index");
-    let marked = repo.index_that_hides_nothing(&index, false).ok()?;
-    marked.then_some(place)
+    repo.index_that_hides_nothing(&index, false).ok()?;
+    Some(place)
 }
 
 /// The commit to diff the working tree against: the merge-base with `base`, else `base` itself.

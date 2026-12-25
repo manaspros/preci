@@ -14,7 +14,22 @@ const LOGGED_OUT: &str = "You are not logged into any GitHub hosts. To log in, r
 /// `gh api` answered from the files in `STUB_GH_DIR`. The file name is the API path with every
 /// other character as `_`. `<name>.<n>` answers only the n-th call, `<name>.err` is printed as
 /// the error. Calls are listed in `calls.log`, and a file `logged-out` refuses them all.
+///
+/// `gh variable set` writes `<name>.var`, unless there is a `variable_set.err`. With a file `slow`,
+/// a change takes that many milliseconds, and so does a question for `git/ref`. With a file `late`,
+/// `gh variable set` writes and then doesn't come back for that long.
+///
+/// A branch has no open pull request, unless there is a file that says so.
+///
+/// `gh workflow enable` and `disable` change the state of the workflow in the canned list, unless
+/// there is a file `workflow_<verb>_<id>.err`.
 fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
+    if let ["workflow", verb @ ("enable" | "disable"), id, "-R", repo] = words {
+        return switch(dir, verb, id, repo);
+    }
+    if let ["variable", verb @ ("set" | "delete"), name, rest @ ..] = words {
+        return variable(dir, verb, name, rest);
+    }
     let path = match words {
         ["api", "--hostname", _, path] | ["api", path] => path,
         _ => {
@@ -28,6 +43,9 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    if path.contains("/git/ref/") {
+        be_slow(dir, "slow");
+    }
     let log = dir.join("calls.log");
     let mut calls = std::fs::read_to_string(&log).unwrap_or_default();
     let nth = calls.lines().filter(|l| l == path).count() + 1;
@@ -40,9 +58,88 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
     if let Ok(why) = std::fs::read_to_string(dir.join(format!("{name}.err"))) {
         return Err(why);
     }
+    // What was set before, unless a test says something else.
+    let set = || {
+        let (_, variable) = path.split_once("/actions/variables/")?;
+        let value = std::fs::read_to_string(dir.join(format!("{variable}.var"))).ok()?;
+        Some(json!({"name": variable, "value": value}).to_string())
+    };
+    let no_pulls = || {
+        path.contains("/pulls?state=open&head=")
+            .then(|| "[]".to_string())
+    };
     std::fs::read_to_string(dir.join(format!("{name}.{nth}")))
         .or_else(|_| std::fs::read_to_string(dir.join(&name)))
+        .or_else(|e| set().or_else(no_pulls).ok_or(e))
         .map_err(|_| format!("gh: Not Found (HTTP 404) {path}"))
+}
+
+fn be_slow(dir: &Path, how: &str) {
+    let ms = std::fs::read_to_string(dir.join(how)).ok();
+    if let Some(ms) = ms.and_then(|ms| ms.trim().parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+fn variable(dir: &Path, verb: &str, name: &str, rest: &[&str]) -> Result<String, String> {
+    use std::io::Write;
+    let failed = |e: std::io::Error| e.to_string();
+    let read = |file: &str| std::fs::read_to_string(dir.join(file));
+    be_slow(dir, "slow");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("calls.log"));
+    let (body, repo) = match rest {
+        ["--body", body, "-R", repo] if verb == "set" => (*body, *repo),
+        ["-R", repo] if verb == "delete" => ("", *repo),
+        _ => return Err(format!("stub-gh: unsupported: gh variable {verb} {rest:?}")),
+    };
+    writeln!(log.map_err(failed)?, "variable {verb} {name} -R {repo}").map_err(failed)?;
+    if dir.join("logged-out").exists() {
+        return Err(LOGGED_OUT.into());
+    }
+    if let Ok(why) = read(&format!("variable_{verb}.err")) {
+        return Err(why);
+    }
+    let file = dir.join(format!("{name}.var"));
+    match verb {
+        "set" => {
+            std::fs::write(file, body).map_err(failed)?;
+            be_slow(dir, "late");
+        }
+        _ => std::fs::remove_file(file).map_err(|_| "HTTP 404: Not Found".to_string())?,
+    }
+    Ok(String::new())
+}
+
+fn switch(dir: &Path, verb: &str, id: &str, repo: &str) -> Result<String, String> {
+    use std::io::Write;
+    let failed = |e: std::io::Error| e.to_string();
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("calls.log"));
+    writeln!(log.map_err(failed)?, "workflow {verb} {id} -R {repo}").map_err(failed)?;
+    if let Ok(why) = std::fs::read_to_string(dir.join(format!("workflow_{verb}_{id}.err"))) {
+        return Err(why);
+    }
+    let slug = repo.replace('/', "_");
+    let list = dir.join(format!(
+        "repos_{slug}_actions_workflows_per_page_100_page_1"
+    ));
+    let text = std::fs::read(&list).map_err(failed)?;
+    let mut all: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    for one in all["workflows"].as_array_mut().into_iter().flatten() {
+        if one["id"].as_u64() == id.parse().ok() {
+            one["state"] = match verb {
+                "enable" => "active".into(),
+                _ => "disabled_manually".into(),
+            };
+        }
+    }
+    std::fs::write(&list, all.to_string()).map_err(failed)?;
+    Ok(String::new())
 }
 
 fn main() -> ExitCode {

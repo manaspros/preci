@@ -53,6 +53,13 @@ fn build_bin(name: &str) -> PathBuf {
     if !cfg!(debug_assertions) {
         cmd.arg("--release");
     }
+    // As from a shell: see `preci_testkit::as_from_a_shell`.
+    for (var, _) in std::env::vars_os() {
+        let var_text = var.to_string_lossy();
+        if var_text.starts_with("CARGO_PKG_") || var_text.starts_with("CARGO_MANIFEST_") {
+            cmd.env_remove(var);
+        }
+    }
     let out = cmd.output().expect("run cargo build");
     assert!(
         out.status.success(),

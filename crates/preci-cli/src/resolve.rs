@@ -204,6 +204,24 @@ fn tip_of(repo: &Repo, branch: &str) -> String {
     }
 }
 
+/// Whether a remote has `commit`, as far as this computer knows.
+pub(crate) fn on_a_remote(repo: &Repo, commit: &str) -> bool {
+    if preci_agents::signoff::is_pushed(repo, commit).unwrap_or(false) {
+        return true;
+    }
+    // The answer of the remote can be newer than the local copy of its branch.
+    let tips = TIPS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(tip) = tips.get(&repo.root).map(|tip| tip.id.clone()) else {
+        return false;
+    };
+    drop(tips);
+    let mut ask = repo.command();
+    let asked = ask.args(["merge-base", "--is-ancestor", commit, &tip]);
+    asked
+        .held_output(Input::Nothing)
+        .is_ok_and(|out| out.status.success())
+}
+
 /// The commit whose own failures may be called "also fails on the base branch", given the commit
 /// `base` that the change is measured against. `None` when that is only `HEAD` itself: a commit
 /// made on `main` in a repo without a remote is part of the local `main`, so comparing the two
@@ -1093,6 +1111,7 @@ fn discovered(repo: &Repo) -> Result<Config> {
         setup: vec![],
         setup_inputs: vec![],
         hosted: vec![],
+        hosted_pull_requests: Default::default(),
         shared: None,
         disabled: vec![],
     })

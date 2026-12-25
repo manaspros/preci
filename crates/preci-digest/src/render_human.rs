@@ -64,6 +64,9 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
             "✗ {CHANGED_HEADLINE}, {}",
             report.checks_summary()
         ))
+    } else if report.only_old() {
+        let checks = report.checks_summary();
+        p.yellow(&format!("⚠ {}: {checks}", crate::old::headline(report)))
     } else if report.lets_push_through() {
         p.yellow(&format!(
             "⚠ {}: {}",
@@ -83,6 +86,7 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
         p.dim(&format!("(run {id}, {}{base})", secs(report.duration_ms)))
     ));
 
+    out.extend(crate::old::push_line(report));
     if let Some(line) = changed_line(report) {
         out.push(p.yellow(&line));
     }
@@ -110,6 +114,13 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
             let rule = rule_name(g.rule);
             out.push(format!("  • {rule} {}", guard_text(g, usize::MAX)));
         }
+    }
+
+    out.extend(crate::old::lines(report).iter().map(|line| p.yellow(line)));
+    if let Some(line) = crate::shortage::unfinished_line(report, usize::MAX) {
+        out.push(p.yellow(&format!("⚠ {line}")));
+        let cut = report.checks.iter().find(|c| c.unfinished());
+        out.extend(cut.and_then(|c| crate::shortage::advice(c, report)));
     }
 
     out.push(String::new());
@@ -192,6 +203,15 @@ fn check_section(out: &mut Vec<String>, c: &CheckResult, report: &RunReport, p: 
             out.push(format!("{} {}  skipped, {why}", p.dim("-"), c.name));
         }
         CheckStatus::Failed | CheckStatus::TimedOut => {
+            if let Some(short) = c.not_checked().filter(|_| c.unfinished()) {
+                out.push(format!(
+                    "{} {}  {} {took}",
+                    p.yellow("⚠"),
+                    p.bold(&c.name),
+                    p.yellow(&format!("not finished, not checked: {}", short.why))
+                ));
+                return;
+            }
             if let Some(short) = c.not_checked() {
                 out.push(format!(
                     "{} {}  {} {took}",
@@ -306,6 +326,9 @@ fn failure_block(out: &mut Vec<String>, f: &Failure, report: &RunReport, p: &Pai
 
 /// The one command most likely to help next.
 fn next_command(report: &RunReport) -> String {
+    if report.only_old() {
+        return "git push".to_string();
+    }
     let id = report.id.0.as_str();
     // Same order as the agent digest: NEW first, then untagged, base failures, flakes.
     let first = report

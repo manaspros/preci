@@ -52,6 +52,7 @@ pub(crate) struct Gh {
     slug: String,
     /// The preci command that was running, for messages.
     again: String,
+    limit: Duration,
 }
 
 fn program() -> std::ffi::OsString {
@@ -70,7 +71,13 @@ impl Gh {
             host: name.host().to_string(),
             slug: name.slug().to_string(),
             again: again.to_string(),
+            limit: LIMIT,
         }
+    }
+
+    /// Wait at most this long for each answer.
+    pub fn with_limit(self, limit: Duration) -> Gh {
+        Gh { limit, ..self }
     }
 
     /// `GET repos/<owner>/<name>[/<rest>]` as JSON.
@@ -157,31 +164,96 @@ impl Gh {
     }
 
     fn get_at(&self, path: &str, out: &Path) -> Result<(), GhError> {
+        let mut args = vec!["api"];
+        if self.host != "github.com" {
+            args.extend(["--hostname", &self.host]);
+        }
+        args.push(path);
+        self.run(&args, out)
+    }
+
+    /// Turn a workflow on or off, for everyone who uses the repo.
+    pub fn switch_workflow(&self, id: u64, on: bool) -> Result<(), GhError> {
+        let verb = if on { "enable" } else { "disable" };
+        self.change(&["workflow", verb, &id.to_string()])
+    }
+
+    /// Set a variable that the workflows of the repo can read.
+    pub fn set_variable(&self, name: &str, value: &str) -> Result<(), GhError> {
+        self.change(&["variable", "set", name, "--body", value])
+    }
+
+    pub fn delete_variable(&self, name: &str) -> Result<(), GhError> {
+        self.change(&["variable", "delete", name])
+    }
+
+    /// How much the variables of the organization take that the workflows of this repo see. Not every
+    /// login may ask.
+    pub fn size_of_organization_variables(&self) -> usize {
+        let all = self
+            .list_of("actions/organization-variables")
+            .unwrap_or_default();
+        all.iter().map(size_of_variable).sum()
+    }
+
+    /// All variables of the repo. GitHub sends at most 30 at a time and keeps at most 500.
+    pub fn variables(&self) -> Result<Vec<Value>, GhError> {
+        self.list_of("actions/variables")
+    }
+
+    fn list_of(&self, rest: &str) -> Result<Vec<Value>, GhError> {
+        let mut all = Vec::new();
+        for page in 1..=34 {
+            let answer = self.json(&format!("{rest}?per_page=30&page={page}"))?;
+            let got = answer["variables"].as_array().cloned().unwrap_or_default();
+            let last = got.len() < 30;
+            all.extend(got);
+            if last {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// A command that changes something in this repo.
+    fn change(&self, args: &[&str]) -> Result<(), GhError> {
+        let repo = match self.host.as_str() {
+            "github.com" => self.slug.clone(),
+            host => format!("{host}/{}", self.slug),
+        };
+        let out = self.scratch_file("out")?;
+        let done = self.run(&[args, &["-R", &repo]].concat(), &out);
+        let _ = fs::remove_file(&out);
+        done
+    }
+
+    fn run(&self, args: &[&str], out: &Path) -> Result<(), GhError> {
         let failed = |e: std::io::Error| GhError::Other(e.to_string());
         let errors = self.scratch_file("err")?;
         let mut cmd = command(program());
-        cmd.current_dir(&self.root).arg("api");
-        if self.host != "github.com" {
-            cmd.args(["--hostname", &self.host]);
-        }
-        cmd.arg(path)
+        cmd.current_dir(&self.root)
+            .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::null())
             .stdout(File::create(out).map_err(failed)?)
             .stderr(File::create(&errors).map_err(failed)?);
+        // To start it can take long, too, on a busy computer.
+        let started = Instant::now();
         let mut child = cmd.held_spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => GhError::Missing,
             _ => failed(e),
         })?;
-        let started = Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait().map_err(failed)? {
                 break status;
             }
-            if started.elapsed() > LIMIT {
+            if started.elapsed() > self.limit {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(GhError::Other("it did not answer within a minute".into()));
+                return Err(GhError::Other(format!(
+                    "it did not answer within {} seconds",
+                    self.limit.as_secs()
+                )));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -240,6 +312,12 @@ impl Gh {
     }
 }
 
+/// What a variable counts for in the space that GitHub has for them.
+pub(crate) fn size_of_variable(variable: &Value) -> usize {
+    let len = |key: &str| variable[key].as_str().unwrap_or_default().len();
+    len("name") + len("value")
+}
+
 fn classify(said: &str) -> GhError {
     let low = said.to_ascii_lowercase();
     let has = |words: &str| low.contains(words);
@@ -254,7 +332,7 @@ fn classify(said: &str) -> GhError {
         GhError::Gone
     } else if has("http 404") || has("no commit found") {
         GhError::NotFound
-    } else if has("http 403") && has("not accessible") {
+    } else if has("http 403") && (has("not accessible") || has("must have")) {
         GhError::NoRight
     } else {
         GhError::Other(clean_name(said.lines().next().unwrap_or("it failed")))
