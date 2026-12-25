@@ -69,6 +69,10 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
+      # Runs the test programs at the same time; cargo runs them one after the other.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
       # The Rust here is newer than on our computers, and Linux has code of its own.
       - name: Clippy
         if: ${{ env.ALL == 'true' || matrix.os == 'ubuntu-latest' }}
@@ -79,11 +83,15 @@ jobs:
         env:
           # Empty except on Linux, and then the server's store tests cover SQLite only.
           PRECI_TEST_POSTGRES_URL: ${{ matrix.os == 'ubuntu-latest' && 'postgres://preci:preci@127.0.0.1:5432/preci' || '' }}
-        run: cargo test --workspace --no-fail-fast
-      # A repo, an agent and a push, from start to end. --nocapture shows the time of each step.
+        shell: bash
+        # nextest runs no doc tests.
+        run: |
+          cargo nextest run --workspace --no-fail-fast
+          cargo test --workspace --doc
+      # A repo, an agent and a push, from start to end. Their output has the time of each step.
       - name: Exit tests
         if: ${{ !cancelled() }}
-        run: cargo test -p preci-e2e --no-fail-fast -- --include-ignored --nocapture
+        run: cargo nextest run --workspace --no-fail-fast --run-ignored all -E 'package(preci-e2e)' --success-output final
 
   # What .preci.yml checks at our own pushes, for those who may not have it.
   quick:

@@ -151,12 +151,12 @@ fn doc_files(root: &Path) -> Result<Vec<PathBuf>> {
 /// Build a debug binary (only debug builds honor `PRECI_HOME`) and return its path.
 fn build(root: &Path, package: &str, bin: &str) -> Result<PathBuf> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args(["build", "-p", package, "--bin", bin])
+    let mut cmd = Command::new(cargo);
+    cmd.args(["build", "-p", package, "--bin", bin])
         .args(["--message-format=json-render-diagnostics"])
         .current_dir(root)
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
+        .stderr(std::process::Stdio::inherit());
+    let out = preci_testkit::as_from_a_shell(&mut cmd).output()?;
     if !out.status.success() {
         bail!("could not build {bin}");
     }
