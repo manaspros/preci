@@ -99,8 +99,8 @@ branch is the first of these that exists:
 3. The remote branch your local `main` or `master` follows.
 4. Your local `main` or `master`.
 
-Before a push is checked, and at `preci run`, preci asks the remote where that branch is now. It asks
-at most every five minutes, takes at most ten seconds and never asks for a password. It gets the new
+Before it runs checks (a push, `preci run`, `preci fix`, the agent's run tool), preci asks the remote where
+that branch is now. It asks at most every five minutes (one minute after a failure), takes at most ten seconds and never asks for a password. It gets the new
 commits, but moves no branch of yours, `origin/main` included, and changes no file. If the remote
 can't be asked, the push goes on with what is known, and the result says how old that is. A fetch that
 takes longer goes on in the background, and a later push uses it. After you change the address of the

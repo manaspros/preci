@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::contacts::{self, Held};
 use crate::hint::hinted;
 use crate::main_branch;
 use crate::shared;
@@ -33,6 +34,8 @@ pub const DEFAULT_GUARD: GuardMode = GuardMode::Warn;
 
 /// What to run, and how it relates to the approved config.
 pub struct Resolved {
+    /// What to say about shared checks or a server that the default branch names or dropped.
+    pub addresses: Vec<String>,
     pub config: Config,
     pub compliance: Compliance,
     pub base: Option<String>,
@@ -192,11 +195,14 @@ impl Main {
             return main;
         };
         let own = known.own.as_deref().unwrap_or(&branch);
+        // In full: a tag named like the branch must not be read for it.
+        let exact = |name: &str| quiet.exact(name).unwrap_or_else(|_| name.to_string());
+        let (full, own_full) = (exact(&branch), exact(own));
         let read = |id: &str| (format!("{id}^{{commit}}"), format!("{id}:{REPO_CONFIG}"));
         // An empty name is there to keep the places: it stands for nothing.
         let (tip, tip_file) = read(id.as_deref().unwrap_or("0000000"));
-        let (local_tip, local_file) = read(&branch);
-        let (own_tip, own_file) = read(own);
+        let (local_tip, local_file) = read(&full);
+        let (own_tip, own_file) = read(&own_full);
         let mut names = vec![&*tip, &tip_file, &local_tip, &local_file];
         if own != branch {
             names.extend([&*own_tip, &own_file]);
@@ -210,7 +216,7 @@ impl Main {
         let here_id = here.as_ref().map(|(id, _)| id.clone());
         let is_past = |tip: &str| {
             let moved = here_id.is_some() && here_id != local && here_id.as_deref() != Some(tip);
-            moved && !known.renamed && is_ancestor(quiet, tip, &branch)
+            moved && !known.renamed && is_ancestor(quiet, tip, &full)
         };
         let found = match tip {
             Some(tip) if !is_past(&tip.0) => Some(tip),
@@ -261,7 +267,8 @@ impl Main {
             },
             Err(why) => (why.clone(), None),
         };
-        let why = why.lines().next().unwrap_or_default();
+        // A sentence goes on after it.
+        let why = why.lines().next().unwrap_or_default().trim_end_matches('.');
         let as_it_is = |text: &String| Approved {
             text: Some(text.clone()),
             note: None,
@@ -282,16 +289,20 @@ impl Main {
                 Ok(Approved {
                     text,
                     note: Some(format!(
-                        "the .preci.yml on `{branch}` can't be read, so {used}. Correct it there, or run `preci propose` with a correct one. The reason: {why}"
+                        "the .preci.yml on `{branch}` can't be read, so {used}. The reason: {why}. Correct it there, or run `preci propose` with a correct one."
                     )),
                 })
             }
-            (Some(text), None) => Ok(Approved {
-                text,
-                note: Some(format!(
-                    "the newest .preci.yml of `{branch}` is not on this computer, so the one from where this branch began is used. To get it, run `git fetch`. The reason: {why}"
-                )),
-            }),
+            (Some(text), None) => {
+                // A fetch gets no file into a clone without all files; this does.
+                let at = self.tip.as_deref().unwrap_or(branch);
+                Ok(Approved {
+                    text,
+                    note: Some(format!(
+                        "the newest .preci.yml of `{branch}` is not on this computer, so the one from where this branch began is used. The reason: {why}. To get it, run `git show {at}:{REPO_CONFIG}`"
+                    )),
+                })
+            }
             // A person repairs it here.
             (None, Some(text)) => Ok(as_it_is(text)),
             (None, None) => {
@@ -455,7 +466,12 @@ fn resolve_with(
         text: approved,
         note: broken,
     } = main.approved(repo)?;
-    let home = home_of(&main, approved.as_deref())?;
+    let home = home_of(repo, &main, approved.as_deref())?;
+    let Home {
+        config: home,
+        held,
+        removed,
+    } = home;
     let before = || main.at_base(repo).as_ref().ok().cloned().flatten();
     if let Some((home, branch)) = &home
         && let Some(org) = &home.org
@@ -479,6 +495,7 @@ fn resolve_with(
         }
         resolved.notes.extend(broken.clone());
         resolved.broken = broken;
+        say_held(&mut resolved, &held, removed);
         return Ok(resolved);
     }
     let local = working(approved.as_ref());
@@ -501,7 +518,16 @@ fn resolve_with(
     };
     resolved.notes.extend(broken.clone());
     resolved.broken = broken.or(resolved.broken);
+    say_held(&mut resolved, &held, removed);
     Ok(resolved)
+}
+
+/// A run that goes by another address than the default branch names is not one of its checks.
+fn say_held(resolved: &mut Resolved, held: &[Held], removed: Vec<String>) {
+    if !held.is_empty() {
+        resolved.compliance = Compliance::Modified;
+    }
+    resolved.addresses = held.iter().map(Held::line).chain(removed).collect();
 }
 
 fn same_text(a: Option<&String>, b: Option<&String>) -> bool {
@@ -591,37 +617,65 @@ fn merge_command(branch: &str, option: &str) -> String {
 /// The `org` block of this repo and the default branch it was read from.
 pub fn org_of(repo: &Repo) -> Result<Option<(OrgRef, String)>> {
     let main = Main::of(repo);
-    let home = home_of(&main, main.approved(repo)?.text.as_deref())?;
+    let home = home_of(repo, &main, main.approved(repo)?.text.as_deref())?.config;
     Ok(home.and_then(|(config, branch)| Some((config.org?, branch))))
 }
 
 /// The central repo whose checks this repo uses. `None` also when an org policy counts instead.
 pub fn shared_of(repo: &Repo) -> Result<Option<RepoName>> {
     let main = Main::of(repo);
-    let home = home_of(&main, main.approved(repo)?.text.as_deref())?.map(|(config, _)| config);
+    let home = home_of(repo, &main, main.approved(repo)?.text.as_deref())?;
+    let home = home.config.map(|(config, _)| config);
     Ok(home.filter(|c| c.org.is_none()).and_then(|c| c.shared))
 }
 
-/// What the approved `.preci.yml` says about where the policy is, and the default branch.
-fn home_of(main: &Main, approved: Option<&str>) -> Result<Option<(Config, String)>> {
-    let Some(branch) = main.branch.clone() else {
-        return Ok(None);
+/// The addresses of the default branch that a person has to approve before preci contacts them.
+pub(crate) fn held_addresses(repo: &Repo) -> Result<Vec<Held>> {
+    let main = Main::of(repo);
+    Ok(home_of(repo, &main, main.approved(repo)?.text.as_deref())?.held)
+}
+
+struct Home {
+    /// Where the policy is, with only addresses that may be contacted, and the default branch.
+    config: Option<(Config, String)>,
+    held: Vec<Held>,
+    /// What the default branch has dropped, which the checkout still has.
+    removed: Vec<String>,
+}
+
+/// What the approved `.preci.yml` says about where the policy is.
+fn home_of(repo: &Repo, main: &Main, approved: Option<&str>) -> Result<Home> {
+    let mut home = Home {
+        config: None,
+        held: Vec::new(),
+        removed: Vec::new(),
     };
-    let Some(text) = approved else {
-        return Ok(None);
+    let (Some(branch), Some(text)) = (main.branch.clone(), approved) else {
+        return Ok(home);
     };
-    match parse_config(text) {
-        Ok(config) => Ok(Some((config, branch))),
+    let mut config = match parse_config(text) {
+        Ok(config) => config,
         // A policy must not go missing because of a mistake elsewhere in the file.
         Err(e)
             if text
                 .lines()
                 .any(|l| l.starts_with("org:") || l.starts_with("shared:")) =>
         {
-            Err(e.into())
+            return Err(e.into());
         }
-        Err(_) => Ok(None),
-    }
+        Err(_) => return Ok(home),
+    };
+    // What the checkout itself names, and the person has in front of them.
+    let working = read_working_copy(repo).ok().flatten();
+    let before = main.at_base(repo).as_ref().ok().cloned().flatten();
+    let here: Vec<Config> = [working, before]
+        .into_iter()
+        .flatten()
+        .filter_map(|text| parse_config(&text).ok())
+        .collect();
+    (home.held, home.removed) = contacts::hold_new(repo, &mut config, &here);
+    home.config = Some((config, branch));
+    Ok(home)
 }
 
 /// Precedence without an org: `.preci.yml` on the default branch (`at_base`), then the repo's CI entry point,
@@ -697,6 +751,7 @@ fn without_org(
     let (config, off) = switch_off(&config);
     notes.extend(same_commands(&off));
     Ok(Resolved {
+        addresses: Vec::new(),
         hash,
         config,
         compliance,
@@ -931,7 +986,7 @@ fn with_shared(
             Ok(set) => Ok((copy, set)),
             // This preci is older than the one that saved the copy.
             Err(e) => Err(format!(
-                "this preci can't read them. Update preci, then run `preci doctor`. The reason: {e}"
+                "this preci can't read them. The reason: {e}. Update preci, then run `preci doctor`"
             )),
         });
     let (copy, mut set) = match read {
@@ -995,6 +1050,7 @@ fn with_shared(
         config.guard = GuardMode::Warn;
     }
     Ok(Resolved {
+        addresses: Vec::new(),
         config,
         compliance,
         base: main.base.clone(),
@@ -1035,6 +1091,7 @@ fn without_shared(
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
     Ok(Resolved {
+        addresses: Vec::new(),
         hash,
         config,
         compliance: if edited {
@@ -1148,6 +1205,7 @@ fn with_org(
         ),
     };
     Ok(Resolved {
+        addresses: Vec::new(),
         config,
         compliance,
         base,
@@ -1195,6 +1253,7 @@ fn without_policy(
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
     Ok(Resolved {
+        addresses: Vec::new(),
         hash,
         config,
         compliance: if edited {
@@ -1385,7 +1444,7 @@ fn discovered(repo: &Repo, main: &Main) -> Result<Detected> {
             "the workflows on `{branch}` have changed since this branch began, and it changes them as well, so the checks are the ones of its own workflows"
         )),
         Newer::Unknown(why) => Some(format!(
-            "the newest workflows on `{branch}` can't be used, so the checks are the ones from where this branch began. To see them, run `git show {branch}`. The reason: {why}"
+            "the newest workflows on `{branch}` can't be used, so the checks are the ones from where this branch began. The reason: {why}. To see them, run `git show {branch}`"
         )),
         Newer::These(files) => match preci_discover::discover_with_workflows(repo, &files) {
             Ok(found) => {
@@ -1401,7 +1460,7 @@ fn discovered(repo: &Repo, main: &Main) -> Result<Detected> {
                 });
             }
             Err(e) => Some(format!(
-                "a workflow on `{branch}` can't be used, so the checks are the ones from where this branch began. The reason: {e}"
+                "a workflow on `{branch}` can't be used, so the checks are the ones from where this branch began. The reason: {e}. To see the workflows, run `git show {branch}:.github/workflows`"
             )),
         },
     };

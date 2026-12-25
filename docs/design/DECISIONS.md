@@ -1079,7 +1079,8 @@
 - Problem: The checks came from the merge-base with the locally known default branch, and nothing
   fetched it. Two people could run different checks, and a merged check reached a branch only after a
   merge or rebase.
-- Decision: Before a push is checked, and at `preci run`, preci asks the remote for its default branch.
+- Decision: Before it runs checks (a push, `preci run`, `preci fix`, the agent's run tool), preci asks the
+  remote for its default branch, where the push goes.
   At most every five minutes (one minute after a failure), for at most ten seconds, without a
   password. The answer is in `<state>/main/state.json`. No ref is written, so nothing of the person
   moves. A failure holds nothing: the known checks run and the result says how old they are.
@@ -1095,6 +1096,13 @@
   merge-base) or a person approved it. What only the fetched commit has waits, from `.preci.yml` and from a
   workflow, at the first use too. Before, the first `.preci.yml` seen was the baseline wherever it came from,
   so a fetch could have brought a command that ran unseen.
+- Decision: A new command of a check that the checkout has an approved version of runs the approved one
+  meanwhile, and a line says that the new one waits. Only a push with nothing that may run is held.
+- Decision: A `shared` or `org.server` address that only the fetched commit names is not contacted until the
+  checkout names it, this computer has used it, or a person approved it. The address from before counts
+  meanwhile, and the run is marked `modified`.
+- Decision: `.preci.yml` counts as `modified` only if the branch changed it, not because the default branch
+  has a newer one.
 - Decision: An answer belongs to one address and one default branch. The state has a hash of the address,
   without user and password, and never the address. In a fork the parent is asked, as in `preci propose`.
 - Decision: A fetch writes to a folder of its own, and its packs go to the repo when they are complete. So one

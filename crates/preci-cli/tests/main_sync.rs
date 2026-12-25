@@ -584,6 +584,9 @@ fn a_partial_clone_gets_the_checks_and_never_waits_for_a_file() {
     assert_eq!(code, 0, "{said}");
     assert_eq!(w.checks(), ["known"], "{said}");
     assert!(said.contains("not on this computer"), "{said}");
+    // A fetch gets no files here, so the command is the one that does.
+    let line = said.lines().find(|l| l.contains("not on this computer"));
+    assert!(line.is_some_and(|l| l.ends_with(":.preci.yml`")), "{said}");
     let fetches = gits(logs.path());
     let fetches: Vec<_> = fetches.iter().filter(|g| g.contains(" fetch ")).collect();
     assert!(fetches.is_empty(), "{fetches:?}");
@@ -1487,4 +1490,32 @@ fn the_look_names_no_commit_that_was_never_pushed() {
         let told: Vec<&&str> = sent.iter().filter(|l| l.contains(&id)).collect();
         assert!(told.is_empty(), "{id} was sent: {told:#?}");
     }
+}
+
+#[test]
+fn the_default_branch_is_asked_where_the_push_goes() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    // Fetched from a mirror that stays behind, pushed to the repo itself.
+    let mirror = w.tmp.path().join("mirror.git");
+    let path = |p: PathBuf| p.to_string_lossy().into_owned();
+    let (from, to) = (path(w.remote()), path(mirror));
+    git(w.tmp.path(), &["clone", "-q", "--mirror", &from, &to]);
+    git(&w.app(), &["remote", "set-url", "origin", &to]);
+    git(&w.app(), &["remote", "set-url", "--push", "origin", &from]);
+    w.merged(&[("new.txt", "x\n")]);
+    let (_, said) = w.run(&["run"]);
+    assert!(said.contains("`main` has 1 commit"), "{said}");
+}
+
+#[test]
+fn a_look_that_cannot_keep_its_lock_is_said() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    // A folder where the lock file belongs can't be opened as one.
+    fs::create_dir_all(w.app().join(".git/preci/main/lock")).unwrap();
+    let (_, said) = w.run(&["run"]);
+    assert!(
+        said.contains("the newest checks there are unknown"),
+        "{said}"
+    );
+    assert!(said.contains("preci doctor"), "{said}");
 }

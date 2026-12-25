@@ -235,8 +235,15 @@ pub async fn execute(
     let jobs = opts.jobs.max(1);
     let mut running = FuturesUnordered::new();
     let mut started: HashMap<String, Instant> = HashMap::new();
-    let is_over = || opts.deadline.is_some_and(|d| d.is_over());
+    let mut deadline = opts.deadline;
+    let ends_after = deadline.and_then(|_| ends_after());
     loop {
+        if let (Some(d), Some(n)) = (&mut deadline, ends_after)
+            && results.len() >= n
+        {
+            d.at = d.at.min(Instant::now());
+        }
+        let is_over = || deadline.is_some_and(|d| d.is_over());
         while running.len() < jobs && !is_over() {
             let Some(name) = ready.pop_front() else { break };
             if results.contains_key(&name) {
@@ -251,7 +258,7 @@ pub async fn execute(
             started.insert(name.clone(), Instant::now());
             running.push(run_in_turn(name, def, plan, opts, turn, on_event));
         }
-        let Some(Some(done)) = Deadline::bound(opts.deadline, running.next()).await else {
+        let Some(Some(done)) = Deadline::bound(deadline, running.next()).await else {
             break;
         };
         let blocks = matches!(done.status, CheckStatus::Failed | CheckStatus::TimedOut);
@@ -267,7 +274,7 @@ pub async fn execute(
 
     // This stops what still runs, with all that it started.
     drop(running);
-    if let Some(deadline) = opts.deadline.filter(Deadline::is_over) {
+    if let Some(deadline) = deadline.filter(Deadline::is_over) {
         for name in &names {
             if results.contains_key(name) {
                 continue;
@@ -286,6 +293,16 @@ pub async fn execute(
         }
     }
     names.iter().filter_map(|n| results.remove(n)).collect()
+}
+
+/// Debug builds only: the deadline is over once this many checks have a result, so that a test
+/// doesn't wait for real time.
+fn ends_after() -> Option<usize> {
+    #[cfg(debug_assertions)]
+    if let Ok(text) = std::env::var("PRECI_TEST_END_AFTER") {
+        return text.parse().ok();
+    }
+    None
 }
 
 /// The result of a check that wasn't done at the deadline. Its status is `Failed`, because nobody

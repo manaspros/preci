@@ -175,7 +175,9 @@ impl Remotes {
     fn of(repo: &Repo) -> Remotes {
         let mut ask = repo.command();
         ask.args(["config", "-z", "--get-regexp"]);
-        let out = ask.arg(r"^(remote\..*\.url|url\..*\.insteadof)$").output();
+        let out = ask
+            .arg(r"^(remote\..*\.(push)?url|url\..*\.(push)?insteadof)$")
+            .output();
         let text = out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
         let mut found = Remotes {
             urls: BTreeMap::new(),
@@ -186,6 +188,12 @@ impl Remotes {
                 continue;
             };
             let name = key.strip_prefix("remote.");
+            // Where the push goes decides too, whom is asked.
+            if let Some(name) = name.and_then(|name| name.strip_suffix(".pushurl")) {
+                let urls = found.urls.entry(name.to_string()).or_default();
+                urls.push(format!("push {}", without_login(value)));
+                continue;
+            }
             match name.and_then(|name| name.strip_suffix(".url")) {
                 Some(name) => {
                     let urls = found.urls.entry(name.to_string()).or_default();
@@ -218,6 +226,19 @@ fn without_login(url: &str) -> String {
     format!("{scheme}://{host}{path}")
 }
 
+/// The address that a push to `remote` goes to, when it is another one than a fetch asks.
+fn push_address(repo: &Repo, remote: &str) -> Option<String> {
+    let url = |push: &[&str]| {
+        let mut ask = repo.command();
+        ask.args(["remote", "get-url"]).args(push);
+        let out = ask.args(["--", remote]).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    let push = url(&["--push"])?;
+    (url(&[]).as_deref() != Some(push.as_str())).then_some(push)
+}
+
 /// Whom to ask, and for what.
 struct Here {
     /// The default branch that git itself names.
@@ -237,8 +258,8 @@ enum Nobody {
     Removed(String),
     /// The signed run of an org repo asks for itself, right before it signs.
     Org,
-    /// Another preci is still looking.
-    Busy(String),
+    /// The lock of what is known can't be had: the remote, and why.
+    Busy(String, String),
 }
 
 impl Here {
@@ -303,6 +324,8 @@ fn is_due(repo: &Repo, state: &State, here: &Here) -> bool {
 
 /// By repo, when this process last made sure that the answer is good.
 static LOOKED: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+/// By repo, what to say when the last look could not even start.
+static NOT_LOOKED: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
 
 /// Ask the remote for its default branch, if the last look is too long ago. Never fails: what is
 /// known then counts, and [`remarks`] says how old it is.
@@ -310,7 +333,18 @@ pub(crate) fn look(repo: &Repo) {
     let looked = || LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
     let lately = looked().get(&repo.root).map(Instant::elapsed);
     if lately.is_none_or(|age| age > KEEP_HERE) {
-        let _ = look_now(repo, false);
+        let mut not = NOT_LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+        not.remove(&repo.root);
+        if let Err(Nobody::Busy(remote, why)) = look_now(repo, false) {
+            let next = match why.contains("preci doctor") {
+                true => "",
+                false => ". To ask again, run `preci run`",
+            };
+            let line = format!(
+                "could not ask `{remote}` for its default branch, so the newest checks there are unknown. The reason: {why}{next}"
+            );
+            not.insert(repo.root.clone(), line);
+        }
         looked().insert(repo.root.clone(), Instant::now());
     }
 }
@@ -327,7 +361,8 @@ fn look_now(repo: &Repo, fresh: bool) -> Result<State, Nobody> {
         return Err(Nobody::Org);
     }
     let until = no_longer_than(LIMIT, LOOK_MS);
-    let _lock = shared::locked(&dir, until).map_err(|_| Nobody::Busy(here.remote.clone()))?;
+    let _lock = shared::locked(&dir, until)
+        .map_err(|e| Nobody::Busy(here.remote.clone(), e.to_string()))?;
     // Another preci may have looked meanwhile, and found out about a parent.
     let mut state = load(&dir);
     let mut here = Here::with(here.own, here.remotes, &state)?;
@@ -418,20 +453,23 @@ fn ask(
     elsewhere: &dyn Fn() -> bool,
 ) -> Result<Option<Tip>, Stopped> {
     let remote = here.remote.as_str();
+    // The checks of the repo that gets the push count.
+    let pushed_to = push_address(repo, remote);
+    let to = pushed_to.as_deref().unwrap_or(remote);
     let list = |args: &[&str]| {
         let mut ask = never_asks(repo.command(), || repo.command());
         ask.arg("ls-remote").args(args).env("LC_ALL", "C");
         let said = within(&mut ask, until, || None)?.said()?;
         Ok::<_, Stopped>(String::from_utf8_lossy(&said).into_owned())
     };
-    let said = list(&["--symref", remote, "HEAD"])?;
+    let said = list(&["--symref", "--", to, "HEAD"])?;
     let (by_name, full);
     let (branch, tip) = match tip_in(repo, &said) {
         Some(found) => found,
         None => {
             let name = here.branch.split_once('/').map_or("", |(_, name)| name);
             full = format!("refs/heads/{name}");
-            by_name = list(&[remote, &full])?;
+            by_name = list(&["--", to, &full])?;
             let tip = by_name.lines().find_map(|line| {
                 let (id, of) = line.split_once('\t')?;
                 (of == full && is_object_id(id)).then_some(id)
@@ -451,7 +489,7 @@ fn ask(
         fetch(
             repo,
             remote,
-            &fetch_of(&only_theirs(remote), remote, &nowhere(branch)),
+            &fetch_of(&only_theirs(remote), to, &nowhere(branch)),
             until,
             place,
         )?;
@@ -460,7 +498,7 @@ fn ask(
         }
     }
     // Without them the checks from before run, and the result says so.
-    if let Err(Stopped::Limit(why)) = get_files(repo, remote, tip, until, place) {
+    if let Err(Stopped::Limit(why)) = get_files(repo, remote, to, tip, until, place) {
         return Err(Stopped::Limit(why));
     }
     Ok(Some(Tip {
@@ -545,6 +583,7 @@ fn keep(place: &Path, real: &Path) -> std::io::Result<()> {
 fn get_files(
     repo: &Repo,
     remote: &str,
+    to: &str,
     tip: &str,
     until: Instant,
     place: &Path,
@@ -601,12 +640,7 @@ fn get_files(
         "--no-write-fetch-head",
         "--no-recurse-submodules",
     ]);
-    args.extend([
-        "--refmap=",
-        "--filter=blob:none",
-        "--end-of-options",
-        remote,
-    ]);
+    args.extend(["--refmap=", "--filter=blob:none", "--end-of-options", to]);
     args.extend(missing);
     fetch(repo, remote, &args, until, place)
 }
@@ -686,7 +720,8 @@ pub(crate) fn known(repo: &Repo) -> Known {
 /// What a result has to say about the default branch: that it could not be asked, and that it has
 /// commits that `HEAD` lacks. One line each.
 pub(crate) fn remarks(repo: &Repo) -> Vec<String> {
-    let mut lines = Vec::new();
+    let not = NOT_LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut lines: Vec<String> = not.get(&repo.root).cloned().into_iter().collect();
     let state = load(&dir_of(repo));
     let Ok(here) = Here::of(repo, &state) else {
         return lines;
@@ -804,8 +839,8 @@ pub fn has_main(repo: &Repo, commit: &str) -> HasMain {
                 Nobody::Org => {
                     "this repo belongs to an org, whose server compares each signed result with the default branch itself. To send one, run `preci verify`.".into()
                 }
-                Nobody::Busy(remote) => format!(
-                    "another preci is still asking `{remote}` for its default branch. Wait for it, then push again with `git push`."
+                Nobody::Busy(remote, why) => format!(
+                    "preci could not ask `{remote}` for its default branch: {why}. Then push again with `git push`."
                 ),
             });
         }
@@ -857,6 +892,9 @@ fn catch_up(repo: &Repo, remote: &str, name: &str, tip: &str) -> String {
         let text = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
         (!text.is_empty()).then_some(text)
     };
+    // A pull by name would ask the other address.
+    let pushed_to = push_address(repo, remote).map(|url| without_login(&url));
+    let remote = pushed_to.as_deref().unwrap_or(remote);
     let own = repo.current_branch().ok().flatten();
     let rebase = own
         .and_then(|own| set(&format!("branch.{own}.rebase")))

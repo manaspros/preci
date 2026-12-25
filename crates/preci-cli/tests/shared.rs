@@ -1051,3 +1051,37 @@ fn status_shows_where_each_check_comes_from_and_what_is_off() {
     assert_eq!(json["checks"][0]["from"], "org.yml in acme/ci", "{json}");
     assert_eq!(json["off"][0]["name"], "e2e", "{json}");
 }
+
+#[test]
+fn a_central_repo_that_only_the_default_branch_names_is_asked_after_a_person_said_so() {
+    let w = World::new(&checks(&[("unit", 0)]), &[("org.yml", &org_yml(""))]);
+    // Merged on the default branch; this checkout doesn't have it.
+    w.write(
+        ".preci.yml",
+        &format!("shared: acme/ci\n{}", checks(&[("unit", 0)])),
+    );
+    w.commit_on_main();
+    git(&w.app(), &["reset", "-q", "--hard", "HEAD~1"]);
+    let trace = w.path("trace");
+    let contacted = || fs::read_to_string(&trace).is_ok_and(|t| t.contains("acme/ci"));
+    for args in [&["run"][..], &["fix"], &["doctor"], &["status"]] {
+        let mut cmd = w.preci();
+        let out = cmd.args(args).env("GIT_TRACE", &trace).output().unwrap();
+        assert!(!contacted(), "{args:?}: {}", text(&out));
+    }
+    let mut cmd = w.preci();
+    let out = cmd.arg("run").output().unwrap();
+    assert!(
+        text(&out).contains("preci approve policy"),
+        "{}",
+        text(&out)
+    );
+    let mut cmd = w.preci();
+    cmd.args(["approve", "policy"]).env("GIT_TRACE", &trace);
+    let out = cmd
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(text(&out).contains("acme/ci"), "{}", text(&out));
+    assert!(contacted(), "{}", text(&out));
+}

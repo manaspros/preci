@@ -161,7 +161,12 @@ pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<Ru
         Admission::All => Waiting::default(),
         Admission::Without(waiting) => waiting,
         Admission::Nothing(all) => {
-            return Err(PipelineError::NotApproved(all.message()).into());
+            let mut message = all.message();
+            for line in &resolved.addresses {
+                message.push('\n');
+                message.push_str(line);
+            }
+            return Err(PipelineError::NotApproved(message).into());
         }
     };
     // Held until the report is saved.
@@ -201,6 +206,7 @@ pub(crate) async fn run_resolved(
         off: _,
         origins,
         mut notes,
+        addresses,
         hash: config_hash,
         sources: _,
     } = resolved;
@@ -275,10 +281,11 @@ pub(crate) async fn run_resolved(
     };
     let checks_change = change_remark(repo, &opts);
     // A signed run says itself whether the branch is behind.
-    let main_notes = match opts.at.is_none() && org.is_none() {
+    let mut main_notes = match opts.at.is_none() && org.is_none() {
         true => main_notes(repo, approved.as_ref()),
         false => Vec::new(),
     };
+    main_notes.extend(addresses);
     notes.extend(main_notes.iter().cloned());
     let ctx = Ctx {
         checks_change,

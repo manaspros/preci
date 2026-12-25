@@ -124,6 +124,10 @@ fn approve_policy() -> i32 {
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
         Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
     };
+    let allowed = match approve_addresses(&repo) {
+        Ok(allowed) => allowed,
+        Err(code) => return code,
+    };
     let replaced = match approve_replaced(&repo) {
         Ok(replaced) => replaced,
         Err(code) => return code,
@@ -131,7 +135,7 @@ fn approve_policy() -> i32 {
     let waiting = crate::resolve::resolve(&repo).and_then(|r| crate::trust::pending(&repo, &r));
     let waiting = match waiting {
         Ok(Some(waiting)) => waiting,
-        Ok(None) if replaced => {
+        Ok(None) if replaced || allowed => {
             println!("No other commands are waiting for approval. Run `preci run` to check.");
             return 0;
         }
@@ -180,6 +184,31 @@ fn approve_policy() -> i32 {
         preci_core::report::count_of(n, "command")
     );
     0
+}
+
+/// Ask before preci contacts shared checks or a server that only the default branch names.
+fn approve_addresses(repo: &preci_core::git::Repo) -> Result<bool, i32> {
+    let held = crate::resolve::held_addresses(repo).map_err(|e| fail(format!("{e:#}.")))?;
+    if held.is_empty() {
+        return Ok(false);
+    }
+    let lines: String = held
+        .iter()
+        .map(|held| format!("  {}\n", held.asks()))
+        .collect();
+    person_agrees(&Asks::approve(POLICY), &|code| {
+        format!(
+            "The default branch names addresses that preci has not contacted from here:\n{lines}preci would fetch their checks and, for a server, send it results. To allow that, type this code: {code}"
+        )
+    })?;
+    for held in held {
+        let (shared, server) = match &held {
+            crate::contacts::Held::Shared { new, .. } => (Some(new), None),
+            crate::contacts::Held::Server { new, .. } => (None, Some(new.as_str())),
+        };
+        crate::contacts::record(repo, shared, server).map_err(|e| fail(format!("{e:#}.")))?;
+    }
+    Ok(true)
 }
 
 /// Ask about a central repo whose history is another one than before. Its new version counts only

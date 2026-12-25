@@ -32,10 +32,10 @@ stranger's pull request: if you check it out and run `preci run`, its commands r
 
 | The commands come from | preci asks a person |
 |---|---|
-| checks it found, or your own copy of `.preci.yml` | no |
-| the `.preci.yml` that your checkout has when preci first sees the repo | no |
-| `.preci.yml` or a workflow on the default branch, when a command is new, also the first time | yes, in a repo with a remote |
+| checks it found, or a `.preci.yml` that your checkout has (your copy, or where your branch left the default branch) | no |
+| `.preci.yml` or a workflow on the default branch, when your checkout doesn't have the command, also the first time | yes, in a repo with a remote |
 | [shared checks](concepts.md#shared-checks) or an org's policy | yes, before the first run and for each new command |
+| a `shared` or `org.server` address that only the default branch names | yes, before preci contacts it |
 
 Until then the new command doesn't run, and the approved ones [go on without it](concepts.md#new-commands). A person agrees with `preci approve policy` in a terminal and types
 back a code. An agent can't.
@@ -65,11 +65,13 @@ back a code. An agent can't.
 With what the guided setup ticks for you (the git hook, your coding agent, the search tools and the test guard), preci
 **sends none of your code, logs or results** anywhere. It has no telemetry, no update check and no server of its own.
 
-It does one thing on the network: before a push is checked, and at `preci run`, it fetches the newest commit of your
-default branch from your own remote with `git`, at most every five minutes. That is how everybody runs the same checks.
+It does one thing on the network: before it runs checks (a push, `preci run`, `preci fix`, your agent's run tool),
+it fetches the newest commit of your default branch from your own remote with `git`, at most every five minutes, and
+one minute after a failure. That is how everybody runs the same checks.
 For that fetch git sends your login for the remote, the name of the branch, and ids of commits that this clone already
 has from that remote. It sends no file and no id of a commit that you haven't pushed.
-With more than one GitHub remote it also asks GitHub with `gh`, once a day, which of them `origin` is a fork of.
+With more than one GitHub remote it also asks GitHub with `gh`, once a day, which of them `origin` is a fork of, and
+again while `gh` gives no answer.
 Without a connection it takes what it knows. What your checks do on the network is up to them.
 
 These use the network only when you turn them on or use them:

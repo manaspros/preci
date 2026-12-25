@@ -526,6 +526,9 @@ fn repo_with(top: &str, checks: &[(&str, &str)]) -> (FixtureRepo, tempfile::Temp
 
 #[cfg(debug_assertions)] // PRECI_TEST_PUSH_LIMIT is honoured in debug builds only (R7)
 const SHORT_LIMIT: (&str, &str) = ("PRECI_TEST_PUSH_LIMIT", "20s");
+/// The limit is reached once one check has a result, not after 20 seconds of real time.
+#[cfg(debug_assertions)]
+const ONE_RESULT: (&str, &str) = ("PRECI_TEST_END_AFTER", "1");
 
 #[cfg(debug_assertions)]
 fn push(fx: &FixtureRepo, envs: &[(&str, &str)]) -> Out {
@@ -543,7 +546,7 @@ fn over_the_limit_a_push_goes_ahead_and_names_what_was_not_finished() {
         "on_no_resources: block\n",
         &[("quick", ""), ("slow", ", \"--sleep-ms\", \"120000\"")],
     );
-    let out = push(&fx, &[SHORT_LIMIT]);
+    let out = push(&fx, &[SHORT_LIMIT, ONE_RESULT]);
     assert_eq!(out.code, 0, "{} {}", out.stderr, log_text(&fx));
     assert!(!out.stderr.contains("internal error"), "{}", out.stderr);
     assert!(
@@ -560,7 +563,7 @@ fn over_the_limit_a_push_goes_ahead_and_names_what_was_not_finished() {
         out.stdout
     );
     // What was finished is kept: the next push doesn't run it again.
-    let out = push(&fx, &[SHORT_LIMIT]);
+    let out = push(&fx, &[SHORT_LIMIT, ONE_RESULT]);
     let status = preci_testkit::preci_command()
         .args(["digest", "--json"])
         .current_dir(fx.dir.path())
@@ -581,7 +584,7 @@ fn over_the_limit_a_check_that_failed_holds_the_push() {
             ("slow", ", \"--sleep-ms\", \"120000\""),
         ],
     );
-    let out = push(&fx, &[SHORT_LIMIT]);
+    let out = push(&fx, &[SHORT_LIMIT, ONE_RESULT]);
     assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
     assert!(
         out.stderr.contains("1 of 2 checks failed"),

@@ -42,7 +42,7 @@ agent can't do that. See [Test guard](concepts.md#test-guard).
 
 ### `nothing ran, because a person has not approved these commands on this computer yet`
 
-The commands come from shared checks, an org's policy, or a change to `.preci.yml` that somebody merged. Nobody at this
+The commands come from shared checks, an org's policy, or a change to `.preci.yml` or a workflow that somebody merged. Nobody at this
 computer has seen them yet. Run this in a terminal:
 
 ```sh
@@ -234,7 +234,7 @@ and the column. After the change, `preci doctor` reads the file again.
 
 ### `checks modified locally`
 
-Your `.preci.yml` differs from the one on the default branch. `preci run` uses yours. A push is checked with the
+Your branch or working copy changed `.preci.yml`. `preci run` uses yours. A push is checked with the
 one on the default branch until your change is merged. `preci propose` opens the pull request.
 
 ### `in .preci.yml without effect`

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 
@@ -82,6 +83,9 @@ pub enum GitError {
     )]
     NotTrusted { dir: String, fix: String },
 }
+
+/// The remote branches that this process has seen, by repo: see [`Repo::exact`].
+static REMOTE_BRANCHES: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
 /// A discovered repository: the working tree root and the shared `.git` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,21 +437,22 @@ impl Repo {
     /// has no `origin/HEAD`), the remote branch that the local `main` or `master` follows, that
     /// local branch, `None`. A remote name that does not resolve to a commit is skipped.
     pub fn default_branch(&self) -> Result<Option<String>> {
-        let args = [
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ];
+        let args = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
         let out = self.git(&args)?;
         if out.code == 0 {
-            let name = text(&args, out.stdout)?.trim().to_string();
-            if !name.is_empty() && self.resolves_to_commit(&name)? {
+            let full = text(&args, out.stdout)?.trim().to_string();
+            if let Some(name) = full.strip_prefix("refs/remotes/")
+                && self.resolves_to_commit(&full)?
+            {
+                let name = name.to_string();
+                self.keep_remote_branch(full);
                 return Ok(Some(name));
             }
         }
         for candidate in ["main", "master"] {
-            if self.resolves_to_commit(&format!("refs/remotes/origin/{candidate}"))? {
+            let full = format!("refs/remotes/origin/{candidate}");
+            if self.resolves_to_commit(&full)? {
+                self.keep_remote_branch(full);
                 return Ok(Some(format!("origin/{candidate}")));
             }
         }
@@ -471,7 +476,11 @@ impl Repo {
         }
         let full = text(&args, out.stdout)?.trim().to_string();
         match full.strip_prefix("refs/remotes/") {
-            Some(name) if self.resolves_to_commit(&full)? => Ok(Some(name.to_string())),
+            Some(name) if self.resolves_to_commit(&full)? => {
+                let name = name.to_string();
+                self.keep_remote_branch(full);
+                Ok(Some(name))
+            }
             _ => Ok(None),
         }
     }
@@ -485,6 +494,38 @@ impl Repo {
         }
         let full = text(&args, out.stdout)?;
         Ok(full.trim().strip_prefix("refs/heads/").map(str::to_string))
+    }
+
+    /// `rev` in full when it is the short name of a remote's branch: a tag or a local branch called
+    /// `origin/main` would take its place otherwise.
+    pub fn exact(&self, rev: &str) -> Result<String> {
+        if !rev.contains('/') || rev.starts_with("refs/") {
+            return Ok(rev.to_string());
+        }
+        let full = format!("refs/remotes/{rev}");
+        if self.is_remote_branch(&full) {
+            return Ok(full);
+        }
+        if self.git(&["show-ref", "--verify", "--quiet", &full])?.code != 0 {
+            return Ok(rev.to_string());
+        }
+        self.keep_remote_branch(full.clone());
+        Ok(full)
+    }
+
+    fn is_remote_branch(&self, full: &str) -> bool {
+        let seen = REMOTE_BRANCHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seen.contains(&(self.common_dir.clone(), full.to_string()))
+    }
+
+    /// `full` exists, so the next [`Repo::exact`] doesn't have to ask git.
+    fn keep_remote_branch(&self, full: String) {
+        let mut seen = REMOTE_BRANCHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seen.insert((self.common_dir.clone(), full));
     }
 
     fn resolves_to_commit(&self, name: &str) -> Result<bool> {
@@ -502,7 +543,7 @@ impl Repo {
     }
 
     fn object_of(&self, rev: &str, kind: &str) -> Result<Option<String>> {
-        let spec = format!("{rev}^{{{kind}}}");
+        let spec = format!("{}^{{{kind}}}", self.exact(rev)?);
         let args = ["rev-parse", "--verify", "--quiet", &spec];
         let out = self.git(&args)?;
         if out.code != 0 {
@@ -727,7 +768,8 @@ impl Repo {
     /// The best common ancestor of `HEAD` and `other`. `Ok(None)` when the histories are
     /// unrelated; an error when `other` does not exist.
     pub fn merge_base(&self, other: &str) -> Result<Option<String>> {
-        let args = ["merge-base", "HEAD", other];
+        let other = self.exact(other)?;
+        let args = ["merge-base", "HEAD", other.as_str()];
         let out = self.git(&args)?;
         match out.code {
             0 => Ok(Some(text(&args, out.stdout)?.trim().to_string())),
@@ -739,7 +781,7 @@ impl Repo {
 
     /// The contents of `path` at `rev`. `Ok(None)` when the file does not exist at that rev.
     pub fn show(&self, rev: &str, path: &str) -> Result<Option<String>> {
-        let spec = format!("{rev}:{path}");
+        let spec = format!("{}:{path}", self.exact(rev)?);
         let args = ["show", spec.as_str()];
         let out = self.git(&args)?;
         if out.code == 0 {
@@ -770,7 +812,10 @@ impl Repo {
 
     /// [`Repo::changed_files`], and which of them stand for more files than git names.
     pub fn changed(&self, base: &str) -> Result<Changed> {
-        let from = self.merge_base(base)?.unwrap_or_else(|| base.to_string());
+        let from = match self.merge_base(base)? {
+            Some(from) => from,
+            None => self.exact(base)?,
+        };
         let mut changed = Changed::default();
         let diffs: [Vec<&str>; 3] = [
             [&DIFF_NAMES[..], &[&from, "HEAD"]].concat(),
@@ -1035,5 +1080,36 @@ mod tests {
         // Another root alone would use the index of `work`.
         let moved = Repo { root: side, ..repo };
         assert!(!folder(&moved).contains("worktrees"));
+    }
+
+    #[test]
+    fn a_tag_named_like_a_remote_branch_does_not_take_its_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            root: tmp.path().to_path_buf(),
+            common_dir: tmp.path().join(".git"),
+            git_dir: None,
+            offline: false,
+        };
+        repo.git_ok(&["init", "-q"]).unwrap();
+        repo.git_ok(&["config", "user.name", "t"]).unwrap();
+        repo.git_ok(&["config", "user.email", "t@example.com"])
+            .unwrap();
+        let commit = |text: &str| {
+            std::fs::write(tmp.path().join("a"), text).unwrap();
+            repo.git_ok(&["add", "a"]).unwrap();
+            repo.git_ok(&["commit", "-q", "-m", text]).unwrap();
+            repo.head().unwrap()
+        };
+        let main = commit("main");
+        repo.git_ok(&["update-ref", "refs/remotes/origin/main", &main])
+            .unwrap();
+        let other = commit("other");
+        repo.git_ok(&["tag", "origin/main", &other]).unwrap();
+        let name = "origin/main";
+        assert_eq!(repo.commit_of(name).unwrap(), Some(main.clone()));
+        assert_eq!(repo.show(name, "a").unwrap().as_deref(), Some("main"));
+        assert_eq!(repo.merge_base(name).unwrap(), Some(main));
+        assert_eq!(repo.changed_files(name).unwrap().len(), 1);
     }
 }

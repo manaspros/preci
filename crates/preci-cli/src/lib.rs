@@ -8,6 +8,7 @@ pub mod approvals;
 mod background;
 mod ci_change;
 pub mod cmd;
+mod contacts;
 mod drift;
 pub mod evals;
 mod fix;

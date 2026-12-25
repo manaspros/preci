@@ -690,7 +690,13 @@ impl CliBackend {
                 unchecked: false,
             });
         };
-        let deadline = Deadline::after(push_limit());
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut deadline = Deadline::after(push_limit());
+        // The runner ends it then, however slow this computer is: see `PRECI_TEST_END_AFTER`.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("PRECI_TEST_END_AFTER").is_some() {
+            deadline.at = std::time::Instant::now() + RUN_TIMEOUT;
+        }
         let opts = PipelineOpts {
             only: Vec::new(),
             trigger: Some(trigger),

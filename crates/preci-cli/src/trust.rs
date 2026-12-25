@@ -549,6 +549,10 @@ enum Standing {
 
 fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     let commands = &source.commands;
+    // Nothing to ask about, as with shared checks that only switch one off.
+    if commands.is_empty() {
+        return Ok(Standing::Approved);
+    }
     let own: &[Command] = match &source.own {
         Own::Nothing => &[],
         Own::AtFirst(own) | Own::Always(own) => own,

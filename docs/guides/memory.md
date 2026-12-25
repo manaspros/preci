@@ -82,7 +82,7 @@ To hold the push also when the computer is short, set this in `.preci.yml` or in
 on_no_resources: block
 ```
 
-A change can't loosen this for itself: the setting on the base branch counts. preci never holds a
+A change can't loosen this for itself: the setting on the default branch counts. preci never holds a
 `git commit`.
 
 ## Next

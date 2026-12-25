@@ -1142,3 +1142,62 @@ fn only_hashes_of_an_org_repo_reach_the_server() {
     assert_eq!(plain.run().status.code(), Some(1));
     assert!(org.fake.requests().is_empty(), "{:?}", org.fake.requests());
 }
+
+/// A clone without an `org` block whose default branch has got one that names `org`'s server.
+fn behind_a_new_org(org: &Org) -> Clone {
+    let clone = Clone::new("https://github.com/acme/app.git", Some(&checks_only()));
+    clone.write(".preci.yml", &format!("{}{}", org.block(), checks_only()));
+    clone.commit_on_main();
+    git(clone.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    clone
+}
+
+fn checks_only() -> String {
+    format!("checks:\n{}", check("unit", 0))
+}
+
+#[test]
+fn a_server_that_only_the_default_branch_names_hears_nothing() {
+    let org = Org::new();
+    org.release(1, "");
+    let clone = behind_a_new_org(&org);
+    org.fake.with(|d| d.requests.clear());
+    for args in [&["run"][..], &["fix"], &["doctor"], &["status"]] {
+        let out = clone.preci().args(args).output().unwrap();
+        let requests = org.fake.with(|d| d.requests.clone());
+        assert!(requests.is_empty(), "{args:?} {requests:?}: {}", text(&out));
+    }
+    let out = clone.run();
+    assert!(
+        text(&out).contains("preci approve policy"),
+        "{}",
+        text(&out)
+    );
+    let out = clone.approve();
+    assert!(text(&out).contains(&org.fake.url), "{}", text(&out));
+    clone.run();
+    assert!(!org.fake.with(|d| d.requests.is_empty()));
+}
+
+#[test]
+fn a_new_server_on_the_default_branch_does_not_replace_the_one_from_here() {
+    let (old, new) = (Org::new(), Org::new());
+    old.release(1, "");
+    let clone = Clone::new(
+        "https://github.com/acme/app.git",
+        Some(&format!("{}{}", old.block(), checks_only())),
+    );
+    clone.write(".preci.yml", &format!("{}{}", new.block(), checks_only()));
+    clone.commit_on_main();
+    git(clone.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    old.fake.with(|d| d.requests.clear());
+    new.fake.with(|d| d.requests.clear());
+    let out = clone.run();
+    let said = text(&out);
+    assert!(new.fake.with(|d| d.requests.is_empty()), "{said}");
+    assert!(!old.fake.with(|d| d.requests.is_empty()), "{said}");
+    assert!(
+        said.contains(&new.fake.url) && said.contains(&old.fake.url),
+        "{said}"
+    );
+}

@@ -205,6 +205,11 @@ fn dir_of(name: &RepoName) -> Result<PathBuf> {
     Ok(state.join("shared").join(&hash[..12]))
 }
 
+/// Whether this computer has a copy of the checks of `name`, for any repo.
+pub(crate) fn used_before(name: &RepoName) -> bool {
+    dir_of(name).is_ok_and(|dir| load(&dir).copy.is_some())
+}
+
 fn load(dir: &Path) -> State {
     match read_json(&dir.join("state.json")) {
         Saved::Found(state) => state,
