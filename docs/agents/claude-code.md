@@ -100,7 +100,7 @@ only, so the hook works around that:
 - The hook doesn't see functions and aliases of your shell, or rules that you allowed for one session only.
 - If another hook changes the same command, Claude Code takes one of the two changes.
 
-## Rules and `preci --`
+## Your permission rules
 
 Claude Code compares its rules with the command as it is typed. So `Bash(npm test)` as a `deny` rule doesn't stop
 `preci -- npm test`. That is why preci looks at your rules itself, before it starts anything. It does so when Claude

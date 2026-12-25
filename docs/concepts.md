@@ -245,7 +245,7 @@ preci -- cargo test --workspace
 
 The permission rules of an agent are about the command as it is typed. A rule for `npm test` says nothing
 about `preci -- npm test`. Below Claude Code, preci
-[keeps to its rules by itself](agents/claude-code.md#rules-and-preci), and starts nothing when one could be about the
+[keeps to its rules by itself](agents/claude-code.md#your-permission-rules), and starts nothing when one could be about the
 command. It can't read the rules of other agents, so there allow only whole commands behind `preci --`.
 
 `preci add memory` lets [Claude Code](agents/claude-code.md#safe-builds) do this by itself.
