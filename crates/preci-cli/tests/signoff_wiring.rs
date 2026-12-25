@@ -296,12 +296,12 @@ fn green_agent_push_leaves_the_commit_alone_and_posts_the_status() {
 fn a_hosted_check_that_init_found_holds_the_mark_back() {
     // Nobody here can say what the environments of the first one do. Of the second one a leg may
     // be a check that runs here, and the other one still isn't.
-    for legs in ["py311, py312", "py312, lint"] {
-        hosted_legs_hold_the_mark_back(legs);
+    for (legs, them) in [("py311, py312", "it"), ("py312, lint", "them")] {
+        hosted_legs_hold_the_mark_back(legs, them);
     }
 }
 
-fn hosted_legs_hold_the_mark_back(legs: &str) {
+fn hosted_legs_hold_the_mark_back(legs: &str, them: &str) {
     let w = World::new(0);
     // Not every computer has it.
     stub(w.bin.path(), "tox");
@@ -327,10 +327,8 @@ fn hosted_legs_hold_the_mark_back(legs: &str) {
     let (code, out, err) = w.agent_push("claude", "git push origin main");
     assert_eq!(code, 0, "{err}");
     let said = out + &err;
-    assert!(
-        said.contains("only runs in hosted CI, so hosted CI is still needed for it"),
-        "{said}"
-    );
+    let whole = format!("only runs in hosted CI, so hosted CI is still needed for {them}. Give");
+    assert!(said.contains(&whole), "{said}");
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);
     w.real_push();
     w.assert_no_status_call();
