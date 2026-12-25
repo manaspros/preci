@@ -74,7 +74,13 @@ impl Backend for Fake {
     fn log(&self, run: &str, check: &str, from: u64, to: u64) -> Result<String, String> {
         Ok(format!("{run}/{check}:{from}-{to}"))
     }
-    fn rerun(&self, check: Option<&str>, _fresh: bool, tests: &[String]) -> Result<String, String> {
+    fn rerun(
+        &self,
+        check: Option<&str>,
+        _all: bool,
+        _fresh: bool,
+        tests: &[String],
+    ) -> Result<String, String> {
         Ok(format!("rerun {check:?} {tests:?}"))
     }
     fn history(&self, test: &str) -> Result<String, String> {

@@ -228,6 +228,7 @@ fn hash_of(
     let mut only = opts.only.clone();
     only.sort();
     add(&only.join(","));
+    add(if opts.all { "all" } else { "" });
     for (name, def) in &resolved.config.checks {
         add(name);
         // With the files and with what the check reads of the environment.

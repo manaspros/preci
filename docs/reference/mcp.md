@@ -58,7 +58,8 @@ Run the checks again now and return the digest. Pass check to run one check. Cal
 
 | Argument | Type | Required | What it is |
 |---|---|---|---|
-| `check` | string | no | Run only this check. Defaults to all checks. |
+| `all` | `true` or `false` | no | Run every check, also those whose `paths` didn't change. Not needed to check your change. Not with check. Defaults to false. |
+| `check` | string | no | Run only this check, also when its `paths` didn't change. Defaults to the checks that the change needs. |
 | `fresh` | `true` or `false` | no | Also run checks that passed before with the same files. Use it after a change git doesn't see, such as in .env or of an installed tool. Defaults to false. |
 | `tests` | list of string | no | Test names the agent cares about; the whole check still runs. |
 

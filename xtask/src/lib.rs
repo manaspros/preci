@@ -329,7 +329,7 @@ impl Backend for NoBackend {
     fn log(&self, _: &str, _: &str, _: u64, _: u64) -> Result<String, String> {
         Err(String::new())
     }
-    fn rerun(&self, _: Option<&str>, _: bool, _: &[String]) -> Result<String, String> {
+    fn rerun(&self, _: Option<&str>, _: bool, _: bool, _: &[String]) -> Result<String, String> {
         Err(String::new())
     }
     fn history(&self, _: &str) -> Result<String, String> {

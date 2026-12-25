@@ -95,6 +95,7 @@ fn report(checks: Vec<CheckResult>, guard: Vec<GuardFlag>) -> RunReport {
         shared_missing: None,
         checks_change: None,
         partial: false,
+        checks_chosen: Default::default(),
         checks_notes: Vec::new(),
         worktree: None,
         tree: None,
@@ -856,4 +857,31 @@ fn people_read_in_words_why_a_check_did_not_run() {
     let line = "- 5 checks run only in hosted CI: docs, a, b and 2 more";
     assert!(text.lines().any(|l| l == line), "{text}");
     assert_eq!(text.matches("hosted CI").count(), 1, "{text}");
+}
+
+/// The line about checks that `paths` left out takes only room that nothing else wants.
+#[test]
+fn the_note_about_paths_never_costs_a_failure() {
+    let left_out = |reason| check("web", CheckStatus::Skipped(reason), vec![]);
+    let (mut shown, mut dropped) = (false, false);
+    for n in 0..80 {
+        // The same header both times, and only one of the two has the note.
+        let render = |reason| {
+            let failures = (0..n)
+                .map(|i| new_fail("test", &format!("case {i}")))
+                .collect();
+            let failing = check("test", CheckStatus::Failed, failures);
+            render_agent(&report(vec![failing, left_out(reason)], vec![]))
+        };
+        let with = render(SkipReason::PathsUnaffected);
+        let without = render(SkipReason::Condition);
+        assert!(with.chars().count() <= preci_digest::MAX_CHARS, "{with}");
+        let rest: Vec<&str> = with.lines().filter(|l| !l.contains("left out")).collect();
+        assert_eq!(rest.join("\n"), without, "{n} failures: {with}");
+        match with.contains("1 check left out: its `paths` didn't change") {
+            true => shown = true,
+            false => dropped = true,
+        }
+    }
+    assert!(shown && dropped, "shown {shown}, dropped {dropped}");
 }

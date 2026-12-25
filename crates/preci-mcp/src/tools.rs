@@ -62,7 +62,8 @@ pub fn list(ci: bool) -> Vec<Value> {
             "name": "preci_rerun",
             "description": format!("Run the checks again now and return the digest. Pass check to run one check. {HOW_TO_USE}"),
             "inputSchema": {"type":"object","properties":{
-                "check": {"type":"string","description":"Run only this check. Defaults to all checks."},
+                "check": {"type":"string","description":"Run only this check, also when its `paths` didn't change. Defaults to the checks that the change needs."},
+                "all": {"type":"boolean","description":"Run every check, also those whose `paths` didn't change. Not needed to check your change. Not with check. Defaults to false."},
                 "fresh": {"type":"boolean","description":"Also run checks that passed before with the same files. Use it after a change git doesn't see, such as in .env or of an installed tool. Defaults to false."},
                 "tests": {"type":"array","items":{"type":"string"},
                     "description":"Test names the agent cares about; the whole check still runs."},
@@ -137,7 +138,8 @@ pub fn call(
         }
         "preci_rerun" => {
             let tests = opt_str_list(args, "tests")?;
-            backend.rerun(opt_str(args, "check")?, opt_bool(args, "fresh")?, &tests)
+            let (all, fresh) = (opt_bool(args, "all")?, opt_bool(args, "fresh")?);
+            backend.rerun(opt_str(args, "check")?, all, fresh, &tests)
         }
         "preci_history" => backend.history(req_str(args, "test")?),
         "preci_ci" if backend.offers_ci() => backend.ci(opt_str(args, "target")?),

@@ -339,6 +339,19 @@ pub struct OffCheck {
     pub again: Vec<String>,
 }
 
+/// How the checks of a run were chosen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Chosen {
+    /// Those that the changed files need, by their `paths`.
+    #[default]
+    Changed,
+    /// All of them, whatever changed: `preci run --all`, or a run on a clean copy of a commit.
+    All,
+    /// Those that someone named, for example with `--only`.
+    Named,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReport {
     pub id: RunId,
@@ -394,6 +407,8 @@ pub struct RunReport {
     /// others.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    #[serde(default)]
+    pub checks_chosen: Chosen,
     /// What the run checked, as [`crate::git::Repo::files_id`] gives it: the tree id that the files
     /// had when the run started. `None` in reports saved before this field existed, and when git
     /// could not tell. Nothing takes such a run for one of a commit or of the files as they are.
@@ -433,12 +448,14 @@ impl RunReport {
             .all(|c| matches!(c.status, CheckStatus::Skipped(_)))
     }
 
+    /// How many checks did not run because no changed file matches their `paths`.
+    pub fn left_out_by_paths(&self) -> usize {
+        let left = CheckStatus::Skipped(SkipReason::PathsUnaffected);
+        self.checks.iter().filter(|c| c.status == left).count()
+    }
+
     fn nothing_ran_summary(&self) -> String {
-        let untouched = !self.checks.is_empty()
-            && self
-                .checks
-                .iter()
-                .all(|c| c.status == CheckStatus::Skipped(SkipReason::PathsUnaffected));
+        let untouched = !self.checks.is_empty() && self.left_out_by_paths() == self.checks.len();
         match self.checks.len() {
             0 => "no checks ran".to_string(),
             n if untouched => format!(

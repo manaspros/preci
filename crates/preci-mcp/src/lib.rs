@@ -65,7 +65,13 @@ pub trait Backend {
         limit: usize,
     ) -> Result<String, String>;
     fn log(&self, run: &str, check: &str, from: u64, to: u64) -> Result<String, String>;
-    fn rerun(&self, check: Option<&str>, fresh: bool, tests: &[String]) -> Result<String, String>;
+    fn rerun(
+        &self,
+        check: Option<&str>,
+        all: bool,
+        fresh: bool,
+        tests: &[String],
+    ) -> Result<String, String>;
     fn history(&self, test: &str) -> Result<String, String>;
     /// Whether the `preci_ci` tool is offered: only with the part `ci` on.
     fn offers_ci(&self) -> bool {

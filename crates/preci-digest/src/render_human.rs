@@ -130,6 +130,14 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
         }
     }
 
+    let left = report.left_out_by_paths();
+    if left > 0 {
+        out.push(format!(
+            "{} {} left out, none of their `paths` changed. `preci run --all` runs every check.",
+            p.dim("-"),
+            count_of(left, "check")
+        ));
+    }
     out.push(p.bold("Next step:"));
     out.push(format!("  {}", next_command(report)));
     let mut text = out.join("\n");

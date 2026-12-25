@@ -18,9 +18,12 @@ use crate::pipeline::{
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Run only these checks (comma-separated names).
+    /// Run only these checks (comma-separated names), also when their `paths` didn't change.
     #[arg(long, value_delimiter = ',')]
     pub only: Vec<String>,
+    /// Run every check, also those whose `paths` didn't change.
+    #[arg(long)]
+    pub all: bool,
     /// Run the checks also when they passed before with the same files. Use it after a change that
     /// git doesn't see, such as in `.env` or of an installed tool.
     #[arg(long)]
@@ -49,6 +52,12 @@ pub struct RunArgs {
 }
 
 pub fn run(args: RunArgs) -> i32 {
+    if args.all && !args.only.is_empty() {
+        eprintln!(
+            "preci: `--all` runs every check and `--only` runs just the ones you name, so use one of the two. For every check, run `preci run --all`."
+        );
+        return 1;
+    }
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -115,6 +124,9 @@ fn in_background(repo: &Repo, args: &RunArgs, patience: std::time::Duration) -> 
     if args.fresh {
         rest.push("--fresh".to_string());
     }
+    if args.all {
+        rest.push("--all".to_string());
+    }
     if args.approved {
         rest.push("--approved".to_string());
     }
@@ -139,6 +151,7 @@ fn in_background(repo: &Repo, args: &RunArgs, patience: std::time::Duration) -> 
 async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Said {
     let opts = PipelineOpts {
         only: args.only.clone(),
+        all: args.all,
         trigger: args.for_push.then_some(preci_core::config::Trigger::Push),
         agent: mode == OutputMode::Agent,
         run_id: Some(id.to_string()),
@@ -266,6 +279,9 @@ fn detach(repo: &Repo, args: &RunArgs) -> i32 {
     }
     if args.fresh {
         cmd.arg("--fresh");
+    }
+    if args.all {
+        cmd.arg("--all");
     }
     if args.agent {
         cmd.arg("--agent");

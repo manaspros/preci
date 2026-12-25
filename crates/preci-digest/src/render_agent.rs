@@ -137,6 +137,8 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         .flat_map(|c| units_for(c, report))
         .collect();
 
+    let left = left_out_line(report);
+
     if failed == 0
         && units.is_empty()
         && guard.is_none()
@@ -145,7 +147,8 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         && remarks.is_empty()
         && not_run.is_empty()
     {
-        return format!("preci {ok} {checks} (run {id}, {secs}s)");
+        let one = format!("preci {ok} {checks} (run {id}, {secs}s)");
+        return with_room(one, left, max);
     }
     // Stable: within a rank, checks keep their order.
     units.sort_by_key(|u| u.rank);
@@ -269,10 +272,40 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         out.push('\n');
         out.push_str(r);
     }
+    let footer = footer_line(report, &units, keep, dropped);
+    // Only in room that nothing else wants.
+    let taken = out.chars().count() + 1 + footer.chars().count();
+    if let Some(line) = left.filter(|line| taken + 1 + line.chars().count() <= max) {
+        out.push('\n');
+        out.push_str(&line);
+    }
     out.push('\n');
-    out.push_str(&footer_line(report, &units, keep, dropped));
+    out.push_str(&footer);
     // The header, guard line and footer are all bounded, so this only guards against surprises.
     clip(&out, max)
+}
+
+/// That `paths` left checks out. It must not lead an agent to run everything each time.
+fn left_out_line(report: &RunReport) -> Option<String> {
+    let their = match report.left_out_by_paths() {
+        0 => return None,
+        1 => "its `paths` didn't change, so this change doesn't need it",
+        _ => "their `paths` didn't change, so this change doesn't need them",
+    };
+    let count = count_of(report.left_out_by_paths(), "check");
+    Some(format!(
+        "{count} left out: {their} (`preci run --all` runs every check)."
+    ))
+}
+
+/// `text` with `line` under it, when both fit in `max` characters.
+fn with_room(text: String, line: Option<String>, max: usize) -> String {
+    match line {
+        Some(line) if text.chars().count() + 1 + line.chars().count() <= max => {
+            format!("{text}\n{line}")
+        }
+        _ => text,
+    }
 }
 
 /// What the result doesn't say by itself: that shared checks did not run or are an old copy, that
