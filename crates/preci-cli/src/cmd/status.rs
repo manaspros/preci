@@ -301,10 +301,9 @@ pub fn status(args: StatusArgs) -> i32 {
             Ok(r) => {
                 org = Org::of(repo, &r);
                 checks = Checks::of(repo, &r);
-                waiting = crate::trust::pending(repo, &r)
-                    .ok()
-                    .flatten()
-                    .map_or(0, |p| p.count());
+                let pending = crate::trust::pending(repo, &r).ok().flatten();
+                waiting = pending.as_ref().map_or(0, |p| p.count());
+                waiting_from = pending.map_or_else(String::new, |p| p.from());
                 held = match crate::trust::admission(repo, &r) {
                     Ok(Admission::Nothing(_)) | Err(_) => None,
                     Ok(Admission::All) => Some(Vec::new()),
@@ -444,7 +443,7 @@ pub fn status(args: StatusArgs) -> i32 {
     if waiting > 0 {
         let until = crate::trust::until_then(held.as_deref());
         println!(
-            "  approval: a person has to approve {} from the policy or .preci.yml. {until}",
+            "  approval: a person has to approve {} from {waiting_from}. {until}",
             count_of(waiting, "command")
         );
     }

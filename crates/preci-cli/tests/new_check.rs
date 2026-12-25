@@ -187,6 +187,13 @@ fn the_approved_checks_run_the_new_one_waits_and_the_push_goes_ahead() {
     assert!(text(&out).contains(APPROVE), "{}", text(&out));
     assert!(w.logs_of("new").is_empty());
 
+    // Whoever is asked to approve reads where the command comes from.
+    let from = "`.preci.yml` on the default branch";
+    for args in [&["run", "--agent"][..], &["status"], &["explain", "new"]] {
+        let said = text(&w.agent(args));
+        assert!(said.contains(from), "preci {args:?} says no source: {said}");
+    }
+
     // Nor does the agent get asked for another run that can't change it.
     let out = w.hook("stop");
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
