@@ -305,6 +305,7 @@ fn setup_counts_what_runs_here_and_the_rest_apart() {
         ".github/workflows/ci.yml",
         "on: push\njobs:\n  j:\n    steps:\n      - run: npm publish\n      - run: npm test\n      - run: npm run test:prod\n",
     );
+    fx.write("package.json", r#"{"scripts":{"test":"jest"}}"#);
     let shown = text(&env.preci(fx.dir.path(), &["setup"]).stdout);
     assert!(
         shown.contains("1 check (j/npm-test), 1 more only in hosted CI"),
@@ -333,6 +334,7 @@ fn many_steps_make_a_short_list_and_a_short_file() {
     }
     text.push_str("      - uses: slackapi/slack-github-action@v2\n");
     fx.write(".github/workflows/ci.yml", &text);
+    fx.write("package.json", r#"{"scripts":{"test":"jest"}}"#);
     let out = env.preci(fx.dir.path(), &["init", "--yes"]);
     assert_eq!(out.status.code(), Some(0), "{}", text_of(&out));
     let shown = text_of(&out);
@@ -543,6 +545,125 @@ fn a_check_runs_here_when_a_person_picks_it() {
     let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
     assert_eq!(out.status.code(), Some(0), "{}", text_of(&out));
     assert!(here("j/npm-test"), "{}", file());
+}
+
+/// A workflow of which preci can run nothing, so that it looks at the scripts of the repo.
+const ONLY_AN_ACTION: &str =
+    "on: push\njobs:\n  j:\n    steps:\n      - uses: acme/test-everything@v1\n";
+
+/// Nobody makes each push deploy with one word, not even by picking the check.
+#[test]
+fn a_script_that_does_harm_cannot_be_picked() {
+    let env = Env::new();
+    let fx = fixture("empty");
+    let dir = fx.dir.path();
+    fx.write(".github/workflows/ci.yml", ONLY_AN_ACTION);
+    fx.write(
+        "package.json",
+        r#"{"scripts":{"lint":"eslint .","test":"docker compose up -d && jest && vercel deploy --prod && prisma migrate reset --force"}}"#,
+    );
+    let out = env.preci(dir, &["init", "--yes", "--pick", "test"]);
+    let said = text_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(!dir.join(".preci.yml").exists(), "{said}");
+    // Which part it is, why, and what a person can still do.
+    for part in [
+        "vercel deploy --prod",
+        "publishes, deploys or sends something",
+        ".preci.yml",
+        "run: [\"npm\",\"test\"]",
+    ] {
+        assert!(said.contains(part), "{part} is missing: {said}");
+    }
+
+    let out = env.preci(dir, &["init", "--yes"]);
+    let said = text_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    let (_, rest) = said.split_once("These stay out").expect(&said);
+    assert!(rest.contains("vercel deploy --prod"), "{said}");
+    assert!(!said.contains("--pick test"), "{said}");
+    let written = fs::read_to_string(dir.join(".preci.yml")).unwrap();
+    let config = parse_config(&written).unwrap();
+    let runs = |c: &preci_core::config::CheckDef| {
+        c.r#where == preci_core::config::Where::Local && c.run.join(" ").contains("test")
+    };
+    assert!(!config.checks.values().any(runs), "{written}");
+
+    // The same with a file that is there already.
+    let out = env.preci(dir, &["init", "--yes", "--pick", "test"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text_of(&out));
+    let after = fs::read_to_string(dir.join(".preci.yml")).unwrap();
+    assert_eq!(after, written);
+}
+
+/// Whoever picks a check sees what its scripts do.
+#[test]
+fn what_can_be_picked_is_shown_with_its_script() {
+    let env = Env::new();
+    let fx = fixture("empty");
+    fx.write(".github/workflows/ci.yml", ONLY_AN_ACTION);
+    fx.write(
+        "package.json",
+        r#"{"scripts":{"test":"acme-prepare && jest"}}"#,
+    );
+    let said = text_of(&env.preci(fx.dir.path(), &["init", "--yes"]));
+    assert!(said.contains("--pick test"), "{said}");
+    assert!(said.contains("test: acme-prepare && jest"), "{said}");
+}
+
+#[test]
+fn picking_a_check_that_runs_already_says_so() {
+    let env = Env::new();
+    let fx = fixture("empty");
+    let dir = fx.dir.path();
+    fx.write("package.json", r#"{"scripts":{"test":"jest"}}"#);
+    let out = env.preci(dir, &["init", "--yes", "--pick", "test"]);
+    let said = text_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("`test` runs here already"), "{said}");
+    let out = env.preci(dir, &["init", "--yes", "--pick", "test"]);
+    let said = text_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("`test` runs here already"), "{said}");
+}
+
+/// A pick changes where a check runs. The rest of the entry is the person's.
+#[test]
+fn a_pick_keeps_what_a_person_wrote_into_the_entry() {
+    let env = Env::new();
+    let fx = fixture("empty");
+    let dir = fx.dir.path();
+    fx.write(
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  j:\n    services: { db: { image: 'postgres:16' } }\n    steps:\n      - run: npm test\n",
+    );
+    for key in [
+        "j/npm-test",
+        "\"j/npm-test\"",
+        "'j/npm-test'",
+        "j/npm-test ",
+    ] {
+        let entry = |hosted: &str| {
+            format!(
+                "version: 1\nchecks:\n  {key}:\n    run: [\"npm test\"]\n    shell: true\n{hosted}    # Slow on Mondays\n    timeout: 9m\n    required: false\n    paths: [\"src/**\"]\n    env: {{ \"A\": \"b\" }}\n  other:\n    run: [\"x\"]\n    where: remote\n"
+            )
+        };
+        fx.write(
+            ".preci.yml",
+            &entry("    where: remote   # needs a database\n"),
+        );
+        let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+        assert_eq!(out.status.code(), Some(0), "{key}: {}", text_of(&out));
+        let file = fs::read_to_string(dir.join(".preci.yml")).unwrap();
+        assert_eq!(file, entry(""), "{key}");
+    }
+    // The person's own command stays, and so does the entry.
+    let own = "version: 1\nchecks:\n  j/npm-test:\n    run: [\"npm test -- --quick\"]\n    shell: true\n    where: remote\n";
+    fx.write(".preci.yml", own);
+    let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text_of(&out));
+    assert!(text_of(&out).contains("where: remote"), "{}", text_of(&out));
+    assert_eq!(fs::read_to_string(dir.join(".preci.yml")).unwrap(), own);
 }
 
 #[test]

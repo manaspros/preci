@@ -3,7 +3,9 @@
 use clap::Args;
 use dialoguer::{Confirm, Input, MultiSelect};
 use preci_core::config::{CheckDef, CheckKind, Config, Trigger, Where, parse_config};
-use preci_discover::{DiscoveredCheck, NotHere, Note, Offer, Why, grouped, offers, pick};
+use preci_discover::{
+    DiscoveredCheck, NotHere, Note, Offer, Source, Why, grouped, offers, pick, refused,
+};
 use serde::Serialize;
 
 use super::setup::cannot_ask_now;
@@ -66,14 +68,34 @@ pub fn init(args: InitArgs) -> i32 {
         );
     }
 
+    let before = found.clone();
+    let in_file = adds
+        .then(|| std::fs::read_to_string(&target).ok())
+        .flatten();
+    let in_file = in_file.and_then(|text| parse_config(&text).ok());
+    let mut picked = vec![];
     for name in &args.pick {
-        if !pick(&mut found, name) {
+        let runs = |c: &DiscoveredCheck| c.name == *name && runs_here(c);
+        let there = in_file.as_ref().and_then(|c| c.checks.get(name));
+        let already = match adds {
+            true => there.is_some_and(|c| c.r#where != Where::Remote),
+            false => found.iter().any(runs),
+        };
+        if already {
+            println!("`{name}` runs here already, so there is nothing to pick.");
+            continue;
+        }
+        if !found.iter().any(runs) && !pick(&mut found, name) {
             return fail(cannot_pick(name, &found));
         }
+        picked.push(name.clone());
     }
 
     if adds {
-        return add_to(&target, &found, &args.pick);
+        return match picked.is_empty() {
+            true => 0,
+            false => add_to(&target, &before, &found, &picked),
+        };
     }
 
     if !found.is_empty() {
@@ -171,7 +193,13 @@ pub fn init(args: InitArgs) -> i32 {
 }
 
 /// Adds the checks `names` of `found` to the file that is there, and leaves the rest of it as it is.
-fn add_to(target: &std::path::Path, found: &[DiscoveredCheck], names: &[String]) -> i32 {
+/// `before` is what preci found before anything was picked.
+fn add_to(
+    target: &std::path::Path,
+    before: &[DiscoveredCheck],
+    found: &[DiscoveredCheck],
+    names: &[String],
+) -> i32 {
     let path = preci_core::paths::shown(target);
     let old = match std::fs::read_to_string(target) {
         Ok(text) => text,
@@ -183,21 +211,41 @@ fn add_to(target: &std::path::Path, found: &[DiscoveredCheck], names: &[String])
     };
     let mut text = old;
     for check in found.iter().filter(|c| names.contains(&c.name)) {
-        if let Some(there) = config.checks.get(&check.name)
-            && there.r#where != Where::Remote
-        {
-            println!("`{}` runs on this computer already.", check.name);
-            continue;
-        }
         let mut def = check.def.clone();
         def.depends_on
             .retain(|name| config.checks.contains_key(name));
+        let mut only_where = false;
+        if let Some(there) = config.checks.get(&check.name) {
+            // The command is the one that preci showed. All else in the entry is the person's.
+            let command = |d: &CheckDef| (d.run.clone(), d.shell, d.cwd.clone());
+            let hosted = before.iter().find(|c| c.name == check.name);
+            let known = hosted.is_some_and(|c| command(&c.def) == command(there));
+            if !known && command(there) != command(&def) {
+                return fail(format!(
+                    "`{}` in {path} has another command than the one that preci found, so preci left it alone. To run it on this computer, delete its `where: remote` line in the file. Then run `preci doctor`.",
+                    check.name
+                ));
+            }
+            let mut own = there.clone();
+            own.r#where = Where::Local;
+            own.env.retain(|_, value| !value.contains("${{"));
+            only_where = command(there) == command(&def) && own.env == there.env;
+            (own.run, own.shell, own.cwd) = command(&def);
+            def = own;
+        }
         let mut block = String::new();
         render_check(&mut block, &check.name, &def, None);
-        let new = repo_file::with_check(&text, &check.name, &block);
+        let new = match only_where {
+            true => repo_file::without_field(&text, &check.name, "where"),
+            false => repo_file::with_check(&text, &check.name, &block),
+        };
         let change = |c: &mut Config| {
             c.checks.shift_remove(&check.name);
             c.checks.insert(check.name.clone(), def.clone());
+            // `required: true` is what holds without the line, so preci doesn't write it.
+            if !only_where && def.required {
+                c.required_set.remove(&check.name);
+            }
         };
         match repo_file::checked(&text, new, change) {
             Some(new) => text = new,
@@ -248,6 +296,20 @@ fn offer_line(offer: &Offer) -> String {
 
 fn cannot_pick(name: &str, found: &[DiscoveredCheck]) -> String {
     let offers = offers(found);
+    if let Some(reason) = refused(found, name)
+        && let Some(check) = found.iter().find(|c| c.name == name)
+    {
+        let mut def = check.def.clone();
+        def.r#where = Where::Local;
+        def.depends_on.clear();
+        let mut block = String::new();
+        render_check(&mut block, name, &def, None);
+        return format!(
+            "`{name}` can't be picked, because it {}: `{}`. As a check it would do that on each push. Better pick or write a script that only checks. If a person wants this one all the same, they can add it below `checks:` in .preci.yml by hand:\n\n{block}\nThen run `preci doctor`.",
+            reason.why.text(),
+            cut(&reason.line, 300)
+        );
+    }
     let Some(first) = offers.first() else {
         return format!(
             "`{name}` is no check that preci could run here, and it found no other one to pick. Write your test command into .preci.yml. To make that file, run `preci init --yes`."
@@ -349,6 +411,27 @@ fn overview(found: &[DiscoveredCheck], width: usize) -> String {
         }
     }
     out.push_str(&to_pick(found, width));
+    let (out_of_reach, not_here): (Vec<_>, Vec<_>) =
+        not_here.into_iter().partition(|c| stays_out(c).is_some());
+    if !out_of_reach.is_empty() {
+        out.push_str("\nThese stay out, because they do more than check:\n\n");
+        let rows = out_of_reach
+            .iter()
+            .take(shown_of(out_of_reach.len(), MOST_LISTED));
+        let rows = rows.filter_map(|c| {
+            let reason = stays_out(c)?;
+            Some([
+                c.name.clone(),
+                reason.line.clone(),
+                reason.why.text().to_string(),
+            ])
+        });
+        out.push_str(&table(["NAME", "WHAT IT DOES", "WHY"], rows, width));
+        match out_of_reach.len() - shown_of(out_of_reach.len(), MOST_LISTED) {
+            0 => {}
+            n => out.push_str(&format!("  and {n} more\n")),
+        }
+    }
     let (hosted, steps): (Vec<_>, Vec<_>) = not_here.into_iter().partition(|c| c.is_check());
     let counts = counted(&steps);
     let own: Vec<String> = hosted
@@ -408,6 +491,49 @@ fn overview(found: &[DiscoveredCheck], width: usize) -> String {
     out
 }
 
+/// Why a script of the repo that looks like a check is none.
+fn stays_out(check: &DiscoveredCheck) -> Option<&NotHere> {
+    match &check.note {
+        Some(Note::NotHere(n)) if check.source != Source::Workflow && n.why.does_harm() => Some(n),
+        _ => None,
+    }
+}
+
+/// Most lines of scripts that are shown for one offer.
+const MOST_SCRIPT_LINES: usize = 8;
+
+/// The scripts that an offer runs, in whole, so that nobody picks what they haven't seen.
+fn scripts_of(offer: &Offer, width: usize) -> String {
+    let width = width.saturating_sub(6).max(20);
+    let mut lines: Vec<String> = vec![];
+    for script in &offer.script {
+        let text = cut(script, usize::MAX);
+        let mut line = String::new();
+        for word in text.split(' ') {
+            let long = console::measure_text_width(&line) + console::measure_text_width(word);
+            if !line.is_empty() && long + 1 > width {
+                lines.push(std::mem::take(&mut line));
+                line.push_str("  ");
+            } else if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    let more = lines.len().saturating_sub(MOST_SCRIPT_LINES);
+    let mut out = String::new();
+    for line in lines.iter().take(MOST_SCRIPT_LINES) {
+        out.push_str(&format!("    {line}\n"));
+    }
+    if more > 0 {
+        out.push_str(&format!(
+            "    and {more} more lines: `preci setup --agent` shows all of it\n"
+        ));
+    }
+    out
+}
+
 /// The checks that preci found and runs only when a person says so.
 fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
     let offers = offers(found);
@@ -421,6 +547,16 @@ fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
     match offers.len() - shown_of(offers.len(), MOST_LISTED) {
         0 => {}
         n => out.push_str(&format!("  and {n} more\n")),
+    }
+    let shown = offers.iter().take(shown_of(offers.len(), MOST_LISTED));
+    let shown: Vec<&Offer> = shown.filter(|o| !o.script.is_empty()).collect();
+    if !shown.is_empty() {
+        out.push_str("\nWhat their scripts do:\n\n");
+    }
+    for offer in shown {
+        let why = format!("{} (not yet because of: {})", offer.name, offer.line);
+        out.push_str(&format!("  {}\n", cut(&why, width.saturating_sub(2))));
+        out.push_str(&scripts_of(offer, width));
     }
     out.push_str(&format!(
         "\nTo run one on each push: `preci init --yes --pick {}`.\n",
@@ -801,6 +937,7 @@ mod tests {
         let mut check = found(name, def(&[run]));
         check.def.r#where = Where::Remote;
         check.def.shell = true;
+        check.source = Source::Workflow;
         check.note = Some(Note::NotHere(NotHere {
             is_check: why != Why::Publishes,
             ..NotHere::new(why, run.lines().last().unwrap())

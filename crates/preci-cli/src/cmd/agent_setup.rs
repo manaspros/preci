@@ -186,7 +186,7 @@ fn person_must() -> Vec<String> {
 
 /// Said to an agent in a repo of which nothing is checked. It may know the project better than any
 /// rule, but what runs on each push is for the person to decide.
-const CHOOSE: &str = "Nothing checks a push from this computer yet. Propose checks to the person: commands from `can_pick`, or others that you know from this repo and that change, send and delete nothing. When the person agrees, save them: `preci init --yes --pick <name>`, or write them into .preci.yml.";
+const CHOOSE: &str = "Nothing checks a push from this computer yet. Propose checks to the person: commands from `can_pick`, whose scripts are in `runs`, or others that you know from this repo and that change, send and delete nothing. When the person agrees, save them: `preci init --yes --pick <name>`, or write them into .preci.yml.";
 
 /// Most steps that are listed for an agent.
 const MOST_STEPS: usize = 20;
@@ -211,6 +211,7 @@ fn not_run_here() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
             "folder": o.cwd,
             "reason": o.why.text(),
             "because_of": o.line,
+            "runs": o.script,
         })
     });
     (can_pick.collect(), not_taken)

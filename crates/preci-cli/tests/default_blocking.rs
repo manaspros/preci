@@ -391,24 +391,25 @@ fn assert_could_not_start(digest: &str, program: &str) {
 
 #[test]
 fn a_detected_check_whose_program_is_missing_says_so() {
-    // The CI script exists, but what it calls is not installed: the shell exits 127.
+    // The CI script exists, but what it calls is not installed: the shell exits 127. It has to be a
+    // tool that preci knows, or preci would not run the script unasked.
     let env = env(Setup::NoFile);
     env.fx
-        .write("bin/ci", "#!/bin/sh\npreci-no-such-tool --all\n");
+        .write("bin/ci", "#!/bin/sh\ndetekt\n");
     env.commit("tool");
     for hook in HOOKS {
         let (code, stdout, stderr) = env.push(hook);
         // A check that did not run has not passed, so the push still waits for it.
         assert_eq!(code, blocked(hook), "{hook:?}: {stdout}{stderr}");
         if !matches!(hook, Hook::Git) {
-            assert_could_not_start(&stderr, "preci-no-such-tool");
+            assert_could_not_start(&stderr, "detekt");
         }
-        assert!(stderr.contains("preci-no-such-tool"), "{hook:?}: {stderr}");
+        assert!(stderr.contains("detekt"), "{hook:?}: {stderr}");
         assert!(stderr.contains("could not start"), "{hook:?}: {stderr}");
     }
     let report: Value = serde_json::from_slice(&env.preci(&["run", "--json"]).stdout).unwrap();
     assert_eq!(
-        report["checks"][0]["not_started"]["program"], "preci-no-such-tool",
+        report["checks"][0]["not_started"]["program"], "detekt",
         "{report}"
     );
     let explain = text(&env.preci(&["explain", "ci"]));

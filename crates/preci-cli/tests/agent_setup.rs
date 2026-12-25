@@ -73,6 +73,33 @@ fn an_agent_learns_what_was_not_taken_and_why() {
     assert!(person.contains("When the person agrees"), "{person}");
 }
 
+/// An agent reads the scripts before it proposes a check, and learns which ones nobody may pick.
+#[test]
+fn an_agent_sees_the_scripts_and_cannot_pick_a_harmful_one() {
+    let fx = fixture("empty");
+    fx.write(
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  j:\n    steps:\n      - uses: acme/test-everything@v1\n",
+    );
+    fx.write(
+        "package.json",
+        r#"{"scripts":{"lint":"acme-prepare && eslint .","test":"docker compose up -d && jest && vercel deploy --prod"}}"#,
+    );
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    let found = &v["found"];
+    let picks = found["can_pick"].as_array().unwrap();
+    assert_eq!(picks.len(), 1, "{found}");
+    assert_eq!(picks[0]["command"], "npm run lint", "{found}");
+    assert_eq!(
+        picks[0]["runs"],
+        serde_json::json!(["lint: acme-prepare && eslint ."]),
+        "{found}"
+    );
+    let not_taken = found["not_taken"].to_string();
+    assert!(not_taken.contains("vercel deploy --prod"), "{found}");
+    assert!(not_taken.contains("publishes"), "{found}");
+}
+
 #[test]
 fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     let fx = fixture("empty");

@@ -45,19 +45,45 @@ pub(crate) fn with_check(text: &str, name: &str, block: &str) -> String {
     out
 }
 
+fn depth(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// Whether an entry with this key starts in the line. The key may be in quotes.
+fn is(line: &str, key: &str) -> bool {
+    let line = line.trim_start_matches(' ');
+    let quoted = [key.to_string(), format!("\"{key}\""), format!("'{key}'")];
+    quoted.iter().any(|key| {
+        let rest = line.strip_prefix(key.as_str());
+        rest.is_some_and(|rest| rest.trim_start().starts_with(':'))
+    })
+}
+
+/// `text` without the line `field` of the check `name`. All other lines stay, with their comments.
+pub(crate) fn without_field(text: &str, name: &str, field: &str) -> String {
+    let mut out = String::new();
+    // The depths of the names of the checks, of the entry and of its fields.
+    let (mut inside, mut child, mut entry, mut fields) = (false, None, false, None);
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim();
+        if !bare.is_empty() && !bare.starts_with('#') {
+            let at = depth(line);
+            if at == 0 {
+                (inside, child, entry) = (is(line, "checks"), None, false);
+            } else if inside && at <= *child.get_or_insert(at) {
+                (entry, fields) = (is(line, name), None);
+            } else if entry && at == *fields.get_or_insert(at) && is(line, field) {
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// `text` without the entry `key`, at the top level or right below the entry `within`. An entry
 /// ends where the next one starts, and comments above it stay.
 pub(crate) fn without(text: &str, within: Option<&str>, key: &str) -> String {
-    let depth = |line: &str| line.len() - line.trim_start_matches(' ').len();
-    let is = |line: &str, key: &str| {
-        let line = line.trim_start_matches(' ');
-        let quoted = [
-            format!("{key}:"),
-            format!("\"{key}\":"),
-            format!("'{key}':"),
-        ];
-        quoted.iter().any(|start| line.starts_with(start.as_str()))
-    };
     let mut kept = String::new();
     // The depth of the entry that is left out now, and whether we are in `within`.
     let mut skipping: Option<usize> = None;
