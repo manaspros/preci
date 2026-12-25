@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use globset::Glob;
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
+use preci_core::lock::LockFile;
 use preci_core::proc::command;
 use preci_core::report::InputChanges;
 use serde::{Deserialize, Serialize};
@@ -194,7 +195,7 @@ fn remove_orphans(trees: &Path) {
         if !gone {
             continue;
         }
-        let locks: Option<Vec<File>> = std::fs::read_dir(&dir)
+        let locks: Option<Vec<LockFile>> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
@@ -240,13 +241,14 @@ fn keys(home: &Path) -> Vec<String> {
         .collect()
 }
 
-fn lock_file(home: &Path, key: &str) -> Result<File> {
+fn lock_file(home: &Path, key: &str) -> Result<LockFile> {
     let path = home.join(format!("{key}.lock"));
     OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)
+        .map(LockFile::new)
         .with_context(|| {
             format!(
                 "could not open {}. Check that the folder is writable",
@@ -256,13 +258,13 @@ fn lock_file(home: &Path, key: &str) -> Result<File> {
 }
 
 /// The lock of worktree `key`, unless a run holds it.
-fn lock_now(home: &Path, key: &str) -> Option<File> {
+fn lock_now(home: &Path, key: &str) -> Option<LockFile> {
     let file = lock_file(home, key).ok()?;
     file.try_lock().ok()?;
     Some(file)
 }
 
-async fn lock(home: &Path, key: &str) -> Result<File> {
+async fn lock(home: &Path, key: &str) -> Result<LockFile> {
     let file = lock_file(home, key)?;
     let mut told = false;
     loop {
@@ -493,7 +495,7 @@ pub(super) struct Worktree<'a> {
     /// See [`crate::pipeline::VerifiedAt::odd`].
     pub odd: BTreeMap<String, String>,
     ready: Ready,
-    _lock: File,
+    _lock: LockFile,
 }
 
 impl<'a> Worktree<'a> {

@@ -12,7 +12,14 @@
         $script = Invoke-RestMethod -Uri $url -UseBasicParsing -ErrorAction Stop
     } catch {
         Write-Host "preci install: the installer could not be downloaded from $url. Nothing was changed. $($_.Exception.Message)" -ForegroundColor Red
-        Write-Host 'Next: check your connection, then run the same command again'
+        Write-Host 'Next: check your connection and that there is a release at https://github.com/manaspros/preci/releases, then run the same command again'
+        $global:LASTEXITCODE = 1
+        # As in the installer of the release: `exit` would close a window you typed this into,
+        # and a Dockerfile or CI step must not carry on.
+        if ($PSCommandPath) { exit 1 }
+        $switches = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
+        $command = $switches -match '^[-/](c(o(m(m(a(n(d)?)?)?)?)?)?|e|ec|en[a-z]*|f(i(l(e)?)?)?|noni[a-z]*)$'
+        if ($command -and -not ($switches -match '^[-/]noe[a-z]*$')) { $Host.SetShouldExit(1) }
         return
     }
     Invoke-Expression $script

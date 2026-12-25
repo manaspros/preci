@@ -5,11 +5,12 @@
 //! `<state>/inflight/<key>.lock` until its report is saved. The system frees the lock when the
 //! process ends, so a run that was killed is not waited for.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use preci_core::git::Repo;
+use preci_core::lock::LockFile;
 use preci_core::paths::PreciPaths;
 use preci_core::report::{RunId, RunReport};
 use preci_index::Index;
@@ -25,7 +26,7 @@ const LOOK_AGAIN: Duration = Duration::from_millis(200);
 /// The right to be the run that others wait for.
 pub(super) struct Lead {
     note: PathBuf,
-    _lock: File,
+    _lock: LockFile,
 }
 
 impl Lead {
@@ -73,7 +74,7 @@ pub(super) async fn join(repo: &Repo, resolved: &Resolved, opts: &mut PipelineOp
             .truncate(false)
             .write(true)
             .open(dir.join(format!("{key}.lock")));
-        let Ok(lock) = open else {
+        let Ok(lock) = open.map(LockFile::new) else {
             return Shared::Run(None);
         };
         match lock.try_lock() {

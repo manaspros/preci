@@ -15,6 +15,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use preci_core::git::Repo;
+use preci_core::lock::LockFile;
 use preci_core::paths::PreciPaths;
 
 use crate::pipeline::new_run_id;
@@ -122,7 +123,7 @@ pub(crate) fn run(repo: &Repo, args: &[String], patience: Duration) -> std::io::
     let dir = PreciPaths::for_repo(repo).runs.join(&id);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("started"), "")?;
-    let leash = open(&dir.join(LEASH))?;
+    let leash = LockFile::new(open(&dir.join(LEASH))?);
     leash.lock()?;
     let mut cmd: Command = preci_core::proc::command(std::env::current_exe()?);
     cmd.arg("run")
@@ -163,7 +164,7 @@ pub(crate) async fn leash_cut(dir: PathBuf) {
         let Ok(file) = open(&dir.join(LEASH)) else {
             continue;
         };
-        match file.try_lock() {
+        match LockFile::new(file).try_lock() {
             Err(TryLockError::WouldBlock) => {}
             // Freed. The note is written before that.
             Ok(()) if dir.join(HANDED_OVER).exists() => return std::future::pending().await,

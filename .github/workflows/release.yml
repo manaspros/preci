@@ -10,6 +10,7 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "install/**"
+      - "site/install.*"
       - "packages/npm/**"
       - "packaging/**"
       - "Cargo.toml"
@@ -17,6 +18,7 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "install/**"
+      - "site/install.*"
       - "packages/npm/**"
       - "packaging/**"
       - "Cargo.toml"
