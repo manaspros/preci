@@ -2403,6 +2403,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "hex",
+ "nix",
  "preci-core",
  "preci-testkit",
  "serde",
@@ -2512,6 +2513,7 @@ dependencies = [
  "hex",
  "humantime",
  "indexmap 2.15.0",
+ "rustix",
  "schemars 1.2.3",
  "serde",
  "serde_jcs",
@@ -2546,6 +2548,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

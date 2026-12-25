@@ -3,8 +3,8 @@
 //! The parts are listed in [`crate::parts`]; this module holds the entry point for each one.
 
 use clap::Args;
-use preci_agents::claude::ClaudePart;
 use preci_agents::claude::registration::config_dir_var;
+use preci_agents::claude::{ClaudePart, MemoryPart};
 use preci_agents::claude_like::{self, LikePart};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
@@ -24,8 +24,8 @@ use crate::repo_parts;
 
 #[derive(Args, Debug)]
 pub struct AddArgs {
-    /// What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook,
-    /// mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server. Without it,
+    /// What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp,
+    /// guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server. Without it,
     /// preci lists them and says which are on.
     pub part: Option<String>,
     /// For `shared`: the repo with the shared checks, as `owner/name` or `host/owner/name`.
@@ -41,7 +41,7 @@ pub struct AddArgs {
 #[derive(Args, Debug)]
 pub struct RemoveArgs {
     /// What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook,
-    /// mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server.
+    /// mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server.
     #[arg(required_unless_present = "agent", conflicts_with = "agent")]
     pub part: Option<String>,
     /// Show what would change and change nothing.
@@ -268,6 +268,33 @@ pub(crate) fn remove_cursor(dry_run: bool) -> PartOutcome {
     remove_part("cursor", "Cursor integration is", dry_run)
 }
 
+pub(crate) fn add_memory(opts: AddOpts) -> PartOutcome {
+    let part = MemoryPart::default().config_dir(config_dir_var());
+    if !part.detect() {
+        let reason = "Claude Code was not found, and only it lets preci start its commands safely";
+        let mut out = PartOutcome::new(Status::NotInstalled {
+            reason: reason.into(),
+            fix: "preci add memory".into(),
+        });
+        out.message = format!(
+            "preci: {reason}. With another agent, start a build yourself with `preci -- <command>`. Once Claude Code is installed, run `preci add memory`."
+        );
+        return out;
+    }
+    match install_ctx().and_then(|ctx| Ok(install(&part, &ctx, opts)?)) {
+        Ok(changes) => {
+            let mut out = done(Status::Installed, changes);
+            out.message = if opts.dry_run {
+                dry_run_note("preci add memory")
+            } else {
+                "preci: Claude Code now starts plain builds and tests with `preci --`. Undo it any time with `preci remove memory`.".into()
+            };
+            out
+        }
+        Err(e) => failed(e),
+    }
+}
+
 fn like(name: &str) -> &'static claude_like::Like {
     claude_like::by_name(name).expect("every one of these parts is in the table")
 }
@@ -301,6 +328,10 @@ pub(crate) fn add_skill(opts: AddOpts) -> PartOutcome {
         }
         Err(e) => failed(e),
     }
+}
+
+pub(crate) fn remove_memory(dry_run: bool) -> PartOutcome {
+    remove_part("memory", "The hook for safe builds is", dry_run)
 }
 
 pub(crate) fn remove_skill(dry_run: bool) -> PartOutcome {

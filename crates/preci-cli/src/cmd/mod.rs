@@ -24,11 +24,16 @@ pub mod log;
 pub mod login;
 pub mod mcp;
 pub mod optional;
+mod pattern;
+mod policies;
 pub mod policy;
 pub mod policy_workflows;
 pub mod propose;
 pub mod quarantine;
+mod refused;
+mod rules;
 pub mod run;
+mod run_command;
 pub mod search;
 pub mod setup;
 pub mod signoff;
@@ -37,6 +42,8 @@ pub mod status;
 mod store;
 pub mod verify;
 pub mod wait;
+mod words;
+mod wsl;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -48,6 +55,13 @@ pub struct Cli {
     /// With no command, preci opens a guided setup.
     #[command(subcommand)]
     pub command: Option<Commands>,
+    /// Run one command of your own, and keep it from running the computer out of memory:
+    /// `preci -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there is
+    /// no result, for example because there was not enough memory.
+    // Not behind `preci run`: a permission rule for `preci run` allows the checks of the repo, and must
+    // not allow every command.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub typed: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -125,6 +139,7 @@ pub fn run_cli(cli: Cli) -> i32 {
     crate::machine::enable();
     match cli.command {
         Some(command) => dispatch(command),
+        None if !cli.typed.is_empty() => run_command::run_command(cli.typed),
         None => setup::setup(),
     }
 }

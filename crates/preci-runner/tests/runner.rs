@@ -74,7 +74,9 @@ fn pid_alive(pid: u32) -> bool {
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
             .expect("run tasklist");
-        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+        // Without a clear answer it may still be there.
+        let gone = out.status.success() && !out.stdout.is_empty();
+        !gone || String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
     }
     #[cfg(not(windows))]
     {
@@ -375,10 +377,14 @@ async fn missing_program_fails_with_a_message_in_the_log() {
 async fn wait_dead(pid: u32) -> bool {
     // Generous for the same reason as in `timeout_kills_tree`; returns as soon as it is gone.
     let deadline = Instant::now() + Duration::from_secs(30);
-    while pid_alive(pid) && Instant::now() < deadline {
+    // Gone once is gone: a second look could find a new process with the same number.
+    while pid_alive(pid) {
+        if Instant::now() > deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    !pid_alive(pid)
+    true
 }
 
 fn read_pid(path: &Path) -> u32 {

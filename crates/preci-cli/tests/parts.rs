@@ -106,7 +106,7 @@ fn unknown_part_lists_the_valid_ones_and_ends_with_a_command() {
         assert!(err.contains("`bogus`"), "{err}");
         for name in [
             "claude", "codex", "git-hook", "mcp", "signoff", "guard", "flaky", "copilot", "cursor",
-            "ci", "stats", "fix",
+            "ci", "stats", "fix", "memory",
         ] {
             assert!(err.contains(name), "{verb}: {name} missing from {err}");
         }

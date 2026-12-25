@@ -22,9 +22,9 @@ use crate::ux::{copy, theme};
 
 /// The parts the setup screen offers, in the order it shows them. (`flaky` is on by default and
 /// has no checkbox; `preci remove flaky` turns it off.)
-pub const SCREEN_PARTS: [&str; 11] = [
+pub const SCREEN_PARTS: [&str; 12] = [
     "claude", "mcp", "guard", "codex", "git-hook", "signoff", "copilot", "cursor", "ci", "stats",
-    "fix",
+    "fix", "memory",
 ];
 
 /// The parts that are only a setting of preci's own.
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(
             on,
             [
-                false, false, true, false, true, true, false, false, false, false, false
+                false, false, true, false, true, true, false, false, false, false, false, false
             ]
         );
     }
@@ -927,6 +927,7 @@ mod tests {
  [ ] CI failures   a short digest of a failed GitHub Actions run, through gh
  [ ] Savings       count what preci stopped and skipped, on this computer only
  [ ] Fixes         repair what a formatter or linter found, with a way back
+ [ ] Safe builds   keep Claude's own builds and tests from filling the memory
 
 ✓ Done. Try it: ask Claude to push a change — or run `preci run` now.
 Undo anything with `preci remove <part>`.";

@@ -1120,6 +1120,42 @@
 - Limit: other versions were not tried.
 - Affects: `check_other_preci` in `cmd/doctor.rs`.
 
+## `preci -- <command>` and the part `memory`
+
+- Date: 2026-12-24
+- Problem: builds and tests that an agent starts by itself were outside of the shared budget, and could still run the computer out of memory.
+- Decision: `preci -- <command>` puts one command under the protection of a check. Its streams are preci's own, so preci doesn't read the output. Only what preci measured makes a shortage, never the words of the command.
+- Decision: a shortage ends with exit code 3 and is no pass. Only a command that the rule for workflow steps knows as a check or a build runs a second time.
+- Decision: it stops the command when a shell or agent above it has ended. A killed agent leaves its shells behind, so looking at the parent alone isn't enough.
+- Decision: the part `memory` is a hook of its own and off by default, because it changes what the agent runs.
+- Decision: the hook never returns a permission decision. Claude Code checks its rules for the changed command only (tried with 2.1.358: a deny rule for the old command no longer worked). So the hook changes a command only after it has read all settings files and found no rule that could be about it. In doubt it does nothing.
+- Decision: no hook for Codex. It takes a changed command only together with `allow`, which would skip the person's approval.
+- Limit: rules that a person allowed for one session, aliases and functions of the shell, and changes by other hooks are not visible to the hook.
+- Limit: on macOS and Linux a command runs in its own session, without `/dev/tty` and Ctrl Z.
+- Affects: `preci_runner::command`, `preci_discover::typed`, `preci_core::starter`, `preci hook claude memory`.
+
+## A typed command never passes by its second try alone
+
+- Date: 2026-12-24
+- Problem: after a stop for memory, the second try got an empty input, because the first one had read the pipe. `echo "bad code" | preci -- node test.js` passed. The output of both tries also ended up in one report.
+- Decision: a second try only when stdin is a terminal, the null device or closed, and when stdout and stderr are each one of these or a file that has not changed since the start. A pipe counts as written, because nobody can tell. Otherwise exit code 3, and the next run gets a quarter of the workers.
+- Decision: after a normal end preci releases what the command left behind. Only a stop for memory or a lost starter kills the whole tree.
+- Decision: two commands in one pipeline don't wait for each other. preci knows them by a shell above both, a pipe on stdout of one and on stdin of the other. Commands that only share the pipes of their shell do wait. Both together may take too much, and then the watching stops one.
+- Decision: nothing waits for a command that is known as a server or a watcher. Its memory still counts. For a command that nobody knows, the waiting line says what to do if it is a server.
+- Decision: a command whose starter has ended says so and ends with 3. `nohup`, or SIGHUP ignored, turns that watching off. If the agent itself ignores SIGHUP, the command only got it from there, and the watching stays on.
+- Limit: agents often connect stdout to a pipe or a file, so a second try is rare there.
+- Affects: `preci_runner::command`, `streams`, `budget::Typed`, `Tree::release`, `preci_core::starter`, `preci hook claude memory`.
+
+## `preci run` takes no command, and preci is no way around a rule
+
+- Date: 2026-12-24
+- Problem: `preci run -- <command>` made every permission rule for `preci run` a rule for every command. Who had allowed `Bash(preci run *)` for the checks would have allowed `preci run -- rm -rf ~`.
+- Decision: `preci -- <command>` is the only form. `preci run` with a command says so and ends with 1.
+- Tried with Claude Code 2.1.358, what it offers for "don't ask again": `preci run *` for `preci run --agent`, which now is only about checks, and exactly the one command for `preci -- npm test` and for the form with preci's whole path.
+- Problem: a deny or ask rule for `npm test` is not about `preci -- npm test` for Claude Code.
+- Decision: preci itself keeps to the rules. See "`preci -- <command>` keeps to Claude Code's rules by itself".
+- Affects: `preci_cli::cmd::Cli::typed`, the skill, the MCP instructions.
+
 ## Any coding agent: git hook, one skill, and few adapters
 
 - Date: 2026-12-24
@@ -1142,6 +1178,33 @@
 - Decision: as long as a command that is new on the default branch waits for a person, no check runs and the push is held.
 - Tried and dropped: to run the approved checks and let the push go while a new check waited. preci had to prove that the check was new and not a changed one. Names and commands can't prove that, and three reviews each found more ways to get a changed, broken check out as new.
 - Affects: nothing. `trust.rs` is as before.
+
+## `preci -- <command>` keeps to Claude Code's rules by itself
+
+- Date: 2026-12-25
+- Problem: Claude Code compares its rules with the text that was typed, so a deny rule for `npm test` says nothing about `preci -- npm test`. Three times the hooks tried to read that text and to find the command in it. Each time a review found spellings that got past, and everyday commands that led to a question. No reader of Bash, PowerShell and cmd text is ever complete.
+- Decision: the rules are applied where the command is certain, in `preci -- <command>`, which gets the real words from the system. When a rule could be about them, preci starts nothing, ends with 2 and names the command without preci. Claude Code then judges that one. A false alarm costs only the protection of the memory. The hooks no longer say anything about `preci --`.
+- Decision, the measure: `preci -- X` starts only what Claude Code would have let start for `X`, and refuses nothing that Claude Code lets start, except when preci can't tell. One exception: a rule without `*` also counts for the same command with more words behind it. To a person that is still the denied command.
+- Decision: a shell, or a program that starts another one, is only looked through when each command inside is as plain as `npm test`. `bash -c "a && b"` is two of them. Everything else is a doubt, and with any deny or ask rule about commands a doubt starts nothing. Behind any other program a word is only a word: `cargo test curl` has nothing to do with `Bash(curl *)`.
+- Decision: code for an interpreter is only stopped when it names a program of a rule as a word. Claude Code lets `python -c` start under `Bash(rm *)`.
+- Decision: what a shell replaces stands for anything in a rule: `$X`, `$(x)`, backticks, `{a,b}`, `[ab]`, `?`, and what follows a backslash. `~`, `$HOME` and, on Windows, a path with `/` in front (Git Bash rewrites those) stand for any path from the root or from a home, so that `Bash(rm -rf ~/*)` doesn't stop `rm -rf build`. When such a rule stops a command, preci doesn't name the line without preci: Claude Code would not know the rule in what the shell made of it (tried).
+- Decision: in a rule for PowerShell the built-in short names count as the command they stand for, in both directions.
+- Decision: the rules always count, whoever starts preci. A first version asked whether Claude Code was above it. A command in the background whose shell had ended had nobody above it, and so no rules. A person now gets the same answer as Claude, which costs only the memory limit. No option turns it off.
+- Decision: preci always reads the settings of the organization, of the user (the home folder from the system as well as from the environment) and of the folder it starts in, with all above. The process of Claude Code, when it is found, only adds places: its folder, its config folder and the rules on its command line. No typed command can change these. Tried with 2.1.358: the environment of a command has no folder of the project, and the folder of the process stays the same after a `cd`. Without any sign of Claude Code on the computer nothing is looked for.
+- Decision: on Windows the way up can have a gap, because a program of Git Bash that starts another one in its own place leaves a parent that has ended. The `ps` beside such a program knows the real one.
+- Decision: when Claude Code is found, and its folder or its settings can't be read, preci starts nothing. An environment that the system doesn't show is no reason: a program that Claude Code starts inherits it, so preci's own is used.
+- Decision: the settings of an organization are read wherever [Claude Code's docs](https://code.claude.com/docs/en/managed-settings) (read 2026-12-25) put them: the files, the text value `Settings` under `SOFTWARE\Policies\ClaudeCode` in the registry, and the profile `com.anthropic.claudecode` of macOS through `/usr/bin/plutil`. Claude Code takes only the highest source by default, and preci takes all, so it stops too much rather than too little. The registry of the user counts only when no administrator sets anything, as in the docs. A place that is there and can't be read stops the command, with its name.
+- Decision: a rule is compared without what the shell keeps to itself: variables in front, redirections, and `&&` or `|` between commands. Between quotes an operator is a letter like any other. A rule with an operator behind a quote that never closes can't be read, and stops everything. What is empty or only `*` then says nothing about a command and is dropped. A rule such as `* | sh`, with `*` in front of an operator, is about the line that Claude Code sees, and preci doesn't answer for it.
+- Decision: the hook of `memory` asks the same function. preci also notes for an hour which command it refused, and the hook doesn't change that one again, in no folder. So Claude is never sent from one to the other for ever, also when both see different settings.
+- Decision: in WSL the policies of Windows count as the docs of Claude Code say: when `wslInheritsWindowsSettings` is set in the registry of the computer or in a file below `C:\Program Files\ClaudeCode`. preci refuses only when they count and can't be read. Tested with made-up answers, never in a real WSL.
+- Decision, rules about files: Claude Code stops `cat .env` for `Read(./.env)`, and not `preci -- cat .env` (tried). preci starts nothing when a word of the command, or a part of one, could name such a file. For `cat`, `head`, `tail`, `sed`, `tee` and `grep` the name anywhere in a word is enough. Any other command runs: [Claude Code's docs](https://code.claude.com/docs/en/permissions) (read 2026-12-25) say that it doesn't see what a program opens by itself. A first version refused every command that was no known build, and with that `npm start` and `docker compose up`.
+- Decision: Git Bash reports a program that a signal ended as a number whose last 8 bits are 0, and the next shell keeps only these, as after a pass. preci makes 128 plus the signal of it, for checks as well, and 1 of any other such number.
+- Rejected: notes of the hooks about which session works in which folder. The process says it, without a file that can be old or missing.
+- The tool Monitor needs nothing: its commands reach a hook for `Bash` as `Bash`, and Bash rules hold for it (tried with 2.1.358).
+- Limit: when the process of Claude Code can't be found, preci doesn't see rules that are only on its command line, in a config folder that only it was told, or in a project outside of the folder where preci starts. The config folder is also missed when the system doesn't show the environment of Claude Code and preci's own doesn't name it. A process whose starter has ended isn't taken as a doubt: a service and a detached terminal look the same.
+- Limit: a command that a script or a file starts isn't seen, with or without preci.
+- Decision: a line to paste is only printed when the shell passes its words on unchanged. Not for `"` and `%` in cmd, and not for `--%`, a backslash before a quote or whitespace other than a space in PowerShell.
+- Affects: `cmd/rules.rs`, `cmd/pattern.rs`, `cmd/words.rs`, `cmd/policies.rs`, `cmd/wsl.rs`, `cmd/refused.rs`, `cmd/run_command.rs`, `preci_core::starter`.
 
 ## Nothing from a fetched file or a git server reaches past the repo
 

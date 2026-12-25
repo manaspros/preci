@@ -102,13 +102,65 @@ pub(crate) fn spawn(
     share: &Share,
 ) -> io::Result<Spawned> {
     let start = start_of(def)?;
-    let cwd = match &def.cwd {
-        Some(c) => repo_root.join(c),
-        None => repo_root.to_path_buf(),
-    };
     let (output, writer) = os_pipe::pipe()?;
     let writer_err = writer.try_clone()?;
+    // The closure, and with it our copies of the pipe's write end, is gone once this returns, so the
+    // reader sees EOF once the whole tree has closed its output.
+    let tree = start_tree(&start, def, repo_root, env, share, Group::Own, |cmd| {
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::from(writer));
+        cmd.stderr(Stdio::from(writer_err));
+    })?;
+    Ok(Spawned { tree, output })
+}
 
+/// Start a command with preci's own stdin, stdout and stderr, and with the environment that preci
+/// got, so that it can't tell the difference.
+pub(crate) fn spawn_same(def: &CheckDef, share: &Share) -> io::Result<Tree> {
+    let dir = def.cwd.as_deref().unwrap_or(Path::new("."));
+    let env = std::env::vars_os().collect();
+    let start = shell::start_as_typed(&def.run, dir)?;
+    let run = |start: &Start| {
+        start_tree(start, def, dir, Some(&env), share, Group::Session, |cmd| {
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        })
+    };
+    match run(&start) {
+        // A script without a first line that names its shell. Shells run it all the same.
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(8) => {
+            run(&Start::Program("/bin/sh".into(), def.run.clone()))
+        }
+        done => done,
+    }
+}
+
+/// How the tree is kept together on Unix. On Windows a job object does that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// A process group of its own.
+    Own,
+    /// A session of its own. In the session of a terminal, a group in the background that reads from
+    /// the terminal is stopped, and stays so for ever. From another session it can read and write what
+    /// it got, and opening `/dev/tty` fails at once.
+    Session,
+}
+
+fn start_tree(
+    start: &Start,
+    def: &CheckDef,
+    root: &Path,
+    env: Option<&BTreeMap<OsString, OsString>>,
+    share: &Share,
+    group: Group,
+    streams: impl FnOnce(&mut tokio::process::Command),
+) -> io::Result<Tree> {
+    let cwd = match &def.cwd {
+        Some(c) => root.join(c),
+        None => root.to_path_buf(),
+    };
     let mut wrap = CommandWrap::with_new(start.program(), |cmd| {
         preci_core::proc::clear_repo_env(cmd.as_std_mut());
         if let Some(env) = env {
@@ -120,24 +172,31 @@ pub(crate) fn spawn(
         if let Some(id) = &share.inside {
             cmd.env(crate::budget::INSIDE, id);
         }
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::from(writer));
-        cmd.stderr(Stdio::from(writer_err));
+        streams(cmd);
         start.apply(cmd);
         cmd.args(&share.limits.args);
     });
     wrap.wrap(KillOnDrop);
-    // What a check starts inherits its priority, so the person's programs go first. `starve` lifts
-    // it when they leave nothing.
     #[cfg(windows)]
-    if share.inside.is_some() {
+    {
+        let _ = group;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
-        wrap.wrap(process_wrap::tokio::CreationFlags(
-            BELOW_NORMAL_PRIORITY_CLASS,
-        ));
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // What a check starts inherits its priority, so the person's programs go first. `starve`
+        // lifts it when they leave nothing.
+        let mut flags = match share.inside {
+            Some(_) => BELOW_NORMAL_PRIORITY_CLASS,
+            None => 0,
+        };
+        if !has_console() {
+            // Without one to inherit, Windows would open a window for it.
+            flags |= CREATE_NO_WINDOW;
+        }
+        if flags != 0 {
+            wrap.wrap(process_wrap::tokio::CreationFlags(flags));
+        }
+        wrap.wrap(process_wrap::tokio::JobObject);
     }
-    #[cfg(windows)]
-    wrap.wrap(process_wrap::tokio::JobObject);
     // Inside a check that an outer preci has lifted, the flag above does nothing, and the new job
     // needs a limit of its own. Ask before the start: until the limit is set, the check is Normal.
     #[cfg(windows)]
@@ -145,7 +204,10 @@ pub(crate) fn spawn(
         && crate::win32::priority_is_limited()
             .unwrap_or_else(|| std::env::var_os(crate::budget::INSIDE).is_some());
     #[cfg(unix)]
-    wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
+    match group {
+        Group::Own => wrap.wrap(process_wrap::tokio::ProcessGroup::leader()),
+        Group::Session => wrap.wrap(process_wrap::tokio::ProcessSession),
+    };
     let child = wrap.spawn()?;
     // `wrap` (and with it our copies of the pipe's write end) is dropped here, so the reader
     // sees EOF once the whole tree has closed its output.
@@ -163,15 +225,18 @@ pub(crate) fn spawn(
         }
         OrphanGuard::start(group)
     });
-    Ok(Spawned {
-        tree: Tree {
-            child,
-            settled: false,
-            #[cfg(unix)]
-            _guard: guard,
-        },
-        output,
+    Ok(Tree {
+        child,
+        settled: false,
+        #[cfg(unix)]
+        _guard: guard,
     })
+}
+
+#[cfg(windows)]
+fn has_console() -> bool {
+    let console = std::fs::OpenOptions::new().write(true).open("CONOUT$");
+    console.is_ok()
 }
 
 /// Best effort: the group has just started, so what it starts later inherits this.
@@ -244,6 +309,19 @@ fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
     }
 }
 
+/// Git Bash reports a program that signal 11 ended as 139 * 256 or 11 * 256. A shell keeps only the last
+/// 8 bits of a code, and there these are 0, as after a pass. So nothing hands such a code on.
+fn whole_code(code: i32) -> i32 {
+    if !cfg!(windows) || code == 0 || code & 0xff != 0 {
+        return code;
+    }
+    match code >> 8 {
+        signal @ 1..=64 => 128 + signal,
+        code @ 129..=192 => code,
+        _ => 1,
+    }
+}
+
 impl Tree {
     /// What measures the memory of the whole tree.
     pub fn meter(&self) -> Meter {
@@ -266,7 +344,7 @@ impl Tree {
     pub async fn wait(&mut self, limit: Duration) -> Outcome {
         match tokio::time::timeout(limit, self.child.inner_mut().wait()).await {
             Ok(Ok(status)) => Outcome::Exited {
-                code: status.code(),
+                code: status.code().map(whole_code),
                 success: status.success(),
                 signal: signal_of(status),
             },
@@ -277,6 +355,27 @@ impl Tree {
                 Outcome::TimedOut
             }
         }
+    }
+
+    /// Pass a signal on to everything in the tree.
+    #[cfg(unix)]
+    pub fn signal(&self, signal: i32) {
+        let group = self.child.id().and_then(|id| i32::try_from(id).ok());
+        if let Some(group) = group.and_then(rustix::process::Pid::from_raw)
+            && let Some(signal) = rustix::process::Signal::from_named_raw(signal)
+        {
+            let _ = rustix::process::kill_process_group(group, signal);
+        }
+    }
+
+    /// The command has ended by itself. What it left behind on purpose, such as the server of a build
+    /// tool, lives on, as it does without preci.
+    pub fn release(&mut self) {
+        #[cfg(windows)]
+        if let Meter::Job(job) = self.meter() {
+            crate::win32::release_job(&job);
+        }
+        self.settled = true;
     }
 
     /// Kill whatever is left of the tree (best effort) and mark it settled.

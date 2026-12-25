@@ -49,7 +49,7 @@ This document contains the help content for the `preci` command-line program.
 
 Local CI for coding agents: run your checks before you push.
 
-**Usage:** `preci [COMMAND]`
+**Usage:** `preci [-- <COMMAND>...] [COMMAND]`
 
 ###### **Subcommands:**
 
@@ -81,6 +81,10 @@ Local CI for coding agents: run your checks before you push.
 * `policy` — Work on an org's policy repo
 * `host` — Run checks for other computers of your org
 * `quarantine` — Excuse a flaky test in the org's policy, for at most 30 days
+
+###### **Arguments:**
+
+* `<COMMAND>` — Run one command of your own, and keep it from running the computer out of memory: `preci -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there is no result, for example because there was not enough memory
 
 ## `preci run`
 
@@ -318,7 +322,7 @@ Add a part of preci: a coding agent, a git hook, shared checks and more
 
 ###### **Arguments:**
 
-* `<PART>` — What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server. Without it, preci lists them and says which are on
+* `<PART>` — What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server. Without it, preci lists them and says which are on
 * `<VALUE>` — For `shared`: the repo with the shared checks, as `owner/name` or `host/owner/name`
 
 ###### **Options:**
@@ -334,7 +338,7 @@ Undo `preci add`
 
 ###### **Arguments:**
 
-* `<PART>` — What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server
+* `<PART>` — What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server
 
 ###### **Options:**
 

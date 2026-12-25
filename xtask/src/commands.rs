@@ -653,8 +653,17 @@ mod tests {
             let text = fs::read_to_string(&file).unwrap();
             for (line, words, in_block) in shown_commands(&text) {
                 checked += 1;
-                let Err(e) = preci_cli::cmd::Cli::try_parse_from(&words) else {
-                    continue;
+                let e = match preci_cli::cmd::Cli::try_parse_from(&words) {
+                    // `preci run` only parses a command to refuse it.
+                    Ok(cli) => {
+                        if let Some(preci_cli::cmd::Commands::Run(args)) = cli.command
+                            && !args.command.is_empty()
+                        {
+                            wrong.push(format!("{path}:{line}: {}", words.join(" ")));
+                        }
+                        continue;
+                    }
+                    Err(e) => e,
                 };
                 use clap::error::ErrorKind as Kind;
                 let fine = match e.kind() {

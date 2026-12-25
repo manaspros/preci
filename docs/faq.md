@@ -62,8 +62,9 @@ can't approve that itself. But it works with your permissions: this stops mistak
 
 ### Several agents work at the same time. Is that a problem?
 
-No. Each worktree has its own runs, and the checks of all of them share [one memory budget](guides/memory.md). Commands
-that an agent starts without preci are not covered.
+No. Each worktree has its own runs, and the checks of all of them share [one memory budget](guides/memory.md). A command
+that an agent starts by itself is covered with [`preci --` in front](concepts.md#your-own-commands), and in Claude Code
+`preci add memory` adds that to plain builds and tests.
 
 ### Does it commit or change my files?
 

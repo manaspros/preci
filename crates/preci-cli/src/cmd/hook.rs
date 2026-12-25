@@ -27,6 +27,7 @@ use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full
 use crate::resolve::{Blocked, Resolved, has_approved, resolve_for_push};
 
 mod agents;
+mod memory;
 
 #[derive(Args, Debug)]
 pub struct HookArgs {
@@ -70,6 +71,8 @@ pub enum ClaudeEvent {
     Stop,
     /// Background companion of `pre-tool-use` for `mode: async`.
     Rewake,
+    /// Before a shell command: start a build or a test with `preci --`.
+    Memory,
 }
 
 pub fn hook(args: HookArgs) -> i32 {
@@ -90,9 +93,20 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
     let stdin = read_stdin();
     let shared = match claude.event {
         ClaudeEvent::Stop => agents::CodexEvent::Stop,
-        ClaudeEvent::PreToolUse | ClaudeEvent::Rewake => agents::CodexEvent::PreToolUse,
+        ClaudeEvent::PreToolUse | ClaudeEvent::Rewake | ClaudeEvent::Memory => {
+            agents::CodexEvent::PreToolUse
+        }
     };
     let guest = agents::Guest::of(&stdin);
+    if claude.event == ClaudeEvent::Memory {
+        // Another agent that loads these hooks has its own rules for commands, and preci can't
+        // read them.
+        return if guest.is_some() {
+            0
+        } else {
+            memory::hook(&stdin)
+        };
+    }
     match guest {
         // Only Claude Code waits for this one.
         Some(_) if claude.event == ClaudeEvent::Rewake => return 0,
@@ -124,6 +138,7 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
             quiet_panics();
             guarded(HOOK_TIMEOUT, move || stop(&stdin, &CliBackend))
         }
+        ClaudeEvent::Memory => HookResponse::pass(),
         ClaudeEvent::Rewake => {
             let Some(mut m) = match_pre_tool_use(&stdin) else {
                 return 0;

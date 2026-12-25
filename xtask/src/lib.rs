@@ -130,11 +130,33 @@ breaks, and print `preci: internal error, not blocking (see preci doctor)`.
 | `CLAUDE_CONFIG_DIR` | Where `preci add claude` writes, and where `preci doctor` and `preci status` look. The default is `~/.claude`. |
 ";
 
+/// `clap_markdown` leaves out hidden options, but shows a hidden argument without a name. So give it
+/// one.
+fn without_hidden(mut command: clap::Command) -> clap::Command {
+    let hidden = |a: &&clap::Arg| a.is_positional() && a.is_hide_set();
+    let hidden: Vec<clap::Id> = command
+        .get_arguments()
+        .filter(hidden)
+        .map(|a| a.get_id().clone())
+        .collect();
+    for id in hidden {
+        command = command.mut_arg(id, |a| a.long("not-shown").trailing_var_arg(false));
+    }
+    let below: Vec<String> = command
+        .get_subcommands()
+        .map(|c| c.get_name().to_string())
+        .collect();
+    below.into_iter().fold(command, |all, name| {
+        all.mut_subcommand(name, without_hidden)
+    })
+}
+
 fn cli_md() -> String {
     let options = MarkdownOptions::new()
         .title("preci command line".to_string())
         .show_footer(false);
-    let body = clap_markdown::help_markdown_custom::<preci_cli::cmd::Cli>(&options);
+    let command = without_hidden(<preci_cli::cmd::Cli as clap::CommandFactory>::command());
+    let body = clap_markdown::help_markdown_command_custom(&command, &options);
     format!("{GENERATED}{}\n{CLI_TAIL}", body.trim_end())
 }
 
@@ -423,6 +445,31 @@ mod tests {
         let error = check(dir.path()).unwrap_err().to_string();
         assert!(error.contains("docs/reference/cli.md"), "{error}");
         assert!(error.contains("cargo run -p xtask -- docs"), "{error}");
+    }
+
+    #[test]
+    fn what_the_help_hides_is_not_in_the_reference() {
+        fn helps(command: &clap::Command, hidden: bool, found: &mut Vec<String>) {
+            let all = command
+                .get_arguments()
+                .filter(|a| a.is_hide_set() == hidden);
+            found.extend(all.filter_map(|a| Some(a.get_help()?.to_string())));
+            for below in command.get_subcommands() {
+                helps(below, hidden, found);
+            }
+        }
+        let command = <preci_cli::cmd::Cli as clap::CommandFactory>::command();
+        let (mut found, mut shown) = (Vec::new(), Vec::new());
+        helps(&command, true, &mut found);
+        helps(&command, false, &mut shown);
+        // Two commands can have the same option, and only one of them hides it.
+        found.retain(|help| !shown.contains(help));
+        assert!(!found.is_empty());
+        let text = cli_md();
+        for help in found {
+            assert!(!text.contains(&help), "{help}");
+        }
+        assert!(!text.contains("super::"));
     }
 
     #[test]
