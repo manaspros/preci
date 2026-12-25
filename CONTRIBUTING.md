@@ -31,7 +31,7 @@ GitHub does what your computer can't ([why it looks like this](docs/guides/examp
 - A change to the website on `main`: `site.yml`.
 
 To run everything yourself: `cargo test --workspace` and
-`cargo test -p preci-e2e -- --include-ignored`, or `preci run --all` with a preci that has `--all`.
+`cargo test -p preci-e2e -- --include-ignored`.
 For all systems: `gh workflow run release.yml --ref <branch>`, which publishes nothing.
 
 ## Crate map

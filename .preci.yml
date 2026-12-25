@@ -15,7 +15,7 @@ checks:
       sh -n install/install.sh
       sh -n site/install.sh
       CARGO_TARGET_DIR=target/installers node --test packaging/test/installers.test.mjs packaging/test/release.test.mjs
-    paths: ["install/**", "site/install.*", "packaging/**", "packages/npm/**", "Cargo.toml", ".github/workflows/*.yml"]
+    paths: ["install/**", "site/install.*", "packaging/**", "packages/npm/**", "LICENSE", "Cargo.toml", ".github/workflows/*.yml"]
     timeout: 30m
   # A dead link, a page that the menu lacks, or a quoted message that preci no longer prints.
   website:
@@ -25,7 +25,7 @@ checks:
       npm ci --ignore-scripts --prefix site/docs
       npm test --prefix site/docs
       npm run build --prefix site/docs
-    paths: ["docs/**", "site/**", "SECURITY.md", "crates/**/*.rs"]
+    paths: ["docs/**", "site/**", "README.md", "CONTRIBUTING.md", "SECURITY.md", "crates/**/*.rs"]
     timeout: 10m
   # wizard/dist is committed, so that building preci-server needs no Node.
   wizard:
@@ -50,7 +50,7 @@ checks:
       cp LICENSE editors/vscode/
       cd editors/vscode
       npx --yes @vscode/vsce@3.6.0 package --no-dependencies --out ../../target/preci.vsix </dev/null
-    paths: ["editors/vscode/**"]
+    paths: ["editors/vscode/**", "LICENSE"]
     timeout: 10m
 
   clippy:
@@ -127,7 +127,7 @@ checks:
       CARGO_TARGET_DIR=target/docs-check cargo run --locked -p xtask -- docs --check --check-commands
       cargo test --locked --no-fail-fast -p xtask
     depends_on: [clippy]
-    paths: ["docs/**", "README.md", "xtask/**", "crates/**", "examples/**", "schemas/**", "templates/**", "tests/stubs/**", "wizard/dist/**", "**/Cargo.toml", "Cargo.lock"]
+    paths: ["docs/**", "README.md", "CONTRIBUTING.md", "SECURITY.md", "xtask/**", "crates/**", "examples/**", "schemas/**", "templates/**", "tests/stubs/**", "wizard/dist/**", "**/Cargo.toml", "Cargo.lock"]
     timeout: 30m
 triggers: [push]
 mode: block
