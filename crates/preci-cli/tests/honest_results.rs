@@ -583,7 +583,7 @@ fn a_misspelt_cwd_is_reported_and_not_created() {
 #[test]
 fn a_cwd_that_an_earlier_check_creates_works() {
     let env = Env::new(
-        "  build:\n    run: [bin/ci]\n  use:\n    run: [git, --version]\n    cwd: dist\n    depends_on: [build]\n",
+        "  build:\n    run: [bin/ci]\n  use:\n    run: [git, rev-parse, --sq-quote, .preci/out/x]\n    cwd: dist\n    depends_on: [build]\n",
     );
     env.script("mkdir dist");
     env.commit("build");

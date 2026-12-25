@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use preci_client::{Client, ClientError};
 use preci_core::config::parse_config;
 use preci_core::report::{
-    CheckStatus, EvalResult, EvalVerdict, GuardFlag, GuardRule, NotStarted, SkipReason,
+    CheckStatus, EvalResult, EvalVerdict, GuardFlag, GuardRule, NotStarted, ResourceUse, SkipReason,
 };
-use preci_runner::cache::Snapshot;
-use preci_runner::{CheckExecution, RunOptions};
+use preci_runner::cache::{PassCache, Snapshot};
+use preci_runner::{CheckExecution, Deadline, RunOptions};
 
 use super::org_proxy::OrgProxy;
 use super::{Ctx, Ran};
@@ -32,19 +32,37 @@ impl Ctx<'_> {
         blocked: bool,
         hashes: &HashMap<String, String>,
         env: &BTreeMap<String, String>,
+        cache: &PassCache,
     ) -> Vec<Ran> {
         let mut ran = Vec::new();
         for name in names {
+            if let Some(deadline) = self.opts.deadline.filter(Deadline::is_over) {
+                ran.push(self.unfinished(name, deadline));
+                continue;
+            }
             if blocked {
                 let status = CheckStatus::Skipped(SkipReason::DependencyFailed);
                 ran.push(Ran::new(self.no_execution(name, status)));
                 continue;
             }
-            let mut entry = self.run_one_eval(name).await;
+            let eval = Deadline::bound(self.opts.deadline, self.run_one_eval(name)).await;
+            let mut entry = match (eval, self.opts.deadline) {
+                (Some(entry), _) => entry,
+                (None, Some(deadline)) => self.unfinished(name, deadline),
+                // Without a deadline the eval always has an answer.
+                (None, None) => continue,
+            };
             // Kept only for the files that were there from the first trial to the last.
             entry.clean_pass &= Snapshot::take(self.repo)
                 .and_then(|now| now.input_hash(&self.selected[name], env))
                 .is_ok_and(|now| hashes.get(name) == Some(&now));
+            // Right away: the next one may take long, and this one may have cost money.
+            if entry.clean_pass
+                && self.opts.at.is_none()
+                && let Some(hash) = hashes.get(name)
+            {
+                cache.record_pass(name, hash);
+            }
             ran.push(entry);
         }
         ran
@@ -157,6 +175,16 @@ impl Ctx<'_> {
             fix: fix.to_string(),
         });
         ran
+    }
+
+    /// A check that a build host or an eval wasn't done with when the time was over.
+    pub(super) fn unfinished(&self, name: &str, deadline: Deadline) -> Ran {
+        let mut exec = self.no_execution(name, CheckStatus::Failed);
+        exec.resources = Some(Box::new(ResourceUse {
+            shortage: Some(deadline.shortage()),
+            ..ResourceUse::default()
+        }));
+        Ran::new(exec)
     }
 
     pub(super) fn no_execution(&self, name: &str, status: CheckStatus) -> CheckExecution {

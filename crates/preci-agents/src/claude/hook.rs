@@ -25,8 +25,8 @@ pub const EITHER_SHELL: &str = "PowerShell or bash";
 /// default is PowerShell, but several of them can start bash as well.
 pub(crate) const ANY_SHELL: &str = if cfg!(windows) { EITHER_SHELL } else { "Bash" };
 
-/// How long the checks of a blocking hook may run before preci stops them and lets the agent go
-/// on.
+/// How long the checks of a blocking hook may run before preci stops them. Checks that are done by
+/// then count. For the others the push goes ahead, and the agent reads that they were not checked.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 
 /// Outer limit for the whole hook: the run limit plus time to clean up. It only matters when
@@ -107,7 +107,8 @@ pub struct RunSummary {
     pub digest: String,
     /// True when the run passed with guard warnings: the push goes ahead, and the digest is shown.
     pub warned: bool,
-    /// The run is no pass, but only because this computer lacked memory or disk space for a check.
+    /// The run is no pass, but only because this computer lacked memory, disk space or time for a
+    /// check.
     /// The push goes ahead, and the digest says that it was not checked.
     pub unchecked: bool,
 }
@@ -118,13 +119,15 @@ impl RunSummary {
         !self.unchecked && holds_push(mode, self.exit_code)
     }
 
-    /// Add to a passing run what it saw and the push doesn't send.
+    /// Add to a run that lets the push go what it saw and the push doesn't send.
     pub fn leave_out(&mut self, left: LeftOut) {
-        if left.holds {
-            self.exit_code = 1;
-        }
-        if !self.warned {
+        // Nobody has to read a digest that only says that all is well.
+        if self.exit_code == 0 && !self.warned {
             self.digest.clear();
+        }
+        if left.holds {
+            self.exit_code = self.exit_code.max(1);
+            self.unchecked = false;
         }
         self.warned = true;
         self.digest.insert_str(0, &left.text);
@@ -462,7 +465,7 @@ fn decide(
     }
     let mut summary = backend.run(cwd, m.trigger)?;
     // A command before the push may still commit it. The git hook sees what really goes out.
-    if summary.exit_code == 0
+    if !summary.holds(mode)
         && m.alone
         && let Some(left) = backend.left_out(cwd, &m.sources)
     {

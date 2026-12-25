@@ -18,6 +18,7 @@ mod ci_entry;
 mod condition;
 mod conventions;
 mod package;
+mod path_filter;
 mod scripts;
 mod shell;
 mod verdict;

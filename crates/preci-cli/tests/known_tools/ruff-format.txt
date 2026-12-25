@@ -1,0 +1,3 @@
+Would reformat: py\a.py
+Would reformat: py\t.py
+2 files would be reformatted, 1 file already formatted

@@ -1,0 +1,8 @@
+
+> rec@1.0.0 types
+> tsc --noEmit
+
+src/two.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
+src/two.ts(2,19): error TS7006: Parameter 'a' implicitly has an 'any' type.
+src/two.ts(3,40): error TS2322: Type 'string' is not assignable to type 'number'.
+src/two.ts(4,8): error TS2307: Cannot find module './gone.js' or its corresponding type declarations.
