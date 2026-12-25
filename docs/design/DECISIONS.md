@@ -1130,3 +1130,14 @@
 - Decision: no A2A and no ACP. A2A lets agents give each other tasks, and ACP connects an editor with an agent. In both, preci would have to be an agent or sit between the two, and neither one sees a `git push` that the agent runs in its shell. The command line, the git hook and the MCP server reach the same agents without that.
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
+
+## A new check of the repo's own that waits doesn't hold the push
+
+- Date: 2026-12-25
+- Old: a command that was new on the default branch stopped every check, and every agent's push was held until a person approved it.
+- New: the approved checks run and decide. If they pass, the push goes ahead although a new check of the repo's own `.preci.yml` waits.
+- Reason: an agent can't approve, so one merged line stopped everybody.
+- It is never a full pass: the push's answer names the check as not run and how to approve it, the report has it as `not_approved`, `preci run` exits with 2, and no signoff, verified result or "passed here" mark comes from such a run.
+- Still held: a waiting check that shared checks or an org's policy require, and a run in which nothing may run.
+- The exit test changes with this: `tests/e2e/local.rs` (part 3, and the renamed check, where a failed check beside the waiting one gives exit code 1).
+- Affects: `trust.rs`, `RunReport::lets_push_through`, `docs/concepts.md`.
