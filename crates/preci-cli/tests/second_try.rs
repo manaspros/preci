@@ -261,6 +261,44 @@ fn a_second_try_without_names_passes_without_a_label() {
     assert_eq!(env.passes(), 0);
 }
 
+/// The check is green, and the failure of the first try must not look like one of now.
+#[test]
+fn a_pass_on_the_second_try_is_said_in_words_and_nothing_is_new() {
+    let env = Env::new(CI);
+    let test = Some(junit(&[("a.test.js", "adds", Some("expected 1"))]));
+    env.tries(&[(test.clone(), 1), (None, 0)]);
+    env.commit();
+    let check = env.check();
+    assert_eq!(check["status"], "passed", "{check:#}");
+    assert_ne!(labels(&check)[0].1, "new", "{check:#}");
+    env.fx.write("again.txt", "x\n");
+    env.commit();
+    let _ = std::fs::remove_file(env.outside("starts"));
+    let out = env.preci(&["run"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("passed on a second try"), "{said}");
+    assert!(!said.contains("NEW"), "{said}");
+}
+
+/// Runs are counted, not tries: in the second run the test still gets its tries.
+#[test]
+fn three_tries_in_one_run_are_one_failure() {
+    let env = Env::new(&CI.replace("rerun_failed: 1", "rerun_failed: 2"));
+    let test = Some(junit(&[("a.test.js", "adds", Some("expected 1"))]));
+    env.tries(&[(test, 1)]);
+    env.commit();
+    env.check();
+    assert_eq!(env.starts(), 3, "the run and two more tries");
+    env.check();
+    assert_eq!(env.starts(), 6, "the second run tries again");
+    env.check();
+    assert_eq!(
+        env.starts(),
+        7,
+        "in the third run it has failed three times"
+    );
+}
+
 #[test]
 fn one_of_two_tests_with_the_same_name_proves_nothing_for_the_other() {
     let env = Env::new("  unit:\n    run: [vitest, run]\n    kind: test\n    rerun_failed: 1\n");

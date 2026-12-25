@@ -63,7 +63,7 @@ pub(crate) fn through_a_shell(argv: &[String]) -> bool {
 }
 
 /// Whether `word` means itself in sh, cmd and PowerShell, and is no option.
-fn harmless(word: &str) -> bool {
+pub(crate) fn harmless(word: &str) -> bool {
     word.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
         && word
             .chars()
@@ -71,7 +71,7 @@ fn harmless(word: &str) -> bool {
 }
 
 /// A pattern for `name` in harmless signs. It can match more tests than this one.
-fn loose(name: &str) -> Option<String> {
+pub(crate) fn loose(name: &str) -> Option<String> {
     // `.` matches no line end.
     if name.contains(char::is_control) {
         return None;

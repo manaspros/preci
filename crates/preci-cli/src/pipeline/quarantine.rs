@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 
 use super::{Ctx, Evidence, Ran, read_check, run_single};
 use crate::prep::{self, Prepared};
-use crate::select::{through_a_shell, tool_position};
+use crate::select::{harmless, loose, through_a_shell, tool_position};
 
 impl Ctx<'_> {
     /// Let a failed check pass if the org excuses all of its failures and nothing else is wrong.
@@ -142,11 +142,7 @@ pub(crate) fn without(argv: &[String], ids: &BTreeSet<&str>) -> Option<Vec<Strin
     if ids.is_empty() {
         return None;
     }
-    // A name can change the command that a shell makes of it, also between quotes.
-    let active = |c: char| c.is_control() || "\"'`$%!&|;<>^\\".contains(c);
-    if through_a_shell(argv) && ids.iter().any(|id| id.contains(active)) {
-        return None;
-    }
+    let shell = through_a_shell(argv);
     let (start, tool) = tool_position(argv)?;
     let has = |flag: &str| {
         let with_value = format!("{flag}=");
@@ -159,13 +155,21 @@ pub(crate) fn without(argv: &[String], ids: &BTreeSet<&str>) -> Option<Vec<Strin
             if has("-t") || has("--testNamePattern") {
                 return None;
             }
-            let names: Vec<String> = ids
+            // Through a shell only the words of a name. That can leave out more tests than one,
+            // which the count of the second run shows.
+            let names: Option<Vec<String>> = ids
                 .iter()
-                .map(|id| escape(&id.replace(" › ", " ")))
+                .map(|id| match shell {
+                    true => loose(id),
+                    false => Some(escape(&id.replace(" › ", " "))),
+                })
                 .collect();
+            let names = names?;
             let pattern = format!("^(?!(?:{})$)", names.join("|"));
             insert(&mut out, start, ["-t".to_string(), pattern]);
         }
+        // These get the names whole.
+        _ if shell && !ids.iter().all(|id| harmless(id)) => return None,
         "pytest" => {
             // `--deselect` also takes every test whose id starts like this one; the count shows it.
             if !ids.iter().all(|id| id.contains("::")) {
@@ -249,8 +253,8 @@ mod tests {
     #[test]
     fn names_are_whole_escaped_and_anchored() {
         assert_eq!(
-            joined("npx vitest run", &["auth › rejects (old) token"]),
-            "npx vitest run -t ^(?!(?:auth rejects \\(old\\) token)$)"
+            joined("vitest run", &["auth › rejects (old) token"]),
+            "vitest run -t ^(?!(?:auth rejects \\(old\\) token)$)"
         );
         assert_eq!(
             joined("jest --ci -- x", &["a", "b"]),
@@ -286,21 +290,37 @@ mod tests {
         assert_eq!(cut("pytest", &[]), None);
     }
 
+    /// What a shell could take for a command doesn't get to one: only words of the name do.
     #[test]
-    fn a_name_that_a_shell_reads_is_refused() {
-        for name in [
-            "a; touch pwned",
-            "a & b",
-            "$(id)",
-            "%PATH%",
-            "it's",
-            "a \"b\"",
+    fn a_name_that_a_shell_reads_leaves_only_its_words() {
+        for (name, words) in [
+            ("a; touch pwned", "a.+touch.+pwned"),
+            ("a & b", "a.+b"),
+            ("$(id)", "id"),
+            ("%PATH%", "PATH"),
+            ("it's", "it.+s"),
+            ("a \"b\"", "a.+b"),
         ] {
             for command in ["npx vitest run", "C:/tools/jest.cmd --ci"] {
-                assert_eq!(cut(command, &[name]), None, "{command}: {name}");
+                let pattern = format!("^(?!(?:{words})$)");
+                assert!(
+                    cut(command, &[name]).unwrap().contains(&pattern),
+                    "{command}: {name}"
+                );
             }
             assert!(cut("vitest run", &[name]).is_some());
         }
+        assert_eq!(cut("npx vitest run", &["; & |"]), None);
+    }
+
+    /// Only what is harmless for every shell gets through from a name, as in a second try.
+    #[test]
+    fn a_name_through_a_shell_has_only_harmless_signs() {
+        assert_eq!(
+            joined("npx vitest run", &["auth › rejects (old) * token"]),
+            "npx vitest run -t ^(?!(?:auth.+rejects.+old.+token)$)"
+        );
+        assert_eq!(cut("C:/tools/pytest.cmd", &["t.py::test_a[x y]"]), None);
     }
 
     #[test]

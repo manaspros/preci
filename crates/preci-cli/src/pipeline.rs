@@ -846,6 +846,17 @@ impl Ctx<'_> {
             saved_test_count(&report, &names)
         });
         let tests_run_base = saved_base_count.or(tests_run_base);
+        // A check that passed on a second try is green. What failed the first time is not new: the
+        // same files have passed.
+        for f in ran
+            .iter_mut()
+            .filter(|r| r.status == CheckStatus::Passed)
+            .flat_map(|r| &mut r.failures)
+        {
+            if f.novelty == Novelty::New {
+                f.novelty = Novelty::Unknown;
+            }
+        }
         if let Ok(set) = self.whole_reruns.lock()
             && !set.is_empty()
         {
@@ -1240,6 +1251,9 @@ impl Ctx<'_> {
             .iter()
             .map(|f| f.fingerprint.clone())
             .collect();
+        // What the history has as failed in this run. "Failed three times" counts runs, not
+        // tries, so no fingerprint goes in twice.
+        let recorded = remaining.clone();
         let mut whole = None;
         let mut pick = true;
         let mut left = attempts;
@@ -1283,9 +1297,6 @@ impl Ctx<'_> {
                 for fp in &found.passed {
                     let _ = h.record(fp, evidence.hash, evidence.commit, true);
                 }
-                for fp in &found.failed {
-                    let _ = h.record(fp, evidence.hash, evidence.commit, false);
-                }
             }
             remaining.retain(|fp| !found.passed.contains(fp));
             entry.passed_again.extend(found.passed);
@@ -1319,7 +1330,9 @@ impl Ctx<'_> {
             }
             if let Some(h) = evidence.history {
                 for fp in distinct(&parsed.failures) {
-                    let _ = h.record(fp, evidence.hash, evidence.commit, false);
+                    if !recorded.contains(fp) {
+                        let _ = h.record(fp, evidence.hash, evidence.commit, false);
+                    }
                 }
             }
             whole = Some((exec, parsed));
