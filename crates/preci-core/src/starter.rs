@@ -262,7 +262,7 @@ impl Process {
             let name = names.iter().find(|n| same(n) && !value.is_empty())?;
             Some((*name, value.to_string()))
         };
-        Some((folder.into(), all.iter().filter_map(value).collect()))
+        Some((folder, all.iter().filter_map(value).collect()))
     }
 }
 

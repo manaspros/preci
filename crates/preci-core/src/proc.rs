@@ -261,7 +261,7 @@ pub mod windows {
     /// this, so it is read where every process keeps it: the process environment block names its
     /// parameters, and these name both.
     #[cfg(target_pointer_width = "64")]
-    pub(crate) fn folder_and_variables(id: u32) -> Option<(String, Vec<String>)> {
+    pub(crate) fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
         const PARAMETERS: usize = 0x20;
         const FOLDER: usize = 0x38;
         const VARIABLES: usize = 0x80;
@@ -293,11 +293,11 @@ pub mod windows {
             String::from_utf16_lossy(&letters)
         };
         let variables = text(variables).split('\0').map(String::from).collect();
-        Some((text(folder), variables))
+        Some((text(folder).into(), variables))
     }
 
     #[cfg(not(target_pointer_width = "64"))]
-    pub(crate) fn folder_and_variables(_id: u32) -> Option<(String, Vec<String>)> {
+    pub(crate) fn folder_and_variables(_id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
         None
     }
 
