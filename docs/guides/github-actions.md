@@ -74,47 +74,42 @@ These steps stay on GitHub:
 - steps that need a value or a condition that only GitHub knows, or use a variable
 - end-to-end tests, which need a browser or the running app
 - steps for another shell than `bash` or `sh`, or that `cmd` on Windows would read differently
-- steps that preci can't tell apart from these
+- all other steps that aren't on the short list of [what runs without asking](../concepts.md)
 
 ### How preci judges a step
 
-Words count wherever they stand: in an argument, in the name of a script and in the name or value of an
-environment variable. So `make build PUSH=1`, `mvn verify -Pdeploy` and `npm run build:s3` stay on GitHub.
-So does a step with an option or a variable that preci doesn't know to be harmless. A program that
-starts another one, such as `npx` or `coverage run`, is judged by what it starts. A script of your repo
-may only have arguments that name a check, too.
+A step runs here without asking only if every line of it is a direct call of a check tool that preci knows, with options
+that it knows for this tool, or a script of a `package.json` whose text is just that. One other word is enough, and the
+step doesn't run by itself. If it looks like a check, `preci init` offers it.
 
-One such command is enough for the whole step. A step that is known to check nothing, such as
-`git config`, `apt-get install` or `npm publish`, is counted and not saved. If a step installs something
-and then runs a check, such as `pip install` and `pytest`, `preci init` names the check, and you can add
-it as a check of its own.
+A step that is known to check nothing, such as `git config`, `apt-get install` or `npm publish`, is counted
+and not saved. If a step installs something and then runs a check, such as `pip install` and `pytest`,
+`preci init` names the check, and you can pick it as a check of its own.
 
-### What preci reads in your scripts
+### What an offer shows
 
-`npm run lint` says little, so preci reads what it runs, through every level, by the same rule as a step.
-What it can't read or doesn't know doesn't run here. `preci init` offers it, with the text.
+`npm run lint` says little, so an offer comes with the text behind it: package scripts with their `pre` and
+`post` scripts, also in other packages of a workspace; recipes of a Makefile, justfile or Taskfile, with those that they
+name and the lines that run when the file is read; scripts of composer and tasks of deno; the settings of tox,
+pre-commit and lefthook; and script files in any language.
 
-| Source | Read | Not read, so only offered |
-|---|---|---|
-| `package.json` | the script, its `pre` and `post` scripts, scripts in other packages of a workspace, `run-s`, `run-p`, `concurrently`, `turbo` with `dependsOn` | `nx`, `moon`, a workspace with more than 1000 packages |
-| Makefile | targets with what they need, variables with one value, files that it includes from the repo | functions such as `$(shell ...)`, a variable with several values, targets with `%`, `make -f` |
-| justfile | recipes with what they need, files that it imports from the repo | `mod`, `set dotenv-load`, values that just works out, recipes in another language |
-| Taskfile | `cmds`, `deps`, `status` and plain `vars` | `includes`, `dotenv`, loops, templates with functions |
-| mise | `run` and `depends` in `mise.toml` | task files in a folder |
-| composer | scripts as text, `@other` scripts | scripts that are PHP classes |
-| pre-commit, lefthook | the hooks of the repo itself, the commands | hooks in containers, `extends`, `remotes` |
-| Script files | those for `sh` and `bash` | files that aren't UTF-8 or are bigger than 512 KB |
+If preci can't find a text, or all of it is too long for the screen, the offer says so. Then look into the files
+yourself before you pick it by name.
 
-A script in another language, such as `node scripts/check.js`, counts by its name, as in a workflow. preci
-looks for harmful commands in its text, but that isn't the same as reading it. `tox`, `nox`, `rake`,
-`gradle` and `mvn` read files of their own, which preci doesn't follow either.
+preci looks for harmful commands at every word of these texts, also behind another program, as in
+`retry 3 vercel deploy`. What it finds isn't offered. It can miss something, so read the text before you say yes.
 
 A script that changes files doesn't run here: for `eslint . --fix`, preci takes `npx eslint .`, which only
 looks, if nothing else gives the lint.
 
 **What preci can't see.** It doesn't follow a program into its own code. If your test runner itself publishes
-something or opens a database, write your own checks in `.preci.yml`. What that file says is never changed
-or second-guessed.
+something, write your own checks in `.preci.yml`.
+
+**Tests and databases.** If a dependency of any package in the repo is a driver for a database server, such as
+`pg`, `mongoose` or `psycopg`, preci asks before it runs the tests, because they could empty a database on
+your computer. The same holds for a compose file, a Prisma schema or an example of a `.env` that names such a
+server. Linters and type checks still run without asking. What `.preci.yml` says is never
+changed or second-guessed.
 
 ### Conditions and variables
 

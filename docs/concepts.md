@@ -20,35 +20,49 @@ Without one, preci looks in this order:
    Makefile, justfile, Taskfile, mise, composer) and then the usual command of the language, such as
    `cargo test`, `go test ./...`, `pytest` or `./gradlew test`.
 
-Wherever a command comes from, preci runs it unasked only if it knows every command in it, also in the
-scripts that it starts, and each one is a check or does no harm. So there are three answers:
+Wherever a command comes from, there are three answers.
 
-| What preci sees | What happens |
-|---|---|
-| Every command is known, and is a check or does no harm. | It runs. |
-| Something isn't known: a program, an option, a script that isn't there, a file that preci can't read. Or it may need a database, a browser or the running app. | It doesn't run. preci [offers](#checks-that-you-pick) it, with its scripts. |
-| A part publishes, deploys, deletes or resets data, writes outside of the repo, installs software, uses real settings or writes over your `.env`. | It neither runs nor is offered. `preci init` names it, with that part, under "These stay out". |
+**What runs without asking.** Direct calls of known check tools with options that are on preci's list for that
+tool, such as `eslint .`, `tsc --noEmit`, `cargo test` or `ruff check`. Scripts of a `package.json` whose
+text is such a call, or several joined with `&&`; the same holds for their `pre` and `post` scripts and for
+scripts that they start. Plain installs from the lock file, such as `npm ci`, when no `package.json` in the repo
+runs a script on install. Nothing else of the shell, no option that preci doesn't know, and no tool in a
+mode that writes files, such as `prettier --write`.
 
-[What preci reads, and where that ends](guides/github-actions.md#what-preci-reads-in-your-scripts)
+**What preci asks about.** Everything else that looks like a check: a Makefile, just, Task, turbo, nx, tox,
+gradle, pre-commit, `bin/ci`, scripts in any language, and tests that need a browser or the running app. Also
+all tests of a repo that has a driver for a database server among its dependencies, such as `pg` or `psycopg`:
+they could empty a database on your computer. These aren't ticked. See [below](#checks-that-you-pick).
+
+**What it never runs and doesn't offer.** What visibly publishes, deploys, deletes or resets data, writes outside of
+the repo, installs software, uses real settings or writes over your `.env`. `preci init` names it under "These
+stay out". This search is a help for you and can miss something. What protects you is the first rule:
+nothing else runs before you say yes.
 
 ### Checks that you pick
 
-`preci init` lists the commands that it found but doesn't run by itself, with the reason. In a terminal
-it asks which ones to run, and none is ticked. Without a terminal, name them:
-`preci init --yes --pick <name>`. `preci setup --agent` lists the same for an agent under `can_pick`, and the
-steps that were not taken under `not_taken`. The agent can propose checks. You decide.
+`preci init` shows what it found with the text that each check runs, and asks once: which of these should run before
+each push? Ticked are the checks that run without asking, and tests, linters and type checks whose text is on the screen.
+A text that is too long, or a script that preci can't find, is marked, and you can only pick it by name:
+`preci init --yes --pick <name>`.
 
-Each offer comes with the text of the scripts that it would run. A command that does harm can't be picked,
-by nobody: `--pick` says which part it is. If you want it all the same, write it into `.preci.yml` by hand.
-A pick changes where a check runs. What you wrote into its entry, such as `paths` or `timeout`, stays.
+`preci setup --agent` lists the same for an agent under `can_pick`, and the steps that were not taken under
+`not_taken`. The agent can propose checks. You decide.
+
+A pick is for the text that was shown. If the text is another one at that moment, preci shows it again. Later
+changes don't ask again, because the tests of a branch are code of that branch anyway.
+
+A command that visibly does harm can't be picked: `--pick` says which part it is. If you want it all the same, write
+it into `.preci.yml` by hand. A pick changes where a check runs. What you wrote into its entry, such as
+`paths` or `timeout`, stays.
 
 If nothing can run here, preci says that pushes are not checked: in the setup, in `preci init`, in
 `preci doctor` and at each push.
 
 ### Steps of a workflow
 
-Workflow steps are written for a machine that is thrown away. preci runs a step on your computer only if it knows every
-command in it, and each one is a check or does no harm. All others get `where: remote`: only hosted CI runs them.
+Workflow steps are written for a machine that is thrown away. The rule above
+holds for each step. A step that doesn't run here gets `where: remote`: only hosted CI runs it.
 [Which steps run here, and why](guides/github-actions.md#why-a-step-stays-on-github)
 
 ### Shell commands
