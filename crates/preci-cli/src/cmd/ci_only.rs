@@ -34,7 +34,7 @@ pub fn ci_only(args: CiOnlyArgs) -> i32 {
 fn run(args: &CiOnlyArgs) -> Result<String, String> {
     let name = args.check.as_str();
     let repo = super::open_repo()
-        .map_err(|e| format!("{e:#}. Run `preci doctor`."))?
+        .map_err(|e| super::with_doctor(&e))?
         .ok_or_else(|| super::NOT_A_REPO.trim_start_matches("preci: ").to_string())?;
     let file = repo.root.join(CONFIG);
     let old = match std::fs::read_to_string(&file) {

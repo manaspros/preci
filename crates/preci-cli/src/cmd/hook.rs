@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::{Args, Subcommand, ValueEnum};
 use preci_agents::claude::hook::{
     Applies, BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, LeftOut, Matched, RUN_TIMEOUT,
-    RunSummary, StopStatus, guarded, guarded_push, holds_push, match_pre_tool_use, pre_tool_use,
-    pre_tool_use_in_claude, stop,
+    RunSummary, StopStatus, Verdict, guarded, guarded_push, holds_push, match_pre_tool_use,
+    pre_tool_use, pre_tool_use_in_claude, stop,
 };
 use preci_core::config::{Config, ConfigError, Mode, Trigger, parse_config};
 use preci_core::git::{GitError, Repo};
@@ -571,16 +571,22 @@ impl HookBackend for CliBackend {
         crate::hosted_mark::before_pull_request(&repo_at(cwd).ok()??)
     }
 
-    fn before_push(&self, cwd: Option<&Path>, push: &Matched) -> Option<String> {
+    fn before_push(&self, cwd: Option<&Path>, push: &Matched) -> Result<(), Box<Verdict>> {
         if crate::hosted_mark::looked() {
-            return None;
+            return Ok(());
         }
-        let repo = repo_at(cwd).ok()??;
+        let unsure = |e: GitError| crate::hosted_mark::not_sure(&e.in_short());
+        let repo = match dir_of(cwd).map(|dir| Repo::discover(&dir)) {
+            Ok(Ok(Some(repo))) => repo,
+            // preci never sent a mark for a repo that git refuses.
+            Ok(Ok(None) | Err(GitError::NotTrusted { .. })) | Err(_) => return Ok(()),
+            Ok(Err(e)) => return Err(unsure(e)),
+        };
         // Else the git hook does it a moment later.
-        if !crate::hosted_mark::wanted(&repo) || git_hook_works(&repo) {
-            return None;
+        if !crate::hosted_mark::wanted(&repo).map_err(unsure)? || git_hook_works(&repo) {
+            return Ok(());
         }
-        let head = repo.head().ok()?;
+        let head = repo.head().map_err(unsure)?;
         crate::hosted_mark::forget(&repo, &[head], push.remote.as_deref())
     }
 }
@@ -688,7 +694,8 @@ impl CliBackend {
     /// Tell GitHub which hosted jobs passed here, unless the git hook does it a moment later.
     fn tell_github(&self, cwd: Option<&Path>, push: &Matched) -> Option<String> {
         let repo = repo_at(cwd).ok()??;
-        if !crate::hosted_mark::wanted(&repo) {
+        // In doubt nothing is said here, and `before_push` looks again.
+        if !crate::hosted_mark::wanted(&repo).unwrap_or(false) {
             return None;
         }
         if git_hook_works(&repo) {

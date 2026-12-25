@@ -9,7 +9,7 @@ use preci_core::proc::command;
 /// Settings for every git command on such a repo, whatever the user's own config says.
 const SETTINGS: &[&str] = &[
     "core.hooksPath=/dev/null",
-    "core.fsmonitor=false",
+    "core.fsmonitor=",
     "core.protectHFS=true",
     "core.protectNTFS=true",
     "submodule.recurse=false",

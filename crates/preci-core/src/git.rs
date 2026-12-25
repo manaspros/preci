@@ -19,9 +19,10 @@ pub const NO_UPKEEP: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=fal
 /// output, so every call in a [`Repo`] turns them off. A diff that is read line by line needs
 /// `--no-ext-diff` and `--no-textconv` as well, for which there is no setting.
 pub const PLAIN_OUTPUT: [&str; 28] = [
-    // A broken one makes git complain in calls that work.
+    // A broken one makes git complain in calls that work. Not `false`: before git 2.36 the value is
+    // the name of a program to start.
     "-c",
-    "core.fsmonitor=false",
+    "core.fsmonitor=",
     "-c",
     "core.quotepath=off",
     "-c",
@@ -68,9 +69,8 @@ pub enum GitError {
         "could not start `git` ({0}). Install git and make sure it is on your PATH, then run `git --version`."
     )]
     Spawn(#[from] std::io::Error),
-    #[error(
-        "`git {args}` failed (exit {code}): {stderr}. Run that command yourself in the repo to see why."
-    )]
+    /// Without a next step: whoever shows it knows a better one than to run git by hand.
+    #[error("`git {args}` failed (exit {code}): {}", said(.stderr))]
     Failed {
         args: String,
         code: i32,
@@ -85,32 +85,48 @@ pub enum GitError {
         "git refuses to use this repo, because another user owns the folder `{dir}`. If you trust it, run `{fix}`."
     )]
     NotTrusted { dir: String, fix: String },
+    /// Only that program knows which files a commit would have.
+    #[error(
+        "git could not run the filter `{program}`, which `.gitattributes` asks for, so preci can't know what a commit would hold. Install that program, then run `git status`."
+    )]
+    Filter { program: String },
+}
+
+/// What git said in one line, each thing once. git often says the same thing several times, and what
+/// it says about an object a second time is no news.
+pub fn said(stderr: &str) -> String {
+    let mut said: Vec<&str> = Vec::new();
+    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let id = line
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .find(|word| word.len() >= 40);
+        if !said
+            .iter()
+            .any(|before| before.contains(id.unwrap_or(line)))
+        {
+            said.push(line);
+        }
+    }
+    match said.is_empty() {
+        true => "it does not say why".to_string(),
+        false => said.join("; ").trim_end_matches('.').to_string(),
+    }
+}
+
+/// `text` as a sentence that ends with what to do next: `step`, unless it names a command itself.
+pub fn with_next_step(text: &str, step: &str) -> String {
+    let text = text.trim_end().trim_end_matches('.');
+    let has_one = ["Run `", "run `"].iter().any(|run| text.contains(run));
+    match has_one || text.ends_with('`') && text.contains(". ") {
+        true => format!("{text}."),
+        false => format!("{text}. {step}"),
+    }
 }
 
 impl GitError {
-    /// What went wrong in one line, without the advice. git often says the same thing several times,
-    /// and what it says about an object a second time is no news.
+    /// What went wrong in one line.
     pub fn in_short(&self) -> String {
-        let GitError::Failed { args, code, stderr } = self else {
-            return self.to_string().replace('\n', " ");
-        };
-        let mut said: Vec<&str> = Vec::new();
-        for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let id = line
-                .split(|c: char| !c.is_ascii_hexdigit())
-                .find(|word| word.len() >= 40);
-            if !said
-                .iter()
-                .any(|before| before.contains(id.unwrap_or(line)))
-            {
-                said.push(line);
-            }
-        }
-        let said = match said.is_empty() {
-            true => "it does not say why".to_string(),
-            false => said.join("; "),
-        };
-        format!("`git {args}` failed (exit {code}): {said}")
+        self.to_string().replace('\n', " ")
     }
 }
 
@@ -243,10 +259,45 @@ fn run_with(mut git: Command, args: &[&str], stdin: &str) -> Result<Output> {
 }
 
 fn failed(args: &[&str], out: &Output) -> GitError {
+    if let Some(program) = broken_filter(&out.stderr) {
+        return GitError::Filter { program };
+    }
     GitError::Failed {
         args: args.join(" "),
         code: out.code,
         stderr: out.stderr.clone(),
+    }
+}
+
+/// `error: external filter 'nbstripout' failed`, or for one that stays open
+/// `error: initialization for subprocess 'git-lfs filter-process' failed`.
+fn broken_filter(stderr: &str) -> Option<String> {
+    stderr.lines().find_map(|line| {
+        let starts = [
+            "error: external filter '",
+            "error: initialization for subprocess '",
+        ];
+        let rest = starts.iter().find_map(|start| line.strip_prefix(start))?;
+        Some(rest.rsplit_once('\'')?.0.to_string())
+    })
+}
+
+/// The commit or the files that `git rev-parse --verify` found. Its full id is the whole answer, so a
+/// complaint next to it is about something else, unless git left a ref out. Without an id a complaint
+/// says that nobody knows.
+fn id_in(args: &[&str], out: &Output) -> Result<Option<String>> {
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let left_out = out
+        .stderr
+        .lines()
+        .any(|l| l.starts_with("warning: ignoring "));
+    if out.code == 0 && is_object_id(&id) && !left_out {
+        return Ok(Some(id));
+    }
+    match has_answer(args, out)? {
+        // It never ends with 0 and without an id.
+        true => Err(failed(args, out)),
+        false => Ok(None),
     }
 }
 
@@ -270,9 +321,17 @@ fn worked(args: &[&str], out: Output) -> Result<String> {
 
 /// Other lines come from `GIT_TRACE`, or are about something else.
 fn complains(stderr: &str) -> bool {
+    // git says these next to every answer, and answers without the file: the first only saves time, and
+    // an object that is missing with the other gets a complaint of its own.
+    let is_about_a_helper = |line: &str| {
+        line.starts_with("error: commit-graph ")
+            || line.starts_with("error: unable to normalize alternate object path: ")
+            || (line.starts_with("error: object directory ")
+                && line.ends_with("check .git/objects/info/alternates"))
+    };
     let is_one = |line: &str| {
         let starts = ["fatal: ", "error: ", "warning: ignoring "];
-        starts.iter().any(|start| line.starts_with(start))
+        starts.iter().any(|start| line.starts_with(start)) && !is_about_a_helper(line)
     };
     stderr.lines().any(is_one)
 }
@@ -316,12 +375,12 @@ fn find(git: impl Fn() -> Command, start: &Path) -> Result<Option<(Repo, PathBuf
 }
 
 fn find_once(git: &dyn Fn() -> Command, start: &Path) -> Result<Option<(Repo, PathBuf)>> {
+    // Not `--path-format=absolute`: git before 2.31 prints an option back that it doesn't know.
     let args = [
         "rev-parse",
-        "--path-format=absolute",
         "--show-toplevel",
+        "--absolute-git-dir",
         "--git-common-dir",
-        "--git-dir",
     ];
     let out = run(git(), &args)?;
     if out.code != 0 {
@@ -339,18 +398,40 @@ fn find_once(git: &dyn Fn() -> Command, start: &Path) -> Result<Option<(Repo, Pa
         }
         return Err(not_trusted(&out.stderr).unwrap_or_else(|| failed(&args, &out)));
     }
-    let stdout = text(&args, out.stdout)?;
+    let stdout = text(&args, out.stdout.clone())?;
     let mut lines = stdout.lines().map(PathBuf::from);
-    let (Some(root), Some(common_dir), Some(git_dir)) = (lines.next(), lines.next(), lines.next())
+    let (Some(root), Some(git_dir), Some(common)) = (lines.next(), lines.next(), lines.next())
     else {
-        return Ok(None);
+        return Err(failed(&args, &out));
     };
+    let common_dir = absolute(common, start, &git_dir)?;
     let repo = Repo {
         root,
         common_dir,
         git_dir: None,
     };
     Ok(Some((repo, git_dir)))
+}
+
+/// The folder `common`, as git printed it when it was asked in `start`: a relative one is relative to
+/// that. Mostly it is `git_dir`, and then it is written the same way.
+fn absolute(common: PathBuf, start: &Path, git_dir: &Path) -> Result<PathBuf> {
+    if common.is_absolute() {
+        return Ok(common);
+    }
+    let real = start.join(&common).canonicalize()?;
+    if git_dir.canonicalize().is_ok_and(|dir| dir == real) {
+        return Ok(git_dir.to_path_buf());
+    }
+    // As git writes it.
+    let text = real.to_string_lossy();
+    Ok(match text.strip_prefix(r"\\?\") {
+        Some(text) => match text.strip_prefix(r"UNC\") {
+            Some(share) => format!("//{}", share.replace('\\', "/")).into(),
+            None => text.replace('\\', "/").into(),
+        },
+        None => real,
+    })
 }
 
 /// Whether `start`, or a folder above it where git looks too, has a `.git`, or `GIT_DIR` names a
@@ -465,6 +546,12 @@ impl Repo {
         })
     }
 
+    /// The full id that `rev` stands for.
+    fn id_if_any(&self, rev: &str) -> Result<Option<String>> {
+        let args = ["rev-parse", "--verify", "--quiet", rev];
+        self.ask(&args, |out| id_in(&args, &out))
+    }
+
     /// Whether `name`, as a server sent it, is a branch's full name by git's own rules. Anything
     /// else must not become part of a refspec, where `a:b` writes the ref `b`.
     pub fn is_branch_ref(&self, name: &str) -> bool {
@@ -476,7 +563,9 @@ impl Repo {
 
     /// The commit id `HEAD` points at. Errors in a repo with no commits yet.
     pub fn head(&self) -> Result<String> {
-        Ok(self.git_ok(&["rev-parse", "HEAD"])?.trim().to_string())
+        let args = ["rev-parse", "--verify", "HEAD"];
+        let id = self.ask(&args, |out| id_in(&args, &out).map(|id| id.ok_or(out)))?;
+        id.map_err(|out| failed(&args, &out))
     }
 
     /// A setting of git. `Ok(None)` when it is not set, or empty.
@@ -487,7 +576,7 @@ impl Repo {
 
     /// The commit id `HEAD` points at. `Ok(None)` in a repo with no commits yet.
     pub fn head_if_any(&self) -> Result<Option<String>> {
-        let head = self.git_if_any(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        let head = self.id_if_any("HEAD")?;
         if head.is_some() {
             return Ok(head);
         }
@@ -590,7 +679,7 @@ impl Repo {
 
     fn object_of(&self, rev: &str, kind: &str) -> Result<Option<String>> {
         let spec = format!("{rev}^{{{kind}}}");
-        let found = self.git_if_any(&["rev-parse", "--verify", "--quiet", &spec]);
+        let found = self.id_if_any(&spec);
         // `HEAD:file` is there, but it is no commit.
         if found.is_err()
             && let Ok(there) = self.git_ok(&["cat-file", "-t", &format!("{rev}^{{}}")])
@@ -606,7 +695,7 @@ impl Repo {
     pub fn not_committed(&self) -> Result<Vec<String>> {
         let out = self.git_ok(&[
             "-c",
-            "core.fsmonitor=false",
+            "core.fsmonitor=",
             "status",
             "--porcelain",
             "--no-renames",
@@ -646,7 +735,7 @@ impl Repo {
             let mut git = self.command();
             git.args([
                 "-c",
-                "core.fsmonitor=false",
+                "core.fsmonitor=",
                 "-c",
                 "core.splitIndex=false",
                 "-c",
@@ -1344,6 +1433,58 @@ pub fn program_of_git(path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_complaint_spoils_what_can_be_incomplete_and_no_full_id() {
+        let args = ["x"];
+        let out = |code, stdout: &str, stderr: &str| Output {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        let id = "ab".repeat(20);
+        let other = "error: something is wrong";
+        assert_eq!(id_in(&args, &out(0, &id, other)).unwrap(), Some(id.clone()));
+        assert_eq!(id_in(&args, &out(1, "", "")).unwrap(), None);
+        for bad in [
+            out(0, "", other),
+            out(0, "", ""),
+            out(1, "", other),
+            out(0, &id[1..], other),
+            out(
+                0,
+                &id,
+                "warning: ignoring broken ref refs/remotes/origin/main",
+            ),
+        ] {
+            assert!(id_in(&args, &bad).is_err(), "{}: {}", bad.code, bad.stderr);
+        }
+        for list in ["", "a\nb\n"] {
+            assert!(worked(&args, out(0, list, other)).is_err());
+            for helper in [
+                "error: commit-graph file is too small",
+                "error: unable to normalize alternate object path: /gone",
+                "error: object directory /gone does not exist; check .git/objects/info/alternates",
+            ] {
+                assert_eq!(worked(&args, out(0, list, helper)).unwrap(), list);
+                let both = format!("{helper}\n{other}");
+                assert!(worked(&args, out(0, list, &both)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_gets_one_next_step() {
+        for (text, all) in [
+            ("it broke", "it broke. Run `x`."),
+            ("it broke.", "it broke. Run `x`."),
+            ("it broke. Run `y`", "it broke. Run `y`."),
+            ("it broke, so run `y`.", "it broke, so run `y`."),
+            ("no `y`", "no `y`. Run `x`."),
+        ] {
+            assert_eq!(with_next_step(text, "Run `x`."), all);
+        }
+    }
 
     /// The proof must hold whichever lines a diff pairs.
     #[test]

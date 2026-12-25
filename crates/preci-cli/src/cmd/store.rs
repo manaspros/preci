@@ -50,13 +50,13 @@ impl Store {
                 }
                 return Err(0);
             }
-            Err(e) => return Err(fail(format!("{e:#}. Run `preci doctor`."))),
+            Err(e) => return Err(fail(super::with_doctor(&e))),
         };
         let paths = PreciPaths::for_repo(&repo);
         let index = if paths.index_db.is_file() {
             match Index::open(&paths.index_db) {
                 Ok(ix) => Some(ix),
-                Err(e) => return Err(fail(format!("{e:#}. Run `preci doctor`."))),
+                Err(e) => return Err(fail(super::with_doctor(&e))),
             }
         } else {
             None

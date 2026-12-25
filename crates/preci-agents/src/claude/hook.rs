@@ -237,12 +237,8 @@ impl Verdict {
 }
 
 fn with_a_next_step(cause: &str) -> String {
-    let cause = cause.trim_end();
-    if cause.contains("Run `") || cause.contains("run `") {
-        return cause.to_string();
-    }
-    let cause = cause.trim_end_matches('.');
-    format!("{cause}. Push again. If it happens again, run `preci doctor`.")
+    let step = "Push again. If it happens again, run `preci doctor`.";
+    preci_core::git::with_next_step(cause, step)
 }
 
 impl From<Verdict> for HookResponse {
@@ -361,9 +357,10 @@ pub trait HookBackend {
     }
     /// Called right before a `git push` goes ahead, whatever came of the checks. When they said
     /// nothing good about the commit, this is where a mark that GitHub has of it from an earlier try is
-    /// taken away. Returns what to tell the agent.
-    fn before_push(&self, _cwd: Option<&Path>, _push: &Matched) -> Option<String> {
-        None
+    /// taken away. `Err`: that isn't certain, so the push is held, or GitHub could skip what nothing
+    /// here passed.
+    fn before_push(&self, _cwd: Option<&Path>, _push: &Matched) -> Result<(), Box<Verdict>> {
+        Ok(())
     }
     /// What to tell the agent about the refs a `git push` names (`sources`) that are not at
     /// HEAD: the hook only ever checks HEAD. `None` when there are none.
@@ -552,9 +549,9 @@ fn check_push(stdin: &str, backend: &dyn HookBackend, wakes: bool) -> HookRespon
     if m.trigger == Trigger::Push
         && response.exit_code == 0
         && !m.elsewhere
-        && let Some(why) = backend.before_push(m.cwd.as_deref(), &m)
+        && let Err(held) = backend.before_push(m.cwd.as_deref(), &m)
     {
-        response.say_first(&format!("{why}\n"));
+        response = (*held).into();
     }
     let unseen = m.not_seen();
     if !unseen.is_empty() {

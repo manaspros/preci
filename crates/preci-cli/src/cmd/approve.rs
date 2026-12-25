@@ -109,7 +109,7 @@ pub fn approve(args: ApproveArgs) -> i32 {
             );
             0
         }
-        Err(e) => fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => fail(super::with_doctor(&e)),
     }
 }
 
@@ -122,7 +122,7 @@ fn approve_policy() -> i32 {
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     let replaced = match approve_replaced(&repo) {
         Ok(replaced) => replaced,

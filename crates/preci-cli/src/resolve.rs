@@ -164,7 +164,9 @@ pub(crate) fn read<T>(answer: git::Result<T>) -> Result<T> {
         let cause = cause.trim_end_matches('.');
         Unread(match e {
             // Says which command helps.
-            GitError::NotTrusted { .. } | GitError::Spawn(_) => format!("{cause}."),
+            GitError::NotTrusted { .. } | GitError::Spawn(_) | GitError::Filter { .. } => {
+                format!("{cause}.")
+            }
             _ => format!(
                 "git could not tell which checks count here: {cause}. Try again. If it happens again, run `preci doctor`."
             ),

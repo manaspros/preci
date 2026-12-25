@@ -12,7 +12,7 @@ use std::process::Stdio;
 
 use clap::Args;
 use preci_core::config::{CheckDef, parse_config};
-use preci_core::git::{NO_UPKEEP, PLAIN_OUTPUT, Repo, is_object_id};
+use preci_core::git::{NO_UPKEEP, PLAIN_OUTPUT, Repo, is_object_id, with_next_step};
 use preci_core::policy::{
     OrgPolicy, PolicyLayer, PolicySet, Quarantined, check_names, is_policy_file,
 };
@@ -70,7 +70,7 @@ struct Edit {
 
 fn run(args: &ProposeArgs) -> Outcome {
     let repo = open_repo()
-        .map_err(|e| format!("{e:#}. To see why, run `git status`."))?
+        .map_err(|e| with_next_step(&format!("{e:#}"), "To see why, run `git status`."))?
         .ok_or_else(|| NOT_A_REPO.trim_start_matches("preci: ").to_string())?;
     let route = Route::of(&repo);
     let edit = find_edit(&repo, &route.base)?;
