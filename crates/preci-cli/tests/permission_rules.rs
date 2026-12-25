@@ -512,7 +512,10 @@ fn it_says_which_rule_and_what_to_do() {
             .collect();
         assert_eq!(lines.len(), 1, "{}", did.said);
         assert!(
-            lines[0].contains(kind) && lines[0].ends_with(": npm test"),
+            lines[0].contains(kind)
+                && lines[0].contains("settings.json")
+                && lines[0].contains("in front of `preci --`")
+                && lines[0].ends_with(": npm test"),
             "{}",
             lines[0]
         );
@@ -551,18 +554,50 @@ fn rules_that_cannot_be_read_stop_it() {
     }
 }
 
-/// There an organization's rules can be in the registry of Windows. Only the variable is set here.
+/// The policies of Windows count in WSL only when an administrator switched that on. Here a folder
+/// stands for the drive of Windows. What its registry says is tested in `wsl.rs`.
 #[test]
-fn in_wsl_it_starts_nothing() {
+fn in_wsl_the_policies_of_windows_count_when_they_are_switched_on() {
     let desk = Desk::new();
-    let did = desk.run(Bash, "PRECI_TEST_WSL=1 preci -- npm test");
+    let folder = desk.path("drive/Program Files/ClaudeCode");
+    std::fs::create_dir_all(folder.join("managed-settings.d")).unwrap();
+    std::fs::create_dir_all(desk.path("drive/Windows/System32")).unwrap();
+    // `reg` as it answers when there is no such value.
+    let reg = if cfg!(windows) {
+        None
+    } else {
+        Some("#!/bin/sh\nexit 1\n")
+    };
+    if let Some(reg) = reg {
+        desk.program("drive/Windows/System32/reg.exe", reg);
+    }
+    let text = format!("PRECI_TEST_WSL='{}' preci -- npm test", desk.posix("drive"));
+    let rule = r#""permissions": {"deny": ["Bash(npm test)"]}"#;
+    let file = folder.join("managed-settings.json");
+    let extra = folder.join("managed-settings.d/a.json");
+
+    assert_eq!(desk.run(Bash, &text).started, ["npm test"], "no policies");
+    std::fs::write(&file, format!("{{{rule}}}")).unwrap();
+    assert_eq!(
+        desk.run(Bash, &text).started,
+        ["npm test"],
+        "not switched on"
+    );
+    std::fs::write(&extra, r#"{"wslInheritsWindowsSettings": true}"#).unwrap();
+    let did = desk.run(Bash, &text);
     assert_eq!((did.started.len(), did.code), (0, 2), "{}", did.said);
-    assert!(did.said.contains("registry of Windows"), "{}", did.said);
+    if cfg!(unix) {
+        assert!(did.said.contains("managed-settings.json"), "{}", did.said);
+    }
+    std::fs::write(&extra, r#"{"wslInheritsWindowsSettings": true, "#).unwrap();
+    let did = desk.run(Bash, &text);
+    assert_eq!((did.started.len(), did.code), (0, 2), "{}", did.said);
+    assert!(did.said.contains("can't be read"), "{}", did.said);
 }
 
-/// preci looks through many shells inside of each other, and with more it starts nothing at all.
+/// However many shells are inside of each other.
 #[test]
-fn it_finds_claude_behind_many_shells() {
+fn many_shells_hide_no_rule() {
     let desk = Desk::new();
     let nested = |n: usize| {
         format!(
@@ -570,31 +605,124 @@ fn it_finds_claude_behind_many_shells() {
              else (f $(($1 - 1)); exit $?); fi; }}; f {n}"
         )
     };
-    assert_eq!(desk.run(Bash, &nested(30)).started, ["npm test"]);
-    assert_eq!(desk.run(Bash, &nested(70)).code, 2);
-    desk.rule("deny", "Bash(npm test)");
     for n in [30, 70] {
+        desk.no_rules();
+        assert_eq!(desk.run(Bash, &nested(n)).started, ["npm test"]);
+        desk.rule("deny", "Bash(npm test)");
         let did = desk.run(Bash, &nested(n));
         assert_eq!((did.started.len(), did.code), (0, 2), "{n}: {}", did.said);
     }
 }
 
-/// The rules are those of Claude Code. A person in a terminal of their own has none.
+/// Nobody has to be found first. A person whose command matches a rule gets the same answer.
 #[test]
-fn a_person_is_not_affected() {
+fn a_person_gets_the_same_answer() {
     let mut desk = Desk::new();
     desk.claude = false;
-    desk.rule("deny", "Bash(npm test)");
-    let did = desk.run(Bash, "preci -- npm test");
-    assert_eq!(
-        (did.started, did.code),
-        (vec!["npm test".into()], 0),
-        "{}",
-        did.said
-    );
-    // Claude Code says that it is there, and can't be found.
-    let did = desk.run(Bash, "CLAUDECODE=1 preci -- npm test");
-    assert_eq!((did.started.len(), did.code), (0, 2), "{}", did.said);
+    // Not even with the variable that Claude Code sets, as in the terminal of an editor it started.
+    for text in ["preci -- npm test", "CLAUDECODE=1 preci -- npm test"] {
+        desk.no_rules();
+        let did = desk.run(Bash, text);
+        assert_eq!((did.started.len(), did.code), (1, 0), "{}", did.said);
+        desk.rule("deny", "Bash(npm test)");
+        let did = desk.run(Bash, text);
+        assert_eq!((did.started.len(), did.code), (0, 2), "{}", did.said);
+        assert!(did.said.contains("settings.json"), "{}", did.said);
+    }
+}
+
+/// The shell has ended long before preci starts, and nothing in the environment says who it was.
+#[test]
+fn a_command_in_the_background_keeps_to_the_rules() {
+    let desk = Desk::new();
+    std::fs::create_dir_all(desk.path("work/.claude")).unwrap();
+    let out = desk.posix("out");
+    let clear = "unset CLAUDECODE CLAUDE_PID CLAUDE_CODE_SESSION_ID AI_AGENT;";
+    let mut cases = vec![
+        (
+            Bash,
+            format!("{clear} (sleep 1; preci -- npm test; echo end) > '{out}' 2>&1 &"),
+        ),
+        (
+            Bash,
+            format!("{clear} sleep 1 && preci -- npm test > '{out}' 2>&1 && echo end >> '{out}' &"),
+        ),
+        (
+            Bash,
+            format!("{clear} nohup sh -c 'sleep 1; preci -- npm test; echo end' > '{out}' 2>&1 &"),
+        ),
+        (
+            Bash,
+            format!("(sleep 1; preci -- npm test; echo end) > '{out}' 2>&1 &"),
+        ),
+    ];
+    if cfg!(windows) {
+        let bat = format!(
+            "@ping -n 2 127.0.0.1 >nul\r\n@preci -- npm test >\"{out}\" 2>&1\r\n@echo end>>\"{out}\"\r\n"
+        );
+        desk.write("work/late.bat", &bat.replace(&out, &out.replace('/', "\\")));
+        cases.push((
+            PowerShell,
+            "$env:CLAUDECODE = ''; $env:CLAUDE_PID = ''; Start-Process cmd '/c start /b late.bat' -WindowStyle Hidden".into(),
+        ));
+    }
+    let settings = ["home/.claude/settings.json", "work/.claude/settings.json"];
+    for (shell, text) in cases {
+        for denied in [None, Some(settings[0]), Some(settings[1])] {
+            for file in settings {
+                let _ = std::fs::remove_file(desk.path(file));
+            }
+            if let Some(file) = denied {
+                desk.write(file, r#"{"permissions": {"deny": ["Bash(npm test)"]}}"#);
+            }
+            let _ = std::fs::remove_file(desk.path("out"));
+            desk.run(shell, &text);
+            let since = std::time::Instant::now();
+            let said = loop {
+                let said = std::fs::read_to_string(desk.path("out")).unwrap_or_default();
+                if said.contains("end") || said.contains("nothing was started") {
+                    break said;
+                }
+                assert!(since.elapsed().as_secs() < 40, "{text}: {said}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            let started = desk.path("notes").exists();
+            assert_eq!(started, denied.is_none(), "{denied:?} {text}: {said}");
+            // The next round removes what this one still writes.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+}
+
+/// preci never sees these parts of a line, so what is left of the rule counts.
+#[test]
+fn a_rule_with_more_than_a_command_still_counts() {
+    let cases = [
+        ("Bash(CI=1 npm test)", "CI=1 preci -- npm test"),
+        (
+            "Bash(NODE_ENV=production npm *)",
+            "NODE_ENV=production preci -- npm run deploy",
+        ),
+        ("Bash(npm * > *)", "preci -- npm run x > ../oo"),
+        ("Bash(npm test 2>&1*)", "preci -- npm test 2>&1"),
+        ("Bash(npm test | tee *)", "preci -- npm test | cat"),
+    ];
+    each(&cases, |desk, (rule, text)| {
+        desk.no_rules();
+        if desk.run(Bash, text).started.is_empty() {
+            return Err(format!("{text} never starts anything"));
+        }
+        desk.rule("deny", rule);
+        let did = desk.run(Bash, text);
+        match did.started.is_empty() {
+            true => Ok(()),
+            false => Err(format!("{rule}: {text} started {:?}", did.started)),
+        }
+    });
+    // And no more than that.
+    let desk = Desk::new();
+    desk.rule("deny", "Bash(CI=1 cargo * > *)");
+    assert_eq!(desk.run(Bash, "preci -- npm test").started, ["npm test"]);
 }
 
 /// What people type every day, with a rule about something else.
@@ -686,6 +814,8 @@ fn daily_commands_start() {
         ("preci -- npm test", "npm test"),
         ("preci -- eslint src", "eslint src"),
         ("preci -- npx tsc --noEmit", "npx tsc"),
+        ("preci -- timeout 600 npm test", "npm test"),
+        ("preci -- nice -n 5 npm test", "npm test"),
         ("git checkout x -- src/a.rs; tool y", "tool y"),
     ] {
         cases.push((Bash, "Read(./.env)", text, started));

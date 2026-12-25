@@ -42,6 +42,20 @@ pub fn system_home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+/// The home folder of whoever runs the tests, and `None` outside of them. The temporary folders of
+/// Windows are in it, so what is there must not count for a test.
+pub fn home_of_the_tester() -> Option<PathBuf> {
+    let is_test = cfg!(debug_assertions) && std::env::var_os("PRECI_TEST_USER_HOME").is_some();
+    is_test.then(dirs::home_dir)?
+}
+
+/// The name of the user as the system knows it.
+#[cfg(unix)]
+pub fn system_user_name() -> Option<String> {
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid()).ok()??;
+    Some(user.name)
+}
+
 /// The config directory preci installs into (the manifest is `<config_dir>/preci/installed.json`).
 ///
 /// This is `APPDATA` on Windows and `dirs::config_dir()` elsewhere, unless the environment

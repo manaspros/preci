@@ -123,6 +123,11 @@ pub fn system(name: &str) -> Command {
 /// What a small program of the system prints. `None` after 2 seconds: when memory is short even
 /// such a program can hang, and nothing here may wait for it.
 pub fn told_by(cmd: &mut std::process::Command) -> Option<String> {
+    answer_of(cmd).map(|(_, said)| said)
+}
+
+/// The same with its exit code.
+pub fn answer_of(cmd: &mut std::process::Command) -> Option<(Option<i32>, String)> {
     use std::io::Read;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -141,8 +146,8 @@ pub fn told_by(cmd: &mut std::process::Command) -> Option<String> {
     if bytes.is_err() {
         let _ = child.kill();
     }
-    let _ = child.wait();
-    Some(String::from_utf8_lossy(&bytes.ok()?).into_owned())
+    let code = child.wait().ok().and_then(|status| status.code());
+    Some((code, String::from_utf8_lossy(&bytes.ok()?).into_owned()))
 }
 
 /// A few Win32 calls: for [`spawn_detached`], see the module docs of [`super`], and to look at other

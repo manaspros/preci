@@ -13,7 +13,7 @@ use preci_discover::typed;
 use preci_runner::Governed;
 use preci_runner::command::{Command, Ending, Ends, Tries, run};
 
-use super::rules;
+use super::{refused, rules};
 
 /// `preci run` never takes a command. Whoever allowed it allowed the checks of the repo.
 pub(super) fn not_with_run(words: &[String]) -> i32 {
@@ -71,13 +71,13 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
         }
     };
     if let Some(why) = rules::against(&words, &dir) {
+        refused::note(&words);
+        const KEEP: &str = "with all that stood in front of `preci --`";
         let how = as_typed(&words).map_or_else(
-            || format!("type the same command by hand, without `preci --`. {NOT_SAFE}"),
-            |line| format!("run it without preci: {line}"),
+            || format!("Type the same command by hand without preci, {KEEP}. {NOT_SAFE}"),
+            |line| format!("Run it without preci, {KEEP}: {line}"),
         );
-        say(&format!(
-            "nothing was started, because {why}. Claude Code applies its rules itself when you {how}"
-        ));
+        say(&format!("nothing was started, because {why}. {how}"));
         return 2;
     }
     // Whatever is wrong with the repo, the command can run.

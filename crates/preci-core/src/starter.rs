@@ -112,19 +112,15 @@ impl Starter {
 
 /// Every process above this one, nearest first, also those behind the first program that is no shell.
 /// Where the way up ends before one that is `wanted`, the table of Git Bash may know how it goes on.
-/// The second value says that there can be more: the system gave no answer, or there are too many.
-pub fn everyone_above(wanted: impl Fn(&Process) -> bool) -> (Vec<Process>, bool) {
-    const FAR: usize = 64;
+pub fn everyone_above(wanted: impl Fn(&Process) -> bool) -> Vec<Process> {
+    const FAR: usize = 256;
     let top = top_for_tests();
     let mut all: Vec<Process> = Vec::new();
     let mut next = parent_of_this();
     while all.len() < FAR {
         if next.is_none() && !all.iter().any(&wanted) {
-            // A busy computer answers late, or while a process starts or ends.
-            let Some(found) = past_a_gap(&all).or_else(|| past_a_gap(&all)) else {
-                return (all, true);
-            };
-            next = found;
+            // A busy computer answers late.
+            next = past_a_gap(&all).or_else(|| past_a_gap(&all));
         }
         let Some((process, parent)) = next.filter(|(p, _)| Some(p.id) != top) else {
             break;
@@ -132,8 +128,7 @@ pub fn everyone_above(wanted: impl Fn(&Process) -> bool) -> (Vec<Process>, bool)
         next = parent.and_then(|id| look(id, Some(&process)));
         all.push(process);
     }
-    let more = all.len() == FAR;
-    (all, more)
+    all
 }
 
 /// A process that is no parent of this one, if it is there.
@@ -153,49 +148,28 @@ fn top_for_tests() -> Option<u32> {
 }
 
 /// When a program of Git Bash starts another one in its own place, as `env` in a script, Windows only
-/// knows a parent that has ended. The `ps` beside such a program knows the real one. `None` when it
-/// doesn't say, and `Some(None)` when nobody is above.
+/// knows a parent that has ended. The `ps` beside such a program knows the real one.
 #[cfg(windows)]
-fn past_a_gap(all: &[Process]) -> Option<Option<(Process, Option<u32>)>> {
-    use crate::proc::windows::program_file;
-    let Some(tool) = all.iter().find_map(|p| {
-        let file = program_file(&p.handle)?.with_file_name("ps.exe");
-        (file.with_file_name("msys-2.0.dll").is_file() && file.is_file()).then_some(file)
-    }) else {
-        return Some(None);
-    };
+fn past_a_gap(all: &[Process]) -> Option<(Process, Option<u32>)> {
+    let tool = crate::proc::windows::program_file(&all.last()?.handle)?.with_file_name("ps.exe");
+    if !tool.with_file_name("msys-2.0.dll").is_file() || !tool.is_file() {
+        return None;
+    }
     let table = crate::proc::told_by(&mut crate::proc::command(tool))?;
     let mut known: Vec<u32> = all.iter().map(|p| p.id).collect();
     known.push(std::process::id());
-    match next_above(&table, &known)? {
-        Some(id) => look_before(id, u64::MAX).map(Some),
-        None => Some(None),
-    }
+    look_before(next_above(&table, &known)?, u64::MAX)
 }
 
-#[cfg(target_os = "linux")]
-fn past_a_gap(_all: &[Process]) -> Option<Option<(Process, Option<u32>)>> {
-    Some(None)
-}
-
-/// Only `ps` can have failed: nobody there has a parent that isn't there.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn past_a_gap(all: &[Process]) -> Option<Option<(Process, Option<u32>)>> {
-    let above = match all.last() {
-        Some(last) => status(last.id)?.0,
-        None => std::os::unix::process::parent_id(),
-    };
-    if above <= 1 {
-        return Some(None);
-    }
-    look(above, None).map(Some)
+#[cfg(unix)]
+fn past_a_gap(_all: &[Process]) -> Option<(Process, Option<u32>)> {
+    None
 }
 
 /// The first parent of the `known` processes that isn't known, by the numbers of Windows. The columns
-/// are PID, PPID, PGID and WINPID, with a letter in front when the process waits. `Some(None)` when the
-/// way ends at one that Git Bash didn't start, and `None` when a line is missing.
+/// are PID, PPID, PGID and WINPID, with a letter in front when the process waits.
 #[cfg(windows)]
-fn next_above(table: &str, known: &[u32]) -> Option<Option<u32>> {
+fn next_above(table: &str, known: &[u32]) -> Option<u32> {
     let rows: Vec<[u32; 3]> = table
         .lines()
         .filter_map(|line| {
@@ -205,20 +179,16 @@ fn next_above(table: &str, known: &[u32]) -> Option<Option<u32>> {
             Some([id, parent, numbers.nth(1)?])
         })
         .collect();
-    let mut end = None;
-    for mut row in rows.iter().filter(|r| known.contains(&r[2])) {
-        while known.contains(&row[2]) {
-            if row[1] <= 1 {
-                end = Some(None);
-                break;
+    let mut starts = rows.iter().filter(|r| known.contains(&r[2]));
+    starts.find_map(|mut row| {
+        for _ in 0..rows.len() {
+            row = rows.iter().find(|r| r[0] == row[1])?;
+            if !known.contains(&row[2]) {
+                return Some(row[2]);
             }
-            row = rows.iter().find(|r| r[0] == row[1] && r[0] != row[0])?;
         }
-        if !known.contains(&row[2]) {
-            return Some(Some(row[2]));
-        }
-    }
-    end
+        None
+    })
 }
 
 impl Process {
@@ -247,7 +217,7 @@ impl Process {
     }
 
     /// The folder it is in, and those of the variables `names` that its own environment has. `None`
-    /// when the system doesn't say where it is.
+    /// when the system doesn't say both.
     pub fn folder_and<'a>(
         &self,
         names: &[&'a str],
@@ -272,7 +242,7 @@ use crate::proc::windows::folder_and_variables;
 #[cfg(target_os = "linux")]
 fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
     let folder = std::fs::read_link(format!("/proc/{id}/cwd")).ok()?;
-    let all = std::fs::read(format!("/proc/{id}/environ")).unwrap_or_default();
+    let all = std::fs::read(format!("/proc/{id}/environ")).ok()?;
     let all = String::from_utf8_lossy(&all);
     Some((folder, all.split('\0').map(String::from).collect()))
 }
@@ -285,9 +255,13 @@ fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
     let said = crate::proc::told_by(lsof.args(["-a", "-d", "cwd", "-F", "n", "-p", &id]))?;
     let folder = said.lines().find_map(|l| l.strip_prefix('n'))?.into();
     let mut ps = crate::proc::system("ps");
-    let said = crate::proc::told_by(ps.args(["-E", "-ww", "-o", "command=", "-p", &id]));
+    let said = crate::proc::told_by(ps.args(["-E", "-ww", "-o", "command=", "-p", &id]))?;
+    // Without the right to see it, `ps` only prints the command line.
+    if !said.contains(" PATH=") && !said.contains(" HOME=") {
+        return None;
+    }
     let mut all: Vec<String> = Vec::new();
-    for word in said.unwrap_or_default().trim_end().split(' ') {
+    for word in said.trim_end().split(' ') {
         let is_new = word.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
@@ -550,25 +524,11 @@ mod tests {
                      \x20   33520   33515   33515      83976  ?         197609 05:14:40 /c/preci\n\
                      I   33515   33501   33515      53876  ?         197609 05:14:39 /usr/bin/bash\n\
                      \x20   33501       1   33501        700  ?         197609 05:14:39 /usr/bin/bash\n";
-        assert_eq!(next_above(table, &[83976]), Some(Some(53876)));
-        assert_eq!(next_above(table, &[82884, 83976, 53876]), Some(Some(700)));
-        assert_eq!(
-            next_above(table, &[83976, 53876, 700]),
-            Some(None),
-            "the end"
-        );
-        // A table that doesn't have these, or not the one above, is no end.
+        assert_eq!(next_above(table, &[83976]), Some(53876));
+        assert_eq!(next_above(table, &[82884, 83976, 53876]), Some(700));
+        assert_eq!(next_above(table, &[83976, 53876, 700]), None);
         assert_eq!(next_above(table, &[1]), None);
         assert_eq!(next_above("", &[1]), None);
-        let cut = table.lines().take(3).collect::<Vec<_>>().join("\n");
-        assert_eq!(
-            next_above(
-                table.replace("33501       1", "33501       7").as_str(),
-                &[700]
-            ),
-            None
-        );
-        assert_eq!(next_above(&cut, &[53876]), None);
     }
 
     #[test]

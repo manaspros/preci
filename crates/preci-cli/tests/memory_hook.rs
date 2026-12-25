@@ -449,6 +449,26 @@ fn the_hooks_leave_the_rules_behind_preci_to_preci() {
     }
 }
 
+/// The hook and `preci --` can see different settings, when a file changed in between. Then one would
+/// send Claude to the other for ever.
+#[test]
+fn a_command_that_preci_refused_is_not_changed_again() {
+    let desk = Desk::new();
+    let settings = "home/.claude/settings.json";
+    let _ = std::fs::remove_file(desk.path(settings));
+    assert_eq!(desk.ask("npm test", "default"), safe("npm test"));
+    desk.write(settings, &rules("deny", "Bash(npm test)"));
+    let mut cmd = desk.command();
+    let out = cmd.args(["--", "npm", "test"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    std::fs::remove_file(desk.path(settings)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(desk.ask("npm test", "default"), Did::Nothing);
+    }
+    // Only this one, and not for ever.
+    assert_eq!(desk.ask("npm run build", "default"), safe("npm run build"));
+}
+
 /// More brackets than the stack of a program can take, with a push behind them.
 #[test]
 fn deep_brackets_do_not_end_the_hook() {
@@ -474,18 +494,22 @@ fn in_powershell_two_dashes_leave_the_command_alone() {
     assert_eq!(desk.did(&payload), Did::Nothing);
 }
 
-/// In WSL an organization's rules can be in the registry of Windows, where preci can't look.
+/// In WSL the policies of Windows only count when an administrator switched that on.
 #[test]
-fn in_wsl_the_command_stays_as_it_is() {
+fn in_wsl_policies_of_windows_that_cannot_be_read_leave_the_command_alone() {
     let desk = Desk::new();
-    let did = |command: &str, wsl: &str| {
-        let payload = desk.payload(command, "default");
+    let folder = desk.path("drive/Program Files/ClaudeCode");
+    std::fs::create_dir_all(&folder).unwrap();
+    let did = || {
+        let payload = desk.payload("npm test", "default");
         let mut cmd = desk.command();
-        cmd.env("PRECI_TEST_WSL", wsl);
+        cmd.env("PRECI_TEST_WSL", desk.path("drive"));
         read(&desk.send(cmd, &payload.to_string()), &payload)
     };
-    assert_eq!(did("npm test", "0"), safe("npm test"));
-    assert_eq!(did("npm test", "1"), Did::Nothing);
+    assert_eq!(did(), safe("npm test"));
+    let broken = r#"{"wslInheritsWindowsSettings": true, "#;
+    std::fs::write(folder.join("managed-settings.json"), broken).unwrap();
+    assert_eq!(did(), Did::Nothing);
 }
 
 /// The local settings of a worktree are those of the main checkout.

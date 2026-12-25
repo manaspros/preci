@@ -335,6 +335,12 @@ pub(super) fn is_known(root: &Path, dir: &Path, words: &[String]) -> bool {
         ("uv" | "poetry", Some("run")) => 2,
         _ => 0,
     };
+    // `timeout -k 5 600 npm test`. A value that is no number is a doubt.
+    if ["timeout", "nice", "nohup", "time", "stdbuf"].contains(&name.as_str()) {
+        let own = |w: &&String| w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit());
+        let at = 1 + words[1..].iter().take_while(own).count();
+        return at < words.len() && is_known(root, dir, &words[at..]);
+    }
     if behind > 0 && words.len() > behind {
         return is_known(root, dir, &words[behind..]);
     }
@@ -478,6 +484,10 @@ mod tests {
             "uv|run|pytest",
             "eslint|src",
             "pnpm|exec|eslint|src",
+            "timeout|600|npm|test",
+            "timeout|-k|5|600s|npm|test",
+            "nice|-n|5|cargo|build",
+            "nohup|make",
         ] {
             assert!(known(text), "{text}");
         }
@@ -493,6 +503,8 @@ mod tests {
             "bash|-c|npm test",
             "git|status",
             "docker",
+            "timeout|600|cat|x",
+            "timeout|600",
         ] {
             assert!(!known(text), "{text}");
         }

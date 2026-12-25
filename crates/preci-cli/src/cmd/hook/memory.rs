@@ -6,7 +6,8 @@
 //! a command only when it has read all rules that could be about it and found none. Where the rules
 //! are in the way but let the command run, Claude gets one line that names the safe command.
 //! Otherwise, and whenever something can't be read, nothing happens. `preci --` itself keeps to the
-//! rules as well ([`crate::cmd::rules::against`]). So a command that it would not start isn't changed.
+//! rules as well, and this hook asks the same ([`crate::cmd::rules::Rules`]). So a command that it would not start,
+//! or that it did not start, isn't changed.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +15,8 @@ use preci_agents::claude::hook::HookResponse;
 use preci_discover::typed::{self, Syntax};
 use serde_json::{Map, Value, json};
 
-use crate::cmd::rules::{self, Places, Rules};
+use crate::cmd::refused;
+use crate::cmd::rules::{self, Rules};
 
 pub(super) fn hook(stdin: &str) -> i32 {
     super::quiet_panics();
@@ -49,12 +51,13 @@ fn answer(stdin: &str) -> Option<HookResponse> {
     let safe = format!("{} -- {}", this_preci(found.syntax)?, found.text);
     let old = [found.text.clone(), found.words.join(" ")];
     let new = [safe.clone(), format!("preci -- {}", found.text)];
-    let rules = Rules::read(&Places::here(&found.cwd)).ok()?;
+    let rules = Rules::here(&found.cwd).ok()?;
     if rules.sandbox
         || rules.against(&found.words, &found.cwd).is_some()
         || rules.stand_against(&old)
         || rules.stand_against(&new)
         || rules::told_by_flags()
+        || refused::was(&found.words)
     {
         return None;
     }
