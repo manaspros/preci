@@ -968,7 +968,7 @@ impl Ctx<'_> {
                 if tree.is_none() {
                     lines.insert(0, NO_FILES_ID.to_string());
                 }
-                lines.extend(left_alone);
+                lines.extend(left_alone.iter().cloned());
                 lines
             },
             worktree: (self.opts.at.is_none()).then(|| crate::fix::state::key(&self.repo.root)),
@@ -994,6 +994,8 @@ impl Ctx<'_> {
             }
         }
         notes.extend(self.remarks.ran_anyway(&report.checks));
+        // The human view shows `notes`, the agent's shows `checks_notes`.
+        notes.extend(left_alone);
         let exit_code = report.exit_code();
         save_report(
             &self.run_dir,

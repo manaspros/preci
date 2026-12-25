@@ -391,3 +391,20 @@ fn a_branch_name_from_the_server_writes_no_replacement_ref() {
     let refs = git(&server.work(), &["for-each-ref", "refs/replace"]);
     assert_eq!(refs, "", "{said}");
 }
+
+/// A person in a terminal reads the human view, which shows other lines than an agent's.
+#[test]
+fn a_person_is_told_about_a_report_that_is_left_alone() {
+    let world = World::new();
+    let file = world.outside();
+    world.check(&report("../home/id_key"));
+    let mut cmd = preci_command();
+    let out = cmd
+        .current_dir(world.repo())
+        .arg("run")
+        .env("PRECI_HUMAN", "1");
+    let out = out.output().unwrap();
+    let said = text(&out);
+    kept(&file);
+    left_alone(&said, out.status.code(), &["../home/id_key", "leads out"]);
+}
