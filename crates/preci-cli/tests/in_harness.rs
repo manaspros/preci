@@ -375,7 +375,9 @@ fn a_person_says_yes_and_it_is_written_down() {
         desk.preci(&["status"])
             .contains("2 commands approved in Claude Code 2.1.358")
     );
-    // The next run names it, and the one after that doesn't.
+    // The next run names it, to the agent too, and the one after that doesn't.
+    let run = desk.preci(&["run", "--fresh", "--agent"]);
+    assert!(run.contains("new since the last run"), "{run}");
     let run = desk.preci(&["run", "--fresh"]);
     assert!(
         run.contains("new since the last run: 2 commands approved in Claude Code"),
@@ -785,7 +787,7 @@ fn hooks_that_cant_be_read_stop_it() {
     fs::remove_file(desk.path("home/.claude/settings.json")).unwrap();
 
     let plan = desk.plan(&["claude"], claude(), &[waiting()]);
-    let did = desk.play_with(&plan, &["--skip", "--settings x.json"]);
+    let did = desk.play_with(&plan, &["--skip", "--settings=x.json"]);
     desk.assert_refused(&did[0], "on its command line");
     let plugin = desk.path("plugin");
     fs::create_dir_all(plugin.join("hooks")).unwrap();

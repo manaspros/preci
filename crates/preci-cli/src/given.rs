@@ -61,6 +61,8 @@ pub struct Given {
     pub at: String,
     pub what: String,
     pub how: String,
+    /// Not at a terminal, so an agent had a hand in it.
+    in_harness: bool,
 }
 
 impl std::fmt::Display for Given {
@@ -79,6 +81,7 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
         found.push(Given {
             at,
             what: count_of(commands, "command"),
+            in_harness: via.harness.is_some(),
             how: via.to_string(),
         });
     }
@@ -90,6 +93,7 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
                 shared.map(crate::shared::shown).unwrap_or_default(),
                 commit.get(..7).unwrap_or(&commit)
             ),
+            in_harness: via.harness.is_some(),
             how: via.to_string(),
         });
     }
@@ -102,6 +106,7 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
                     count_of(approval.flags.len(), "guard finding"),
                     approval.run
                 ),
+                in_harness: via.harness.is_some(),
                 how: via.to_string(),
             });
         }
@@ -119,12 +124,15 @@ fn told_file(paths: &PreciPaths, agent: bool) -> PathBuf {
 }
 
 /// The approvals that no run in `repo` has named yet, to a person or to an `agent`. After this they
-/// count as named. An agent that hears of one doesn't keep it from the person.
+/// count as named. An agent that hears of one doesn't keep it from the person. It hears only of those
+/// from a harness, so that a good push after an approval at a terminal stays silent.
 pub fn news(repo: &Repo, shared: Option<&RepoName>, agent: bool) -> Vec<String> {
     let file = told_file(&PreciPaths::for_repo(repo), agent);
     let told = std::fs::read_to_string(&file).unwrap_or_default();
     let told: BTreeSet<&str> = told.lines().collect();
-    let now: Vec<String> = all(repo, shared).iter().map(Given::to_string).collect();
+    let mut now = all(repo, shared);
+    now.retain(|given| given.in_harness || !agent);
+    let now: Vec<String> = now.iter().map(Given::to_string).collect();
     let new: Vec<&String> = now.iter().filter(|g| !told.contains(g.as_str())).collect();
     if new.is_empty() {
         return Vec::new();
