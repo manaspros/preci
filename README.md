@@ -23,8 +23,8 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
 **Pay less**
 
 - **A push that fails here costs $0.** It stops before a hosted run starts.
-- **Jobs that passed here can skip GitHub**, one by one, with [`preci hosted`](docs/guides/ci-cost.md#stop-paying-twice).
-  It writes the change of your workflows for you.
+- **Passed commits can skip hosted CI**, with [`signoff`](docs/getting-started/team.md#let-hosted-ci-skip-passed-commits),
+  if every required check runs on your laptop.
 - **See what you saved.** `stats` estimates the hosted minutes of stopped pushes.
 
 **Save tokens**
@@ -68,7 +68,7 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
 
 <p align="center"><sub>A real commit from building preci: one line in <code>Cargo.toml</code> twice. Cost at GitHub's list price.</sub></p>
 
-A push that passes still starts your hosted workflows, unless you use `preci hosted`. Releases and deploys
+A push that passes still starts your hosted workflows, unless you add `signoff`. Releases and deploys
 stay hosted. On public repos GitHub's standard runners are free: you save time, not money.
 
 <details>
@@ -149,7 +149,7 @@ Optional: many repos can use the checks of one git repo. [Set up a team](docs/ge
 
 - **New.** Mostly run on Windows so far. The code builds for macOS and Linux.
 - **Not all of CI.** Steps that preci doesn't know stay hosted, with the reason.
-- **Not proof.** Anyone who can write to the repo can tell GitHub that a commit passed. An optional
+- **Not proof.** Anyone can write the signoff line by hand. An optional
   [server](docs/getting-started/org-self-host.md) signs results.
 - **Not a sandbox.** Checks run with your permissions, and only on your operating system.
 - **Not a lock.** `git push --no-verify` skips the git hook.
