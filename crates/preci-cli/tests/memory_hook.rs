@@ -279,7 +279,9 @@ fn only_certain_commands_are_changed_and_exactly_so() {
 fn a_preci_that_is_not_on_the_path_is_called_by_its_own() {
     let desk = Desk::new();
     let mut payload = desk.payload("npm test", "default");
-    let preci = preci_exe().to_string_lossy().into_owned();
+    // cargo-nextest names it with both kinds of slashes on Windows.
+    let preci: std::path::PathBuf = preci_exe().components().collect();
+    let preci = preci.to_string_lossy().into_owned();
     let posix = preci.replace('\\', "/");
     for (tool, start) in [
         ("Bash", format!("'{posix}'")),
