@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use preci_core::git::Repo;
+use preci_core::git::{Repo, is_object_id};
 
 use crate::cmd::signoff::ask_remote;
 use crate::resolve::no_common_commit;
@@ -37,12 +37,16 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
             }
         }
     }
+    let branch = branch.filter(|name| repo.is_branch_ref(name));
+    let tip = tip.filter(|id| is_object_id(id));
     let (Some(branch), Some(tip)) = (branch, tip) else {
         return Err(format!(
             "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
         ));
     };
     if !has_commit(repo, tip) {
+        // Nothing after the colon: the fetch writes no ref.
+        let spec = format!("{branch}:");
         let fetch = [
             "fetch",
             "--quiet",
@@ -50,8 +54,9 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
             "--no-write-fetch-head",
             "--no-recurse-submodules",
             "--refmap=",
+            "--end-of-options",
             remote,
-            branch,
+            &spec,
         ];
         ask_remote(repo, &fetch, FETCH_TIMEOUT)
             .filter(|_| has_commit(repo, tip))
@@ -83,4 +88,60 @@ pub(crate) fn is_shallow(repo: &Repo) -> bool {
     let mut ask = repo.command();
     let out = ask.args(["rev-parse", "--is-shallow-repository"]).output();
     out.is_ok_and(|o| o.stdout.starts_with(b"true"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use preci_testkit::{fake_tool_path, sandboxed};
+    use std::path::Path;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = sandboxed("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// The name of the default branch is the server's to choose, and it becomes part of a fetch.
+    #[test]
+    fn a_branch_name_from_the_server_that_names_a_local_ref_is_not_fetched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = (tmp.path().join("remote.git"), tmp.path().join("work"));
+        for dir in [&bare, &work] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let address = bare.display().to_string().replace('\\', "/");
+        git(&work, &["remote", "add", "origin", &address]);
+        git(&work, &["push", "-q", "origin", "main"]);
+        git(&work, &["branch", "victim"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        git(&work, &["push", "-q", "origin", "HEAD:refs/heads/q"]);
+        git(&work, &["reset", "-q", "--hard", "HEAD~1"]);
+        git(&work, &["update-ref", "-d", "refs/remotes/origin/q"]);
+        git(&work, &["reflog", "expire", "--expire=now", "--all"]);
+        git(&work, &["gc", "-q", "--prune=now"]);
+        let proxy = fake_tool_path().display().to_string().replace('\\', "/");
+        git(
+            &work,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("\"{proxy}\" --upload-pack-head refs/heads/q:refs/heads/victim"),
+            ],
+        );
+        let before = git(&work, &["rev-parse", "victim"]);
+        let repo = Repo::discover(&work).unwrap().unwrap();
+        let said = fetch_tip(&repo);
+        assert_eq!(git(&work, &["rev-parse", "victim"]), before, "{said:?}");
+        assert!(said.is_err(), "{said:?}");
+    }
 }

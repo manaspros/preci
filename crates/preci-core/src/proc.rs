@@ -27,6 +27,7 @@
 
 use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 /// The variables that tie git to one repository: `git rev-parse --local-env-vars` without
@@ -66,8 +67,23 @@ pub fn tripwire(wire: &str) {
 
 /// `Command::new(program)` without git's repo-local variables. Use this for every child.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let git = Path::new(program.as_ref()).file_stem() == Some(OsStr::new("git"));
     let mut cmd = Command::new(program);
     clear_repo_env(&mut cmd);
+    // A replacement ref shows other content under the id of a commit or a file, and what preci
+    // trusts it looks up by id.
+    if git {
+        cmd.arg("--no-replace-objects");
+        // These change what a path means to git, and git sets them for its hooks.
+        for var in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            cmd.env_remove(var);
+        }
+    }
     cmd
 }
 

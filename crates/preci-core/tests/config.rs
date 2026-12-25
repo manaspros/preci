@@ -182,3 +182,46 @@ fn a_fix_that_cannot_work_is_a_config_error() {
         );
     }
 }
+
+/// What preci may write or delete is inside the repo, read the same way on every system, but for
+/// the names that only Windows reads another way.
+#[test]
+fn paths_that_preci_writes_stay_in_the_repo() {
+    use preci_core::inside::why_outside;
+    use std::path::Path;
+    let outside = |base: Option<&str>, path: &str| {
+        why_outside(base.map(Path::new), Path::new(path)).is_some()
+    };
+    for path in [
+        "..",
+        "../a.xml",
+        "a/../../b.xml",
+        "/etc/x",
+        "\\\\host\\share\\x",
+        "\\\\?\\C:\\x",
+    ] {
+        assert!(outside(None, path), "{path}");
+    }
+    for path in [".preci/out/a.xml", "./a.xml", "a/../b.xml", "nulls.xml"] {
+        assert!(!outside(None, path), "{path}");
+    }
+    for path in ["C:x", "NUL", "com\u{b9}", "out/aux.xml", "a:b", "x./y"] {
+        assert_eq!(outside(None, path), cfg!(windows), "{path}");
+    }
+    // Counted from `cwd`.
+    assert!(!outside(Some("web"), "../out/a.xml"));
+    assert!(outside(Some("web"), "../../a.xml"));
+}
+
+/// Only "there is nothing" counts as nothing. A name that can't be looked at is refused.
+#[test]
+fn a_path_that_can_not_be_looked_at_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = match cfg!(windows) {
+        true => "a<b".to_string(),
+        false => "a".repeat(300),
+    };
+    let path = std::path::PathBuf::from(format!("{name}/x.xml"));
+    let said = preci_core::inside::resolve(dir.path(), None, &path);
+    assert_eq!(said, Err("can't be looked at"));
+}
