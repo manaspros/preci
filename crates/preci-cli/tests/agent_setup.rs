@@ -100,6 +100,65 @@ fn an_agent_sees_the_scripts_and_cannot_pick_a_harmful_one() {
     assert!(not_taken.contains("publishes"), "{found}");
 }
 
+/// A person says yes to the text that they read. Another text at that moment is shown again.
+#[test]
+fn a_pick_is_for_the_text_that_was_shown() {
+    let fx = fixture("empty");
+    let dir = fx.dir.path();
+    let script = |text: &str| {
+        let package = serde_json::json!({"scripts": {"test": text}});
+        fx.write("package.json", &package.to_string());
+    };
+    let offer = || {
+        let (_, v) = preci(dir, &["setup", "--agent"]);
+        v["found"]["can_pick"][0].clone()
+    };
+    let pick = |command: &str| {
+        let words = command.split(' ').skip(1);
+        let mut cmd = preci_testkit::preci_command();
+        cmd.args(words).current_dir(dir).stdin(Stdio::null());
+        let out = cmd.output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    script("acme-prepare && jest");
+    let shown = offer();
+    assert_eq!(shown["shown_whole"], true, "{shown}");
+    let command = shown["pick"].as_str().unwrap();
+
+    script("other-tool --all && jest");
+    let (good, said) = pick(command);
+    assert!(!good, "{said}");
+    assert!(said.contains("other-tool --all"), "{said}");
+    assert!(!dir.join(".preci.yml").exists());
+
+    script("acme-prepare && jest");
+    let (good, said) = pick(command);
+    assert!(good, "{said}");
+    let saved = std::fs::read_to_string(dir.join(".preci.yml")).unwrap();
+    assert!(saved.contains("npm"), "{saved}");
+}
+
+/// The end of a long script may be the part that matters.
+#[test]
+fn a_text_that_is_cut_says_so() {
+    let fx = fixture("empty");
+    let long: String = (0..400).map(|i| format!("acme-{i}\n")).collect();
+    fx.write("scripts/test.sh", &long);
+    fx.write(
+        "package.json",
+        r#"{"scripts":{"test":"bash scripts/test.sh && jest"}}"#,
+    );
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    let offer = &v["found"]["can_pick"][0];
+    assert_eq!(offer["shown_whole"], false, "{offer}");
+    assert_eq!(offer["sensible"], false, "{offer}");
+    assert!(offer["runs"].to_string().contains("too long"), "{offer}");
+}
+
 #[test]
 fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     let fx = fixture("empty");

@@ -349,16 +349,7 @@ fn what_is_known_through_every_level_still_runs() {
         files.push((CI, &ci));
         here(&files)
     };
-    for text in [
-        "jest",
-        "cross-env CI=1 NODE_ENV=test jest --coverage",
-        "npm run unit && tsc --noEmit",
-        "run-s unit",
-        "concurrently \"npm:unit\" \"tsc --noEmit\"",
-        "sh -c 'jest'",
-        "dotenv -e .env.test -- jest",
-        "prisma generate && vitest run",
-    ] {
+    for text in ["jest --coverage", "npm run unit && tsc --noEmit"] {
         let text = package(&[("test", text), ("unit", "mocha")]);
         assert_eq!(
             runs(&[("package.json", &text)]),
@@ -366,9 +357,27 @@ fn what_is_known_through_every_level_still_runs() {
             "{text}"
         );
     }
+    // Nothing in them does harm, but more than the grammar has. A person is asked.
+    for text in [
+        "cross-env CI=1 NODE_ENV=test jest --coverage",
+        "run-s unit",
+        "concurrently \"npm:unit\" \"tsc --noEmit\"",
+        "sh -c 'jest'",
+        "dotenv -e .env.test -- jest",
+        "prisma generate && vitest run",
+    ] {
+        let text = package(&[("test", text), ("other", "mocha")]);
+        assert_eq!(runs(&[("package.json", &text)]), [""; 0], "{text}");
+        let said = wrong(&[("package.json", &text)]);
+        assert_eq!(
+            said.as_deref(),
+            Some("offers \"npm test\" (Unclear)"),
+            "{text}"
+        );
+    }
     let make = "GO ?= go\nPKGS := ./...\n.PHONY: test\ntest: vet ## Tests\n\t@$(GO) test -race $(PKGS)\nvet:\n\t$(GO) vet $(PKGS)\n";
     let files = [("Makefile", make), ("go.mod", "module x\n")];
-    assert_eq!(runs(&files), ["test: make test"]);
+    assert_eq!(runs(&files), [""; 0]);
 }
 
 /// A comment isn't run, also not in a script that preci can't read.

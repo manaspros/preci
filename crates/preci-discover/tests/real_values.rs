@@ -45,7 +45,7 @@ fn key(start: &str, rest: &str) -> &'static str {
 fn each(all: &[(&str, &str)]) -> Vec<(bool, String)> {
     let steps: Vec<_> = all
         .iter()
-        .map(|v| (std::slice::from_ref(v), "npm test"))
+        .map(|v| (std::slice::from_ref(v), "cargo test"))
         .collect();
     let got = verdicts(&steps).into_iter().zip(all);
     got.map(|(got, (name, value))| {
@@ -81,7 +81,8 @@ fn a_dummy_for_the_tests_is_no_production_setting() {
     ];
     let held: Vec<_> = each(&all)
         .into_iter()
-        .filter(|(_, said)| !said.ends_with(": here"))
+        // preci doesn't know these names, so a person is asked. Nothing calls them real.
+        .filter(|(_, said)| said.ends_with("RealUsers"))
         .collect();
     assert!(held.is_empty(), "{held:#?}");
 }
@@ -139,11 +140,14 @@ fn a_variable_of_the_project_that_the_step_does_not_use_is_left_out() {
     let env = [("MSRV_FEATURES", features), ("CI_DIR", "_cicd")];
     assert_eq!(
         with_env(&env, "cargo fmt -- --check"),
-        "here without MSRV_FEATURES"
+        "here without CI_DIR MSRV_FEATURES"
     );
     assert_ne!(with_env(&env, "cargo test $MSRV_FEATURES"), "here");
     let heap = [("NODE_HEAP_HIGH", "--max-old-space-size=8192")];
-    assert_eq!(with_env(&heap, "pnpm run lint"), "here");
+    assert_eq!(
+        with_env(&heap, "cargo clippy"),
+        "here without NODE_HEAP_HIGH"
+    );
     // These names are read as code or as options, so nothing changes for them.
     let runs: Vec<_> = each(&[
         ("NODE_OPTIONS", "--require ./x"),
@@ -160,11 +164,11 @@ fn a_variable_of_the_project_that_the_step_does_not_use_is_left_out() {
 /// The form of a key says that it is real, whatever else stands in it.
 #[test]
 fn a_known_form_of_a_key_comes_before_the_word_test() {
-    let runs = |name, value| with_env(&[(name, value)], "npm test") == "here";
-    assert!(!runs(
+    let real = |name, value| with_env(&[(name, value)], "cargo test") == "RealUsers";
+    assert!(real(
         "STRIPE_KEY",
         key("sk_live_", "test51Habcdefgh12345678")
     ));
-    assert!(!runs("GH_PAT", key("ghp_", "testAbCdEfGh1234567890abcdef")));
-    assert!(runs("AWS_ACCESS_KEY_ID", key("AKIA", "IOSFODNN7EXAMPLE")));
+    assert!(real("GH_PAT", key("ghp_", "testAbCdEfGh1234567890abcdef")));
+    assert!(!real("AWS_ACCESS_KEY_ID", key("AKIA", "IOSFODNN7EXAMPLE")));
 }

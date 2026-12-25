@@ -48,7 +48,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
     let judged = |mut out: Vec<DiscoveredCheck>| {
         for check in &mut out {
             let command = check.def.run.join(" ");
-            if let Some(reason) = crate::package::held_back(root, None, &command) {
+            if let Some(reason) = crate::shows::held_back(root, None, &command) {
                 check.def.r#where = Where::Remote;
                 check.note = Some(Note::NotHere(reason));
             }

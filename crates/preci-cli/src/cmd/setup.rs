@@ -41,6 +41,8 @@ pub struct Detection {
     pub checks: Vec<String>,
     /// The names of the others that preci found, which only hosted CI runs.
     pub hosted_only: Vec<String>,
+    /// All that preci found, also the steps that are no checks.
+    pub found: Vec<preci_discover::DiscoveredCheck>,
     /// Whether the `claude` command is installed.
     pub claude: bool,
     /// Whether Codex is installed.
@@ -65,11 +67,13 @@ pub fn detect() -> Detection {
     let repo = super::open_repo().ok().flatten();
     let mut checks = Vec::new();
     let mut hosted_only = Vec::new();
+    let mut all = Vec::new();
     let mut project = None;
     if let Some(repo) = &repo {
         project = project_kind(&repo.root);
         match preci_discover::discover(repo) {
             Ok(mut found) => {
+                all.clone_from(&found);
                 found.retain(|c| c.is_check());
                 // Name them in the order a person thinks of them: lint, types, tests, build.
                 found.sort_by_key(|c| match c.def.kind {
@@ -95,6 +99,7 @@ pub fn detect() -> Detection {
         project,
         checks,
         hosted_only,
+        found: all,
         claude: ClaudePart::new(false).cli_found(),
         codex: CodexPart::new().detect(),
         copilot: CopilotPart::new().detect(),
@@ -747,6 +752,7 @@ mod tests {
             project: Some("Node"),
             checks: vec!["lint".into(), "typecheck".into(), "test".into()],
             hosted_only: vec![],
+            found: vec![],
             claude,
             codex,
             copilot: false,

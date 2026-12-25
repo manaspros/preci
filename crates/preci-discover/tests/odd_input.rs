@@ -44,7 +44,7 @@ fn a_workspace_with_many_stars() {
 
 #[test]
 fn a_thousand_equal_steps() {
-    let steps = vec!["run: npx eslint ."; 1000];
+    let steps = vec!["run: eslint ."; 1000];
     let ci = job("", &steps);
     let runs = quick(&[(CI, &ci)]);
     assert!(!runs.is_empty());

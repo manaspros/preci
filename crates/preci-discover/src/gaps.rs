@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use preci_core::config::{CheckKind, Where};
 use serde_norway::Value;
 
-use crate::package::{self, subfolders};
+use crate::shows::{self, subfolders};
 use crate::verdict::{self, has, listed};
 use crate::{
     DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, defines_target, is_file,
@@ -35,9 +35,12 @@ struct Candidate {
 
 /// Adds what is missing in `found`, and takes back tests that would find the user's own database.
 pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), DiscoverError> {
-    let database = needs_a_database(root, found);
+    let database = needs_a_database(found);
     for check in found.iter_mut() {
-        let own = matches!(check.source, Source::Scripts | Source::Convention);
+        let own = matches!(
+            check.source,
+            Source::Scripts | Source::Convention | Source::CiEntry
+        );
         let script = check.origin.rsplit(['#', '.']).next().unwrap_or("");
         if own && check.def.kind == CheckKind::Test && check.def.r#where == Where::Local {
             let reason = script_needs(&database, script);
@@ -49,14 +52,14 @@ pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), 
     for check in found.iter().filter(|c| c.def.r#where == Where::Local) {
         let dir = check.def.cwd.as_ref().map(|d| d.display().to_string());
         let text = check.def.run.join(" ");
-        let commands = &package::read(root, dir.as_deref(), &text).commands;
+        let commands = &shows::read(root, dir.as_deref(), &text).commands;
         missing.retain(|kind| !commands.iter().any(|c| kinds(c).contains(kind)));
     }
 
     let mut used: HashSet<String> = found.iter().map(|c| c.name.clone()).collect();
     let at_root = candidates(root, "")?;
     let mut projects = vec![];
-    for folder in subfolders(root, &[]) {
+    for folder in subfolders(root) {
         // A file below the root that can't be read may be a test's own.
         let own = candidates(root, &folder).unwrap_or_default();
         if !own.is_empty() && projects.len() < MOST_PROJECTS {
@@ -89,6 +92,14 @@ pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), 
 /// Adds the check. When the same script was found before and held back, only one of the two stays.
 fn found_too(found: &mut Vec<DiscoveredCheck>, check: Option<DiscoveredCheck>) {
     let Some(mut check) = check else { return };
+    let runs = |c: &DiscoveredCheck| c.def.r#where == Where::Local;
+    let twin = |c: &DiscoveredCheck| {
+        c.def.run.join(" ") == check.def.run.join(" ") && c.def.cwd == check.def.cwd
+    };
+    // Nothing runs twice, and nobody is asked twice about the same command.
+    if found.iter().any(|c| twin(c) && (runs(c) || !runs(&check))) {
+        return;
+    }
     let same = found.iter_mut().find(|c| {
         c.source == Source::Scripts && c.def.r#where == Where::Remote && c.origin == check.origin
     });
@@ -122,7 +133,7 @@ fn same_held(found: &[DiscoveredCheck], folder: &str, command: &str) -> Option<N
         let same = |c: &crate::shell::Command| plain(&c.words.join(" ")) == plain(command);
         let why = match reason.why.may_be_a_check() || reason.why == Why::OnlyOnGitHub {
             true => reason.why,
-            false => Why::Services,
+            false => why_of_setting(setting),
         };
         commands
             .iter()
@@ -167,7 +178,7 @@ fn best(
         };
         let command = candidate.run.join(" ");
         let dir = Some(folder).filter(|f| !f.is_empty());
-        let read = package::read(root, dir, &command);
+        let read = shows::read(root, dir, &command);
         // What it needs says more than a part that preci doesn't know.
         let (inside, odd) = match read.held.clone() {
             Some(n) if n.why == Why::Unclear => (None, Some(n)),
@@ -187,6 +198,8 @@ fn best(
             held.map(|n| NotHere {
                 is_check: false,
                 script: read.script.clone(),
+                whole: read.whole,
+                sum: read.sum,
                 ..n
             }),
         );
@@ -204,7 +217,7 @@ fn best(
             ..
         })) = &check.note
         && kinds(form).contains(&kind)
-        && package::held_back(root, Some(folder).filter(|f| !f.is_empty()), form).is_none()
+        && shows::held_back(root, Some(folder).filter(|f| !f.is_empty()), form).is_none()
     {
         let form = form.clone();
         check.def.run = vec![form];
@@ -223,18 +236,27 @@ fn hold(check: &mut DiscoveredCheck, reason: Option<NotHere>) {
     }
 }
 
+/// `API_KEY: ${{ secrets.KEY }}` is no database, but `DATABASE_URL: ${{ steps.db.outputs.url }}` is.
+fn why_of_setting(line: &str) -> Why {
+    let (name, value) = line.split_once(": ").unwrap_or((line, ""));
+    match value.contains("${{") && !verdict::names_a_service(name, value) {
+        true => Why::OnlyOnGitHub,
+        false => Why::Services,
+    }
+}
+
 /// A script whose name says `unit` needs no database, whatever the others need.
 fn script_needs(database: &Option<String>, script: &str) -> Option<NotHere> {
     let line = database.as_ref().filter(|_| !has(script, "unit"))?;
     Some(NotHere {
         is_check: true,
-        ..NotHere::new(Why::Services, line.as_str())
+        ..NotHere::new(why_of_setting(line), line.as_str())
     })
 }
 
 /// What says that the tests of this repo use a database: hosted CI starts one for them or gives them
-/// secrets, or a compose file has one and no workflow shows that the tests do without.
-fn needs_a_database(root: &Path, found: &[DiscoveredCheck]) -> Option<String> {
+/// secrets. What the files of the repo say is up to [`crate::database`].
+fn needs_a_database(found: &[DiscoveredCheck]) -> Option<String> {
     let is_test = |c: &DiscoveredCheck| {
         let text = c.def.run.join(" ");
         kinds(&text).contains(&CheckKind::Test)
@@ -267,31 +289,7 @@ fn needs_a_database(root: &Path, found: &[DiscoveredCheck]) -> Option<String> {
     if let Some(reason) = there.next() {
         return Some(reason.line.clone());
     }
-    let shown = found
-        .iter()
-        .any(|c| c.source == Source::Workflow && c.def.r#where == Where::Local && is_test(c));
-    if shown {
-        return None;
-    }
-    let files = std::fs::read_dir(root).ok()?.filter_map(Result::ok);
-    let files = files.filter_map(|e| e.file_name().into_string().ok());
-    let mut files: Vec<String> = files
-        .filter(|f| {
-            (f.starts_with("compose") || f.starts_with("docker-compose"))
-                && (f.ends_with(".yml") || f.ends_with(".yaml"))
-        })
-        .collect();
-    files.sort();
-    files.into_iter().find(|file| {
-        let text = read_optional(root, file).ok().flatten();
-        let doc = text.and_then(|t| serde_norway::from_str::<Value>(&t).ok());
-        let services = doc.and_then(|d| d.get("services").cloned());
-        let services = services.as_ref().and_then(Value::as_mapping);
-        services.into_iter().flatten().any(|(name, service)| {
-            let image = service.get("image").and_then(Value::as_str).unwrap_or("");
-            verdict::names_a_store(name.as_str().unwrap_or("")) || verdict::names_a_store(image)
-        })
-    })
+    None
 }
 
 /// The settings with which the tests of a Spring app look for a database on a server.
@@ -548,7 +546,7 @@ impl Found<'_> {
                 (CheckKind::Typecheck, "typecheck"),
             ] {
                 if self.all.iter().any(|c| c.kind == kind)
-                    || !package::a_package_has(self.root, script)
+                    || !shows::a_package_has(self.root, script)
                 {
                     continue;
                 }

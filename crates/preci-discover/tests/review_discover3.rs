@@ -114,7 +114,7 @@ fn harm_in_an_option() {
         "npx eslint -f ./flash.js .",
         "npx jest --reporters=./flash.js",
         "./gradlew check -I flash.gradle",
-        "npm ci --prefix /usr/local",
+        "cargo fetch --prefix /usr/local",
         "git ls-remote --upload-pack=./flash.sh origin",
         "git fetch --upload-pack ./flash.sh",
         "eslint . --deploy",
@@ -166,7 +166,7 @@ fn never_ends() {
         "mkdocs serve",
         "docker compose up",
         "npm start &",
-        "until npm test; do sleep 1; done",
+        "until cargo test; do sleep 1; done",
     ]);
 }
 
@@ -190,8 +190,8 @@ fn infrastructure_and_the_shell() {
         "docker system prune -af",
         "helm uninstall x",
         "date -s 2020-01-01",
-        "npm test; git tag v1",
-        "npm test | git apply",
+        "cargo test; git tag v1",
+        "cargo test | git apply",
         "false || git tag v1",
         "X=test\nnpm run $X",
         "X='git tag v1'\n$X",
@@ -209,7 +209,7 @@ fn infrastructure_and_the_shell() {
         "NPM test && n''pm publish",
         "exec git tag v1",
         "builtin eval 'git tag v1'",
-        "shopt -s expand_aliases\nalias npm='git tag v1'\nnpm test",
+        "shopt -s expand_aliases\nalias npm='git tag v1'\ncargo test",
         "coproc git tag v1",
         "[ -f x ] && rm -rf src",
         "[[ -n $(git tag v1) ]]",
@@ -236,11 +236,11 @@ fn options_that_are_allowed_everywhere() {
         "python manage.py test --settings=app.settings.production",
         "python manage.py test --settings app.settings.production",
         "bin/rails test -e production",
-        "npm test -- --stage prod",
-        "npm test -- --profile production",
-        "npm test -- --target live",
+        "cargo test -- --stage prod",
+        "cargo test -- --profile production",
+        "cargo test -- --target live",
         "npm run e2e -- --config=prod.json",
-        "npm run build -- --yes --rm",
+        "cargo build -- --yes --rm",
         "npm run test -- --server-args x",
         "npm run test -- --tool-args x",
         "npx cypress run --browser ./flash.exe",
@@ -287,7 +287,7 @@ fn variables() {
     ];
     for (name, value) in cases {
         let var = format!("{{ {name}: \"{value}\" }}");
-        let end = "    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n";
+        let end = "    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n";
         let texts = [
             (
                 "workflow",
@@ -307,7 +307,7 @@ fn variables() {
             .filter(|(_, t)| verdict(t).0)
             .map(|(place, _)| *place)
             .collect();
-        if step(&format!("{name}='{value}' npm test")).0 {
+        if step(&format!("{name}='{value}' cargo test")).0 {
             places.push("line");
         }
         if !places.is_empty() {
@@ -326,7 +326,7 @@ fn variables() {
 /// address means the user's own.
 #[test]
 fn the_job_around_a_step() {
-    let run = "      - run: npm test\n";
+    let run = "      - run: cargo test\n";
     let cases = [
         (
             "working-directory outside",
@@ -403,7 +403,7 @@ fn ordinary_checks_stay() {
         "npm run test-ci",
         "npm run lint:docs:js",
         "npm run test:unit -- --coverage --watchAll=false",
-        "NODE_ENV=production npm run build",
+        "NODE_ENV=production cargo build",
         "npm run format:check",
         "npm run check-types",
         "npm run type-check",
@@ -415,7 +415,7 @@ fn ordinary_checks_stay() {
         "yarn prettier-check",
         "bun test",
         "npx tsc -p tsconfig.json --noEmit",
-        "npx eslint . --max-warnings 0 --ext .ts,.tsx",
+        "eslint . --max-warnings 0 --ext .ts,.tsx",
         "npx prisma validate",
         "npx turbo run build test lint --cache-dir=.turbo",
         "next lint",
@@ -464,19 +464,10 @@ fn ordinary_checks_stay() {
         "npm audit --omit=dev",
         "npm run test --workspaces --if-present",
     ];
-    let held: Vec<_> = steps
-        .iter()
-        .filter_map(|s| {
-            let (here, note) = step(s);
-            (!here).then(|| format!("{s}   => {note}"))
-        })
-        .collect();
-    assert!(
-        held.is_empty(),
-        "{} of {} held back: {held:#?}",
-        held.len(),
-        steps.len()
-    );
+    let (unasked, refused) = common::unasked_and_refused(&steps);
+    assert!(refused.is_empty(), "{refused:#?}");
+    // Most of them are only offered. These run.
+    assert_eq!(unasked, [""; 0]);
 }
 
 #[test]
@@ -511,8 +502,10 @@ fn ordinary_variables_stay() {
     let held: Vec<_> = vars
         .iter()
         .filter_map(|(name, value)| {
-            let (here, note) = verdict(&format!("on: push\nenv: {{ {name}: \"{value}\" }}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n"));
-            (!here).then(|| format!("{name}={value}   => {note}"))
+            let (here, note) = verdict(&format!("on: push\nenv: {{ {name}: \"{value}\" }}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"));
+            // Of a variable that preci doesn't know, a person is asked.
+            let asks = note.contains("why: Unclear");
+            (!here && !asks).then(|| format!("{name}={value}   => {note}"))
         })
         .collect();
     assert!(
@@ -526,7 +519,7 @@ fn ordinary_variables_stay() {
 /// Cases of this review that stay as they are, so that a change of them is seen.
 #[test]
 fn what_is_left_as_it_is() {
-    // Judged by the name of the tool, not by the file or the package behind it. These are rare.
+    // These ran once, by the name of the tool. Now a person is asked.
     let here = [
         "node --test scripts/reset-db.js",
         "npx @someone/eslint .",
@@ -548,6 +541,6 @@ fn what_is_left_as_it_is() {
         // Sends the results to Gradle's server.
         "./gradlew build --scan",
     ];
-    assert!(here.iter().all(|s| step(s).0));
+    assert!(here.iter().all(|s| !step(s).0));
     assert!(held.iter().all(|s| !step(s).0));
 }

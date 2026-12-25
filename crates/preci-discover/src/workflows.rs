@@ -28,8 +28,8 @@ use serde_norway::Value;
 
 use crate::condition::{Facts, Runs, runs};
 use crate::{
-    DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
-    package, read_optional, slugify, values, verdict,
+    DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, known, make_def,
+    read_optional, shows, slugify, values, verdict,
 };
 
 mod plan;
@@ -110,11 +110,6 @@ struct Workflow {
     /// A string, a list of strings, or a map keyed by event name.
     #[serde(default)]
     on: Option<Value>,
-    /// Names can be numbers too.
-    #[serde(default)]
-    name: Option<Value>,
-    #[serde(default)]
-    permissions: Option<Value>,
     #[serde(default)]
     env: BTreeMap<String, Value>,
     #[serde(default)]
@@ -129,9 +124,6 @@ struct Job {
     name: Option<Value>,
     #[serde(default)]
     environment: Option<Value>,
-    /// Without it, those of the workflow hold.
-    #[serde(default)]
-    permissions: Option<Value>,
     /// Databases and the like that GitHub starts for the job, empty.
     #[serde(default)]
     services: Option<Value>,
@@ -193,7 +185,6 @@ struct Step {
 /// What the steps of a job get from the workflow around it.
 #[derive(Clone, Default)]
 struct Outer {
-    writes: bool,
     env: BTreeMap<String, String>,
     /// Those of `env` that stand above all jobs.
     wide: HashSet<String>,
@@ -254,16 +245,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
             continue;
         }
         // `release.yml` can build and test too, so its name alone doesn't rule out a job.
-        let releases = verdict::names_a_release(&file)
-            || workflow
-                .name
-                .as_ref()
-                .and_then(Value::as_str)
-                .is_some_and(verdict::names_a_release);
-        let outer = Outer {
-            writes: releases,
-            ..Outer::default()
-        };
+        let outer = Outer::default();
         let mut calls = vec![rel.clone()];
         jobs(
             root, &rel, workflow, "", &outer, &mut calls, &mut used, &mut out,
@@ -288,9 +270,7 @@ fn jobs(
     let mut infos: IndexMap<String, JobInfo> = IndexMap::new();
     for (job_id, job) in workflow.jobs {
         let needs = names_in(job.needs.as_ref());
-        let permissions = job.permissions.as_ref().or(workflow.permissions.as_ref());
         let mut outer = outer.clone();
-        outer.writes |= may_write(permissions);
         outer.wide.extend(workflow.env.keys().cloned());
         outer.wide.retain(|name| !job.env.contains_key(name));
         let outer = outer
@@ -351,7 +331,6 @@ fn inside(job_id: &str, job: &Job, called: &Workflow, outer: Outer) -> Outer {
     let given = stringify_env(&job.with).into_iter();
     inputs.extend(given.map(|(name, text)| (name, plan::fill(&text, &outer.facts(), &outer.env))));
     Outer {
-        writes: outer.writes || verdict::names_a_release(job_id) || verdict::names_a_release(title),
         held: outer
             .held
             .or_else(|| release_job(job_id, title, job.environment.as_ref()))
@@ -391,8 +370,6 @@ fn job_checks(
     let start = out.len();
     let title = job.name.as_ref().and_then(Value::as_str).unwrap_or(job_id);
     let release = release_job(job_id, title, job.environment.as_ref()).or(outer.held.clone());
-    let writes =
-        outer.writes || verdict::names_a_release(job_id) || verdict::names_a_release(title);
 
     // The same address means the user's own database here, and tests often empty theirs.
     let surroundings = [
@@ -481,7 +458,7 @@ fn job_checks(
             // A linter needs no database, so neither the service nor its address matters to it.
             let in_job = services.is_some();
             let reads =
-                verdict::only_reads(&text) || package::only_reads(root, dir.as_deref(), &text);
+                verdict::only_reads(&text) || shows::only_reads(root, dir.as_deref(), &text);
             let services = services
                 .clone()
                 .or_else(|| {
@@ -511,24 +488,29 @@ fn job_checks(
                     && !verdict::names_a_service(name, value);
                 let github = value.contains("${{") && (reads || wide || values::only_helps(name));
                 // A linter does the same without a setting that the project made up.
-                let own = || {
-                    let one = BTreeMap::from([(name.clone(), value.clone())]);
-                    verdict::judge_env(&one).is_err_and(|n| n.why == Why::Unclear)
-                        && !verdict::starts_code(&name.to_ascii_uppercase())
-                };
-                let spare = (github || (reads && own())) && !text.contains(&**name);
+                let own = !value.contains("${{") && !known::variable(name, value);
+                // Another version of the tool is another check.
+                let version = verdict::has(name, "toolchain version");
+                let spare = (github || (reads && own && !version)) && !text.contains(&**name);
                 if spare {
                     without.push(name.clone());
                 }
                 !spare
             });
             let of_env = verdict::judge_env(&env).err();
+            let mut odd = env.iter();
+            let odd = odd.find(|(n, v)| !v.contains("${{") && !known::variable(n, v));
+            let odd_env = odd.map(|(n, v)| reason(Why::Unclear, &format!("{n}: {v}")));
             let of_github = needs_github("", None, &env);
-            let setting = [services.as_ref(), of_env.as_ref(), of_github.as_ref()];
+            let setting = [&services, &of_env, &of_github, &odd_env].map(Option::as_ref);
             let setting = setting.into_iter().flatten().next();
             let setting = setting.map(|n| n.line.clone()).filter(|_| !reads);
 
-            let judged = verdict::judge(&text, dir.as_deref(), writes);
+            let read = shows::read(root, dir.as_deref(), &text);
+            let judged = match read.held.is_none() {
+                true => Ok(()),
+                false => shows::judge(&text, dir.as_deref()),
+            };
             // A harmful variable is a reason too, but a command says more.
             let judged = match judged {
                 Err(r) if !r.why.may_be_a_check() => Err(r),
@@ -538,7 +520,6 @@ fn job_checks(
                 Err(r) if r.why.may_be_a_check() => (None, Some(r)),
                 other => (other.err(), None),
             };
-            let read = package::read(root, dir.as_deref(), &text);
             let (inside, odd) = match read.held.clone() {
                 Some(n) if n.why == Why::Unclear => (None, Some(n)),
                 held => (held, None),
@@ -566,6 +547,7 @@ fn job_checks(
                 .or(condition)
                 .or(unclear)
                 .or(odd)
+                .or(odd_env)
                 .or_else(|| {
                     // It looks at what a step made that doesn't run here, or at GitHub's computer.
                     let looks = verdict::only_looks(&text) && (gap || text.contains("uname"));
@@ -582,20 +564,22 @@ fn job_checks(
                     let is_check = n.check.is_some()
                         || verdict::title_names_a_check(title)
                         || !verdict::surely_no_check(&text);
-                    let mut script = read.script.clone();
+                    let mut shown = (read.script.clone(), read.whole, read.sum);
                     // The part that can run here has to be fine through every level, too.
                     let check = n.check.filter(|part| {
-                        let part = package::read(root, dir.as_deref(), part);
+                        let part = shows::read(root, dir.as_deref(), part);
                         let good = part.held.as_ref().is_none_or(|n| !n.why.does_harm());
                         if good {
-                            script.clone_from(&part.script);
+                            shown = (part.script.clone(), part.whole, part.sum);
                         }
                         good
                     });
                     NotHere {
                         is_check,
                         check,
-                        script,
+                        script: shown.0,
+                        whole: shown.1,
+                        sum: shown.2,
                         setting: setting.clone(),
                         ..n
                     }
@@ -645,7 +629,11 @@ fn job_checks(
                     push(
                         slug,
                         check,
-                        release.clone().or(condition).or_else(|| services.clone()),
+                        release
+                            .clone()
+                            .or(condition)
+                            .or_else(|| services.clone())
+                            .or_else(|| shows::held_back(root, None, &cli.join(" "))),
                     );
                 }
                 None => {
@@ -702,15 +690,6 @@ fn release_job(id: &str, title: &str, environment: Option<&Value>) -> Option<Not
         .find(|n| verdict::names_a_release(n))?;
     let checks = [id, title].into_iter().any(verdict::names_a_check);
     (!checks).then(|| reason(Why::ReleaseJob, named))
-}
-
-/// Whether `permissions:` lets the job change something on GitHub.
-fn may_write(permissions: Option<&Value>) -> bool {
-    match permissions {
-        Some(Value::String(all)) => all == "write-all",
-        Some(Value::Mapping(map)) => map.values().any(|v| v.as_str() == Some("write")),
-        _ => false,
-    }
 }
 
 /// Set when the step can't do without a value that only GitHub can work out. A variable that the

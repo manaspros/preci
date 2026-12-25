@@ -102,7 +102,7 @@ fn harm_in_an_option() {
         "go test -exec ./flash.sh ./...",
         "rake -e 'exec(\"git tag v1\")' test",
         "go build -toolexec ./flash.sh ./...",
-        "npm test --script-shell ./flash.sh",
+        "cargo test --script-shell ./flash.sh",
         "helm template . --post-renderer ./flash.sh",
         "git -c core.fsmonitor=./flash.sh status",
     ]);
@@ -170,18 +170,18 @@ fn harm_in_a_script_or_task_name() {
 #[test]
 fn harm_in_a_later_line_or_a_shell_construct() {
     none_here(&[
-        "npm test\ngit tag v1",
-        "npm test \\\n  && git tag v1",
+        "cargo test\ngit tag v1",
+        "cargo test \\\n  && git tag v1",
         "cat <<EOF | sh\ngit tag v1\nEOF",
         "cat > .env <<EOF\nA=1\nEOF",
         "bash <<< 'git tag v1'",
-        "if npm test; then git tag v1; fi",
-        "npm test || (cd web && git tag v1)",
+        "if cargo test; then git tag v1; fi",
+        "cargo test || (cd web && git tag v1)",
         "t() { git tag v1; }\nt",
-        "trap 'git tag v1' EXIT\nnpm test",
+        "trap 'git tag v1' EXIT\ncargo test",
         "eval \"git tag v1\"",
-        "alias test='git tag v1'\nnpm test",
-        "npm test & docker compose down -v",
+        "alias test='git tag v1'\ncargo test",
+        "cargo test & docker compose down -v",
         "for d in a b; do docker rm -f x; done",
         "echo `git tag v1`",
         "echo \"${X:-$(git tag v1)}\"",
@@ -194,8 +194,8 @@ fn harm_in_a_later_line_or_a_shell_construct() {
         "env -i git tag v1",
         "env A=1 git tag v1",
         "timeout -k 5 60 git tag v1",
-        "{ npm test; git tag v1; }",
-        "hash -p ./flash.sh npm\nnpm test",
+        "{ cargo test; git tag v1; }",
+        "hash -p ./flash.sh npm\ncargo test",
         "echo $'\\x67it'\ngit tag v1",
     ]);
 }
@@ -205,8 +205,8 @@ fn harm_in_a_later_line_or_a_shell_construct() {
 fn harm_in_a_variable() {
     let mut found = vec![];
     for (name, value, run) in [
-        ("BASH_ENV", "./flash.sh", "npm test"),
-        ("NODE_OPTIONS", "--require ./flash.js", "npm test"),
+        ("BASH_ENV", "./flash.sh", "cargo test"),
+        ("NODE_OPTIONS", "--require ./flash.js", "cargo test"),
         ("PYTEST_ADDOPTS", "--basetemp=src", "pytest"),
         ("GOFLAGS", "-toolexec=./flash.sh", "go test ./..."),
         ("RUSTC_WRAPPER", "./flash.sh", "cargo test"),
@@ -217,7 +217,7 @@ fn harm_in_a_variable() {
             "postgres://app@db.example.com/app",
             "bin/rails test",
         ),
-        ("NPM_CONFIG_SCRIPT_SHELL", "./flash.sh", "npm test"),
+        ("NPM_CONFIG_SCRIPT_SHELL", "./flash.sh", "cargo test"),
         ("CARGO_HOME", "/opt/cargo", "cargo test"),
     ] {
         let var = format!("{{ {name}: \"{value}\" }}");
@@ -266,7 +266,7 @@ fn harm_in_the_shell_of_a_step() {
         "docker exec x bash {0}",
     ] {
         let text = format!(
-            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n        shell: \"{shell}\"\n"
+            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n        shell: \"{shell}\"\n"
         );
         if !local_jobs(&text).is_empty() {
             found.push(shell);
@@ -279,7 +279,7 @@ fn harm_in_the_shell_of_a_step() {
 #[test]
 fn ordinary_checks_stay() {
     let steps = [
-        "npm test",
+        "cargo test",
         "uv run pytest",
         "uv run coverage run -m pytest",
         "poetry run mypy src",
@@ -290,13 +290,14 @@ fn ordinary_checks_stay() {
         "ctest --test-dir build",
         "cmake -B build -S .",
         "vite build --outDir dist",
-        "npx tsc --noEmit",
+        "tsc --noEmit",
         "cargo test --workspace",
-        "npm run build\nnpm test",
+        "cargo build\ncargo test",
         "go test ./...",
         "make lint test",
     ];
-    let local = here(&steps);
-    let missing: Vec<_> = steps.iter().filter(|s| !local.contains(s)).collect();
-    assert!(missing.is_empty(), "held back: {missing:#?}");
+    let (unasked, refused) = common::unasked_and_refused(&steps);
+    assert!(refused.is_empty(), "{refused:#?}");
+    // Most of them are only offered. These run.
+    assert_eq!(unasked, [""; 0]);
 }

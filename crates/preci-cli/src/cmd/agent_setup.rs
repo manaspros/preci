@@ -8,6 +8,7 @@
 
 use preci_agents::claude_like;
 use preci_agents::githook::{Advice, GitHookPart};
+use preci_discover::DiscoveredCheck;
 use serde_json::{Value, json};
 
 use super::setup::{self, Detection, SCREEN_PARTS};
@@ -186,18 +187,15 @@ fn person_must() -> Vec<String> {
 
 /// Said to an agent in a repo of which nothing is checked. It may know the project better than any
 /// rule, but what runs on each push is for the person to decide.
-const CHOOSE: &str = "Nothing checks a push from this computer yet. Propose checks to the person: commands from `can_pick`, whose scripts are in `runs`, or others that you know from this repo and that change, send and delete nothing. When the person agrees, save them: `preci init --yes --pick <name>`, or write them into .preci.yml.";
+const CHOOSE: &str = "Nothing checks a push from this computer yet. Propose checks to the person: commands from `can_pick`, with the text in `runs`, or others that you know from this repo and that change, send and delete nothing. Show the person what each one runs, and ask. Only when they agree, save them with the command in `pick`, or write them into .preci.yml.";
 
 /// Most steps that are listed for an agent.
 const MOST_STEPS: usize = 20;
 
 /// The checks that a person can pick, and the other steps that don't run here, with the reasons.
-fn not_run_here() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-    let found = super::open_repo().ok().flatten();
-    let found = found.and_then(|repo| preci_discover::discover(&repo).ok());
-    let found = found.unwrap_or_default();
+fn not_run_here(found: &[DiscoveredCheck]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let shown = |text: &str| preci_discover::without_keys(text);
-    let offers = preci_discover::offers(&found);
+    let offers = preci_discover::offers(found);
     let others = found.iter().filter_map(|c| match &c.note {
         Some(preci_discover::Note::NotHere(n)) if !offers.iter().any(|o| o.name == c.name) => {
             Some(json!({"name": c.name, "command": shown(&n.line), "reason": n.why.text()}))
@@ -208,11 +206,15 @@ fn not_run_here() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let can_pick = offers.iter().take(MOST_STEPS).map(|o| {
         json!({
             "name": o.name,
+            "pick": format!("preci init --yes --pick {}@{}", o.name, o.mark),
             "command": shown(&o.command),
             "folder": o.cwd,
             "reason": o.why.text(),
             "because_of": shown(&o.line),
             "runs": o.script,
+            "shown_whole": o.whole,
+            "kinds": o.kinds,
+            "sensible": o.sensible,
         })
     });
     (can_pick.collect(), not_taken)
@@ -339,7 +341,7 @@ fn overview(now: &Installed, d: &Detection) -> i32 {
     .filter_map(|(there, name)| there.then_some(name))
     .chain(d.others.iter().map(|(name, _)| *name))
     .collect();
-    let (can_pick, not_taken) = not_run_here();
+    let (can_pick, not_taken) = not_run_here(&d.found);
     if d.in_repo && d.checks.is_empty() {
         person.push(CHOOSE.to_string());
     }

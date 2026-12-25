@@ -49,29 +49,124 @@ const STARTS: [&str; 19] = [
     "-----BEGIN",
 ];
 
-/// `text` for the screen, an agent or a name: `STRIPE_KEY: sk_live_***`. A key that a workflow or a
-/// script holds is not shown whole.
+/// `text` for the screen, an agent or a name: `STRIPE_KEY: sk_live_***`. Hidden is what follows a
+/// name or an option for a secret or `Bearer`, the password in a URL, the keys of known services and
+/// long random words. Characters that turn the text around or steer the terminal are named.
 pub fn without_keys(text: &str) -> String {
+    let text = without_passwords(&visible(text));
     let mut out = String::with_capacity(text.len());
-    // The last word, and whether a `=` or `:` came after it.
-    let (mut name, mut names) = ("", false);
+    // The last word, and what stood between it and this one.
+    let (mut name, mut between) = ("", String::new());
     let ends = |c: char| c.is_whitespace() || "\"'`=:,;(){}[]<>|&\\".contains(c);
     for piece in text.split_inclusive(ends) {
         let word = piece.trim_end_matches(ends);
         if !word.is_empty() {
-            if names && real_key(name, word) && known_key(word).is_none() {
+            let hidden = belongs_to_a_secret(name, &between, word)
+                || (between.contains(['=', ':']) && real_key(name, word));
+            if hidden && known_key(word).is_none() {
                 out.push_str("***");
             } else {
-                out.push_str(&without_known_keys(word));
+                out.push_str(&without_random(&without_known_keys(word), name));
             }
-            (name, names) = (word, false);
+            name = word;
+            between.clear();
         }
         let end = &piece[word.len()..];
-        names |= end.contains(['=', ':']);
-        names &= !end.contains(['\n', ',', ';', '|', '&']);
+        between.push_str(end);
         out.push_str(end);
     }
     out
+}
+
+/// Characters that nobody sees, but that change what is seen, as `<U+202E>`.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let turns = matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}');
+        if turns || (c.is_control() && !"\n\r\t".contains(c)) {
+            out.push_str(&format!("<U+{:04X}>", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `https://user:***@host`
+fn without_passwords(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + 3);
+        out.push_str(before);
+        let end = after.find(|c: char| c.is_whitespace() || "/\"'`?#".contains(c));
+        let host = &after[..end.unwrap_or(after.len())];
+        rest = after;
+        if let Some((user, _)) = host.rsplit_once('@')
+            && let Some((name, password)) = user.split_once(':')
+            && !password.starts_with('$')
+            && known_key(password).is_none()
+        {
+            out.push_str(name);
+            out.push_str(":***");
+            rest = &after[user.len()..];
+        }
+    }
+    out + rest
+}
+
+/// Whether `word` is the value of a secret, by the word before it and what stands between them:
+/// `--token x`, `PASSWORD=x`, `secret: "x"`, `Bearer x`.
+fn belongs_to_a_secret(name: &str, between: &str, word: &str) -> bool {
+    if word.starts_with(['$', '-', '*', '%']) || only_an_example(word) {
+        return false;
+    }
+    let ended = between.contains(['\n', ',', ';', '|', '&', ')', '}', '>']);
+    // Of an option the last word says what it takes: `--pass-with-no-tests` takes nothing.
+    let last = words_of(name).pop().unwrap_or_default();
+    let secret = match name.starts_with('-') {
+        true => is_a_secret(&last),
+        false => is_a_secret(name),
+    };
+    // `npm run token:check` is the name of a script.
+    let part_of_a_name = between == ":" && !name.contains(|c: char| c.is_ascii_uppercase());
+    let given = between.contains(['=', ':']) && !part_of_a_name;
+    !ended && (name.eq_ignore_ascii_case("bearer") || (secret && (given || name.starts_with('-'))))
+}
+
+/// `test-secret-not-for-production`: words without a digit, one of which says that it is no secret.
+fn only_an_example(value: &str) -> bool {
+    let plain = |c: char| c.is_ascii_lowercase() || "-_.".contains(c);
+    let says = |w: &str| {
+        listed(
+            "example fake dummy placeholder changeme test insecure sample",
+            w,
+        )
+    };
+    value.chars().all(plain) && value.split(['-', '_', '.']).any(says)
+}
+
+/// Hides letters and digits in a long and random mix. The hash of a commit or of a file is public.
+fn without_random(word: &str, name: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut rest = word;
+    let part = |c: char| c.is_ascii_alphanumeric();
+    while let Some(at) = rest.find(part) {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before);
+        let (run, more) = after.split_at(after.find(|c| !part(c)).unwrap_or(after.len()));
+        let bytes = run.as_bytes();
+        let changes = bytes.windows(2);
+        let changes = changes.filter(|w| w[0].is_ascii_digit() != w[1].is_ascii_digit());
+        let public = out.ends_with('@') || name.starts_with("sha");
+        match run.len() >= 24 && changes.count() >= 5 && !public {
+            true => out.push_str("***"),
+            false => out.push_str(run),
+        }
+        rest = more;
+    }
+    out + rest
 }
 
 /// Where in a word a key of a known service stands: its start, the end of the known part, its end.
@@ -224,6 +319,25 @@ mod tests {
                 "API_TOKEN=\"***\" jest".into(),
             ),
             (format!("API_TOKEN: {random}"), "API_TOKEN: ***".into()),
+            (format!("node x.js {random}"), "node x.js ***".into()),
+            ("x --token hunter2 y".into(), "x --token *** y".into()),
+            ("x --api-key=hunter2 y".into(), "x --api-key=*** y".into()),
+            (
+                "DB_PASSWORD=hunter2 jest".into(),
+                "DB_PASSWORD=*** jest".into(),
+            ),
+            (
+                "curl -H \"Authorization: Bearer hunter2\"".into(),
+                "curl -H \"Authorization: Bearer ***\"".into(),
+            ),
+            (
+                "psql postgres://me:hunter2@db.acme.com/x".into(),
+                "psql postgres://me:***@db.acme.com/x".into(),
+            ),
+            (
+                "jest \u{202e}tset\u{1b}[2K".into(),
+                "jest <U+202E>tset<U+001B>[2K".into(),
+            ),
         ] {
             assert_eq!(without_keys(&text), shown);
         }
@@ -233,6 +347,9 @@ mod tests {
             "KEY: ${{ secrets.STRIPE_KEY }}",
             "uses: actions/checkout@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
             "npm_config_registry_of_the_project=x",
+            "npm run token:check && jest --pass-with-no-tests src",
+            "curl --token $TOKEN https://acme.com/a:b@c",
+            "pytest -k testCalculatesTheBase64OfAllUsers",
         ] {
             assert_eq!(without_keys(text), text);
         }

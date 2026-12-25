@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use preci_core::config::{CheckKind, Where};
 
-use crate::{DiscoveredCheck, NotHere, Note, Source, Why, argv, gaps, make_def, shell, slugify};
+use crate::{
+    DiscoveredCheck, NotHere, Note, Source, Why, argv, gaps, make_def, shell, shows, slugify,
+};
 
 /// More steps than this that only hosted CI runs are one entry for each file.
 const MOST_STEPS: usize = 5;
@@ -26,6 +28,16 @@ pub struct Offer {
     pub line: String,
     /// All that it runs from the scripts of the repo, each as `name: text`.
     pub script: Vec<String>,
+    /// Whether `script` and `command` are all of it. A person who picks another one has to look into
+    /// the files first.
+    pub whole: bool,
+    /// Tests, linters and type checks of which a person has seen the whole text: a sensible answer to
+    /// the question.
+    pub sensible: bool,
+    /// What it checks, by its command or its scripts.
+    pub kinds: Vec<CheckKind>,
+    /// Stands for the text that is shown here.
+    pub mark: String,
 }
 
 /// The checks that a person can pick, tests and linters first.
@@ -54,6 +66,13 @@ pub fn offers(found: &[DiscoveredCheck]) -> Vec<Offer> {
     all.into_iter().map(|(_, offer)| offer).collect()
 }
 
+/// Whether a command or a text behind it is a test.
+pub(crate) fn may_test(command: &str, reason: &NotHere) -> bool {
+    let texts = reason.script.iter().filter_map(|s| s.split_once(": "));
+    let mut all = texts.map(|(_, text)| text).chain([command]);
+    all.any(|text| gaps::kinds(text).contains(&CheckKind::Test))
+}
+
 fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
     let Some(Note::NotHere(reason)) = &check.note else {
         return None;
@@ -74,14 +93,28 @@ fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
     if command.contains("${{") || shell::commands(&command).is_none() {
         return None;
     }
-    let kinds = gaps::kinds(&command);
+    let mut kinds = gaps::kinds(&command);
+    // `npm run ci` says nothing, but its text does.
+    let texts = reason.script.iter().filter_map(|s| s.split_once(": "));
+    if kinds.is_empty() {
+        kinds = texts.flat_map(|(_, text)| gaps::kinds(text)).collect();
+    }
     let order = match (&kinds[..], reason.why) {
         (kinds, _) if kinds.contains(&CheckKind::Test) => 0,
         ([_, ..], _) => 1,
         (_, Why::EndToEnd) => 2,
+        _ if check.source == Source::CiEntry => 1,
         _ => return None,
     };
+    let sum = shows::sum_of(reason.sum, &command);
+    let folder = check.def.cwd.iter();
+    let sum = folder.fold(sum, |s, dir| shows::sum_of(s, &dir.to_string_lossy()));
+    let known = reason.why == Why::Unclear;
     let offer = Offer {
+        whole: reason.whole,
+        sensible: reason.whole && known && !kinds.is_empty(),
+        kinds,
+        mark: format!("{:08x}", (sum >> 32) ^ (sum & 0xffff_ffff)),
         name: check.name.clone(),
         command,
         cwd: check.def.cwd.clone(),
@@ -101,6 +134,14 @@ pub fn refused<'a>(found: &'a [DiscoveredCheck], name: &str) -> Option<&'a NotHe
         Some(Note::NotHere(n)) if c.name == name && n.why.does_harm() => Some(n),
         _ => None,
     })
+}
+
+/// A person doesn't want the check called `name` here. Hosted CI goes on with it if it has it.
+pub fn leave_out(found: &mut Vec<DiscoveredCheck>, name: &str) {
+    found.retain(|c| c.name != name || c.source == Source::Workflow);
+    for check in found.iter_mut().filter(|c| c.name == name) {
+        check.def.r#where = Where::Remote;
+    }
 }
 
 /// Makes the offer called `name` a check that runs here. `false` when there is none.

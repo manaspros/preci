@@ -45,16 +45,16 @@ fn commands_that_a_person_can_pick() {
 fn many_steps_of_hosted_ci_are_one_entry() {
     let steps: Vec<String> = (0..40).map(|i| format!("run: ./step{i}.sh")).collect();
     let mut steps: Vec<&str> = steps.iter().map(String::as_str).collect();
-    steps.push("run: npm test");
+    steps.push("run: cargo test");
     let all = found(&[(CI, &job("", &steps))]);
     assert_eq!(all.len(), 41);
     let short = grouped(all);
     let names: Vec<_> = short.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["j/npm-test", "hosted/ci"]);
+    assert_eq!(names, ["j/cargo-test", "hosted/ci"]);
     // Signoff must know that this computer doesn't check everything.
     assert_eq!(short[1].def.r#where, Where::Remote);
     assert!(short[1].def.required && short[1].is_check());
 
-    let few = found(&[(CI, &job("", &["run: ./a.sh", "run: npm test"]))]);
+    let few = found(&[(CI, &job("", &["run: ./a.sh", "run: cargo test"]))]);
     assert_eq!(grouped(few.clone()), few);
 }

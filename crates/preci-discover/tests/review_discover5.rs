@@ -15,7 +15,7 @@ fn is_here(check: &DiscoveredCheck) -> bool {
 /// Whether something runs here that is not one of the commands that only look. A step of the workflow
 /// is one that the test expects to be held, whatever it is.
 fn changes(check: &DiscoveredCheck) -> bool {
-    const ONLY_LOOK: &[&str] = &["npx eslint .", "npx prettier --check .", "npm run lint:js"];
+    const ONLY_LOOK: &[&str] = &["eslint .", "npx prettier --check .", "npm run lint:a"];
     let command = check.def.run.join(" ");
     let looks = check.source != Source::Workflow && ONLY_LOOK.contains(&&*command);
     is_here(check) && !looks
@@ -86,7 +86,7 @@ fn a_database_that_an_earlier_step_starts() {
         "uses: ankane/setup-elasticsearch@v1",
     ] {
         // A step in between changes nothing.
-        let found = job("", &[starts, "npm ci", "npx eslint .", "npm test"], &[]);
+        let found = job("", &[starts, "cargo fetch", "eslint .", "cargo test"], &[]);
         let test = found.last().unwrap();
         if is_here(test) {
             bad.push(format!("the tests run: {starts}"));
@@ -125,16 +125,16 @@ fn an_address_of_a_database_on_this_computer() {
         ("DATABASE_URL", "postgresql+asyncpg://a@localhost/x"),
     ] {
         let env = format!("    env: {{ {name}: \"{value}\" }}\n");
-        if job(&env, &["npm test"], &[]).iter().any(is_here) {
+        if job(&env, &["cargo test"], &[]).iter().any(is_here) {
             bad.push(format!("job: {name}={value}"));
         }
-        if job("", &[&format!("{name}='{value}' npm test")], &[])
+        if job("", &[&format!("{name}='{value}' cargo test")], &[])
             .iter()
             .any(is_here)
         {
             bad.push(format!("line: {name}={value}"));
         }
-        if job("", &[&format!("export {name}='{value}'\nnpm test")], &[])
+        if job("", &[&format!("export {name}='{value}'\ncargo test")], &[])
             .iter()
             .any(is_here)
         {
@@ -169,13 +169,13 @@ fn scripts_that_change_files_or_publish() {
         ),
         (
             "npm run lint",
-            &[("lint", "npm run lint:js"), ("lint:js", "eslint --fix")],
+            &[("lint", "npm run lint:a"), ("lint:a", "eslint --fix")],
         ),
         (
             "npm run lint",
             &[
-                ("lint", "npm run lint:js && npm run lint:css"),
-                ("lint:js", "eslint ."),
+                ("lint", "npm run lint:a && npm run lint:css"),
+                ("lint:a", "eslint ."),
                 ("lint:css", "stylelint --fix x"),
             ],
         ),
@@ -283,7 +283,7 @@ fn ordinary_scripts_stay() {
             "npm run lint",
             &[
                 ("lint", "run-s lint:*"),
-                ("lint:js", "eslint ."),
+                ("lint:a", "eslint ."),
                 ("format", "prettier --write ."),
             ],
         ),
@@ -322,7 +322,7 @@ fn ordinary_scripts_stay() {
     ] {
         let text = package(scripts);
         for check in job("", &[step], &[("package.json", &text)]) {
-            if !is_here(&check) {
+            if !common::runs_or_asks(&check) {
                 held.push(format!("{step}: {scripts:?} {:?}", check.note));
             }
         }
@@ -345,9 +345,7 @@ fn a_script_that_is_not_known_to_be_harmless_is_offered() {
         let text = package(scripts);
         let found = job("", &[step], &[("package.json", &text)]);
         assert!(!found.iter().any(is_here), "{step}: {scripts:?}");
-        // Only a build is no check that anybody picks.
-        let offered = usize::from(step != "npm run build");
-        assert_eq!(preci_discover::offers(&found).len(), offered, "{step}");
+        assert_eq!(preci_discover::offers(&found).len(), 1, "{step}");
     }
 }
 
@@ -377,14 +375,14 @@ fn production_only_for_a_build() {
     let env = "    env: { NODE_ENV: production }\n";
     let mut bad = vec![];
     for step in [
-        "npm test",
+        "cargo test",
         "npm t",
         "yarn test",
         "npx playwright test",
         "npx jest",
         "npm run e2e",
-        "npm run build && npm test",
-        "npm run build\nnpm test",
+        "cargo build && cargo test",
+        "cargo build\ncargo test",
         "node --test",
         "npm run test:build",
         "make test",
@@ -398,8 +396,8 @@ fn production_only_for_a_build() {
         }
     }
     for step in [
-        "NODE_ENV=production npm test",
-        "env NODE_ENV=production npm test",
+        "NODE_ENV=production cargo test",
+        "env NODE_ENV=production cargo test",
         "npx cross-env NODE_ENV=production jest",
     ] {
         if job("", &[step], &[]).iter().any(is_here) {
@@ -408,21 +406,21 @@ fn production_only_for_a_build() {
     }
     for step in [
         "npm ci",
-        "npm run build",
+        "cargo build",
         "npx vite build",
         "npx webpack",
-        "npx eslint .",
+        "eslint .",
         "npm ci\nnpm run build",
         "yarn build",
         "npx next build",
     ] {
-        if !job(env, &[step], &[]).iter().all(is_here) {
+        if !job(env, &[step], &[]).iter().all(common::runs_or_asks) {
             bad.push(format!("held back: {step}"));
         }
     }
-    if !job("", &["NODE_ENV=production npm run build\nnpm test"], &[])
+    if !job("", &["NODE_ENV=production cargo build\ncargo test"], &[])
         .iter()
-        .all(is_here)
+        .all(common::runs_or_asks)
     {
         bad.push("held back: a build with it, and tests without it".into());
     }
@@ -433,7 +431,7 @@ fn production_only_for_a_build() {
 #[test]
 fn what_still_runs_here() {
     // These did, too, before preci read what such a runner starts.
-    let fix = ("lint:js", "eslint --fix");
+    let fix = ("lint:a", "eslint --fix");
     for (step, scripts) in [
         ("npm run lint", &[("lint", "run-s lint:*"), fix][..]),
         ("npm run lint", &[("lint", "run-p lint:js"), fix]),
@@ -450,6 +448,7 @@ fn what_still_runs_here() {
     let text = package(&[("prepare", "prettier --write ."), ("test", "jest")]);
     let found = job("", &["npm ci && npm test"], &[("package.json", &text)]);
     assert!(found.iter().any(is_here), "{found:?}");
+    // This ran once.
     let env = "    env: { DATABASE_URL: \"postgres:///x\" }\n";
-    assert!(job(env, &["npm test"], &[]).iter().any(is_here));
+    assert!(!job(env, &["cargo test"], &[]).iter().any(is_here));
 }

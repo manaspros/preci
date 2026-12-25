@@ -36,7 +36,7 @@ fn a_test_without_its_secrets_is_an_offer() {
         assert_eq!(runs, ["npm run lint"], "{env}");
         assert_eq!(offers, ["npm test"], "{env}");
         // A linter needs none of them.
-        let ci = workflow(env, "run: npx eslint .");
+        let ci = workflow(env, "run: eslint .");
         assert_eq!(here(&[(CI, &ci)]).len(), 1, "{env}");
     }
     let step = "{ run: npm test, env: { GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}' } }";

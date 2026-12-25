@@ -7,15 +7,19 @@ use common::{CI, held, here, job};
 #[test]
 fn a_job_that_only_prepares_or_prints_has_no_check() {
     for steps in [
-        &["run: npm ci"][..],
+        &["run: cargo fetch"][..],
         &["run: 'echo \"all good\"'"],
         &["{ name: Tests passed, run: 'echo done' }"],
         &["run: pnpm install --frozen-lockfile", "run: echo ok"],
-        &["run: npm ci", "run: npm publish"],
+        &["run: cargo fetch", "run: npm publish"],
     ] {
         let ci = job("", steps);
         assert_eq!(here(&[(CI, &ci)]), [""; 0], "{steps:?}");
-        assert!(held(&[(CI, &ci)]).iter().all(|h| !h.contains("npm-ci")));
+        assert!(
+            held(&[(CI, &ci)])
+                .iter()
+                .all(|h| !h.contains("cargo-fetch"))
+        );
     }
 }
 
@@ -23,11 +27,15 @@ fn a_job_that_only_prepares_or_prints_has_no_check() {
 fn an_install_before_a_check_stays() {
     let ci = job(
         "",
-        &["run: npm ci", "run: npm test", "run: 'echo \"done\"'"],
+        &[
+            "run: cargo fetch",
+            "run: cargo test",
+            "run: 'echo \"done\"'",
+        ],
     );
     assert_eq!(
         here(&[(CI, &ci)]),
-        ["j/npm-ci: npm ci", "j/npm-test: npm test"]
+        ["j/cargo-fetch: cargo fetch", "j/cargo-test: cargo test"]
     );
 }
 
@@ -38,7 +46,7 @@ fn the_same_command_again_after_a_hosted_step_runs_once() {
     assert_eq!(here(&[(CI, &ci)]).len(), 1);
     let ci = job(
         "",
-        &["run: npm test", "run: npm run build", "run: npm test"],
+        &["run: cargo test", "run: cargo build", "run: cargo test"],
     );
     assert_eq!(here(&[(CI, &ci)]).len(), 3);
 }
@@ -59,9 +67,9 @@ fn a_look_at_what_only_hosted_ci_made_stays_there() {
     }
     let ci = job("", &["run: 'test \"$(uname -m)\" = x86_64'"]);
     assert_eq!(here(&[(CI, &ci)]), [""; 0]);
-    // It looks at the source.
+    // It looks at the source, but `test` is none of the tools that run unasked.
     let ci = job("", &["run: test ! -d vendor", fetch, "run: cargo test"]);
-    assert_eq!(here(&[(CI, &ci)]).len(), 2);
+    assert_eq!(here(&[(CI, &ci)]), ["j/cargo-test: cargo test"]);
 }
 
 #[test]

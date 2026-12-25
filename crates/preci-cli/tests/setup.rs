@@ -136,6 +136,7 @@ fn detection() -> Detection {
         project: Some("Node"),
         checks: vec!["lint".into(), "typecheck".into(), "test".into()],
         hosted_only: vec![],
+        found: vec![],
         claude: true,
         codex: false,
         copilot: false,

@@ -21,7 +21,7 @@ fn a_leg_with_a_command_of_its_own_is_a_hosted_check() {
             "run: cargo +${{ matrix.r }} test",
         ),
     ];
-    for (top, step) in cases {
+    for (at, (top, step)) in cases.into_iter().enumerate() {
         let ci = job(top, &[step]);
         let files = [
             (CI, &*ci),
@@ -30,8 +30,11 @@ fn a_leg_with_a_command_of_its_own_is_a_hosted_check() {
                 r#"{"scripts":{"test:unit":"jest","test:win":"jest"}}"#,
             ),
         ];
-        assert_eq!(here(&files).len(), 1, "{top}: {:?}", here(&files));
-        assert_eq!(held(&files).len(), 1, "{top}: {:?}", held(&files));
+        // `cargo +stable` is only offered.
+        let of_ci = |all: Vec<String>| all.iter().filter(|c| c.starts_with("j/")).count();
+        let runs = usize::from(at == 0);
+        assert_eq!(of_ci(here(&files)), runs, "{top}: {:?}", here(&files));
+        assert_eq!(held(&files).len(), 2 - runs, "{top}: {:?}", held(&files));
     }
     // The same command on another system is the same check.
     let ci = job(

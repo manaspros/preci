@@ -16,9 +16,9 @@ jobs:
     defaults: { run: { working-directory: '${{ inputs.dir }}' } }
     steps:
       - uses: actions/checkout@v4
-      - run: npm ci
-      - run: npm test
-      - { if: inputs.slow, run: npm run lint }
+      - run: cargo fetch
+      - run: cargo test
+      - { if: inputs.slow, run: cargo clippy }
 ";
 
 #[test]
@@ -28,14 +28,14 @@ fn a_workflow_of_the_repo_is_read_with_its_inputs() {
     assert_eq!(
         here(&files),
         [
-            "tests-unit/npm-ci: npm ci in web",
-            "tests-unit/npm-test: npm test in web"
+            "tests-unit/cargo-fetch: cargo fetch in web",
+            "tests-unit/cargo-test: cargo test in web"
         ]
     );
     let caller = caller.replace("dir: web", "slow: true");
     let files = [(CI, &*caller), (".github/workflows/tests.yml", TESTS)];
     assert_eq!(here(&files).len(), 3, "{:?}", here(&files));
-    assert!(here(&files)[0].ends_with("npm ci in api"));
+    assert!(here(&files)[0].ends_with("cargo fetch in api"));
 }
 
 /// What holds for the job that calls it holds for all of it.
@@ -56,9 +56,9 @@ fn a_workflow_that_a_release_calls_stays_there() {
 
 #[test]
 fn a_file_that_calls_itself_or_is_missing() {
-    let caller = "on: [push, workflow_call]\njobs:\n  a:\n    uses: ./.github/workflows/ci.yml\n  b:\n    uses: ./.github/workflows/none.yml\n  c:\n    uses: acme/ci/.github/workflows/x.yml@v1\n  d:\n    steps: [{ run: npm test }]\n";
+    let caller = "on: [push, workflow_call]\njobs:\n  a:\n    uses: ./.github/workflows/ci.yml\n  b:\n    uses: ./.github/workflows/none.yml\n  c:\n    uses: acme/ci/.github/workflows/x.yml@v1\n  d:\n    steps: [{ run: cargo test }]\n";
     let files = [(CI, caller)];
-    assert_eq!(here(&files), ["d/npm-test: npm test"]);
+    assert_eq!(here(&files), ["d/cargo-test: cargo test"]);
     let held = held(&files);
     assert!(held.contains(&"b: Action".into()), "{held:?}");
     assert!(held.contains(&"c: Action".into()), "{held:?}");
@@ -68,19 +68,19 @@ fn a_file_that_calls_itself_or_is_missing() {
 fn an_action_of_the_repo_is_read_step_by_step() {
     let action = "\
 inputs:
-  script: { default: lint }
+  script: { default: clippy }
 runs:
   using: composite
   steps:
     - uses: actions/setup-node@v4
-    - { run: npm ci, shell: bash }
-    - { run: 'npm run ${{ inputs.script }}', shell: bash }
+    - { run: cargo fetch, shell: bash }
+    - { run: 'cargo ${{ inputs.script }}', shell: bash }
 ";
     let ci = job(
         "",
         &[
             "uses: ./.github/actions/check",
-            "{ uses: ./.github/actions/check, with: { script: typecheck } }",
+            "{ uses: ./.github/actions/check, with: { script: check } }",
             "uses: ./.github/actions/own",
         ],
     );
@@ -95,7 +95,7 @@ runs:
     let here = here(&files);
     let has = |end: &str| here.iter().any(|c| c.ends_with(end));
     assert!(
-        has("npm ci") && has("npm run lint") && has("npm run typecheck"),
+        has("cargo fetch") && has("cargo clippy") && has("cargo check"),
         "{here:#?}"
     );
     assert_eq!(held(&files), ["j/own: Action"]);
@@ -108,21 +108,21 @@ fn the_same_command_of_two_jobs_runs_once() {
 on: push
 jobs:
   a:
-    steps: [{ run: npm ci }, { run: npm run lint }]
+    steps: [{ run: cargo fetch }, { run: cargo clippy }]
   b:
     needs: a
-    steps: [{ run: npm ci }, { run: npm test }]
+    steps: [{ run: cargo fetch }, { run: cargo test }]
   c:
     env: { TZ: UTC }
-    steps: [{ run: npm test }]
+    steps: [{ run: cargo test }]
 ";
     assert_eq!(
         here(&[(CI, ci)]),
         [
-            "a/npm-ci: npm ci",
-            "a/npm-run-lint: npm run lint",
-            "b/npm-test: npm test",
-            "c/npm-test: npm test"
+            "a/cargo-fetch: cargo fetch",
+            "a/cargo-clippy: cargo clippy",
+            "b/cargo-test: cargo test",
+            "c/cargo-test: cargo test"
         ]
     );
 }

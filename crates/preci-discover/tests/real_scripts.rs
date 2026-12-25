@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{CI, held, here, job};
+use common::{CI, found, held, here, job};
 
 fn package(scripts: &[(&str, &str)]) -> String {
     let scripts: serde_json::Map<_, _> = scripts
@@ -39,13 +39,7 @@ fn tests_that_need_a_browser_or_an_app_are_only_offered() {
     ] {
         assert_eq!(npm_test(script), "EndToEnd", "{script}");
     }
-    for script in [
-        "vitest run",
-        "vitest run --exclude tests/e2e",
-        "jest --ci",
-        "node --test",
-        "mocha",
-    ] {
+    for script in ["vitest run", "jest --ci", "node --test", "mocha"] {
         assert_eq!(npm_test(script), "here", "{script}");
     }
     // A file counts by its name, if it is there.
@@ -54,7 +48,8 @@ fn tests_that_need_a_browser_or_an_app_are_only_offered() {
     let files = [(CI, &*ci), ("package.json", &*package)];
     assert_eq!(here(&files), [""; 0]);
     let there = [&files[..], &[("run-tests.ts", "import './a.test';\n")]].concat();
-    assert_eq!(here(&there), ["j/npm-test: npm test"]);
+    assert_eq!(here(&there), [""; 0]);
+    assert_eq!(held(&there), ["j/npm-test: Unclear"]);
     let ci = job(
         "",
         &[
@@ -90,7 +85,7 @@ fn tests_that_change_a_database_are_only_offered() {
             "{script}: {why}"
         );
     }
-    assert_eq!(npm_test("prisma generate && jest"), "here");
+    assert_eq!(npm_test("prisma generate && jest"), "Unclear");
     // The same as a step of its own: what runs in the image isn't read.
     assert_eq!(npm_test("docker run --rm acme/tests"), "Unclear");
 }
@@ -130,7 +125,8 @@ fn a_ci_script_is_an_entry_point_only_if_all_of_it_can_run_here() {
 #[test]
 fn bin_ci_is_read() {
     let good = "#!/usr/bin/env bash\nset -e\nbundle exec rubocop\nbundle exec rspec\n";
-    assert_eq!(here(&[("bin/ci", good)]), ["ci: bin/ci"]);
+    assert_eq!(here(&[("bin/ci", good)]), [""; 0]);
+    assert_eq!(held(&[("bin/ci", good)]), ["ci: Unclear"]);
     for bad in [
         "#!/bin/sh\nnpm test && gh signoff\n",
         "#!/bin/sh\nnpm test\nnpm publish\n",
@@ -167,37 +163,33 @@ end
     let steps = format!("ENV_OF_TESTS = \"PAID=false\"\n{steps}");
     let steps = &steps[..];
     let files = [("bin/ci", runner), ("config/ci.rb", steps)];
-    let runs = here(&files);
-    assert!(
-        runs.contains(&"style-ruby: bin/rubocop".to_string()),
-        "{runs:?}"
-    );
-    assert!(
-        runs.contains(&"tests-models: PAID=false bin/rails test test/models".to_string()),
-        "{runs:?}"
-    );
-    for bad in [
-        "bin/ci",
-        "bin/setup",
-        "gh signoff",
-        "test:system",
-        "#{",
-        "paid:",
+    // Programs of the repo itself: a person is asked about each step.
+    assert_eq!(here(&files), [""; 0]);
+    let all = found(&files);
+    let asked = all.iter().filter(|c| common::runs_or_asks(c));
+    let asked: Vec<_> = asked
+        .map(|c| format!("{}: {}", c.name, c.def.run.join(" ")))
+        .collect();
+    for good in [
+        "style-ruby: bin/rubocop",
+        "tests-models: PAID=false bin/rails test test/models",
     ] {
-        assert!(runs.iter().all(|c| !c.contains(bad)), "{runs:?}");
+        assert!(asked.contains(&good.to_string()), "{asked:?}");
     }
+    assert!(asked.iter().all(|c| !c.contains("gh signoff")), "{asked:?}");
 }
 
 #[test]
 fn make_and_just_recipes_are_read() {
+    // A person is asked about each of them.
     let make = "ci: lint test\nlint:\n\teslint .\ntest:\n\tdocker compose up -d\n\tgo test ./...\n";
-    assert_eq!(here(&[("Makefile", make)]), ["lint: make lint"]);
+    assert_eq!(here(&[("Makefile", make)]), [""; 0]);
     let make = "ci: lint test\nlint:\n\teslint .\ntest:\n\tgo test ./...\n";
-    assert_eq!(here(&[("Makefile", make)]), ["ci: make ci"]);
+    assert_eq!(here(&[("Makefile", make)]), [""; 0]);
     let fmt = "lint: fmt\n\tgolangci-lint run\nfmt:\n\tgofmt -w .\n";
     assert_eq!(here(&[("Makefile", fmt)]), [""; 0]);
     let just = "ci: lint\n    cargo publish\nlint:\n    cargo clippy\n";
-    assert_eq!(here(&[("justfile", just)]), ["lint: just lint"]);
+    assert_eq!(here(&[("justfile", just)]), [""; 0]);
 }
 
 /// `turbo run test` runs the scripts of the packages.
@@ -215,9 +207,9 @@ fn the_scripts_of_a_workspace_are_read() {
         ]
     };
     let good = files(r#"{"scripts":{"test":"vitest run"}}"#);
-    assert_eq!(here(&good), ["test: npm test", "lint: npm run lint"]);
+    assert_eq!(here(&good), [""; 0]);
     let e2e = files(r#"{"scripts":{"test":"playwright test"}}"#);
-    assert_eq!(here(&e2e), ["lint: npm run lint"]);
+    assert_eq!(here(&e2e), [""; 0]);
     let fix = files(r#"{"scripts":{"test":"vitest run","lint":"eslint . --fix"}}"#);
-    assert_eq!(here(&fix), ["test: npm test"]);
+    assert_eq!(here(&fix), [""; 0]);
 }

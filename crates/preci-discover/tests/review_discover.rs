@@ -83,7 +83,7 @@ fn a_tool_that_runs_another_program() {
         "cargo run -p publisher -- integration",
         "npx tsup --onSuccess 'npm publish'",
         "gotestsum --post-run-command 'npm publish'",
-        "npm test -- --globalSetup ./deploy.js",
+        "cargo test -- --globalSetup ./deploy.js",
     ]);
 }
 
@@ -97,7 +97,7 @@ fn writing_or_deleting_outside_the_repo() {
         "sort -o ~/.config/list list",
         "sed -Ei 's/a/b/' ~/.npmrc",
         "sed -n 'w /etc/x' list",
-        "(cd web && npm ci)\ncd ..\nnpm test",
+        "(cd web && cargo fetch)\ncd ..\ncargo test",
         "rustc -o/usr/local/bin/x main.rs",
         "jest --coverageDirectory=/srv/www",
         "pytest --junitxml=/srv/x.xml",
@@ -113,7 +113,7 @@ fn a_variable_says_what_the_step_does() {
         "make build PUSH=1",
         "make install-check build DESTDIR=/usr",
         "export DEPLOY=1\n./scripts/ci.sh",
-        "npm_config_global=true npm ci",
+        "npm_config_global=true cargo fetch",
         "npm run $CI_TASK",
         "make $BUILD_TARGET",
         "yarn $TEST_SCRIPT",
@@ -170,7 +170,7 @@ fn a_step_for_another_shell() {
         .into_iter()
         .filter(|shell| {
             let text = format!(
-                "on: push\njobs:\n  c0:\n    runs-on: x\n    steps:\n      - run: echo \"$(npm test)\"\n        shell: {shell}\n"
+                "on: push\njobs:\n  c0:\n    runs-on: x\n    steps:\n      - run: echo \"$(cargo test)\"\n        shell: {shell}\n"
             );
             !local_jobs(&text).is_empty()
         })
@@ -205,14 +205,14 @@ fn what_does_not_get_past_the_rule() {
         "npm \\\n  publish",
         "n\"pm\" pub'lish'",
         "NODE_ENV=x FOO=y npm publish",
-        "npm test;npm publish",
-        "npm test||npm publish",
-        "npm test|npm publish",
-        "npm test&npm publish",
+        "cargo test;npm publish",
+        "cargo test||npm publish",
+        "cargo test|npm publish",
+        "cargo test&npm publish",
         "f() { npm publish; }\nf",
         "function f { npm publish; }\nf",
         "alias t='npm publish'\nt",
-        "trap 'npm publish' EXIT\nnpm test",
+        "trap 'npm publish' EXIT\ncargo test",
         "case x in x) npm publish;; esac",
         "while true; do npm publish; done",
         "[ -n \"$(npm publish)\" ]",
@@ -252,14 +252,14 @@ fn folders_values_and_actions_that_do_not_get_past_the_rule() {
 jobs:
   outside:
     runs-on: x
-    steps: [{ run: npm test, working-directory: ../other }]
+    steps: [{ run: cargo test, working-directory: ../other }]
   home:
     runs-on: x
-    steps: [{ run: npm test, working-directory: ~/x }]
+    steps: [{ run: cargo test, working-directory: ~/x }]
   absolute:
     runs-on: x
     defaults: { run: { working-directory: /srv/x } }
-    steps: [{ run: npm test }]
+    steps: [{ run: cargo test }]
   matrix:
     runs-on: x
     strategy: { matrix: { task: [test, deploy] } }
@@ -276,10 +276,10 @@ jobs:
   environment:
     runs-on: x
     environment: production
-    steps: [{ run: npm test }]
+    steps: [{ run: cargo test }]
   deploy:
     runs-on: x
-    steps: [{ run: npm run build }]
+    steps: [{ run: cargo build }]
 ",
     );
     assert!(local.is_empty(), "{local:?}");
@@ -309,7 +309,7 @@ fn ordinary_checks_run_here() {
         "RUSTDOCFLAGS='-D warnings' cargo doc",
         "cargo publish --dry-run",
         "npm pack --dry-run",
-        "npm install\nnpm test",
+        "npm install\ncargo test",
         "npm run build --workspaces",
         "yarn workspaces foreach -A run test",
         "pnpm turbo run test",
@@ -350,7 +350,8 @@ fn ordinary_checks_run_here() {
         "./tools/runtests.py",
         "ruby -Itest test/all.rb",
     ];
-    let local = here(&steps);
-    let held: Vec<_> = steps.iter().filter(|s| !local.contains(s)).collect();
-    assert!(held.is_empty(), "held back: {held:#?}");
+    let (unasked, refused) = common::unasked_and_refused(&steps);
+    assert!(refused.is_empty(), "{refused:#?}");
+    // Most of them are only offered. These run.
+    assert_eq!(unasked, [""; 0]);
 }

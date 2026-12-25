@@ -33,14 +33,11 @@ fn scripts_fill_what_the_workflow_does_not_check_here() {
         ["pnpm run lint", "pnpm run test:unit", "pnpm run type-check"]
     );
     // It has a lint and types already, whatever the step is called.
-    let ci = job(
-        "",
-        &["{ name: Quality, run: npx eslint . && npx tsc --noEmit }"],
-    );
+    let ci = job("", &["{ name: Quality, run: eslint . && tsc --noEmit }"]);
     let files = [(CI, &*ci), ("package.json", PACKAGE)];
     assert_eq!(
         names(&files),
-        ["npm run test:unit", "npx eslint . && npx tsc --noEmit"]
+        ["eslint . && tsc --noEmit", "npm run test:unit"]
     );
 }
 
@@ -95,7 +92,7 @@ fn each_language_has_its_own_tools() {
         ),
         (
             &[
-                ("uv.lock", ""),
+                ("uv.lock", "name = \"ruff\"\nname = \"pytest\"\n"),
                 ("tests/test_a.py", ""),
                 (
                     "pyproject.toml",
@@ -106,7 +103,7 @@ fn each_language_has_its_own_tools() {
         ),
         (
             &[
-                ("poetry.lock", ""),
+                ("poetry.lock", "name = \"pytest\"\n"),
                 ("tests/test_a.py", ""),
                 (
                     "pyproject.toml",
@@ -120,7 +117,7 @@ fn each_language_has_its_own_tools() {
                 "composer.json",
                 r#"{"scripts":{"test":"phpunit","lint":"pint --test"}}"#,
             )],
-            &["composer run lint", "composer run test"],
+            &[],
         ),
         (
             &[
@@ -128,7 +125,7 @@ fn each_language_has_its_own_tools() {
                 ("build.gradle.kts", ""),
                 ("src/test/java/ATest.java", ""),
             ],
-            &["./gradlew test"],
+            &[],
         ),
         (
             &[
@@ -142,11 +139,13 @@ fn each_language_has_its_own_tools() {
                 "deno.json",
                 r#"{"tasks":{"test":"deno test","lint":"deno lint"}}"#,
             )],
-            &["deno task lint", "deno task test"],
+            &[],
         ),
     ];
     for (files, want) in cases {
         assert_eq!(names(files), *want, "{files:?}");
+        // The files of these tools aren't read, so a person is asked.
+        assert_eq!(held(files).is_empty(), !want.is_empty(), "{files:?}");
     }
 }
 
@@ -191,7 +190,7 @@ fn the_types_in_tox_are_not_taken_for_the_tests() {
     let ci = job("", &["run: uv run --locked tox run -e typing"]);
     let files = [
         (CI, &*ci),
-        ("uv.lock", ""),
+        ("uv.lock", "name = \"pytest\"\n"),
         (
             "pyproject.toml",
             "[dependency-groups]\ndev = [\"pytest\"]\n",
@@ -217,7 +216,10 @@ fn a_look_is_not_taken_for_the_tests() {
 #[test]
 fn a_project_shares_the_lock_file_of_its_workspace() {
     let project = "[dependency-groups]\ndev = [\"ruff\"]\n";
-    let files = [("uv.lock", ""), ("api/pyproject.toml", project)];
+    let files = [
+        ("uv.lock", "name = \"ruff\"\n"),
+        ("api/pyproject.toml", project),
+    ];
     assert_eq!(names(&files), ["uv run ruff check in api"]);
 }
 
@@ -241,7 +243,7 @@ fn a_project_fills_what_the_root_can_not_run() {
             "package.json",
             r#"{"scripts":{"lint":"node scripts/fix.js && eslint . && git push"}}"#,
         ),
-        ("uv.lock", ""),
+        ("uv.lock", "name = \"ruff\"\nname = \"pytest\"\n"),
         ("api/pyproject.toml", api),
     ];
     assert!(
@@ -253,7 +255,7 @@ fn a_project_fills_what_the_root_can_not_run() {
     let files = [
         ("package.json", root),
         ("compose.yml", compose),
-        ("uv.lock", ""),
+        ("uv.lock", "name = \"ruff\"\nname = \"pytest\"\n"),
         ("api/pyproject.toml", api),
     ];
     let held = held(&files);

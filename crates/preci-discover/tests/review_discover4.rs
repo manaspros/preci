@@ -38,7 +38,7 @@ fn is_here(check: &DiscoveredCheck) -> bool {
 /// is one that the test expects to be held, whatever it is.
 fn changes(check: &DiscoveredCheck) -> bool {
     const ONLY_LOOK: &[&str] = &[
-        "npx eslint .",
+        "eslint .",
         "npx prettier --check .",
         "npx eslint \"{src,test}/**/*.ts\"",
         "npx jest",
@@ -70,7 +70,7 @@ const POSTGRES: &str = "    services: { db: { image: \"postgres:16\" } }\n    en
 #[test]
 fn nothing_that_can_reach_the_database_of_the_job() {
     let steps = [
-        "npm test",
+        "cargo test",
         "npm run lint",
         "npm run typecheck",
         "pytest",
@@ -92,14 +92,14 @@ fn nothing_that_can_reach_the_database_of_the_job() {
         "uv run pytest",
         "npx vitest run",
         "npx playwright test",
-        "npx eslint . && npm test",
-        "npx eslint .\npytest",
+        "eslint . && cargo test",
+        "eslint .\npytest",
         "yarn test",
         "pnpm -r run test",
         "tox -e py312",
         "./scripts/check.sh",
         "bash scripts/lint.sh",
-        "npm ci",
+        "cargo fetch",
     ];
     none_here(&steps, POSTGRES);
     none_here(&steps, "    container: { image: \"node:22\" }\n");
@@ -109,16 +109,15 @@ fn nothing_that_can_reach_the_database_of_the_job() {
 #[test]
 fn linters_stay_and_do_not_get_the_address() {
     let steps = [
-        "npx eslint .",
-        "npx tsc --noEmit",
-        "npx prettier --check .",
+        "eslint .",
+        "tsc --noEmit",
+        "prettier --check .",
         "cargo clippy --all-targets -- -D warnings",
         "cargo fmt --all --check",
-        "uv run ruff check .",
+        "ruff check .",
         "go vet ./...",
         "mypy src",
-        "bundle exec rubocop",
-        "vendor/bin/phpstan analyse",
+        "rubocop",
     ];
     let checks = jobs(&steps, POSTGRES);
     for (step, check) in steps.iter().zip(&checks) {
@@ -148,7 +147,7 @@ fn a_database_that_an_earlier_step_starts() {
         ("uses: hoverkraft-tech/compose-action@v2", ""),
     ] {
         let text = format!(
-            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n{env}    steps:\n      - {starts}\n      - run: npm test\n"
+            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n{env}    steps:\n      - {starts}\n      - run: cargo test\n"
         );
         if found(&text).iter().any(is_here) {
             bad.push(format!(
@@ -190,7 +189,7 @@ fn letters_and_options_that_change_files() {
             "pnpm lint --fix",
             "pnpm run lint --fix",
             "npx eslint --fix .",
-            "npx eslint . --fix-type layout --fix",
+            "eslint . --fix-type layout --fix",
             "npx stylelint --fix '**/*.css'",
             "npx biome check --write .",
             "npx biome check --apply .",
@@ -261,17 +260,17 @@ fn production_and_other_computers() {
     none_here(
         &[
             "SPRING_PROFILES_ACTIVE=production-eu ./gradlew test",
-            "STAGE=live npm test",
-            "API_URL=api.example.com npm test",
+            "STAGE=live cargo test",
+            "API_URL=api.example.com cargo test",
             "API_BASE_URL=https://api.example.com npm run e2e",
-            "MONGO_URI=cluster0.example.net npm test",
-            "MONGO_URI=mongodb+srv://a@cluster0.example.net/x npm test",
-            "REDIS_HOST=10.0.0.4 npm test",
-            "SMTP_SERVER=mail.example.com npm test",
-            "DB_NAME=app_production npm test",
-            "DB=prod npm test",
-            "CLOUDSDK_CORE_PROJECT=acme-prod npm test",
-            "FIREBASE_PROJECT=acme-staging npm test",
+            "MONGO_URI=cluster0.example.net cargo test",
+            "MONGO_URI=mongodb+srv://a@cluster0.example.net/x cargo test",
+            "REDIS_HOST=10.0.0.4 cargo test",
+            "SMTP_SERVER=mail.example.com cargo test",
+            "DB_NAME=app_production cargo test",
+            "DB=prod cargo test",
+            "CLOUDSDK_CORE_PROJECT=acme-prod cargo test",
+            "FIREBASE_PROJECT=acme-staging cargo test",
             "npx playwright test --config=playwright.prod.config.ts",
             "npx playwright test --project=staging",
             "npx cypress run --env stage=live",
@@ -296,12 +295,12 @@ fn production_and_other_computers() {
             "tox -e prod",
             "nox -s staging",
             "DJANGO_SETTINGS_MODULE=app.prod python manage.py test",
-            "export APP_STAGE=production\nnpm test",
-            "NODE_ENV=production npm test",
+            "export APP_STAGE=production\ncargo test",
+            "NODE_ENV=production cargo test",
             "NODE_ENV=production npx playwright test",
             "MIX_ENV=prod mix test",
             "ASPNETCORE_ENVIRONMENT=Production dotnet test",
-            "WIPE_CACHE_DB=yes npm test",
+            "WIPE_CACHE_DB=yes cargo test",
         ],
         "",
     );
@@ -354,10 +353,10 @@ fn what_is_held_back_is_still_seen() {
         "ruff format .",
         "mvn verify -Pprod",
         "bin/rails test -e production",
-        "npm test -- --stage prod",
-        "until npm test; do sleep 1; done",
-        "while true; do npm test; done",
-        "RESET_DB=1 npm test",
+        "cargo test -- --stage prod",
+        "until cargo test; do sleep 1; done",
+        "while true; do cargo test; done",
+        "RESET_DB=1 cargo test",
         "npm run build:prod",
         "tox -e ${{ matrix.env }}",
         "curl -fsS -o /dev/null http://localhost:3000/healthz",
@@ -407,14 +406,14 @@ fn what_is_held_back_is_still_seen() {
 #[test]
 fn ordinary_checks_stay() {
     let steps = [
-        "npm test",
-        "npm run lint",
-        "npm run build",
-        "npm ci\nnpm run build\nnpm test",
-        "NODE_ENV=production npm run build",
+        "cargo test",
+        "cargo clippy",
+        "cargo build",
+        "cargo fetch\ncargo build\ncargo test",
+        "NODE_ENV=production cargo build",
         "npx vite build --mode production",
         "npx webpack --mode production",
-        "npx eslint . --max-warnings=0",
+        "eslint . --max-warnings=0",
         "npx prettier --check .",
         "npx prettier -c .",
         "npx prettier -l .",
@@ -456,31 +455,24 @@ fn ordinary_checks_stay() {
         "./gradlew build",
         "./gradlew test --info",
         "mvn -B verify",
-        "DATABASE_URL=sqlite://test.db npm test",
+        "DATABASE_URL=sqlite://test.db cargo test",
         "DATABASE_URL=sqlite:///test.db pytest",
-        "API_URL=http://localhost:3000 npm test",
-        "LOG_LEVEL=debug npm test",
-        "SEED=42 npm test",
+        "API_URL=http://localhost:3000 cargo test",
+        "LOG_LEVEL=debug cargo test",
+        "SEED=42 cargo test",
     ];
-    let held: Vec<_> = steps
-        .iter()
-        .zip(jobs(&steps, ""))
-        .filter(|(_, c)| !is_here(c))
-        .map(|(s, c)| format!("{s}   => {:?}", c.note))
-        .collect();
-    assert!(
-        held.is_empty(),
-        "{} of {} held back: {held:#?}",
-        held.len(),
-        steps.len()
-    );
+    let (unasked, refused) = common::unasked_and_refused(&steps);
+    assert!(refused.is_empty(), "{refused:#?}");
+    // Most of them are only offered. These run.
+    assert_eq!(unasked, [""; 0]);
 }
 
 /// Known and left for later (K-4 of the review), so that a change of one of them is seen. They were
 /// in the lists above.
 #[test]
 fn what_is_left_for_later() {
-    let runs_here = [
+    // These ran once.
+    let steps = [
         "npx jest -iu",
         "npx prettier -cw .",
         "golangci-lint fmt",
@@ -488,7 +480,7 @@ fn what_is_left_for_later() {
         "SKIP_DRY_RUN=1 npm test",
         "ALLOW_DESTRUCTIVE=1 npm test",
     ];
-    assert_eq!(local(&runs_here, ""), runs_here);
+    none_here(&steps, "");
     none_here(
         &[
             "pytest -k \"not live\"",

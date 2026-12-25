@@ -84,7 +84,7 @@ fn changes_settings(name: &str, said: &[&str], args: &[&str]) -> bool {
     }
 }
 
-fn loses_data(name: &str, said: &[&str], args: &[&str]) -> bool {
+pub(crate) fn loses_data(name: &str, said: &[&str], args: &[&str]) -> bool {
     let first = said.first().copied().unwrap_or("");
     let second = said.get(1).copied().unwrap_or("");
     let option = |list: &[&str]| args.iter().any(|a| list.contains(a));

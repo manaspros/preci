@@ -8,7 +8,8 @@ use preci_core::config::CheckKind;
 fn with_env(env: &str) -> bool {
     let step = format!("{{ run: npm test, env: {{ {env} }} }}");
     let ci = job("", &[&step]);
-    !here(&[(CI, &ci), ("package.json", &package(&[("test", "jest")]))]).is_empty()
+    let files = [(CI, &*ci), ("package.json", &package(&[("test", "jest")]))];
+    !held(&files).iter().any(|c| c.ends_with(": RealUsers"))
 }
 
 /// A sentence that denies production is about a secret. Elsewhere it can be the name of the place.
@@ -24,8 +25,8 @@ fn rails_steps_in_single_quotes_are_read() {
     let runner = "#!/usr/bin/env ruby\nrequire_relative '../config/boot'\nrequire 'active_support/continuous_integration'\nCI = ActiveSupport::ContinuousIntegration\nrequire_relative '../config/ci.rb'\n";
     let steps = "CI.run do\n  step 'Style', 'bin/rubocop'\n  step 'Deploy', 'kamal deploy'\nend\n";
     let files = [("bin/ci", runner), ("config/ci.rb", steps)];
-    assert_eq!(here(&files), ["style: bin/rubocop"]);
-    assert_eq!(held(&files), ["deploy: Publishes"]);
+    assert_eq!(here(&files), [""; 0]);
+    assert_eq!(held(&files), ["style: Unclear", "deploy: Publishes"]);
     // A line that is no plain step isn't guessed.
     let odd = "CI.run do\n  step 'Style', 'bin/rubocop'\n  step(\"Deploy\", *deploy)\nend\n";
     let files = [("bin/ci", runner), ("config/ci.rb", odd)];

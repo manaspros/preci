@@ -18,8 +18,9 @@ pub const MORE: &str =
 /// The question `preci init` asks before it writes `.preci.yml`.
 pub const SAVE_QUESTION: &str = "Save as .preci.yml? (you can edit it later)";
 
-/// What it asks after that, when it found checks that it doesn't run by itself.
-pub const PICK_QUESTION: &str = "Run some of these on each push too? (Space picks, Enter goes on)";
+/// What it asks before that, when it found checks that it doesn't run by itself.
+pub const PICK_QUESTION: &str =
+    "preci found these. Which should run before each push? (Space changes one, Enter goes on)";
 
 /// The last question of `preci init`.
 pub const SHARED_QUESTION: &str = "Use shared checks from a repo? (owner/name, or Enter for none)";

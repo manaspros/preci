@@ -2,13 +2,13 @@
 
 mod common;
 
-use common::{CI, held, here, job};
+use common::{CI, found, held, here, job};
 
 /// Which of the conditions let a step run here. Each belongs to a step of the same job.
 fn met(top: &str, conditions: &[&'static str]) -> Vec<&'static str> {
     let steps = conditions.iter().enumerate();
     let steps: Vec<String> = steps
-        .map(|(i, c)| format!("{{ name: c{i}, if: \"{c}\", run: npm test }}"))
+        .map(|(i, c)| format!("{{ name: c{i}, if: \"{c}\", run: cargo test }}"))
         .collect();
     let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
     let here = here(&[(CI, &job(top, &steps))]);
@@ -124,12 +124,16 @@ fn each_command_of_a_matrix_is_a_check() {
 
     let rust = "strategy: { matrix: { rust: [nightly, stable, beta] } }";
     let text = job(rust, &["run: cargo +${{ matrix.rust }} test"]);
-    assert_eq!(here(&[(CI, &text)]).len(), 1);
-    assert!(here(&[(CI, &text)])[0].ends_with("cargo +stable test"));
+    // These are offered, with the one that a person would take.
+    let has = |text: &str, run: &str| {
+        let all = found(&[(CI, text)]);
+        all.iter().any(|c| c.def.run == [run])
+    };
+    assert!(has(&text, "cargo +stable test"));
     let tox = "strategy: { matrix: { env: [py311, py312, lint] } }";
     let text = job(tox, &["run: tox -e ${{ matrix.env }}"]);
-    assert_eq!(here(&[(CI, &text)]), ["j/tox-e-lint: tox -e lint"]);
-    assert_eq!(held(&[(CI, &text)]).len(), 1);
+    assert!(has(&text, "tox -e lint"));
+    assert_eq!(held(&[(CI, &text)]).len(), 2);
     // A part of the tests is no choice that anybody made for this computer.
     let shards = "strategy: { matrix: { shard: [1, 2, 3] } }";
     let text = job(
@@ -160,8 +164,11 @@ fn a_value_that_the_file_itself_gives() {
 
     let matrix = "strategy: { matrix: { include: [{ python: '3.13' }] } }";
     let run = |step: &str| here(&[(CI, &job(matrix, &[step]))]);
-    let or = run("run: \"tox run -e ${{ matrix.tox || 'py' }}\"");
-    assert!(or[0].ends_with(": tox run -e py"), "{or:?}");
+    let or = run("run: \"mypy --python-version ${{ matrix.tox || '3.12' }} src\"");
+    assert!(
+        or[0].ends_with(": mypy --python-version 3.12 src"),
+        "{or:?}"
+    );
     let worked_out = run("run: \"tox run -e ${{ matrix.tox || format('py{0}', matrix.python) }}\"");
     assert_eq!(worked_out, [""; 0]);
 }
@@ -175,13 +182,13 @@ fn a_key_of_the_whole_workflow_holds_tests_back_and_no_linter() {
     };
     let key = "TRANSLATE_KEY: ${{ secrets.TRANSLATE_KEY }}";
     // Without it, a test could take the person's own account.
-    assert_eq!(run(key, "run: npm test"), 0);
-    assert_eq!(run(key, "run: npx eslint ."), 1);
-    assert_eq!(run(key, "run: npm test -- --key $TRANSLATE_KEY"), 0);
+    assert_eq!(run(key, "run: cargo test"), 0);
+    assert_eq!(run(key, "run: eslint ."), 1);
+    assert_eq!(run(key, "run: cargo test -- --key $TRANSLATE_KEY"), 0);
     let own = format!(
-        "{{ run: npm test, env: {{ {} }} }}",
+        "{{ run: cargo test, env: {{ {} }} }}",
         key.replace("${{", "'${{").replace("}}", "}}'")
     );
     assert_eq!(run("A: b", &own), 0);
-    assert_eq!(run("DATABASE_URL: ${{ secrets.DB }}", "run: npm test"), 0);
+    assert_eq!(run("DATABASE_URL: ${{ secrets.DB }}", "run: cargo test"), 0);
 }

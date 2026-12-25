@@ -18,13 +18,14 @@
 
 mod ci_entry;
 mod condition;
+mod database;
 mod gaps;
+mod known;
 mod needs;
 mod offers;
-mod package;
-mod recipes;
 mod scripts;
 mod shell;
+mod shows;
 mod tidy;
 mod values;
 mod verdict;
@@ -37,7 +38,7 @@ use std::time::Duration;
 use preci_core::config::{CheckDef, CheckKind, ConfigError, Where, parse_config};
 use preci_core::git::Repo;
 
-pub use offers::{Offer, grouped, offers, pick, refused};
+pub use offers::{Offer, grouped, leave_out, offers, pick, refused};
 pub use values::without_keys;
 
 /// Where a discovered check came from. Variants are in precedence order, highest first.
@@ -92,6 +93,10 @@ pub struct NotHere {
     pub is_check: bool,
     /// The scripts of the repo that it runs, each as `name: text`.
     pub script: Vec<String>,
+    /// Whether `script` has all of it.
+    pub whole: bool,
+    /// Stands for all of the text, also for the part that is too long to show.
+    pub sum: u64,
     /// The secret, the setting or the service that hosted CI gives the step. The other tests of the
     /// repo may need it, too.
     pub setting: Option<String>,
@@ -105,6 +110,8 @@ impl NotHere {
             check: None,
             is_check: false,
             script: vec![],
+            whole: true,
+            sum: 0,
             setting: None,
         }
     }
@@ -118,13 +125,14 @@ pub enum Why {
     Outside,
     Repo,
     ReleaseJob,
-    JobWrites,
     Action,
     OnlyOnGitHub,
     Condition,
     Shell,
     /// Its job has a database or a container of its own, or gets the address of one.
     Services,
+    /// Tests, in a repo that has a driver or settings for a database server.
+    Database,
     /// Production, staging and the like.
     RealUsers,
     /// Tests of the whole app.
@@ -145,12 +153,12 @@ impl Why {
             Why::Outside => "writes or deletes outside the repo",
             Why::Repo => "changes the git repo itself",
             Why::ReleaseJob => "its job deploys or publishes",
-            Why::JobWrites => "a script in a job that may write to GitHub",
             Why::Action => "an action, only GitHub can run it",
             Why::OnlyOnGitHub => "needs values that only GitHub has",
             Why::Condition => "runs only under a condition",
             Why::Shell => "written for another shell",
             Why::Services => "needs the database or container of its job",
+            Why::Database => "may use the database on this computer",
             Why::RealUsers => "uses production or staging settings",
             Why::EndToEnd => "needs a browser or the running app",
             Why::Rewrites => "changes your files",
@@ -183,10 +191,6 @@ impl Why {
                 "belongs to a job that deploys or publishes",
                 "belong to a job that deploys or publishes",
             ),
-            Why::JobWrites => (
-                "is a script in a job that may write to GitHub",
-                "are scripts in a job that may write to GitHub",
-            ),
             Why::Action => (
                 "is an action, which only GitHub can run",
                 "are actions, which only GitHub can run",
@@ -199,6 +203,10 @@ impl Why {
             Why::Shell => (
                 "is written for another shell",
                 "are written for another shell",
+            ),
+            Why::Database => (
+                "may use the database on this computer",
+                "may use the database on this computer",
             ),
             Why::Services => (
                 "needs the database or container of its job",
@@ -241,7 +249,7 @@ impl Why {
         match self {
             _ if self.does_harm() => 4,
             Why::Rewrites | Why::OnlyOnGitHub | Why::Shell | Why::Action | Why::ReleaseJob => 3,
-            Why::Services | Why::EndToEnd => 2,
+            Why::Services | Why::Database | Why::EndToEnd => 2,
             _ => 1,
         }
     }
@@ -250,7 +258,7 @@ impl Why {
     pub fn may_be_a_check(self) -> bool {
         matches!(
             self,
-            Why::Unclear | Why::JobWrites | Why::Condition | Why::Services | Why::EndToEnd
+            Why::Unclear | Why::Condition | Why::Services | Why::Database | Why::EndToEnd
         )
     }
 }
@@ -292,7 +300,7 @@ pub fn discover_detected(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverEr
 
 fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let root = repo.root.as_path();
-    package::forget();
+    shows::forget();
     if with_config {
         let found = preci_yml(root)?;
         if !found.is_empty() {
@@ -303,7 +311,10 @@ fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, D
     let mut entry = ci_entry::discover(root)?;
     // One command that a person made for it does all.
     if matches!(&entry[..], [only] if runs(only)) {
-        return Ok(entry);
+        only_known(root, &mut entry);
+        if entry.iter().any(runs) {
+            return Ok(entry);
+        }
     }
     let mut found = match entry.iter().any(runs) {
         true => std::mem::take(&mut entry),
@@ -314,7 +325,53 @@ fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, D
     }
     gaps::fill(root, &mut found)?;
     found.extend(entry);
+    only_known(root, &mut found);
     Ok(found)
+}
+
+/// The gate that every check goes through, wherever it was found.
+fn only_known(root: &Path, found: &mut [DiscoveredCheck]) {
+    let mut database = None;
+    // Tests that are only offered may use the database just as well, so nobody finds them ticked.
+    for check in found.iter_mut() {
+        let command = check.def.run.join(" ");
+        let Some(Note::NotHere(reason)) = &mut check.note else {
+            continue;
+        };
+        if reason.why == Why::Unclear
+            && offers::may_test(reason.check.as_ref().unwrap_or(&command), reason)
+            && let Some(line) = database.get_or_insert_with(|| database::evidence(root))
+        {
+            reason.why = Why::Database;
+            reason.line.clone_from(line);
+        }
+    }
+    for check in found.iter_mut().filter(|c| c.def.r#where == Where::Local) {
+        let text = check.def.run.join(" ");
+        let reason = match known::check(root, &check.def) {
+            None => NotHere::new(Why::Unclear, text.as_str()),
+            Some(calls) if !database::may_test(&calls) => continue,
+            Some(_) => match database.get_or_insert_with(|| database::evidence(root)) {
+                Some(line) => NotHere::new(Why::Database, line.as_str()),
+                None => continue,
+            },
+        };
+        // What it runs, for the person who decides.
+        let dir = check
+            .def
+            .cwd
+            .as_ref()
+            .map(|d| d.to_string_lossy().into_owned());
+        let shown = shows::look_through(root, dir.as_deref(), &text);
+        check.def.r#where = Where::Remote;
+        check.note = Some(Note::NotHere(NotHere {
+            is_check: true,
+            script: shown.script.clone(),
+            whole: shown.whole,
+            sum: shown.sum,
+            ..reason
+        }));
+    }
 }
 
 fn preci_yml(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
