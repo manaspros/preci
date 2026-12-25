@@ -58,6 +58,62 @@ static WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+/// A test program of cargo that was still running when its log ends.
+pub(crate) struct Running {
+    /// The line of the log that says it starts.
+    pub line: u64,
+    pub program: String,
+    /// How many programs before it have passed.
+    pub passed: usize,
+}
+
+/// So much of the end of a log is read for the programs that cargo ran.
+const PROGRAMS_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Which test program cargo was running at the end of `log`, when it said no result for it.
+pub(crate) fn still_running(log: &Path) -> Option<Running> {
+    let mut file = File::open(log).ok()?;
+    let size = file.metadata().ok()?.len();
+    let (total, _) = count_lines(&mut file).ok()?;
+    file.seek(SeekFrom::Start(size.saturating_sub(PROGRAMS_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let first = (total + 1).saturating_sub(lines.len() as u64);
+    let mut now: Option<Running> = None;
+    let mut passed = 0;
+    // The last result line since the program started, and whether only empty lines and preci's own
+    // came after it. A test can start its program again, which prints a result of its own.
+    let (mut ok, mut ended) = (false, false);
+    for (at, raw) in lines.into_iter().enumerate() {
+        let line = clean_line(raw);
+        let line = line.trim();
+        let program = line
+            .strip_prefix("Running ")
+            .and_then(|rest| rest.split_once(" (").map(|(name, _)| name))
+            .map(|name| name.replace('\\', "/"))
+            .or_else(|| line.starts_with("Doc-tests ").then(|| line.to_string()));
+        if let Some(program) = program {
+            passed += usize::from(ok);
+            (ok, ended) = (false, false);
+            now = Some(Running {
+                line: first + at as u64,
+                program,
+                passed,
+            });
+        } else if line.starts_with("test result: ") {
+            (ok, ended) = (line.starts_with("test result: ok."), true);
+        } else if !line.is_empty() && !line.starts_with("preci: ") {
+            ended = false;
+        }
+    }
+    now.filter(|_| !ended)
+}
+
 /// The end of `log`. `None` when there is no log or nothing in it.
 pub fn read(log: &Path) -> Option<Output> {
     let mut file = File::open(log).ok()?;

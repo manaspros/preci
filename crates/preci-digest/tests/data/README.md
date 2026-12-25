@@ -45,6 +45,8 @@ project. Commands ran from that directory.
 | `jest/jest.txt`, `jest/vitest.txt` | shop | `npm test` with `jest`, `vitest run` (terminal output) |
 | `unittest/unittest.txt` | shop in Python | `python -m unittest` |
 | `cargo/cargo.txt` | a price and an index out of bounds | `cargo test` (terminal output, stdout and then stderr) |
+| `cargo/two-failed.log` | two tests of this repo that failed on a busy computer | `cargo test`, shortened: most lines of passed tests are cut |
+| `cargo/timed-out.log` | the CLI tests of this repo, killed by the check's time limit | the same, shortened |
 | `mypy/two.txt` | two type errors | `mypy .` |
 | `biome/biome.txt`, `oxlint/oxlint.txt`, `prettier/prettier.txt`, `eslint/stylish.txt`, `ruff/ruff.txt` | a file or two with findings | `biome lint .`, `oxlint --deny-warnings`, `prettier --check src`, `eslint .`, `ruff check` (terminal output) |
 | `runners/*.txt` | three packages with one vitest test each, of which `@m/api` fails | `turbo run test`, `nx run-many -t test` (also with `--output-style=stream`), `lerna run test`, `pnpm -r test` |

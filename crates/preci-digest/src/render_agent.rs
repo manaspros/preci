@@ -118,6 +118,8 @@ struct Quote {
     /// `lines` is all that the check printed.
     whole: bool,
     timed_out: bool,
+    /// Of a check that timed out: how long it ran and in which test program, when cargo says.
+    late: String,
 }
 
 /// Lint failures of one rule in one file, merged into a single line.
@@ -254,6 +256,18 @@ impl Quote {
             lines.sort_by_key(|(n, _)| *n);
         }
         paths_from_repo(&mut lines, c);
+        let timed_out = c.status == CheckStatus::TimedOut;
+        let mut late = String::new();
+        if let Some(running) = output::still_running(&c.log_path).filter(|_| timed_out) {
+            // What passed says nothing about where it hangs.
+            lines.retain(|(n, l)| *n >= running.line && !l.ends_with(" ... ok"));
+            let program = clip_path(&running.program, MAX_PATH_CHARS);
+            late = format!(" after {} in {program}", about(c.duration_ms));
+            if running.passed > 0 {
+                let programs = count_of(running.passed, "test program");
+                late.push_str(&format!(", {programs} passed before"));
+            }
+        }
         let count = lines.len();
         let end = count.saturating_sub(12);
         let mut order: Vec<usize> = (end..count).rev().collect();
@@ -268,7 +282,8 @@ impl Quote {
             lines,
             order,
             whole: printed.whole,
-            timed_out: c.status == CheckStatus::TimedOut,
+            timed_out,
+            late,
         }
     }
 
@@ -289,7 +304,10 @@ impl Quote {
 
     /// What is above the quoted lines.
     fn title(&self, all: bool) -> String {
-        let late = if self.timed_out { "timed out, " } else { "" };
+        let late = match self.timed_out {
+            true => format!("timed out{}, ", self.late),
+            false => String::new(),
+        };
         let what = if all {
             "its output"
         } else {
@@ -299,6 +317,14 @@ impl Quote {
             true => format!("{late}{what}:"),
             false => format!("{late}{}, {what}:", self.tags),
         }
+    }
+}
+
+/// `25m` or `40s`.
+fn about(ms: u64) -> String {
+    match (ms + 500) / 1000 {
+        s @ 0..60 => format!("{s}s"),
+        s => format!("{}m", (s + 30) / 60),
     }
 }
 

@@ -641,3 +641,45 @@ fn what_is_sent_has_no_words_of_a_linter_that_preci_cannot_read() {
     let sent = preci_digest::render_for_sending(&report);
     assert!(!sent.contains("secretName"), "{sent}");
 }
+
+/// Two tests of this repo that failed, among many that passed.
+#[test]
+fn failed_tests_of_a_long_cargo_run_are_named_with_their_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::copy(data("cargo/two-failed.log"), &log).unwrap();
+    let report = run(vec![check(CheckKind::Test, &log, None, "/none")]);
+    let shown = render_agent_with_logs(&report);
+    says(
+        &shown,
+        &[
+            "a_killed_preci_leaves_no_check_behind",
+            "crates/preci-runner/tests/review_g.rs:137",
+            "checks_run_with_a_low_priority",
+            "crates/preci-runner/tests/review_g.rs:576",
+            "left \"Normal\", right \"BelowNormal\"",
+        ],
+    );
+    assert!(!shown.contains("test result: ok"), "{shown}");
+}
+
+/// A run that the time limit ended: which test program was running says where to look.
+#[test]
+fn a_timeout_names_the_test_program_that_was_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::copy(data("cargo/timed-out.log"), &log).unwrap();
+    let mut ran = check(CheckKind::Test, &log, None, "/none");
+    ran.status = CheckStatus::TimedOut;
+    ran.duration_ms = 1_500_000;
+    let shown = render_agent_with_logs(&run(vec![ran]));
+    says(
+        &shown,
+        &[
+            "timed out after 25m in tests/review_fix.rs, 3 test programs passed before",
+            "killed after the 1500s timeout",
+        ],
+    );
+    assert!(!shown.contains(" ... ok"), "{shown}");
+    assert!(!shown.contains("test result"), "{shown}");
+}
