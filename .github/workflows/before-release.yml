@@ -1,7 +1,8 @@
 name: before-release
 
-# What one Windows computer can't check: Linux, macOS, Docker, Kubernetes and VS Code. A release
-# waits for it (release.yml). It runs the same workflows as a pull request, so a check is written once.
+# Everything, on all systems: what a pull request runs and what .preci.yml checks at our own pushes.
+# A release waits for it (release.yml). It calls the workflows of a pull request, so a check is
+# written once.
 # By hand: gh workflow run before-release.yml --ref <branch>
 on:
   workflow_call:

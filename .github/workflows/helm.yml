@@ -1,10 +1,25 @@
 name: helm
 
-# preci checks our own pushes (.preci.yml), so a push starts nothing here. This runs for pull
-# requests, whose authors may not have preci, before a release and by hand.
+# preci checks our own pushes (.preci.yml), so a push starts nothing here. It can't run containers,
+# so this runs for pull requests that change what it tests, before a release and by hand.
 # A pull request runs once per commit, and a newer commit stops the older run.
 on:
   pull_request:
+    paths:
+      - "deploy/**"
+      # The server and the crates it is built from.
+      - "crates/preci-server/**"
+      - "crates/preci-attest/**"
+      - "crates/preci-core/**"
+      - "crates/preci-guard/**"
+      - "crates/preci-llm/**"
+      - "crates/preci-when/**"
+      - "wizard/**"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".dockerignore"
+      - ".github/workflows/helm.yml"
   workflow_call:
   workflow_dispatch:
 

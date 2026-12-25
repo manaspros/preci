@@ -23,20 +23,22 @@ newer, and on Windows the `sh` that comes with Git for Windows.
 A push then runs, for the files it changes (`.preci.yml`): formatting, clippy, the docs commands,
 Rust 1.89, the website, wizard, VS Code and installer checks, and the tests of the crates you changed.
 It does not run the tests of crates that only depend on a changed one, the test files of `preci-cli`,
-or the exit tests. GitHub runs the whole suite. A push of a branch without a pull request starts
-nothing on GitHub.
+or the exit tests. GitHub runs those on the pull request.
 
 The commands in `.preci.yml` count from `main`, not from your branch. When they change there, preci
 asks a person to approve them before it runs them.
 
-- A pull request runs on GitHub too, on Linux, macOS and Windows, because its author may not have
-  preci: `ci.yml`, `e2e.yml`, `compose.yml`, `helm.yml`, and `vscode.yml` or `release.yml` when it
-  touches their files.
-- A release tag runs `before-release.yml` before it publishes. It calls the first five of those.
-  Start it by hand when a change could behave differently elsewhere:
-  `gh workflow run before-release.yml --ref <branch>`.
-- A merge into `main` runs `ci.yml` and `e2e.yml` again, because a pull request does not have to be
-  up to date with `main`. `site.yml` publishes the website when the website's files changed.
+GitHub does only what the computer that pushes can't:
+
+| When | GitHub runs |
+|---|---|
+| Pull request from this repo | Tests and exit tests on Linux, macOS and, for now, Windows (`scope.yml` has the switch). Clippy on Linux, whose Rust is newer. Compose, Helm, VS Code and release builds when their files change. |
+| Pull request from a fork | The same, plus clippy on all three, formatting, Rust 1.89, the docs commands, the website and the wizard: its author may not have preci. |
+| Push to `main` | The website, when its files changed (`site.yml`). |
+| Release tag, or by hand | Everything on all three systems (`before-release.yml`). Nothing is published unless it is green. |
+
+A push of a branch without a pull request starts nothing on GitHub. Start a full run by hand when a
+change could behave differently elsewhere: `gh workflow run before-release.yml --ref <branch>`.
 
 The exit tests in `tests/e2e` are not in `.preci.yml`. Run one with
 `cargo test -p preci-e2e --test local -- --include-ignored` (also `phase1`, `phase2`, `phase3`).

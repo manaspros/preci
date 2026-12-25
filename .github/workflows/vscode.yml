@@ -1,7 +1,7 @@
 name: vscode
 
-# preci runs the unit tests for our own pushes (.preci.yml). This runs for pull requests, before a
-# release and by hand.
+# preci runs the unit tests for our own pushes (.preci.yml). This runs for pull requests that change
+# the extension, before a release and by hand. scope.yml says on which systems.
 on:
   workflow_call:
   workflow_dispatch:
@@ -9,19 +9,24 @@ on:
     paths:
       - "editors/vscode/**"
       - ".github/workflows/vscode.yml"
+      - ".github/workflows/scope.yml"
 
 permissions:
   contents: read
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   extension:
     name: extension (${{ matrix.os }})
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.os) }}
     defaults:
       run:
         shell: bash

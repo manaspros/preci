@@ -1,12 +1,10 @@
 name: e2e
 
-# The whole suite. A push to a branch is checked on the computer that pushes (.preci.yml), so here
-# it runs for pull requests, for main (a merge can differ from what its pull request tested),
-# before a release and by hand.
+# A push to a branch is checked on the computer that pushes (.preci.yml). This runs for pull
+# requests, before a release and by hand. scope.yml says on which systems. A merge into main runs
+# nothing here: the pull request ran it.
 # A pull request runs once per commit, and a newer commit stops the older run.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_call:
   workflow_dispatch:
@@ -23,16 +21,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   # Two projects, one central repo with shared checks, no server. No secrets, and no network beyond
   # this runner: the remotes are folders, and the test fails if anything asks for more.
   local:
     name: exit test without a server (${{ matrix.os }})
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.os) }}
     steps:
       # Keep line endings as committed so the fixtures behave the same everywhere.
       - name: Disable git autocrlf
@@ -51,11 +53,12 @@ jobs:
 
   phase1:
     name: phase 1 exit test (${{ matrix.os }})
+    needs: scope
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.os) }}
     steps:
       # Keep line endings as committed so the fixtures behave the same everywhere.
       - name: Disable git autocrlf
@@ -75,12 +78,13 @@ jobs:
   # The programs as they are built here, with the server as a process on the runner.
   phase2:
     name: phase 2 exit test (${{ matrix.os }})
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.os) }}
     steps:
       # Keep line endings as committed so the fixtures behave the same everywhere.
       - name: Disable git autocrlf
@@ -144,12 +148,13 @@ jobs:
   # every provider's address to a stub, and fails if one was asked for something it doesn't know.
   phase3:
     name: phase 3 exit test (${{ matrix.os }})
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.os) }}
     steps:
       # Keep line endings as committed so the fixtures behave the same everywhere.
       - name: Disable git autocrlf

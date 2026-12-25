@@ -1,12 +1,10 @@
 name: ci
 
-# The whole suite. A push to a branch is checked on the computer that pushes (.preci.yml), so here
-# it runs for pull requests, for main (a merge can differ from what its pull request tested),
-# before a release and by hand.
+# A push to a branch is checked on the computer that pushes (.preci.yml). This runs for pull
+# requests, before a release and by hand. scope.yml says on which systems. A merge into main runs
+# nothing here: the pull request ran it.
 # A pull request runs once per commit, and a newer commit stops the older run.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_call:
   workflow_dispatch:
@@ -23,9 +21,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   # The oldest Rust that Cargo.toml promises (`rust-version`). Keep the two in step.
   msrv:
     name: msrv (1.89)
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     env:
       # Beats rust-toolchain.toml, which asks for stable.
@@ -41,11 +44,12 @@ jobs:
 
   check:
     name: check (${{ matrix.os }})
+    needs: scope
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.os) }}
     # Service containers need a Linux runner. An empty image starts nothing.
     services:
       postgres:
@@ -83,10 +87,11 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
+      # What `full` guards here is checked by .preci.yml at our own pushes.
       # wizard/dist is committed so that building preci-server needs no Node. One OS is enough: the
       # output doesn't depend on it.
       - name: Setup wizard
-        if: ${{ matrix.os == 'ubuntu-latest' }}
+        if: ${{ needs.scope.outputs.full == 'true' && matrix.os == 'ubuntu-latest' }}
         run: |
           npm ci --prefix wizard --no-audit --no-fund
           npm run check --prefix wizard
@@ -96,9 +101,11 @@ jobs:
           git add --intent-to-add wizard/dist
           git diff --exit-code wizard/dist
       - name: Format
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.scope.outputs.full == 'true' }}
         run: cargo fmt --all --check
+      # Linux for our own pull requests too: the Rust here is newer than on our computers.
       - name: Clippy
+        if: ${{ needs.scope.outputs.full == 'true' || matrix.os == 'ubuntu-latest' }}
         run: cargo clippy --workspace --all-targets -- -D warnings
       # Run even when a lint fails, so a lint on one OS never hides test failures there. For the same
       # reason a failed test doesn't keep the tests of the next crates from running.
@@ -110,11 +117,11 @@ jobs:
         run: cargo test --workspace --no-fail-fast
       # Generated reference is current, and the commands in the docs still work.
       - name: Docs
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.scope.outputs.full == 'true' }}
         run: cargo run -p xtask -- docs --check --check-commands
       # Fails on a dead link, a page that the menu lacks, or a quoted message that preci no longer prints.
       - name: Docs website
-        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        if: ${{ !cancelled() && needs.scope.outputs.full == 'true' && matrix.os == 'ubuntu-latest' }}
         run: |
           npm ci --ignore-scripts --prefix site/docs
           npm test --prefix site/docs
