@@ -329,7 +329,10 @@ impl<'r> Reader<'r> {
             let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
             let words = verdict::without_keywords(&words);
             let own = verdict::command(command, folder.len(), compares).err();
-            let more = needs::of(words);
+            let more = match command.writes.iter().any(|w| needs::own_settings(w)) {
+                true => Some(Why::Data),
+                false => needs::of(words),
+            };
             // How it only looks is known, whatever else isn't.
             let own = own.map(|why| match why {
                 Why::Unclear if verdict::checking_form(innermost(words)).is_some() => Why::Rewrites,

@@ -27,7 +27,7 @@ scripts that it starts, and each one is a check or does no harm. So there are th
 |---|---|
 | Every command is known, and is a check or does no harm. | It runs. |
 | Something isn't known: a program, an option, a script that isn't there, a file that preci can't read. Or it may need a database, a browser or the running app. | It doesn't run. preci [offers](#checks-that-you-pick) it, with its scripts. |
-| A part publishes, deploys, deletes or resets data, writes outside of the repo, installs software or uses real settings. | It neither runs nor is offered. `preci init` names it, with that part, under "These stay out". |
+| A part publishes, deploys, deletes or resets data, writes outside of the repo, installs software, uses real settings or writes over your `.env`. | It neither runs nor is offered. `preci init` names it, with that part, under "These stay out". |
 
 [What preci reads, and where that ends](guides/github-actions.md#what-preci-reads-in-your-scripts)
 

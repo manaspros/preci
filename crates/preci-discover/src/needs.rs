@@ -27,11 +27,18 @@ pub(crate) fn of(words: &[&str]) -> Option<Why> {
         .filter(|a| !a.starts_with('-'))
         .collect();
     let first = said.first().copied().unwrap_or("");
-    if the_app(name, first, &said, args) {
-        return Some(Why::EndToEnd);
-    }
     if loses_data(name, &said, args) {
         return Some(Why::Data);
+    }
+    // `nx run api:database:init:prod`, but not `nx build web --configuration production`.
+    let real = |w: &&str| {
+        w.contains(':') && has(w, "prod production") && w.split(':').any(verdict::names_a_store)
+    };
+    if listed(TARGETS, name) && said.iter().any(real) {
+        return Some(Why::RealUsers);
+    }
+    if the_app(name, first, &said, args) {
+        return Some(Why::EndToEnd);
     }
     if name == "firebase" && first.starts_with("emulators:") {
         return Some(Why::Services);
@@ -54,6 +61,29 @@ pub(crate) fn of(words: &[&str]) -> Option<Why> {
 }
 
 /// Whether it empties or deletes a database: nobody gets that back.
+/// Programs whose targets aren't read, or not all of them, so that their names count.
+const TARGETS: &str = "nx moon turbo lerna";
+
+/// The file with the settings of the person who works here: `.env`, `web/.env.local`. Not those
+/// that stand in the repo for everybody: `.env.example`, `.env.test`.
+pub(crate) fn own_settings(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let shared = "example sample template dist defaults test tests testing ci";
+    name == ".env" || (name.starts_with(".env.") && !has(name, shared))
+}
+
+/// Whether a command writes over the settings of the person.
+fn changes_settings(name: &str, said: &[&str], args: &[&str]) -> bool {
+    let any = || said.iter().any(|w| own_settings(w));
+    match name {
+        // `-n` leaves a file alone that is there.
+        "cp" => !args.contains(&"-n") && said.last().is_some_and(|w| own_settings(w)),
+        "sed" | "perl" => args.iter().any(|a| a.starts_with("-i")) && any(),
+        "mv" | "rm" | "tee" | "truncate" | "shred" => any(),
+        _ => false,
+    }
+}
+
 fn loses_data(name: &str, said: &[&str], args: &[&str]) -> bool {
     let first = said.first().copied().unwrap_or("");
     let second = said.get(1).copied().unwrap_or("");
@@ -62,7 +92,11 @@ fn loses_data(name: &str, said: &[&str], args: &[&str]) -> bool {
         let of_tests = w.starts_with("db:test:");
         !of_tests && w.starts_with("db:") && has(w, "reset drop purge load setup replant truncate")
     };
+    if changes_settings(name, said, args) {
+        return true;
+    }
     match name {
+        _ if listed(TARGETS, name) => said.iter().any(|w| verdict::resets_data(w)),
         "prisma" => {
             (first == "migrate" && second == "reset")
                 || option(&["--force-reset", "--accept-data-loss"])

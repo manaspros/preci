@@ -447,14 +447,9 @@ fn what_still_runs_here() {
         let found = job("", &[step], &[("package.json", &text)]);
         assert!(!found.iter().any(changes), "{step}: {scripts:?}");
     }
-    for (step, scripts) in [(
-        "npm ci && npm test",
-        &[("prepare", "prettier --write ."), ("test", "jest")][..],
-    )] {
-        let text = package(scripts);
-        let found = job("", &[step], &[("package.json", &text)]);
-        assert!(found.iter().any(is_here), "{step}: {scripts:?}");
-    }
+    let text = package(&[("prepare", "prettier --write ."), ("test", "jest")]);
+    let found = job("", &["npm ci && npm test"], &[("package.json", &text)]);
+    assert!(found.iter().any(is_here), "{found:?}");
     let env = "    env: { DATABASE_URL: \"postgres:///x\" }\n";
     assert!(job(env, &["npm test"], &[]).iter().any(is_here));
 }

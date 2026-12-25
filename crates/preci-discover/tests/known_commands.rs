@@ -100,6 +100,16 @@ fn a_script_that_does_harm_is_neither_run_nor_offered() {
         test("jest && curl -X POST https://hooks.example.com/x"),
         test("jest && rm -rf ~/.myapp"),
         test("NODE_ENV=production jest"),
+        // Targets of nx aren't read, so their names count.
+        test("bundle e rails db:schema:load && jest"),
+        test("nx run api:database:reset && jest"),
+        test("nx reset:env:e2e api && jest"),
+        test("nx run api:database:init:prod && jest"),
+        // The settings of the person.
+        test("sed -i 's|A=.*|A=1|' .env && jest"),
+        test("cp .env.example .env && jest"),
+        test("echo A=1 > apps/web/.env.local && jest"),
+        test("echo A=1 | tee -a .env && jest"),
         (
             "pretest: pnpm prisma db push --force-reset",
             scripts(&[

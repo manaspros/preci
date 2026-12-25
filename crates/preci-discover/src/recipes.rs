@@ -300,7 +300,7 @@ impl Rules {
                 let outside = file.starts_with(['/', '~']) || file.split('/').any(|p| p == "..");
                 if name.starts_with(".env") || file.contains(['*', '$']) || outside {
                     self.not_sure(line);
-                } else if !(maybe && !root.join(folder).join(file).exists()) {
+                } else if !maybe || root.join(folder).join(file).exists() {
                     self.read(root, folder, file, deep + 1);
                 }
             }

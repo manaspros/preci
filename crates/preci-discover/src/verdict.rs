@@ -169,7 +169,7 @@ pub(crate) fn names_a_check_file(path: &str) -> Result<(), Why> {
 /// Whether a name says that data goes away: `db:reset`, `drop-database`.
 pub(crate) fn resets_data(name: &str) -> bool {
     has(name, "reset drop wipe truncate purge fresh")
-        && (has(name, STORES) || has(name, "data schema tables"))
+        && (has(name, STORES) || has(name, "data schema tables env dotenv"))
 }
 
 /// The same for the variables that the workflow sets for a step.
@@ -1049,7 +1049,7 @@ fn reads_source(words: &[&str]) -> bool {
         ("npx" | "bunx" | "pnpx" | "uvx", rest)
         | ("npm" | "pnpm" | "yarn" | "bun", ["exec" | "x" | "dlx", rest @ ..])
         | ("uv" | "poetry" | "pdm" | "pipenv" | "rye", ["run", rest @ ..])
-        | ("bundle", ["exec", rest @ ..])
+        | ("bundle", ["exec" | "exe" | "ex" | "e", rest @ ..])
         | ("python" | "python3" | "py", ["-m", rest @ ..]) => inner(rest),
         // A script of that name is nearly always the tool itself.
         ("yarn" | "pnpm", [tool, ..]) => listed(READS, tool),
@@ -1368,7 +1368,7 @@ pub(crate) fn launched<'a, 'b>(words: &'a [&'b str]) -> Option<(Inner<'a, 'b>, b
             _ => None,
         },
         "bundle" => match args {
-            ["exec", rest @ ..] => some(rest_from(rest, &[])),
+            ["exec" | "exe" | "ex" | "e", rest @ ..] => some(rest_from(rest, &[])),
             _ => None,
         },
         "timeout" => {
@@ -2391,7 +2391,7 @@ fn known(
             }
         }
         "bundle" => match args {
-            ["exec", rest @ ..] => inner(Some(rest)),
+            ["exec" | "exe" | "ex" | "e", rest @ ..] => inner(Some(rest)),
             ["check", ..] => Ok(all),
             _ if first == "install" || args.is_empty() => Err(Why::Installs),
             _ => Err(Why::Unclear),
@@ -2685,7 +2685,7 @@ fn known_inside(name: &str, args: &[&str], step: Step) -> Result<Option<usize>, 
             if name.starts_with("cross-env") {
                 let known =
                     |a: &&str| assignment(a).map_or(Err(Why::Unclear), |(n, v)| variable(n, v));
-                settings.iter().try_for_each(|a| known(a))?;
+                settings.iter().try_for_each(known)?;
             } else if name == "dotenv" || name == "env-cmd" {
                 let files = values(settings, "-e", &["--file"]);
                 let files = [files, values(settings, "-f", &[])].concat();
@@ -2701,7 +2701,7 @@ fn known_inside(name: &str, args: &[&str], step: Step) -> Result<Option<usize>, 
                     a.starts_with('-') && a[1..].chars().all(|c| "ceuxo".contains(c))
                         || *a == "pipefail"
                 };
-                if !settings.iter().all(|a| known(&a)) {
+                if !settings.iter().all(known) {
                     return Err(Why::Unclear);
                 }
             }
