@@ -56,8 +56,18 @@ preci has to know which tests failed. It reads the output of Vitest, Jest, Mocha
 doesn't try again, and the failure counts.
 
 It runs only the failed tests again when the check calls one of these tools directly, such as `run: [pytest]`, or
-through a package.json script that is a single command, such as `npm test` with `"test": "vitest run"`. Behind `make`,
-or with several commands in one check, the whole check runs again.
+through a package.json script that is a single command, such as `npm test` with `"test": "vitest run"`.
+
+The whole check runs again instead:
+
+- behind `make`, or with several commands in one check or script,
+- with `shell: true`,
+- when the second try didn't run one of the failed tests,
+- when a test name or a path has characters that a shell could take for a command, and a shell reads the command:
+  `npx`, `npm`, `pnpm`, `yarn`, `bun` or a `.cmd` file. For Vitest, Jest, Mocha and `node --test`, one failed name is
+  still picked by its words. With Vitest and Jest and several names, only their files run.
+
+A check that passes on the second try passes, and preci says that it did. Nothing of it is labelled `NEW`.
 
 A test counts as passed only when the output or the report of that run names it. A tool that prints a dot for a
 test that passes doesn't do that. Then there is no `FLAKY`, but a check whose own command passes in the second try

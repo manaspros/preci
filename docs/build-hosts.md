@@ -97,7 +97,8 @@ The default `queue_timeout` is 10 minutes. Evals and `where: remote` checks neve
   its next run, and the remote may keep the commit.
 - The host sends the server its signed result, the digest of the run and up to 20 failures. A failure
   has the check, the test, the file and line, the first message, the line numbers in the log and a
-  fingerprint. The message can quote values from your code or test data. The lines of code around a
+  fingerprint. The message can quote values from your code or test data. Of a lint check the host
+  sends the rule and the place, never the words of the linter. The lines of code around a
   failure and the full log stay on the host. The server gets only the run's id. On
   the host, `preci host run` prints the folder with the logs after each job.
 - The server deletes the digest and the failures of a job 30 days after it finished. The signed

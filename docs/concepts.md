@@ -201,7 +201,8 @@ shows the end of the output.
   find this out. It runs only those tests again when the check, or its package.json script, is one
   command of a tool that can pick them: vitest, jest, mocha, `node --test`, pytest, unittest,
   `go test` or `cargo test`. Otherwise the whole check runs again, also when the tool didn't find one
-  of the tests, or when a name or path has characters that a shell could take for a command. A test
+  of the tests, with `shell: true`, or when a name or path has characters that a shell could take for
+  a command. A check that passes on the second try says so, and nothing of it is `NEW`. A test
   that has failed in three runs on the same files, and never passed, is not tried again.
   [What that means for the push](guides/flaky-tests.md)
 
