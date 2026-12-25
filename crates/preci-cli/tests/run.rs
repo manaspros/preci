@@ -335,7 +335,8 @@ fn base_probe_fake_tool_marks_base_failing() {
 }
 
 /// A tool that only prints, and no report. Its tests have names, so they are compared with the base
-/// too, and once that is known the same failures in the same code take one start and no more.
+/// too. Once they have failed in three runs, the same failures in the same code take one start and no
+/// more.
 #[test]
 fn tests_named_only_in_the_log_are_labelled_and_not_run_again_and_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -368,7 +369,15 @@ fn tests_named_only_in_the_log_are_labelled_and_not_run_again_and_again() {
     let out = preci(&fx).args(["run", "--agent"]).assert().code(1);
     let text = stdout_of(&out);
     assert!(text.contains("BASE-FAILING"), "{text}");
-    assert!(count() <= 4, "{} starts", count());
+    assert_eq!(count(), 5, "the run and a second try, the base is known");
+
+    preci(&fx).args(["run", "--agent"]).assert().code(1);
+    assert_eq!(count(), 6, "it has failed in three runs");
+
+    // Each run adds one failure, not one for each try, so the second run above still tried again.
+    // From the third on the count is reached, and it stays at one start.
+    preci(&fx).args(["run", "--agent"]).assert().code(1);
+    assert_eq!(count(), 7, "and so it stays");
 }
 
 fn write_ci(fx: &FixtureRepo, script: &str) {
