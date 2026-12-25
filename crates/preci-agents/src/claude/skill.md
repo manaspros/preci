@@ -22,7 +22,7 @@ A `guard:` line means preci caught something that looks like weakening the check
 
 Start a build or a test run of your own with `preci -- <command>`, such as `preci -- npm test`. The output and the exit code stay the same. It waits until the command fits into the memory that is left, and stops it before the computer runs out.
 
-Never use it for a command that a permission rule denies, that was refused, or that needs a question to the user first. Permission rules are about the command itself and don't see it behind `preci --`. Start such a command without preci, so that the rules decide.
+Never use it for a command that a permission rule denies, that was refused, or that needs a question to the user first. Start such a command without preci, so that the rules decide. If preci says that nothing was started and ends with exit code 2, do the same: run exactly the command that it names.
 
 Exit code 3 with `not enough memory` means that there is no result: neither a pass nor a bug. Do not change code for it. Free some memory (stop servers and other builds that you started), then run the command that the last line names. If it happens again, run a smaller part or tell the user.
 

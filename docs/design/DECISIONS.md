@@ -1094,12 +1094,8 @@
 - Decision: `preci -- <command>` is the only form. `preci run` with a command says so and ends with 1.
 - Tried with Claude Code 2.1.358, what it offers for "don't ask again": `preci run *` for `preci run --agent`, which now is only about checks, and exactly the one command for `preci -- npm test` and for the form with preci's whole path.
 - Problem: a deny or ask rule for `npm test` is not about `preci -- npm test` for Claude Code.
-- Decision: the hooks of the parts `claude` and `memory` look for the command behind `preci --` and deny or ask when a rule could be about it. They never allow. This changes "the hook never returns a permission decision" of the part `memory`: it may now return the two strict ones.
-- Decision: in doubt a rule matches. When the rules can't be read, the hook asks, and names the command without preci, for which Claude Code applies its rules itself.
-- Decision: a question about a command that also pushes is a denial, because the checks of the push would not run.
-- Decision: in WSL the part `memory` changes nothing, because rules can be in the registry of Windows. For the same reason a command behind `preci --` is a question there.
-- Limit: without one of the two hooks, and with other agents, nothing looks behind `preci --`. The skill and the MCP text tell the agent not to use it for a command that is denied or needs a question.
-- Affects: `preci_cli::cmd::Cli::typed`, `cmd/hook/rules.rs`, `preci_discover::behind`, the skill, the MCP instructions.
+- Decision: preci itself keeps to the rules. See "`preci -- <command>` keeps to Claude Code's rules by itself".
+- Affects: `preci_cli::cmd::Cli::typed`, the skill, the MCP instructions.
 
 ## Any coding agent: git hook, one skill, and few adapters
 
@@ -1117,15 +1113,20 @@
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
 
-## Doubt about what stands behind `preci --` is a question
+## `preci -- <command>` keeps to Claude Code's rules by itself
 
 - Date: 2026-12-25
-- Problem: the look behind `preci --` knew a list of spellings. A line break after a backtick in PowerShell, `{preci,--,npm,test}` or `echo '...' | bash` got past a deny rule for `npm test`.
-- Decision: no list can be complete, so the doubt is the default. preci counts the places where the text has `preci`. Each has to belong to a command that was read whole. If one is left over and there is any deny or ask rule, the hook asks.
-- Decision: PowerShell text is read as PowerShell does: the backtick, its quotes, Unicode spaces, `--%`, comments and redirections. The rules were taken from what Windows PowerShell 5.1 gave to a program.
-- Tried with Claude Code 2.1.358: `deny: Read(./.env)` stops `cat .env`, `grep` and `Get-Content`, and `deny: Edit(./.env)` stops `sed -i`. Behind `preci --` both ran.
-- Decision: with a deny or ask rule about `Read` or `Edit`, the hook asks about every command behind `preci --` that is no known build, test or lint. It doesn't compare paths, because only the command itself knows which of its words are files.
-- Rejected: to deny in doubt. Most of these texts are harmless, such as a commit message, and nobody could answer.
-- Limit: a program whose name is put together from pieces, or comes from a file or base64, is not seen.
-- Decision: a line to paste into cmd is only printed without `"` and `%`, because no quoting is safe for these there.
-- Affects: `preci_discover::behind`, `preci_discover::powershell`, `cmd/hook/rules.rs`, `cmd/run_command.rs`.
+- Problem: Claude Code compares its rules with the text that was typed, so a deny rule for `npm test` says nothing about `preci -- npm test`. Three times the hooks tried to read that text and to find the command in it. Each time a review found spellings that got past, and everyday commands that led to a question. No reader of Bash, PowerShell and cmd text is ever complete.
+- Decision: the rules are applied where the command is certain, in `preci -- <command>`, which gets the real words from the system. When a rule could be about them, preci starts nothing, ends with 2 and names the command without preci. Claude Code then judges that one. So preci never is a way around a rule, and a false alarm costs only the protection of the memory. The hooks no longer say anything about `preci --`.
+- Decision: a shell, code for an interpreter, or a program that starts another one is only looked through when what is inside is as plain as `npm test`. Everything else is a doubt, and with any deny or ask rule about commands a doubt starts nothing.
+- Decision: the rules count when Claude Code is above preci. preci looks through all processes above it, and at the variables that Claude Code sets. One of the two is enough. A person in a terminal of their own has no such rules.
+- Decision: the folder of the project and the user's folder come from the process of Claude Code, which no typed command can change, and also from preci's own environment and from the system. The rules of all of them count. Tried with 2.1.358: the environment of a command has no folder of the project, and the folder of the process stays the same after a `cd`.
+- Decision: on Windows the way up can have a gap, because a program of Git Bash that starts another one in its own place leaves a parent that has ended. The `ps` beside such a program knows the real one.
+- Decision: when Claude Code says that it is there and can't be found, or when its folder or settings can't be read, preci starts nothing. This also holds in a sandbox that hides other processes, and in WSL, where rules can be in the registry of Windows.
+- Decision, rules about files: Claude Code stops `cat .env` for `Read(./.env)`, and not `preci -- cat .env` (tried). A known build, test, lint or install runs unless one of its words names such a file. That includes `npm ci`, `make`, `cmake`, `docker build`, `cargo run`, `cargo doc` and `cargo fmt`: which files they read is up to the project, and Claude Code doesn't look into that without preci either. Anything else starts nothing, because preci can't tell which of its words are files.
+- Rejected: notes of the hooks about which session works in which folder. The process says it, without a file that can be old or missing.
+- The tool Monitor needs nothing: its commands reach a hook for `Bash` as `Bash`, and Bash rules hold for it (tried with 2.1.358).
+- Limit: a program that no longer has Claude Code above it, such as a service, can start preci without the rules, and any other command too. A command that a script or a file starts isn't seen, with or without preci.
+- Limit: on macOS preci asks `ps` and `lsof`. That was only compiled here, never run.
+- Decision: a line to paste is only printed when the shell passes its words on unchanged. Not for `"` and `%` in cmd, and not for `--%`, a backslash before a quote or whitespace other than a space in PowerShell.
+- Affects: `cmd/rules.rs`, `cmd/words.rs`, `cmd/run_command.rs`, `preci_core::starter`.

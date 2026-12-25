@@ -103,28 +103,28 @@ only, so the hook works around that:
 ## Rules and `preci --`
 
 Claude Code compares its rules with the command as it is typed. So `Bash(npm test)` as a `deny` rule doesn't stop
-`preci -- npm test`. The hooks of `preci add claude` and `preci add memory` both look at the command behind
-`preci --`, also when preci is written with its path, in quotes or inside of `bash -c`:
+`preci -- npm test`. That is why preci looks at your rules itself, before it starts anything. It does so when Claude
+Code started it. In a terminal of your own these rules don't count, as always.
 
-| Your settings | What happens to `preci -- npm test` |
+| Your settings | What `preci -- npm test` does |
 |---|---|
-| A `deny` rule could be about `npm test` | it is denied |
-| An `ask` rule could be about it | Claude Code asks you |
-| preci can't read all rules, as in WSL, or some came with `--settings` or `--disallowedTools` | Claude Code asks you |
-| Any `deny` or `ask` rule, and it isn't certain what stands behind `preci --`, as in `preci -- $X` | Claude Code asks you |
-| A `deny` or `ask` rule about `Read` or `Edit`, and the command is no known build, test or lint | Claude Code asks you |
-| None of these | nothing; Claude Code goes on as always |
+| A `deny` or `ask` rule could be about `npm test` | starts nothing |
+| Any `deny` or `ask` rule about commands, and preci can't be certain what the command starts, as in `preci -- bash -c 'a; b'` | starts nothing |
+| A `deny` or `ask` rule about `Read`, `Edit` or `Write`, and a word of the command names such a file, or the command is no known build, test, lint or install | starts nothing |
+| Settings that preci can't read, rules with `--settings` or `--disallowedTools`, or WSL | starts nothing |
+| None of these | starts it |
 
-- The hooks only make this stricter. They never allow anything.
-- They look at the start of a rule and would rather stop too much. The message names the command without preci:
-  started that way, your rules decide about it.
-- Claude Code applies `Read(./.env)` also to commands that it knows, such as `cat .env`, but not to
-  `preci -- cat .env`. That is why preci asks about these.
-- A text that only mentions `preci -- npm test`, such as a commit message with a here document, can lead to a
-  question too. Put the text into a file then: `git commit -F message.txt`.
-- The hooks can't see a command that isn't in the text, such as one in a script or in base64.
-- Without either hook nothing looks behind `preci --`. Then add rules for that form too, such as
-  `Bash(preci -- npm test *)`, or deny `Bash(preci -- *)`.
+When it starts nothing, preci ends with exit code 2 and names the command without preci. Started that way, your rules
+decide about it, and Claude Code asks you if they say so. Only the protection of the memory is missing then.
+
+- preci never allows anything. It would rather stop too much: `Bash(npm test)` also counts for `npm test -- --watch`.
+- It takes the rules of the folder in which Claude Code itself runs, of the folder you are in, of your user folder and
+  of your organization. A `cd` in front of the command, or another `HOME`, takes none of them away.
+- Rules about files: `make`, `npm ci`, `cargo run`, `docker build .` and the like run, because what they read is up to
+  the project, with and without preci. `eslint --config .env` doesn't run when a rule names `.env`.
+- What a script or a `package.json` starts, preci doesn't see. Claude Code doesn't see it either.
+- A program that Claude started earlier and that no longer belongs to it, such as a service or a planned task, can start
+  preci without the rules. It can start the command itself just as well.
 - Don't allow `Bash(preci -- *)` or `Bash(preci *)`: that allows every command, because any can stand behind it.
   `Bash(preci run *)` is fine. `preci run` runs the checks of the repo and takes no command.
 - In Bash, Claude Code takes `npm.cmd test` for another command than `npm test`. In PowerShell a `deny` rule for
