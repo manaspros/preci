@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 use clap::{Args, ValueEnum};
 use preci_agents::claude::hook::{
     BackendError, Goes, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, Verdict, crashed,
-    finished, guarded, guarded_push, match_pre_tool_use, may_push, pre_tool_use, stop,
+    decide_push, finished, guarded, guarded_push, match_pre_tool_use, pre_tool_use, stop,
     unchecked_message,
 };
 use preci_agents::claude_like::{self, Like, LikePart};
@@ -420,7 +420,7 @@ fn read_ref_list() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Exit 1 holds the push. It goes ahead for the reasons that [`may_push`] knows.
+/// Exit 1 holds the push. It goes ahead for the reasons that [`decide_push`] knows.
 pub fn git_hook(args: GitHookArgs) -> i32 {
     let GitEvent::PrePush = args.hook;
     quiet_panics();
@@ -472,7 +472,6 @@ fn pre_push(refs: &str, remote: Option<&str>) -> Verdict {
         Ok(None) => return Verdict::goes(Goes::Decided, unchecked_message(NO_REPO)),
         Err(e) => return Verdict::after(e, false),
     };
-    let applies = CliBackend.mode(None, Trigger::Push);
     let head = OnceCell::new();
     let exception = || {
         let head: &String = head
@@ -486,7 +485,7 @@ fn pre_push(refs: &str, remote: Option<&str>) -> Verdict {
         let alone = others.iter().all(|(_, sha)| sha == head);
         Ok(alone.then(|| super::only_ci(&repo)).flatten())
     };
-    may_push(applies, exception, |mode| {
+    decide_push(&CliBackend, None, Trigger::Push, exception, |mode| {
         let head = match head.get() {
             Some(Ok(head)) => head,
             _ => return Err("the commit that is pushed is not known".into()),

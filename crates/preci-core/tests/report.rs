@@ -150,4 +150,8 @@ fn a_skipped_check_is_never_counted_as_passed() {
     );
     assert_eq!(summary(&[untouched, remote]), "no checks ran, 2 skipped");
     assert_eq!(summary(&[]), "no checks ran");
+    assert_eq!(
+        summary(&[remote, remote]),
+        "nothing was checked, all 2 checks run only in hosted CI"
+    );
 }

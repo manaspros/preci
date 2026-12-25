@@ -231,6 +231,34 @@ fn githook_delete_only_push_passes_in_block_mode() {
     );
 }
 
+/// A repo in which nothing runs: the push goes ahead, and nobody may take that for a pass.
+#[test]
+fn a_push_that_nothing_checks_says_so() {
+    let hosted = "version: 1\nchecks:\n  a:\n    run: [\"x\"]\n    where: remote\n";
+    for file in [None, Some(hosted)] {
+        let (fx, remote) = repo("block", 0);
+        match file {
+            Some(text) => fx.write(".preci.yml", text),
+            None => std::fs::remove_file(fx.dir.path().join(".preci.yml")).unwrap(),
+        }
+        git_ok(fx.dir.path(), &["add", "-A"]);
+        git_ok(fx.dir.path(), &["commit", "-q", "-m", "none"]);
+        let payload = codex_payload(fx.dir.path(), "git push origin main");
+        let cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "pre-tool-use"]);
+        let (code, stdout, stderr) = run_hook(cmd, &payload);
+        assert_eq!(code, 0, "{stderr}");
+        let agent = format!("{stdout}{stderr}");
+        assert!(agent.contains("nothing was checked"), "{file:?}: {agent}");
+
+        let out = git(fx.dir.path(), &["push", "origin", "main"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("nothing was checked"), "{file:?}: {stderr}");
+        assert!(!stderr.contains('✓'), "{stderr}");
+        assert!(remote_has_main(remote.path()));
+    }
+}
+
 #[test]
 fn githook_push_of_another_commit_is_skipped_with_a_note() {
     let (fx, remote) = repo("block", 1);

@@ -27,22 +27,26 @@ fn scope(scope: i8) -> Command {
 
 /// Every command in `text`, also those in subshells and substitutions.
 pub(crate) fn commands(text: &str) -> Option<Vec<Command>> {
+    commands_in(text, 0)
+}
+
+/// More subshells in each other than this are not followed.
+const MOST_NESTED: usize = 100;
+
+fn commands_in(text: &str, deep: usize) -> Option<Vec<Command>> {
     let mut parser = Parser {
         chars: text.chars().peekable(),
-        depth: 0,
         out: vec![],
+        deep,
     };
     parser.list(false)?;
     Some(parser.out)
 }
 
-/// More brackets inside of each other are not worth the stack of this program.
-const DEEPEST: usize = 100;
-
 struct Parser<'a> {
     chars: Peekable<Chars<'a>>,
-    depth: usize,
     out: Vec<Command>,
+    deep: usize,
 }
 
 /// What the next word is.
@@ -118,13 +122,13 @@ impl Parser<'_> {
 
     /// Commands up to a `)`.
     fn nested(&mut self) -> Option<()> {
-        self.depth += 1;
-        if self.depth > DEEPEST {
+        self.deep += 1;
+        if self.deep > MOST_NESTED {
             return None;
         }
         self.out.push(scope(1));
         self.list(true)?;
-        self.depth -= 1;
+        self.deep -= 1;
         self.out.push(scope(-1));
         Some(())
     }
@@ -253,8 +257,11 @@ impl Parser<'_> {
                 c => inner.push(c),
             }
         }
+        if self.deep >= MOST_NESTED {
+            return None;
+        }
         self.out.push(scope(1));
-        self.out.extend(commands(&inner)?);
+        self.out.extend(commands_in(&inner, self.deep + 1)?);
         self.out.push(scope(-1));
         now.push("$()");
         Some(())

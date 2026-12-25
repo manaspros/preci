@@ -885,3 +885,36 @@ fn a_push_that_goes_ahead_without_a_pass_is_asked_what_it_leaves_out() {
         assert!(said.contains("nothing new found"), "{said}");
     }
 }
+
+/// A repo without checks: what is said about the push, or why nobody can tell.
+struct NoChecks(Result<Option<String>, BackendError>);
+
+impl HookBackend for NoChecks {
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
+        Ok(None)
+    }
+    fn nothing_note(&self, _: Option<&Path>, _: Trigger) -> Result<Option<String>, BackendError> {
+        self.0.clone()
+    }
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
+        panic!("there is nothing to run")
+    }
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+        panic!("there is nothing to run")
+    }
+    fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
+        Ok(StopStatus::Nothing)
+    }
+}
+
+#[test]
+fn a_push_without_any_check_says_so() {
+    let push = payload("Bash", "git push");
+    let said = pre_tool_use(&push, &NoChecks(Ok(Some("no check here\n".into()))));
+    assert_eq!(said.exit_code, 0);
+    assert!(said.stdout.contains("no check here"), "{}", said.stdout);
+    let chosen = pre_tool_use(&push, &NoChecks(Ok(None)));
+    assert_eq!((chosen.exit_code, chosen.stdout.as_str()), (0, ""));
+    let unknown = NoChecks(Err(BackendError::Unknown("git".into())));
+    assert_eq!(pre_tool_use(&push, &unknown).exit_code, 2);
+}

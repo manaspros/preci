@@ -490,8 +490,12 @@ impl RunReport {
 
     fn nothing_ran_summary(&self) -> String {
         let untouched = !self.checks.is_empty() && self.left_out_by_paths() == self.checks.len();
+        let hosted = CheckStatus::Skipped(SkipReason::RemoteOnly);
+        let hosted = self.checks.iter().all(|c| c.status == hosted);
         match self.checks.len() {
             0 => "no checks ran".to_string(),
+            1 if hosted => "nothing was checked, the only check runs in hosted CI".to_string(),
+            n if hosted => format!("nothing was checked, all {n} checks run only in hosted CI"),
             n if untouched => format!(
                 "nothing needed to run, no changed file matches the `paths` of {}",
                 count_of(n, "check")

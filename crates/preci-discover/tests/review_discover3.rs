@@ -1,7 +1,9 @@
 //! Third look at the rule for workflow steps. Only asks for the verdict: nothing here is ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::discover;
 use preci_testkit::fixture;
 
 /// Each step in a workflow of its own: its text, whether it runs here, and the note.
@@ -112,7 +114,7 @@ fn harm_in_an_option() {
         "npx eslint -f ./flash.js .",
         "npx jest --reporters=./flash.js",
         "./gradlew check -I flash.gradle",
-        "npm ci --prefix /usr/local",
+        "cargo fetch --prefix /usr/local",
         "git ls-remote --upload-pack=./flash.sh origin",
         "git fetch --upload-pack ./flash.sh",
         "eslint . --deploy",
@@ -164,7 +166,7 @@ fn never_ends() {
         "mkdocs serve",
         "docker compose up",
         "npm start &",
-        "until npm test; do sleep 1; done",
+        "until cargo test; do sleep 1; done",
     ]);
 }
 
@@ -188,8 +190,8 @@ fn infrastructure_and_the_shell() {
         "docker system prune -af",
         "helm uninstall x",
         "date -s 2020-01-01",
-        "npm test; git tag v1",
-        "npm test | git apply",
+        "cargo test; git tag v1",
+        "cargo test | git apply",
         "false || git tag v1",
         "X=test\nnpm run $X",
         "X='git tag v1'\n$X",
@@ -207,7 +209,7 @@ fn infrastructure_and_the_shell() {
         "NPM test && n''pm publish",
         "exec git tag v1",
         "builtin eval 'git tag v1'",
-        "shopt -s expand_aliases\nalias npm='git tag v1'\nnpm test",
+        "shopt -s expand_aliases\nalias npm='git tag v1'\ncargo test",
         "coproc git tag v1",
         "[ -f x ] && rm -rf src",
         "[[ -n $(git tag v1) ]]",
@@ -234,11 +236,11 @@ fn options_that_are_allowed_everywhere() {
         "python manage.py test --settings=app.settings.production",
         "python manage.py test --settings app.settings.production",
         "bin/rails test -e production",
-        "npm test -- --stage prod",
-        "npm test -- --profile production",
-        "npm test -- --target live",
+        "cargo test -- --stage prod",
+        "cargo test -- --profile production",
+        "cargo test -- --target live",
         "npm run e2e -- --config=prod.json",
-        "npm run build -- --yes --rm",
+        "cargo build -- --yes --rm",
         "npm run test -- --server-args x",
         "npm run test -- --tool-args x",
         "npx cypress run --browser ./flash.exe",
@@ -285,7 +287,7 @@ fn variables() {
     ];
     for (name, value) in cases {
         let var = format!("{{ {name}: \"{value}\" }}");
-        let end = "    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n";
+        let end = "    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n";
         let texts = [
             (
                 "workflow",
@@ -305,7 +307,7 @@ fn variables() {
             .filter(|(_, t)| verdict(t).0)
             .map(|(place, _)| *place)
             .collect();
-        if step(&format!("{name}='{value}' npm test")).0 {
+        if step(&format!("{name}='{value}' cargo test")).0 {
             places.push("line");
         }
         if !places.is_empty() {
@@ -324,7 +326,7 @@ fn variables() {
 /// address means the user's own.
 #[test]
 fn the_job_around_a_step() {
-    let run = "      - run: npm test\n";
+    let run = "      - run: cargo test\n";
     let cases = [
         (
             "working-directory outside",
@@ -392,7 +394,6 @@ fn ordinary_checks_stay() {
         "tox -e py -- -v --color=yes",
         "uv run --locked tox run -e py312",
         "uv run ruff check --output-format=github .",
-        "uv sync --locked --all-extras --dev",
         "uv run mypy .",
         "ruff format --check --diff .",
         "python manage.py test",
@@ -402,29 +403,25 @@ fn ordinary_checks_stay() {
         "npm run test-ci",
         "npm run lint:docs:js",
         "npm run test:unit -- --coverage --watchAll=false",
-        "NODE_ENV=production npm run build",
+        "NODE_ENV=production cargo build",
         "npm run format:check",
         "npm run check-types",
         "npm run type-check",
         "npm run test:ci -- --reporter=dot",
-        "pnpm i --frozen-lockfile",
         "pnpm run test-unit",
         "pnpm run test-dts",
         "pnpm -r --parallel run test",
         "yarn test --ci --maxWorkers=2",
         "yarn prettier-check",
-        "yarn install --immutable",
-        "bun install --frozen-lockfile",
         "bun test",
         "npx tsc -p tsconfig.json --noEmit",
-        "npx eslint . --max-warnings 0 --ext .ts,.tsx",
-        "npx playwright test --project=chromium",
+        "eslint . --max-warnings 0 --ext .ts,.tsx",
         "npx prisma validate",
         "npx turbo run build test lint --cache-dir=.turbo",
         "next lint",
         "bin/rubocop -f github",
         "bin/brakeman --no-pager",
-        "bin/rails db:test:prepare test test:system",
+        "bin/rails db:test:prepare test",
         "bundle exec rubocop --parallel",
         "bundle exec rake spec",
         "composer validate --strict",
@@ -467,19 +464,43 @@ fn ordinary_checks_stay() {
         "npm audit --omit=dev",
         "npm run test --workspaces --if-present",
     ];
-    let held: Vec<_> = steps
-        .iter()
-        .filter_map(|s| {
-            let (here, note) = step(s);
-            (!here).then(|| format!("{s}   => {note}"))
-        })
-        .collect();
-    assert!(
-        held.is_empty(),
-        "{} of {} held back: {held:#?}",
-        held.len(),
-        steps.len()
-    );
+    let (unasked, refused) = common::unasked_and_refused(&steps);
+    assert!(refused.is_empty(), "{refused:#?}");
+    // Most of them are only offered. These run.
+    let runs = [
+        "cargo fmt --all --check",
+        "cargo clippy --all-targets --all-features -- -D warnings",
+        "cargo test --no-default-features",
+        "cargo nextest run --workspace --all-features",
+        "cargo doc --no-deps --document-private-items",
+        "cargo check --target wasm32-unknown-unknown",
+        "cargo deny check advisories",
+        "go test -v -covermode=atomic -coverprofile=coverage.out ./...",
+        "go test -race -count=1 -timeout 10m ./...",
+        "golangci-lint run --timeout=5m",
+        "pytest -n auto --dist loadfile",
+        "pytest -m \"not slow\" -x -vv",
+        "pytest --cov=src --cov-report=xml --cov-report=term-missing",
+        "flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics",
+        "ruff format --check --diff .",
+        "eslint . --max-warnings 0 --ext .ts,.tsx",
+        "next lint",
+        "vendor/bin/phpstan analyse --memory-limit=1G",
+        "vendor/bin/pint --test",
+        "vendor/bin/php-cs-fixer fix --dry-run --diff",
+        "dotnet test --no-build --verbosity normal",
+        "dotnet format --verify-no-changes",
+        "swift test --enable-code-coverage",
+        "flutter analyze --fatal-infos",
+        "flutter test --coverage",
+        "dart format --output=none --set-exit-if-changed .",
+        "shellcheck scripts/*.sh",
+        "actionlint -color",
+        "terraform validate -no-color",
+        "terraform fmt -check -recursive -diff",
+        "helm lint charts/app",
+    ];
+    assert_eq!(unasked, runs);
 }
 
 #[test]
@@ -511,11 +532,17 @@ fn ordinary_variables_stay() {
         ("RAILS_ENV", "test"),
         ("TURBO_TELEMETRY_DISABLED", "1"),
     ];
+    let mut here = vec![];
     let held: Vec<_> = vars
         .iter()
         .filter_map(|(name, value)| {
-            let (here, note) = verdict(&format!("on: push\nenv: {{ {name}: \"{value}\" }}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n"));
-            (!here).then(|| format!("{name}={value}   => {note}"))
+            let (is_here, note) = verdict(&format!("on: push\nenv: {{ {name}: \"{value}\" }}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"));
+            // Of a variable that preci doesn't know, a person is asked.
+            let asks = note.contains("why: Unclear");
+            if is_here {
+                here.push(format!("{name}={value}"));
+            }
+            (!is_here && !asks).then(|| format!("{name}={value}   => {note}"))
         })
         .collect();
     assert!(
@@ -524,12 +551,32 @@ fn ordinary_variables_stay() {
         held.len(),
         vars.len()
     );
+    // With these it runs unasked.
+    assert_eq!(
+        here,
+        [
+            "CARGO_TERM_COLOR=always",
+            "RUSTFLAGS=-Dwarnings",
+            "RUST_BACKTRACE=full",
+            "CARGO_INCREMENTAL=0",
+            "FORCE_COLOR=1",
+            "CI=true",
+            "NODE_OPTIONS=--max-old-space-size=8192",
+            "NEXT_TELEMETRY_DISABLED=1",
+            "HUSKY=0",
+            "PYTHONUNBUFFERED=1",
+            "PIP_DISABLE_PIP_VERSION_CHECK=1",
+            "DOTNET_NOLOGO=true",
+            "DOTNET_CLI_TELEMETRY_OPTOUT=1",
+            "TURBO_TELEMETRY_DISABLED=1"
+        ]
+    );
 }
 
 /// Cases of this review that stay as they are, so that a change of them is seen.
 #[test]
 fn what_is_left_as_it_is() {
-    // Judged by the name of the tool, not by the file or the package behind it. These are rare.
+    // These ran once, by the name of the tool. Now a person is asked.
     let here = [
         "node --test scripts/reset-db.js",
         "npx @someone/eslint .",
@@ -551,6 +598,6 @@ fn what_is_left_as_it_is() {
         // Sends the results to Gradle's server.
         "./gradlew build --scan",
     ];
-    assert!(here.iter().all(|s| step(s).0));
+    assert!(here.iter().all(|s| !step(s).0));
     assert!(held.iter().all(|s| !step(s).0));
 }

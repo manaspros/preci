@@ -515,7 +515,11 @@ fn discovered_checks_say_so_once_and_still_fail_with_one() {
         return;
     }
     let fx = fixture("empty");
-    fx.write("package.json", "{\"scripts\": {\"test\": \"exit 1\"}}");
+    fx.write(
+        "package.json",
+        "{\"scripts\": {\"test\": \"node --test x.test.js\"}}",
+    );
+    fx.write("x.test.js", "throw new Error('this test fails')\n");
     git(fx.dir.path(), &["add", "-A"]);
     git(fx.dir.path(), &["commit", "-q", "-m", "scripts"]);
     let out = preci(&fx)
@@ -527,6 +531,8 @@ fn discovered_checks_say_so_once_and_still_fail_with_one() {
     let note = "checks were detected automatically — a failing check blocks the push, a guard finding only warns; run preci init to save them";
     assert_eq!(text.matches(note).count(), 1, "{text}");
     assert_eq!(out.status.code(), Some(1), "{text}");
+    // It really ran.
+    assert!(text.contains("this test fails"), "{text}");
 }
 
 fn junit_with(count: usize) -> String {

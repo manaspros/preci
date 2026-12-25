@@ -292,6 +292,7 @@ Detect this repo's checks and save them as `.preci.yml`
 
 * `-y`, `--yes` — Save the detected checks as `.preci.yml` without asking
 * `--force` — Replace an existing `.preci.yml` with the detected checks
+* `--pick <NAME@NUMBER>` — Also run this check on this computer. preci lists those that it found but does not run by itself, each with the number of its text. The pick only counts for the text that was shown. Can be given several times
 * `--shared <REPO>` — Also use the shared checks of this repo, given as `owner/name` or `host/owner/name`
 
 ## `preci setup`

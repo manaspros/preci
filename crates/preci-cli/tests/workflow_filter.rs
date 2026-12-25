@@ -6,7 +6,7 @@ use std::process::Output;
 use preci_testkit::{FixtureRepo, fixture, preci_command, sandboxed};
 use serde_json::Value;
 
-const WORKFLOW: &str = "on:\n  push:\n    paths: ['web/**']\njobs:\n  web:\n    runs-on: ubuntu-latest\n    steps:\n      - run: sh web/check.sh\n";
+const WORKFLOW: &str = "on:\n  push:\n    paths: ['web/**']\njobs:\n  web:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --test web/shared.test.js\n";
 
 fn text(out: &Output) -> String {
     let (stdout, stderr) = (&out.stdout, &out.stderr);
@@ -40,7 +40,8 @@ fn run(fx: &FixtureRepo) -> (Option<i32>, Value) {
 fn a_file_outside_the_filter_still_makes_a_saved_pass_old() {
     let fx = fixture("empty");
     fx.write(".github/workflows/web.yml", WORKFLOW);
-    fx.write("web/check.sh", "grep -q good shared.txt\n");
+    let test = "const text = require('fs').readFileSync('shared.txt', 'utf8');\nif (!text.includes('good')) throw new Error(text);\n";
+    fx.write("web/shared.test.js", test);
     change(&fx, "shared.txt", "good\n");
     git(&fx, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     git(&fx, &["checkout", "-q", "-b", "feature"]);

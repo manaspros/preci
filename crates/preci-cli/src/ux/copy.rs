@@ -18,7 +18,7 @@ pub const MORE: &str =
 /// The question `preci init` asks before it writes `.preci.yml`.
 pub const SAVE_QUESTION: &str = "Save as .preci.yml? (you can edit it later)";
 
-/// The one question `preci init` asks after that.
+/// The last question of `preci init`.
 pub const SHARED_QUESTION: &str = "Use shared checks from a repo? (owner/name, or Enter for none)";
 
 /// Width of the title column in the checklist, so the descriptions line up.
