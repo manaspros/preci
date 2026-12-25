@@ -632,9 +632,7 @@ fn what_the_shell_changes_first_still_counts() {
         ("Bash(tool x{a,b}y z)", "preci -- tool x{a,b}y z"),
         ("Bash(tool packag[e].json)", "preci -- tool packag[e].json"),
         ("Bash(tool packag?.json)", "preci -- tool packag?.json"),
-        ("Bash(tool ./*)", "preci -- tool ./*"),
         ("Bash(tool \\*)", "preci -- tool \\*"),
-        ("Bash(tool 'a  b')", "preci -- tool 'a  b'"),
         ("Bash(tool $'a')", "preci -- tool $'a'"),
         ("Bash(tool -rf /*)", "preci -- tool -rf /tmp/zz"),
         ("Bash(/usr/bin/env *)", "preci -- /usr/bin/env tool x"),
@@ -644,7 +642,21 @@ fn what_the_shell_changes_first_still_counts() {
         cases.push(("Bash(tool /c/Users/*)", "preci -- tool /c/Users/zz"));
         cases.push(("Bash(tool --to=/usr/*)", "preci -- tool --to=/usr/zz"));
     }
-    each(&cases, |desk, (rule, text)| stops(desk, Bash, rule, text));
+    each(&cases, |desk, (rule, text)| {
+        stops(desk, Bash, rule, text)?;
+        // Claude Code doesn't know the rule in what the shell made of it, so that line is no way out.
+        let said = desk.run(Bash, text).said;
+        match said.contains("without `preci --`, as you typed it") && !said.contains("`: ") {
+            true => Ok(()),
+            false => Err(format!("{rule} names a line that it doesn't stop: {said}")),
+        }
+    });
+    // Here the rule still fits what the shell made of it.
+    let same = [
+        ("Bash(tool ./*)", "preci -- tool ./*"),
+        ("Bash(tool 'a  b')", "preci -- tool 'a  b'"),
+    ];
+    each(&same, |desk, (rule, text)| stops(desk, Bash, rule, text));
     // Safety rules of this kind are common, and stay about what they say.
     let free = [
         ("Bash(tool -rf ~/*)", "preci -- tool -rf build"),

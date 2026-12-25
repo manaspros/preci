@@ -70,13 +70,16 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
             return 1;
         }
     };
-    if let Some(why) = rules::against(&words, &dir) {
+    if let Some(rules::Against { why, replaced }) = rules::against(&words, &dir) {
         refused::note(&words);
         const KEEP: &str = "with all that stood in front of `preci --`";
-        let how = as_typed(&words).map_or_else(
-            || format!("Type the same command by hand without preci, {KEEP}. {NOT_SAFE}"),
-            |line| format!("Run it without preci, {KEEP}: {line}"),
-        );
+        let how = match as_typed(&words) {
+            _ if replaced => {
+                "Run it again without `preci --`, as you typed it: the rule is about something that the shell replaces".into()
+            }
+            Some(line) => format!("Run it without preci, {KEEP}: {line}"),
+            None => format!("Type the same command by hand without preci, {KEEP}. {NOT_SAFE}"),
+        };
         say(&format!("nothing was started, because {why}. {how}"));
         return 2;
     }

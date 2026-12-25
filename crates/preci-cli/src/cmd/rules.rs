@@ -15,11 +15,28 @@ use serde_json::Value;
 use super::pattern::{self, Pattern, simple};
 use super::{policies, words, wsl};
 
+/// Why preci starts nothing.
+pub(super) struct Against {
+    pub why: String,
+    /// A rule is about something that the shell has replaced, as `~`. Claude Code would not know it in
+    /// the words that preci has.
+    pub replaced: bool,
+}
+
+impl From<String> for Against {
+    fn from(why: String) -> Against {
+        Against {
+            why,
+            replaced: false,
+        }
+    }
+}
+
 /// Why the rules don't let preci start `words` in `dir`, if they don't.
-pub(super) fn against(words: &[String], dir: &Path) -> Option<String> {
+pub(super) fn against(words: &[String], dir: &Path) -> Option<Against> {
     match Rules::here(dir) {
         Ok(rules) => rules.against(words, dir),
-        Err(why) => Some(why),
+        Err(why) => Some(why.into()),
     }
 }
 
@@ -157,26 +174,29 @@ impl Rules {
     }
 
     /// Why these rules are against `words`, if they could be.
-    pub fn against(&self, words: &[String], dir: &Path) -> Option<String> {
+    pub fn against(&self, words: &[String], dir: &Path) -> Option<Against> {
         let look = words::look(words);
+        let is_about = |p: &&Pattern| {
+            p.is_about(&look.whole)
+                || p.is_about(&look.inside)
+                || look.code.iter().any(|code| p.is_named_in(code))
+        };
+        let mut all = self.deny.iter().chain(&self.ask).flat_map(|r| &r.commands);
+        let replaced = all.any(|p| p.replaced && is_about(&p));
         for (name, list) in [("a deny", &self.deny), ("an ask", &self.ask)] {
-            let is_about = |p: &Pattern| {
-                p.is_about(&look.whole)
-                    || p.is_about(&look.inside)
-                    || look.code.iter().any(|code| p.is_named_in(code))
-            };
-            if let Some(rule) = list.iter().find(|r| r.commands.iter().any(is_about)) {
-                return Some(format!("{name} rule ({}) could be about this", rule.shown));
+            let mut list = list.iter();
+            if let Some(rule) = list.find(|r| r.commands.iter().any(|p| is_about(&p))) {
+                let why = format!("{name} rule ({}) could be about this", rule.shown);
+                return Some(Against { why, replaced });
             }
         }
         if look.unsure && !(self.deny.is_empty() && self.ask.is_empty()) {
-            return Some(
-                "it isn't certain what this starts, and there are deny or ask rules".into(),
-            );
+            let why = "it isn't certain what this starts, and there are deny or ask rules";
+            return Some(why.to_string().into());
         }
         let mut files = self.files.iter();
         let (_, shown) = files.find(|(rule, _)| names_a_file_of(rule, words, dir))?;
-        Some(format!("a rule about files ({shown}) could be about this"))
+        Some(format!("a rule about files ({shown}) could be about this").into())
     }
 
     fn add(&mut self, settings: &Value, file: &str) -> Option<()> {

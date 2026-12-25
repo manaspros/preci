@@ -113,7 +113,8 @@ whoever starts it: Claude, a script, a command in the background or you in your 
 | None of these, or no settings of Claude Code at all | starts it |
 
 When it starts nothing, preci ends with exit code 2. It names the rule, the file with the rule, and the command
-without preci. When Claude runs that one, Claude Code decides by your rules, and asks you if they say so. Only the
+without preci. For a rule with something that the shell replaces, such as `~`, it asks for the same line as typed
+instead. When Claude runs that one, Claude Code decides by your rules, and asks you if they say so. Only the
 memory limit is missing then. No option turns this off.
 
 - preci never allows anything. It aims to stop what Claude Code would have stopped, and no more.

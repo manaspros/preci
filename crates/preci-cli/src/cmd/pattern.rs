@@ -17,6 +17,8 @@ pub(super) struct Pattern {
     /// The program, to be looked for in code. `None` when the rule names none.
     program: Option<Regex>,
     of_powershell: bool,
+    /// Whether there is something in it that a shell replaces.
+    pub replaced: bool,
 }
 
 /// The commands that the text in the brackets of a rule is about. None for a rule about all commands,
@@ -70,6 +72,7 @@ impl Pattern {
             whole: regex(&text),
             program: (!name.is_empty()).then(|| regex(&found)),
             of_powershell,
+            replaced: command.contains([ANY, PLACE]),
         }
     }
 
