@@ -139,7 +139,7 @@ pub(crate) async fn run(
         ))
         .into());
     }
-    let resolved = resolve(repo)?;
+    let mut resolved = resolve(repo)?;
     let waiting = match crate::trust::admit(repo, &resolved)? {
         Admission::All => Waiting::default(),
         Admission::Without(waiting) => waiting,
@@ -147,6 +147,7 @@ pub(crate) async fn run(
             return Err(PipelineError::NotApproved(all.message()).into());
         }
     };
+    waiting.apply(&mut resolved);
     let fixes = choose(repo, &resolved.config, only)?;
     if let Some(name) = fixes.keys().find(|name| !waiting.allows_fix(name)) {
         let all = crate::trust::pending(repo, &resolved)?.unwrap_or_default();

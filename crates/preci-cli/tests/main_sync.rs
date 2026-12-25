@@ -1350,6 +1350,7 @@ fn a_remote_whose_head_names_no_branch_is_asked_for_the_known_one() {
     git(&w.remote(), &["symbolic-ref", "HEAD", "refs/heads/gone"]);
     let (_, said) = w.git_push();
     assert!(said.contains("git init -q now"), "{said}");
+    w.approve();
 
     git(&w.remote(), &["branch", "-m", "main", "trunk"]);
     git(&w.remote(), &["symbolic-ref", "HEAD", "refs/heads/gone"]);
@@ -1371,7 +1372,7 @@ fn a_file_that_main_removed_does_not_run_on_in_an_older_branch() {
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");
     assert!(!w.app().join("stale").exists(), "{said}");
-    assert!(said.contains("git --version"), "{said}");
+    assert!(said.contains("git-version"), "{said}");
 }
 
 #[test]
@@ -1417,4 +1418,39 @@ fn an_approved_budget_covers_a_lower_one_and_stays_what_was_seen() {
     assert!(!asks(50));
     assert!(asks(101));
     assert!(!asks(100));
+}
+
+/// The ruling on the only check of a repo: the new command waits, and the one that the checkout has
+/// still runs, so a push is not held for it.
+#[test]
+fn a_changed_command_on_main_waits_while_the_one_from_here_runs() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    let new = marks("fresh").replace("  fresh:", "  unit:");
+    w.merged(&[(".preci.yml", &config(&new))]);
+    for (code, said) in [w.git_push(), w.agent(), w.run(&["run"])] {
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("preci approve policy"), "{said}");
+        assert!(!w.app().join("fresh").exists(), "{said}");
+        assert_eq!(w.passed(), ["unit"], "{said}");
+    }
+    assert_eq!(w.report()["compliance"], "modified");
+    w.approve();
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert!(w.app().join("fresh").exists(), "{said}");
+}
+
+#[test]
+fn a_check_that_waits_beside_others_runs_as_it_was() {
+    let before = check("unit", 0) + &check("lint", 0);
+    let w = World::new(&[(".preci.yml", &config(&before))]);
+    let new = marks("fresh").replace("  fresh:", "  unit:") + &check("lint", 0);
+    w.merged(&[(".preci.yml", &config(&new))]);
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("preci approve policy"), "{said}");
+    let mut passed = w.passed();
+    passed.sort();
+    assert_eq!(passed, ["lint", "unit"], "{said}");
+    assert!(!w.app().join("fresh").exists(), "{said}");
 }

@@ -308,7 +308,7 @@ fn not_run_lines(report: &RunReport) -> Vec<String> {
         lines.push(clip(&format!("⚠ {why}"), MAX_MISSING_CHARS));
     }
     let notes = report.checks_notes.iter();
-    lines.extend(notes.map(|note| clip(&format!("⚠ {note}"), MAX_NOTE_CHARS)));
+    lines.extend(notes.map(|note| clip_note(&format!("⚠ {note}"), MAX_NOTE_CHARS)));
     if let Some(what) = &report.checks_change {
         lines.push(clip(what, MAX_CHANGE_CHARS));
     }
@@ -707,6 +707,18 @@ fn guard_line(flags: &[GuardFlag]) -> Option<String> {
 }
 
 /// Keeps the end of a long path, cut at a directory boundary: `…/deep/dir/file.ts`.
+/// [`clip`] for a note, which ends with what to do: the middle goes, and the last sentence stays.
+fn clip_note(note: &str, max: usize) -> String {
+    let last = note.rfind(". ").map(|at| note[at + 2..].trim());
+    match last {
+        Some(last) if note.chars().count() > max && last.chars().count() < max / 2 => {
+            let room = max - last.chars().count() - 1;
+            format!("{} {last}", clip(note, room))
+        }
+        _ => clip(note, max),
+    }
+}
+
 fn clip_path(path: &str, max: usize) -> String {
     let count = path.chars().count();
     if count <= max {

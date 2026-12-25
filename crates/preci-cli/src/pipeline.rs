@@ -179,6 +179,8 @@ pub(crate) async fn run_resolved(
     waiting: Waiting,
     opts: PipelineOpts,
 ) -> Result<RunOutcome> {
+    let mut resolved = resolved;
+    waiting.apply(&mut resolved);
     let head = match &opts.at {
         Some(at) => at.commit.clone(),
         None => repo.head().map_err(|_| PipelineError::NoCommits)?,
@@ -1050,6 +1052,7 @@ impl Ctx<'_> {
             checks_notes: {
                 let mut lines = self.remarks.lines(&checks);
                 lines.extend(self.waiting.note());
+                lines.extend(self.waiting.ran_instead());
                 lines.extend(self.main_notes.iter().cloned());
                 if tree.is_none() {
                     lines.insert(0, NO_FILES_ID.to_string());

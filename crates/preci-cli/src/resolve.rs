@@ -722,6 +722,27 @@ fn own_source(repo: &Repo, commands: Vec<Command>, own: Own) -> Option<Source> {
     })
 }
 
+/// The checks as the checkout has them, the file here first: without a `.preci.yml` in it, the ones
+/// its own workflows and scripts give. For a check whose newest version waits for a person.
+pub(crate) fn earlier(repo: &Repo, r: &Resolved) -> Vec<Config> {
+    // An org's checks are its server's to say.
+    if r.org.is_some() {
+        return Vec::new();
+    }
+    let main = Main::of(repo);
+    let here = read_working_copy(repo).ok().flatten();
+    let before = main.at_base(repo).as_ref().ok().cloned().flatten();
+    let texts = here.into_iter().chain(before);
+    let mut all: Vec<Config> = texts
+        .filter_map(|text| parse_config(&text).ok())
+        .map(|config| switch_off(&config).0)
+        .collect();
+    if all.is_empty() {
+        all.extend(preci_discover::discover_detected(repo).ok().map(detected));
+    }
+    all
+}
+
 /// The commands that the person has in the own checkout, as `commands` finds them in a `.preci.yml`:
 /// those of the commit where the branch began, and those of the file here. Never those of the newest
 /// commit of the default branch, which nobody here has seen.
