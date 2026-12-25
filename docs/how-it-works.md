@@ -67,6 +67,8 @@ With what the guided setup ticks for you (the git hook, your coding agent, the s
 
 It does one thing on the network: before a push is checked, and at `preci run`, it fetches the newest commit of your
 default branch from your own remote with `git`, at most every five minutes. That is how everybody runs the same checks.
+For that fetch git sends your login for the remote, the name of the branch, and ids of commits that this clone already
+has from that remote. It sends no file and no id of a commit that you haven't pushed.
 With more than one GitHub remote it also asks GitHub with `gh`, once a day, which of them `origin` is a fork of.
 Without a connection it takes what it knows. What your checks do on the network is up to them.
 

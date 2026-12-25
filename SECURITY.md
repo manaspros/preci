@@ -8,7 +8,7 @@
   branch, also when it is a stranger's pull request that you checked out. A person has to approve the
   commands of shared checks and of an org's policy, and those that only the newest commit of the default branch
   has, in its `.preci.yml` or in a workflow. Do not run preci, or let an agent push, in a repo you would not run tests in.
-  An approval covers what runs, where it runs, the report file it writes, and what an eval may spend and where its model calls go. It does not cover whether a failure counts (`required`, `mode`, `when` and the score limits of an eval), how long or how often a check runs, or that a check was removed.
+  preci never deletes or writes a file at a report path that a config names. An approval covers what runs, where it runs (this computer or which kind of build host), the report file it reads, and what an eval may spend and where its model calls go. It does not cover whether a failure counts (`required`, `mode`, `when` and the score limits of an eval), how long or how often a check runs, or that a check was removed.
 - Some failing tests again on the base branch, in a temporary git worktree.
 - `git`, always. `gh`, only for signoff, `preci ci`, `preci stats`, `preci propose` and the `preci policy`
   commands, and in a repo with more than one GitHub remote to find the one it is a fork of. `claude mcp add` and `claude mcp remove`, when you add or

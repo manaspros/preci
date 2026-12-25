@@ -70,7 +70,7 @@ pub struct Command {
     /// push. Approvals from before this was told apart count for checks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix: bool,
-    /// The file that preci deletes before the check and writes after it, with its format.
+    /// The file that preci reads after the check, with its format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<(String, String)>,
     /// What an eval may spend.
@@ -79,6 +79,28 @@ pub struct Command {
     /// A build host runs it, not this computer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host: bool,
+    /// Which build hosts may take it, when the check narrows that down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_needs: Option<String>,
+}
+
+/// The `host.labels` and `os` of a `where: host` check, if it has any.
+fn host_needs(def: &CheckDef) -> Option<String> {
+    let mut labels = def
+        .host
+        .as_ref()
+        .map_or_else(Vec::new, |h| h.labels.clone());
+    labels.sort();
+    let mut os: Vec<String> = def.os.iter().map(written).collect();
+    os.sort();
+    let mut needs = Vec::new();
+    if !labels.is_empty() {
+        needs.push(format!("labels {}", labels.join(" ")));
+    }
+    if !os.is_empty() {
+        needs.push(format!("os {}", os.join(" ")));
+    }
+    (def.r#where == Where::Host && !needs.is_empty()).then(|| needs.join(", "))
 }
 
 /// What of an `eval` block decides what it costs and which files it touches. The rest only says how
@@ -216,7 +238,7 @@ impl Command {
         let run: Vec<String> = self.run.iter().map(|a| quoted(a)).collect();
         let mut extra = Vec::new();
         if let Some((format, path)) = &self.report {
-            extra.push(format!("writes the {format} report {}", quoted(path)));
+            extra.push(format!("reads the {format} report {}", quoted(path)));
         }
         if let Some(eval) = &self.eval {
             extra.push(eval.describe());
@@ -228,7 +250,9 @@ impl Command {
             extra.push("in a shell".to_string());
         }
         if self.host {
-            extra.push("on a build host".to_string());
+            let needs = self.host_needs.as_ref();
+            let needs = needs.map_or_else(String::new, |n| format!(" with {}", quoted(n)));
+            extra.push(format!("on a build host{needs}"));
         }
         if let Some(cwd) = &self.cwd {
             extra.push(format!("in the folder {}", quoted(cwd)));
@@ -256,7 +280,7 @@ impl Command {
     }
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,*".contains(c);
     if !text.is_empty() && text.chars().all(safe) {
         text.to_string()
@@ -342,13 +366,16 @@ fn setup_command(run: &[String]) -> Command {
         report: None,
         eval: None,
         host: false,
+        host_needs: None,
     }
 }
 
 pub(crate) fn check_command(def: &CheckDef, run: &[String], fix: bool) -> Command {
     Command {
         fix,
-        host: def.r#where == Where::Host,
+        // `preci fix` runs here.
+        host: def.r#where == Where::Host && !fix,
+        host_needs: host_needs(def).filter(|_| !fix),
         // `preci fix` reads and writes no report, and runs no eval.
         report: def
             .report
@@ -990,7 +1017,7 @@ mod tests {
             canonical_hash(&commands("checks: { a: { run: [x, y] } }"))
         );
         let shown = report("a.xml")[0].describe();
-        assert!(shown.contains("writes the junit report a.xml"), "{shown}");
+        assert!(shown.contains("reads the junit report a.xml"), "{shown}");
         let shown = commands(&base)[0].describe();
         assert!(
             shown.contains("eval") && shown.contains("tokens"),
@@ -1027,6 +1054,7 @@ mod tests {
             report: None,
             eval: None,
             host: false,
+            host_needs: None,
         };
         let text = c.describe();
         assert!(
@@ -1111,6 +1139,38 @@ mod tests {
     }
 
     #[test]
+    fn the_server_that_model_calls_go_through_is_part_of_an_eval() {
+        let plain = vec![eval(3, "tokens: 9", "")];
+        let server = "https://preci.example".to_string();
+        let through = through_proxy(plain.clone(), Some(&server));
+        assert_ne!(canonical_hash(&through), canonical_hash(&plain));
+        assert!(!plain[0].covers(&through[0]));
+        assert!(through[0].describe().contains(&server));
+    }
+
+    #[test]
+    fn the_kind_of_build_host_is_part_of_a_command_and_a_repair_is_not_on_one() {
+        let hash = |check: &str| {
+            let org = "org: { server: 'https://preci.example', bundle_keys: ['ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='] }";
+            canonical_hash(&commands(&format!("{org}\nchecks: {{ a: {check} }}")))
+        };
+        let any = hash("{ run: [x], where: host }");
+        assert_ne!(
+            hash("{ run: [x], where: host, host: { labels: [gpu] } }"),
+            any
+        );
+        assert_ne!(hash("{ run: [x], where: host, os: [linux] }"), any);
+        // Without a build host these choose nothing about where it runs.
+        assert_eq!(hash("{ run: [x], os: [linux] }"), hash("{ run: [x] }"));
+        let org = "org: { server: 'https://preci.example', bundle_keys: ['ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='] }";
+        let all = commands(&format!(
+            "{org}\nchecks: {{ a: {{ run: [x], fix: [y], where: host }} }}"
+        ));
+        let fix = all.iter().find(|c| c.fix).unwrap();
+        assert!(!fix.describe().contains("build host"), "{}", fix.describe());
+    }
+
+    #[test]
     fn a_build_host_is_part_of_a_command_and_the_list_shows_all_of_it() {
         let hash = |check: &str| {
             let org = "org: { server: 'https://preci.example', bundle_keys: ['ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='] }";
@@ -1162,6 +1222,7 @@ mod tests {
                 report: None,
                 eval: None,
                 host: false,
+                host_needs: None,
             })
             .collect();
         let mut known = vec![true; 200];

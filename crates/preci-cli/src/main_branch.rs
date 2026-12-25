@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cmd::propose::parent_remote;
 use crate::shared::{self, KEEP, LIMIT, Stopped, ago, in_short, never_asks, now, within};
-use crate::verify::fork::{fetch_of, has_commit, is_shallow, nowhere, tip_in};
+use crate::verify::fork::{fetch_of, has_commit, is_shallow, nowhere, only_theirs, tip_in};
 
 /// How long a look that failed is good for. The network may be back.
 const KEEP_FAILED: Duration = Duration::from_secs(60);
@@ -451,7 +451,7 @@ fn ask(
         fetch(
             repo,
             remote,
-            &fetch_of(remote, &nowhere(branch)),
+            &fetch_of(&only_theirs(remote), remote, &nowhere(branch)),
             until,
             place,
         )?;
@@ -493,6 +493,10 @@ fn fetch(
     // One file with everything, however little it is.
     cmd.args(["-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1"]);
     cmd.args(["-c", "fetch.writeCommitGraph=false"]);
+    // The repo's own objects are an alternate of `place`, and git offers the refs of an alternate
+    // besides the tips that [`only_theirs`] names.
+    let theirs = format!("core.alternateRefsPrefixes=refs/remotes/{remote}/");
+    cmd.args(["-c", &theirs]);
     cmd.args(args)
         .env("LC_ALL", "C")
         .env("GIT_OBJECT_DIRECTORY", place)

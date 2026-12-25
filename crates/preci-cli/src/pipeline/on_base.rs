@@ -235,7 +235,7 @@ impl Ctx<'_> {
     ) -> (Answer, bool) {
         let limit = p.def.timeout.map_or(left, |t| t.min(left));
         let there = self.repo.linked_worktree(root.to_path_buf());
-        make_room(&there, &p.def, p.report.as_ref());
+        let before = make_room(&there, &p.def, p.report.as_ref(), p.named);
         let dir = self.run_dir.join("base").join(format!("{}-all", r.name));
         let options = self.run_options();
         let exec = run_single(&r.name, &p.def, root, dir, Some(limit), &options).await;
@@ -256,7 +256,15 @@ impl Ctx<'_> {
             );
         }
         let report = p.report.as_ref();
-        let read = read_check(&there, &self.repo.root, &r.name, &p.def, report, &exec);
+        let read = read_check(
+            &there,
+            &self.repo.root,
+            &r.name,
+            &p.def,
+            report,
+            before.as_ref(),
+            &exec,
+        );
         if exec.status == CheckStatus::Passed {
             let tests_run = read.tests_run;
             return (Answer::Passed { tests_run }, true);

@@ -34,9 +34,14 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
         ));
     };
     if !has_commit(repo, tip) {
-        ask_remote(repo, &fetch_of(remote, &nowhere(branch)), FETCH_TIMEOUT)
-            .filter(|_| has_commit(repo, tip))
-            .ok_or_else(unreadable)?;
+        let only = only_theirs(remote);
+        ask_remote(
+            repo,
+            &fetch_of(&only, remote, &nowhere(branch)),
+            FETCH_TIMEOUT,
+        )
+        .filter(|_| has_commit(repo, tip))
+        .ok_or_else(unreadable)?;
     }
     Ok(tip.to_string())
 }
@@ -59,9 +64,15 @@ pub(crate) fn tip_in<'a>(repo: &Repo, said: &'a str) -> Option<(&'a str, &'a str
     Some((branch?, tip?))
 }
 
+/// The commits that git may tell `remote` it has: only those that `remote` gave this clone. Without
+/// this git also names commits that were never pushed.
+pub(crate) fn only_theirs(remote: &str) -> String {
+    format!("--negotiation-tip=refs/remotes/{remote}/*")
+}
+
 /// Gets the commits of `spec`, which [`nowhere`] made, and moves no ref of the user, `FETCH_HEAD`
 /// included.
-pub(crate) fn fetch_of<'a>(remote: &'a str, spec: &'a str) -> [&'a str; 9] {
+pub(crate) fn fetch_of<'a>(only: &'a str, remote: &'a str, spec: &'a str) -> [&'a str; 10] {
     [
         "fetch",
         "--quiet",
@@ -69,6 +80,7 @@ pub(crate) fn fetch_of<'a>(remote: &'a str, spec: &'a str) -> [&'a str; 9] {
         "--no-write-fetch-head",
         "--no-recurse-submodules",
         "--refmap=",
+        only,
         "--end-of-options",
         remote,
         spec,

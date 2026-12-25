@@ -348,7 +348,8 @@ fn new_commands_on_main_wait_for_a_person() {
     w.merged(&[(".preci.yml", &config(&check("unit", 1)))]);
     w.later();
     let (code, said) = w.git_push();
-    assert_eq!(code, 1, "{said}");
+    // The command from before runs meanwhile, and passes.
+    assert_eq!(code, 0, "{said}");
     assert!(said.contains("preci approve policy"), "{said}");
 }
 
@@ -1453,4 +1454,37 @@ fn a_check_that_waits_beside_others_runs_as_it_was() {
     passed.sort();
     assert_eq!(passed, ["lint", "unit"], "{said}");
     assert!(!w.app().join("fresh").exists(), "{said}");
+}
+
+/// preci's own fetch of the default branch offers git only commits that the remote gave this clone.
+#[test]
+fn the_look_names_no_commit_that_was_never_pushed() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    git(&w.app(), &["switch", "-q", "-c", "private"]);
+    git(
+        &w.app(),
+        &["commit", "-q", "--allow-empty", "-m", "private"],
+    );
+    let private = git(&w.app(), &["rev-parse", "HEAD"]);
+    git(&w.app(), &["switch", "-q", "-c", "feat2"]);
+    git(
+        &w.app(),
+        &["commit", "-q", "--allow-empty", "-m", "unpushed"],
+    );
+    let unpushed = git(&w.app(), &["rev-parse", "HEAD"]);
+    w.merged(&[("other.txt", "x\n")]);
+    w.later();
+    let trace = w.tmp.path().join("packets.log");
+    let mut cmd = w.preci(&["run"]);
+    cmd.env("GIT_TRACE_PACKET", &trace);
+    let (code, said) = World::feed(cmd, "");
+    assert_eq!(code, 0, "{said}");
+    let trace = fs::read_to_string(&trace).unwrap();
+    // What this side of a fetch said.
+    let sent: Vec<&str> = trace.lines().filter(|l| l.contains("fetch> ")).collect();
+    assert!(sent.iter().any(|l| l.contains("want ")), "{trace}");
+    for id in [private, unpushed] {
+        let told: Vec<&&str> = sent.iter().filter(|l| l.contains(&id)).collect();
+        assert!(told.is_empty(), "{id} was sent: {told:#?}");
+    }
 }

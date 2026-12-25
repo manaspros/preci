@@ -212,3 +212,16 @@ fn paths_that_preci_writes_stay_in_the_repo() {
     assert!(!outside(Some("web"), "../out/a.xml"));
     assert!(outside(Some("web"), "../../a.xml"));
 }
+
+/// Only "there is nothing" counts as nothing. A name that can't be looked at is refused.
+#[test]
+fn a_path_that_can_not_be_looked_at_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = match cfg!(windows) {
+        true => "a<b".to_string(),
+        false => "a".repeat(300),
+    };
+    let path = std::path::PathBuf::from(format!("{name}/x.xml"));
+    let said = preci_core::inside::resolve(dir.path(), None, &path);
+    assert_eq!(said, Err("can't be looked at"));
+}

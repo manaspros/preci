@@ -1,8 +1,8 @@
-//! Files that a config names and preci writes, empties or deletes.
+//! Where the files that preci reads, writes or deletes may be.
 //!
-//! A `.preci.yml` can arrive with a pull. preci changes such a file only when it can tell that the
-//! file is its own to change: inside the repo, outside git's folders, and not tracked. Else it keeps
-//! its hands off and reads what the check says.
+//! A `.preci.yml` can arrive with a pull. preci never changes a file at a path that it names: it
+//! only reads one, inside the repo and outside git's folders. The files that preci names itself,
+//! below `.preci/`, it also writes and deletes, unless git tracks them.
 
 use std::path::{Path, PathBuf};
 
@@ -126,8 +126,48 @@ pub fn resolve(root: &Path, base: Option<&Path>, path: &Path) -> Result<PathBuf,
     Ok(at)
 }
 
+/// Where `path`, counted from the folder `base` of `repo`, really is, if that is inside the repo and
+/// in no git folder. preci may read a file there.
+pub fn readable(repo: &Repo, base: Option<&Path>, path: &Path) -> Result<PathBuf, &'static str> {
+    if let Some(why) = why_no_file(base, path) {
+        return Err(why);
+    }
+    let target = resolve(&repo.root, base, path)?;
+    let real = real_root(repo)?;
+    outside_git(&git_folders(repo)?, &real, &target)?;
+    Ok(target)
+}
+
+fn real_root(repo: &Repo) -> Result<PathBuf, &'static str> {
+    repo.root
+        .canonicalize()
+        .map_err(|_| "can't be checked, because the repo's folder can't be read")
+}
+
+/// `file` is below the repo's folder `real`, and no folder of git's is on the way to it.
+fn outside_git(git_folders: &[PathBuf], real: &Path, file: &Path) -> Result<(), &'static str> {
+    let inside = file
+        .strip_prefix(real)
+        .map_err(|_| "leads out of the repo")?;
+    if inside.as_os_str().is_empty() {
+        return Err("names no file");
+    }
+    let by_name = inside
+        .components()
+        .any(|c| is_git_dir(&c.as_os_str().to_string_lossy()));
+    // A bare clone or the git folder of a repo inside this one can have any name.
+    let mut below = file.ancestors().take_while(|dir| *dir != real);
+    let looks = |dir: &Path| {
+        dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+    };
+    if by_name || below.any(looks) || git_folders.iter().any(|dir| file.starts_with(dir)) {
+        return Err("is inside git's own folder");
+    }
+    Ok(())
+}
+
 /// The file at `path`, counted from the folder `base` of `repo`, if preci may write, empty or
-/// delete it: inside the repo, and not one that git tracks. The path that comes back is the one to
+/// delete it, as for one that it names itself: inside the repo, and not one that git tracks. The path that comes back is the one to
 /// use, so that the file that is changed is the one that was checked.
 pub fn scratch_file(
     repo: &Repo,
@@ -138,10 +178,7 @@ pub fn scratch_file(
         return Err(why);
     }
     let target = resolve(&repo.root, base, path)?;
-    let real = repo
-        .root
-        .canonicalize()
-        .map_err(|_| "can't be checked, because the repo's folder can't be read")?;
+    let real = real_root(repo)?;
     // The last part by its own name: deleting a link removes the link and not what it points at.
     let name = path.file_name().ok_or("names no file")?;
     let folder = match path.parent() {
@@ -151,19 +188,7 @@ pub fn scratch_file(
     let named = folder.join(name);
     let git_folders = git_folders(repo)?;
     for file in [&named, &target] {
-        let inside = file
-            .strip_prefix(&real)
-            .map_err(|_| "leads out of the repo")?;
-        if inside.as_os_str().is_empty() {
-            return Err("names no file");
-        }
-        if inside
-            .components()
-            .any(|c| is_git_dir(&c.as_os_str().to_string_lossy()))
-            || git_folders.iter().any(|dir| file.starts_with(dir))
-        {
-            return Err("is inside git's own folder");
-        }
+        outside_git(&git_folders, &real, file)?;
         own_to_change(repo, &real, file)?;
     }
     Ok(named)
@@ -181,7 +206,7 @@ fn git_folders(repo: &Repo) -> Result<[PathBuf; 2], &'static str> {
     Ok([real(Path::new(own.trim()))?, real(&repo.common_dir)?])
 }
 
-const UNKNOWN: &str = "can't be checked, because git doesn't say whether it tracks it";
+const UNKNOWN: &str = "can't be checked, because git doesn't answer";
 
 /// Whether git says that `file` is not one of its own: the list of the repo that holds it doesn't
 /// have the name, and a file that exists is named among the untracked ones. A submodule is asked
