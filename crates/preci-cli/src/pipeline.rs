@@ -197,7 +197,7 @@ pub(crate) async fn run_resolved(
         shared_missing,
         broken: _,
         off: _,
-        origins: _,
+        origins,
         mut notes,
         hash: config_hash,
         sources: _,
@@ -293,6 +293,7 @@ pub(crate) async fn run_resolved(
         org,
         approved,
         off,
+        origins,
         shared_missing,
         mode: config.mode,
         guard_mode: config.guard,
@@ -345,6 +346,8 @@ struct Ctx<'a> {
     /// What the org policy or the shared checks say.
     approved: Option<Effective>,
     off: Vec<OffCheck>,
+    /// See [`Resolved::origins`].
+    origins: BTreeMap<String, String>,
     shared_missing: Option<String>,
     /// See [`RunReport::checks_change`].
     checks_change: Option<String>,
@@ -521,6 +524,8 @@ impl Ctx<'_> {
     async fn run(&self, mut notes: Vec<String>) -> Result<RunOutcome> {
         let started = Instant::now();
         let started_at = now_rfc3339();
+        // One line for each report that preci keeps its hands off.
+        let mut left_alone = Vec::new();
         let root = self.repo.root.as_path();
 
         // Steps 1-3: what runs, what is skipped, what is cached.
@@ -623,7 +628,8 @@ impl Ctx<'_> {
             }
             // Step 4: reporters.
             let mut p = prep::prepare(root, def);
-            prep::guard_report(self.repo, &mut p);
+            let file = self.origins.get(name).map_or(".preci.yml", String::as_str);
+            left_alone.extend(prep::guard_report(self.repo, name, file, def, &mut p));
             rooms.insert(name.clone(), (def.clone(), p.report.clone()));
             plan_checks.insert(name.clone(), p.def.clone());
             prepared.insert(name.clone(), p);
@@ -1048,6 +1054,7 @@ impl Ctx<'_> {
                 if tree.is_none() {
                     lines.insert(0, NO_FILES_ID.to_string());
                 }
+                lines.extend(left_alone);
                 lines
             },
             worktree: (self.opts.at.is_none()).then(|| crate::fix::state::key(&self.repo.root)),
@@ -1720,7 +1727,17 @@ fn read_check(
     {
         let _ = prep::save_stdout_json(&exec.log_path, file);
     }
-    let body = file.and_then(|file| std::fs::read(file).ok());
+    let body = match file {
+        Some(file) => std::fs::read(file).ok(),
+        // A go report that preci may not write: see [`prep::guard_report`].
+        None => report
+            .filter(|spec| prep::writes_stdout_json(spec))
+            .and_then(|_| {
+                let mut json = Vec::new();
+                prep::stdout_json(&exec.log_path, &mut json).ok()?;
+                Some(json)
+            }),
+    };
     let input = ParseInput {
         check: name,
         kind: def.kind,

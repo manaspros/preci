@@ -1,0 +1,66 @@
+# Changelog
+
+## Unreleased
+
+- preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
+  approvals stay. Each eval now needs an approval of its own.
+- preci leaves a `report.path` alone when it leads out of the repo, into a git folder or to a file that git tracks. The
+  check still runs, preci reads its output, and says which key to change.
+- A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
+
+## 0.1.0
+
+The first release. preci runs your CI checks on your computer before `git push`. A push that fails there never reaches
+GitHub, and your coding agent gets a few lines that say what to fix.
+
+One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30 or newer. No account and no server.
+[Install it](docs/getting-started/install.md).
+
+### Checks
+
+- Finds checks in `.preci.yml`, a CI entry point, your GitHub workflows or common scripts. Steps it doesn't know stay on
+  hosted CI, with the reason.
+- Runs checks in parallel and reuses a pass until something that it knows of has changed.
+- `paths` and `when` run only what a change needs. Good for monorepos.
+- `preci init` writes `.preci.yml`. A change to it counts once it is merged, and you approve new shared commands once per
+  computer.
+- All runs of one user share a memory budget. A check that ran out of memory is never a pass.
+- A run that takes longer than your agent waits goes on in the background. `preci wait` takes it up.
+
+### Failures
+
+- A short report with the failed test, the line and the next command. The full log stays on your computer.
+- Labels for a new failure, a failure that the base branch has too, and a flaky test.
+- A test guard that warns when tests are skipped or deleted, or checks are weakened.
+- Search in the logs with `preci search` and `preci log`, or through MCP.
+
+### Coding agents
+
+- Claude Code and Codex: checks before a push or a pull request.
+- Every agent and every person: a git hook.
+- Beta, built from the agent's documentation and not tried in a real session: Copilot CLI, Cursor, Grok Build in the
+  terminal, Factory Droid, Devin and Qwen Code.
+- A skill file for agents that read one.
+- `preci setup --agent` lets your agent install preci and answers in JSON.
+
+### Parts you can turn on
+
+- `signoff`: your workflow skips the jobs of a commit that passed on your computer. It is an honor system.
+- `ci`: the same short report for a failed GitHub Actions run, through `gh`.
+- `fix`: repairs what a formatter or linter found, with a way back.
+- `stats`: what preci stopped and skipped, counted on your computer only.
+- `shared`: many repos use the checks of one git repo. `preci propose` opens the pull request for a change.
+- `evals`: measures prompts and agents within a budget. It calls the model with your own API key.
+
+### For organizations
+
+- An optional server that records signed results on pull requests, with policies for all repos, and build hosts that run
+  checks for other computers. No server program or image is published: you build it from the source.
+
+### Limits
+
+- Mostly run on Windows so far.
+- Checks run with your permissions. preci is not a sandbox.
+- `git push --no-verify` skips the git hook.
+- A change to `.env` or to an installed tool is not noticed. `preci run --fresh` checks again.
+- The VS Code extension is not on the Marketplace. You build it from the source.

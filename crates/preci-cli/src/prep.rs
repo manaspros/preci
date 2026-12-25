@@ -70,25 +70,53 @@ pub fn report_file(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Option<Pat
     inside::scratch_file(repo, def.cwd.as_deref(), &spec.path).ok()
 }
 
-/// A check whose report is outside the repo, or a file that git tracks, doesn't run.
-pub fn guard_report(repo: &Repo, p: &mut Prepared) {
-    let Some(spec) = &p.report else { return };
-    let Err(why) = inside::scratch_file(repo, p.def.cwd.as_deref(), &spec.path) else {
-        return;
-    };
-    let why = NotStarted {
-        program: p.def.run.first().cloned().unwrap_or_default(),
-        reason: format!(
-            "`report.path: {}` in .preci.yml {why}, and preci deletes and writes that file",
-            spec.path.display()
-        ),
-        fix: "Write a path inside the repo that git doesn't track, such as `path: .preci/out/report.xml`, then run `preci run`".into(),
-    };
-    p.def.run = failing_command(&format!("preci: {}. {}.", why.reason, why.fix));
-    p.def.shell = false;
-    p.def.report = None;
-    p.report = None;
-    p.not_started = Some(why);
+/// preci keeps its hands off a report that it may not change: see [`inside::scratch_file`]. The
+/// check runs, and its output is read instead. The line says what to change, unless preci chose the
+/// path itself, as it does for a tool whose report format it knows. `file` is the one that names the
+/// check.
+pub fn guard_report(
+    repo: &Repo,
+    name: &str,
+    file: &str,
+    orig: &CheckDef,
+    p: &mut Prepared,
+) -> Option<String> {
+    let spec = p.report.clone()?;
+    let may_not = |path: &Path| inside::scratch_file(repo, p.def.cwd.as_deref(), path).err();
+    let why = may_not(&spec.path)?;
+    if orig.report.is_none() {
+        // Another name of preci's own, or else the command as it was.
+        let old = spec.path.to_string_lossy().into_owned();
+        let free = (1..10).find_map(|n| {
+            let new = spec.path.with_file_name(format!(
+                "preci{n}-{}",
+                spec.path.file_name()?.to_string_lossy()
+            ));
+            may_not(&new).is_none().then_some(new)
+        });
+        match free {
+            Some(new) => {
+                let text = new.to_string_lossy().replace('\\', "/");
+                for arg in &mut p.def.run {
+                    *arg = arg.replace(&old, &text);
+                }
+                p.report = Some(ReportSpec { path: new, ..spec });
+                p.def.report = p.report.clone();
+            }
+            None => *p = prepare_plain(&repo.root, orig),
+        }
+        return None;
+    }
+    // preci writes a go report itself, from the output. Without a path, it reads the output.
+    p.report = (spec.format == ReportFormat::GoTestJson).then(|| ReportSpec {
+        path: PathBuf::new(),
+        ..spec.clone()
+    });
+    p.def.report = p.report.clone();
+    Some(format!(
+        "`report.path: {}` of `{name}` in {file} {why}: preci leaves it alone and reads the output. Use `path: .preci/out/{name}.xml`",
+        spec.path.display()
+    ))
 }
 
 /// Make the report's folder, and remove a report left by an earlier run so it is never read as
@@ -107,13 +135,17 @@ pub fn clear_report(repo: &Repo, def: &CheckDef, spec: &ReportSpec) {
 /// log. Copy the log's JSON lines (lines that start with `{` and parse as JSON) to the report
 /// path, which is where the parser reads them.
 pub fn save_stdout_json(log: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::io::{BufRead, Write};
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    stdout_json(log, std::io::BufWriter::new(std::fs::File::create(dest)?))
+}
+
+/// The JSON lines of `log`, into `writer`.
+pub fn stdout_json(log: &Path, mut writer: impl std::io::Write) -> std::io::Result<()> {
+    use std::io::BufRead;
     // Streamed line by line: a test log can be far bigger than we want in memory.
     let mut reader = std::io::BufReader::new(std::fs::File::open(log)?);
-    let mut writer = std::io::BufWriter::new(std::fs::File::create(dest)?);
     let mut raw = Vec::new();
     loop {
         raw.clear();
@@ -343,6 +375,47 @@ mod tests {
         assert_eq!(argv[..3], v(&["yarn", "run", "lint"])[..]);
         assert!(argv.contains(&"--format=json".to_string()));
         assert_eq!(spec.format, ReportFormat::EslintJson);
+    }
+
+    /// preci's own report name can be taken by a file that the repo has committed.
+    #[test]
+    fn a_tracked_file_under_preci_s_own_report_name_gets_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = preci_testkit::sandboxed("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(dir.path().join(".preci/out")).unwrap();
+        std::fs::write(dir.path().join(".preci/out/vitest-junit.xml"), "mine").unwrap();
+        git(&["add", "-f", "."]);
+        package(dir.path(), r#"{"test": "vitest run"}"#);
+        let repo = Repo::discover(dir.path()).unwrap().unwrap();
+        let orig = preci_core::config::parse_config("checks: { t: { run: [npm, test] } }")
+            .unwrap()
+            .checks
+            .swap_remove("t")
+            .unwrap();
+        let mut p = prepare(dir.path(), &orig);
+        assert_eq!(guard_report(&repo, "t", ".preci.yml", &orig, &mut p), None);
+        let report = p
+            .report
+            .unwrap()
+            .path
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        assert_eq!(report, ".preci/out/preci1-vitest-junit.xml");
+        let args = p.def.run.join(" ");
+        assert!(
+            args.contains("--outputFile=.preci/out/preci1-vitest-junit.xml"),
+            "{args}"
+        );
     }
 
     #[test]

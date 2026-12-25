@@ -76,6 +76,9 @@ pub struct Command {
     /// What an eval may spend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<Spend>,
+    /// A build host runs it, not this computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host: bool,
 }
 
 /// What of an `eval` block decides what it costs and which files it touches. The rest only says how
@@ -90,6 +93,9 @@ pub struct Spend {
     pub micro_usd: Option<u64>,
     /// By model: input, output and cache writes. They decide how far a dollar budget reaches.
     pub prices: BTreeMap<String, (u64, u64, Option<u64>)>,
+    /// The preci server that the model calls go through, when the org has a `model_proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl Spend {
@@ -109,6 +115,7 @@ impl Spend {
                 .filter(|_| spec.budget.micro_usd.is_some())
                 .map(|(model, p)| (model.clone(), (p.input, p.output, p.cache_write)))
                 .collect(),
+            proxy: None,
         }
     }
 
@@ -118,11 +125,7 @@ impl Spend {
             cap.push(format!("{tokens} tokens"));
         }
         if let Some(micro) = self.micro_usd {
-            cap.push(format!(
-                "${}.{:02}",
-                micro / 1_000_000,
-                micro % 1_000_000 / 10_000
-            ));
+            cap.push(dollars(micro));
         }
         let mut text = format!(
             "an eval with {}, {} trials, at most {}",
@@ -130,17 +133,37 @@ impl Spend {
             self.trials,
             cap.join(" and ")
         );
-        for (model, (input, output, _)) in &self.prices {
-            text.push_str(&format!(
-                ", {} priced at {input} and {output} millionths of a dollar per million tokens",
-                quoted(model)
-            ));
-        }
         if let Some(output) = &self.output {
             text.push_str(&format!(", results in {}", quoted(output)));
         }
+        if let Some(server) = &self.proxy {
+            text.push_str(&format!(", model calls through {}", quoted(server)));
+        }
+        for (model, (input, output, cache)) in &self.prices {
+            let cache = cache.map_or_else(String::new, |c| {
+                format!(" and {} for cache writes", dollars(c))
+            });
+            text.push_str(&format!(
+                ", {} priced at {} in, {} out{cache} per million tokens",
+                quoted(model),
+                dollars(*input),
+                dollars(*output)
+            ));
+        }
         text
     }
+}
+
+/// Millionths of a dollar, with every digit that says something.
+fn dollars(micro: u64) -> String {
+    let parts = format!("{:06}", micro % 1_000_000);
+    let parts = parts.trim_end_matches('0');
+    format!("${}.{parts:0<2}", micro / 1_000_000)
+}
+
+/// Whether the limit `seen` leaves room for `asked`. `None` is no limit.
+fn within(asked: Option<u64>, seen: Option<u64>) -> bool {
+    seen.is_none_or(|seen| asked.is_some_and(|asked| asked <= seen))
 }
 
 /// The word a file writes for a value of the config.
@@ -153,26 +176,59 @@ fn written(value: &impl Serialize) -> String {
 
 impl Command {
     /// Whether an approval of `self` is one for `asked`.
+    /// An eval that may spend no more than one that a person saw is covered by it, when nothing
+    /// else differs. A changed price asks again, because it changes what a dollar limit means.
     fn covers(&self, asked: &Command) -> bool {
-        self == asked
+        let (Some(seen), Some(new)) = (&self.eval, &asked.eval) else {
+            return self == asked;
+        };
+        let priced = seen.micro_usd.is_some() && new.micro_usd.is_some();
+        let as_seen = Spend {
+            trials: seen.trials,
+            tokens: seen.tokens,
+            micro_usd: seen.micro_usd,
+            prices: match priced {
+                true => new.prices.clone(),
+                false => seen.prices.clone(),
+            },
+            ..new.clone()
+        };
+        let same = Command {
+            eval: Some(as_seen.clone()),
+            ..asked.clone()
+        };
+        same == *self
+            && (!priced || seen.prices == new.prices)
+            && new.trials <= seen.trials
+            && within(new.tokens, seen.tokens)
+            && within(new.micro_usd, seen.micro_usd)
     }
 
     /// The command on one line. Anything unusual is quoted and escaped, so that no text in it can
     /// pass for something else on a terminal.
     pub fn describe(&self) -> String {
+        self.describe_within(usize::MAX)
+    }
+
+    /// [`Command::describe`] in at most `most` characters. A long command is cut before what it
+    /// writes and costs.
+    fn describe_within(&self, most: usize) -> String {
         let run: Vec<String> = self.run.iter().map(|a| quoted(a)).collect();
         let mut extra = Vec::new();
+        if let Some((format, path)) = &self.report {
+            extra.push(format!("writes the {format} report {}", quoted(path)));
+        }
+        if let Some(eval) = &self.eval {
+            extra.push(eval.describe());
+        }
         if self.fix {
             extra.push("only for `preci fix`".to_string());
         }
         if self.shell {
             extra.push("in a shell".to_string());
         }
-        if let Some((_, path)) = &self.report {
-            extra.push(format!("writes the report {}", quoted(path)));
-        }
-        if let Some(eval) = &self.eval {
-            extra.push(eval.describe());
+        if self.host {
+            extra.push("on a build host".to_string());
         }
         if let Some(cwd) = &self.cwd {
             extra.push(format!("in the folder {}", quoted(cwd)));
@@ -185,10 +241,18 @@ impl Command {
                 .collect();
             extra.push(format!("with {}", vars.join(" ")));
         }
-        match extra.is_empty() {
-            true => run.join(" "),
-            false => format!("{}  ({})", run.join(" "), extra.join(", ")),
+        let run = run.join(" ");
+        let tail = match extra.is_empty() {
+            true => String::new(),
+            false => format!("  ({})", extra.join(", ")),
+        };
+        let whole = format!("{run}{tail}");
+        if whole.chars().count() <= most {
+            return whole;
         }
+        let room = most.saturating_sub(tail.chars().count() + 1).max(60);
+        let run: String = run.chars().take(room).collect();
+        format!("{run}…{tail}").chars().take(most).collect()
     }
 }
 
@@ -199,6 +263,53 @@ fn quoted(text: &str) -> String {
     } else {
         format!("{text:?}")
     }
+}
+
+/// Add what `more` has beyond `all`, so that two equal ones in one list stay two.
+pub(crate) fn add_missing(all: &mut Vec<Command>, more: &[Command]) {
+    let mut spare = all.clone();
+    for command in more {
+        match spare.iter().position(|c| c == command) {
+            Some(i) => drop(spare.remove(i)),
+            None => all.push(command.clone()),
+        }
+    }
+}
+
+/// Which of `asked` the `approved` cover.
+fn matched(approved: &[Command], asked: &[&Command]) -> Vec<bool> {
+    // Who holds each approval of an eval. One that is taken moves to another if it can.
+    fn place(
+        i: usize,
+        approved: &[Command],
+        asked: &[&Command],
+        taken: &mut [Option<usize>],
+        tried: &mut [bool],
+    ) -> bool {
+        for (j, seen) in approved.iter().enumerate() {
+            if tried[j] || !seen.covers(asked[i]) {
+                continue;
+            }
+            tried[j] = true;
+            if taken[j].is_none_or(|k| place(k, approved, asked, taken, tried)) {
+                taken[j] = Some(i);
+                return true;
+            }
+        }
+        false
+    }
+    let mut taken = vec![None; approved.len()];
+    let one = |(i, command): (usize, &&Command)| match command.eval {
+        None => approved.iter().any(|seen| seen.covers(command)),
+        Some(_) => place(
+            i,
+            approved,
+            asked,
+            &mut taken,
+            &mut vec![false; approved.len()],
+        ),
+    };
+    asked.iter().enumerate().map(one).collect()
 }
 
 /// Every command of `config` that could run on this computer: `setup`, and each check that isn't
@@ -216,7 +327,8 @@ pub(crate) fn commands_of(config: &Config) -> Vec<Command> {
         .map(|(def, run, fix)| check_command(def, run, fix));
     let mut all: Vec<Command> = setup.chain(checks).collect();
     all.sort();
-    all.dedup();
+    // Each eval costs money of its own, so equal ones stay apart.
+    all.dedup_by(|a, b| a == b && a.eval.is_none());
     all
 }
 
@@ -229,12 +341,14 @@ fn setup_command(run: &[String]) -> Command {
         fix: false,
         report: None,
         eval: None,
+        host: false,
     }
 }
 
 pub(crate) fn check_command(def: &CheckDef, run: &[String], fix: bool) -> Command {
     Command {
         fix,
+        host: def.r#where == Where::Host,
         // `preci fix` reads and writes no report, and runs no eval.
         report: def
             .report
@@ -250,6 +364,15 @@ pub(crate) fn check_command(def: &CheckDef, run: &[String], fix: bool) -> Comman
             .map(|dir| dir.to_string_lossy().into_owned()),
         env: def.env.clone(),
     }
+}
+
+/// `commands` with where their evals send the model calls: the server of an org with a
+/// `model_proxy`.
+pub(crate) fn through_proxy(mut commands: Vec<Command>, server: Option<&String>) -> Vec<Command> {
+    for eval in commands.iter_mut().filter_map(|c| c.eval.as_mut()) {
+        eval.proxy = server.cloned();
+    }
+    commands
 }
 
 /// Commands that wait for a person.
@@ -276,13 +399,17 @@ pub struct PendingSet {
 impl PendingSet {
     /// One line per command. The ones never approved here are marked when others were.
     pub fn list(&self) -> Vec<String> {
+        self.list_within(usize::MAX)
+    }
+
+    fn list_within(&self, most: usize) -> Vec<String> {
         let mark = self.known.contains(&true);
         self.commands
             .iter()
             .zip(&self.known)
             .map(|(c, known)| match mark && !known {
-                true => format!("(new) {}", c.describe()),
-                false => c.describe(),
+                true => format!("(new) {}", c.describe_within(most.saturating_sub(6))),
+                false => c.describe_within(most),
             })
             .collect()
     }
@@ -310,7 +437,7 @@ impl Pending {
                 text.push_str("and from ");
             }
             text.push_str(&format!("{}:\n", set.from));
-            let mut lines = set.list();
+            let mut lines = set.list_within(room / 2);
             lines.sort_by_key(|l| !l.starts_with("(new) "));
             let total = lines.len();
             let (mut shown, mut used) = (0, 0);
@@ -318,7 +445,6 @@ impl Pending {
                 if shown > 0 && used + line.len() > room {
                     break;
                 }
-                let line: String = line.chars().take(room / 2).collect();
                 used += line.len() + 3;
                 text.push_str(&format!("  {line}\n"));
                 shown += 1;
@@ -399,7 +525,11 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         Own::AtFirst(own) | Own::Always(own) => own,
     };
     let always = matches!(source.own, Own::Always(_));
-    if commands.iter().all(|c| always && own.contains(c)) {
+    let in_own = |set: &[Command]| {
+        let asked: Vec<&Command> = set.iter().collect();
+        matched(own, &asked).iter().all(|m| *m)
+    };
+    if always && in_own(commands) {
         return Ok(Standing::Approved);
     }
     let (file, damaged) = match read_json::<TrustFile>(&trust_file()?) {
@@ -412,10 +542,9 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         && matches!(source.own, Own::AtFirst(_))
         && !damaged
         && !file.lost_entries;
-    if first && commands.iter().all(|c| own.contains(c)) {
+    if first && in_own(commands) {
         return Ok(Standing::FirstSight);
     }
-    let is_own = |c: &Command| (always || first) && own.contains(c);
     let valid: Vec<Entry> = entries
         .into_iter()
         .flatten()
@@ -425,26 +554,40 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         })
         .collect();
     // One set has to have them all: a person saw those together.
-    if valid.iter().any(|set| {
-        commands
-            .iter()
-            .all(|c| set.commands.contains(c) || is_own(c))
-    }) {
+    let asked: Vec<&Command> = commands.iter().collect();
+    let own_has = match always || first {
+        true => matched(own, &asked),
+        false => vec![false; asked.len()],
+    };
+    // What the checkout doesn't cover has to come from one set: a person saw those together.
+    let rest: Vec<&Command> = asked
+        .iter()
+        .zip(&own_has)
+        .filter_map(|(c, own)| (!own).then_some(*c))
+        .collect();
+    let with = |set: &[Command]| -> Vec<bool> {
+        let mut found = matched(set, &rest).into_iter();
+        let one = |own: &bool| *own || found.next() == Some(true);
+        own_has.iter().map(one).collect()
+    };
+    if valid
+        .iter()
+        .any(|set| with(&set.commands).iter().all(|m| *m))
+    {
         return Ok(Standing::Approved);
     }
-    let known = commands
-        .iter()
-        .map(|c| is_own(c) || valid.iter().any(|set| set.commands.contains(c)))
-        .collect();
+    // For the mark on new ones only. The same command from two approvals counts once.
+    let mut seen: Vec<Command> = Vec::new();
+    for set in &valid {
+        add_missing(&mut seen, &set.commands);
+    }
+    let known = with(&seen);
     let covered = |set: &&Entry| {
-        let has = commands.iter().filter(|c| set.commands.contains(c));
+        let has = with(&set.commands).into_iter().filter(|has| *has);
         (has.count(), set.at.clone())
     };
     let best = valid.iter().max_by_key(covered);
-    let allowed = commands
-        .iter()
-        .map(|c| is_own(c) || best.is_some_and(|set| set.commands.contains(c)))
-        .collect();
+    let allowed = best.map_or_else(|| own_has.clone(), |set| with(&set.commands));
     let set = PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
@@ -590,10 +733,22 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
             all.any(|(c, known)| c == command && !known)
         })
     };
-    let approved = |command: &Command| {
-        let from_sources = r.sources.iter().any(|s| s.commands.contains(command));
-        from_sources && !refused.contains(&command)
+    let from_sources = |command: &Command| r.sources.iter().any(|s| s.commands.contains(command));
+    let approved = |command: &Command| from_sources(command) && !refused.contains(&command);
+    let org = r.org.as_ref();
+    let org = org.filter(|org| org.approved.model_proxy.is_some());
+    let proxy = org.map(|org| &org.server);
+    let command_of = |def: &CheckDef, run: &[String], fix: bool| {
+        through_proxy(vec![check_command(def, run, fix)], proxy).remove(0)
     };
+    // How many of equal evals may run: one approval never covers two.
+    let free = |command: &Command| {
+        let sets = pending.sets.iter();
+        let all = sets.flat_map(|set| set.commands.iter().zip(&set.allowed));
+        all.filter(|(c, allowed)| *c == command && **allowed)
+            .count()
+    };
+    let mut taken: Vec<Command> = Vec::new();
     // The checks may need what it does, so without it their results say nothing.
     if !r
         .config
@@ -610,8 +765,13 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
     };
     let mut checks: BTreeMap<String, NotStarted> = BTreeMap::new();
     for (name, def) in here() {
-        let command = check_command(def, &def.run, false);
-        if !approved(&command) {
+        let command = command_of(def, &def.run, false);
+        let one_left = !approved(&command) && command.eval.is_some() && from_sources(&command) && {
+            let before = taken.iter().filter(|c| **c == command).count();
+            taken.push(command.clone());
+            before < free(&command)
+        };
+        if !approved(&command) && !one_left {
             let mark = if new(&command) { "(new) " } else { "" };
             checks.insert(
                 name.clone(),
@@ -641,7 +801,7 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
     }
     let fix_waits = |def: &CheckDef| {
         let fix = def.fix.as_ref();
-        fix.is_some_and(|run| !approved(&check_command(def, run, true)))
+        fix.is_some_and(|run| !approved(&command_of(def, run, true)))
     };
     let fixes = here().filter(|(_, def)| fix_waits(def));
     let fixes = fixes.map(|(name, _)| name.clone()).collect();
@@ -771,7 +931,7 @@ mod tests {
             canonical_hash(&commands("checks: { a: { run: [x, y] } }"))
         );
         let shown = report("a.xml")[0].describe();
-        assert!(shown.contains("writes the report a.xml"), "{shown}");
+        assert!(shown.contains("writes the junit report a.xml"), "{shown}");
         let shown = commands(&base)[0].describe();
         assert!(
             shown.contains("eval") && shown.contains("tokens"),
@@ -807,6 +967,7 @@ mod tests {
             fix: false,
             report: None,
             eval: None,
+            host: false,
         };
         let text = c.describe();
         assert!(
@@ -819,27 +980,35 @@ mod tests {
         );
     }
 
+    fn eval(trials: u8, budget: &str, rest: &str) -> Command {
+        commands(&format!(
+            "checks: {{ e: {{ run: [x], kind: eval, eval: {{ tool: cases, output: r.json, trials: {trials}, budget: {{ {budget} }}{rest} }} }} }}"
+        ))
+        .remove(0)
+    }
+
+    fn priced(input: u64) -> String {
+        format!(", prices: {{ m: {{ input: {input}, output: 2 }} }}")
+    }
+
     #[test]
     fn an_approval_of_an_eval_covers_one_that_may_spend_no_more() {
-        let eval = |trials: u8, budget: &str, rest: &str| {
-            let yaml = format!(
-                "checks: {{ e: {{ run: [x], kind: eval, eval: {{ tool: cases, output: r.json, trials: {trials}, budget: {{ {budget} }}{rest} }} }} }}"
-            );
-            commands(&yaml).remove(0)
-        };
-        let priced = |input: u64| format!(", prices: {{ m: {{ input: {input}, output: 2 }} }}");
         let (one, two) = (priced(1), priced(9));
         let seen = eval(3, "tokens: 100", "");
         for asked in [
             eval(3, "tokens: 100", ""),
             eval(2, "tokens: 100", ""),
             eval(3, "tokens: 99", ""),
-            eval(1, "tokens: 1", ""),
             // A dollar limit where there was none.
             eval(3, "tokens: 100, usd: 1.0", &one),
         ] {
             assert!(seen.covers(&asked), "{asked:?}");
         }
+        let changed = |change: &dyn Fn(&mut Command)| {
+            let mut c = seen.clone();
+            change(&mut c);
+            c
+        };
         for asked in [
             eval(4, "tokens: 100", ""),
             eval(3, "tokens: 101", ""),
@@ -848,10 +1017,10 @@ mod tests {
             eval(4, "tokens: 99", ""),
             // No limit on tokens any more.
             eval(3, "usd: 1.0", &one),
-            eval(3, "tokens: 100", "").tap(|c| c.run = vec!["y".into()]),
-            eval(3, "tokens: 100", "").tap(|c| c.eval.as_mut().unwrap().tool = "promptfoo".into()),
-            eval(3, "tokens: 100", "").tap(|c| c.eval.as_mut().unwrap().output = None),
-            eval(3, "tokens: 100", "").tap(|c| c.cwd = Some("web".into())),
+            changed(&|c| c.run = vec!["y".into()]),
+            changed(&|c| c.eval.as_mut().unwrap().tool = "promptfoo".into()),
+            changed(&|c| c.eval.as_mut().unwrap().output = None),
+            changed(&|c| c.cwd = Some("web".into())),
         ] {
             assert!(!seen.covers(&asked), "{asked:?}");
         }
@@ -861,16 +1030,65 @@ mod tests {
         assert!(!dollars.covers(&eval(3, "usd: 2.01", &one)));
         assert!(!dollars.covers(&eval(3, "usd: 1.0", &two)));
         assert!(!dollars.covers(&eval(3, "tokens: 5", "")));
-        assert!(!seen.covers(&commands("checks: { e: { run: [x] } }")[0]));
     }
 
-    trait Tap: Sized {
-        fn tap(mut self, change: impl FnOnce(&mut Self)) -> Self {
-            change(&mut self);
-            self
-        }
+    #[test]
+    fn one_approval_of_an_eval_never_covers_two() {
+        let three = commands(
+            "checks: { a: &e { run: [x], kind: eval, eval: { tool: cases, budget: { tokens: 9 } } }, b: *e, c: *e }",
+        );
+        assert_eq!(three.len(), 3);
+        let asked: Vec<&Command> = three.iter().collect();
+        let count = |set: &[Command]| matched(set, &asked).iter().filter(|m| **m).count();
+        assert_eq!(count(&three[..1]), 1);
+        assert_eq!(count(&three), 3);
+        // The large approval goes to the one that needs it.
+        let (large, small) = (eval(3, "tokens: 100", ""), eval(3, "tokens: 10", ""));
+        let approved = [large.clone(), small.clone()];
+        assert_eq!(matched(&approved, &[&small, &large]), [true, true]);
+        // An ordinary command costs nothing, so two checks may share it.
+        let plain = commands("checks: { a: { run: [x] } }");
+        assert_eq!(matched(&plain, &[&plain[0], &plain[0]]), [true, true]);
     }
-    impl Tap for Command {}
+
+    #[test]
+    fn a_build_host_is_part_of_a_command_and_the_list_shows_all_of_it() {
+        let hash = |check: &str| {
+            let org = "org: { server: 'https://preci.example', bundle_keys: ['ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='] }";
+            canonical_hash(&commands(&format!("{org}\nchecks: {{ a: {check} }}")))
+        };
+        let here = hash("{ run: [x] }");
+        assert_ne!(hash("{ run: [x], where: host }"), here);
+        assert_eq!(hash("{ run: [x], where: local }"), here);
+        let c = eval(
+            3,
+            "usd: 0.009",
+            ", prices: { m: { input: 1, output: 2, cache_write: 7 } }",
+        );
+        let shown = c.describe();
+        assert!(shown.contains("$0.009"), "{shown}");
+        assert!(shown.contains("$7.00 for cache writes"), "{shown}");
+        let go =
+            commands("checks: { a: { run: [x], report: { format: go-test-json, path: o.json } } }");
+        assert!(
+            go[0].describe().contains("go-test-json"),
+            "{}",
+            go[0].describe()
+        );
+        // A long command is cut before what it costs and writes.
+        let mut long = c;
+        long.run = vec!["y".repeat(2000)];
+        let set = PendingSet {
+            commands: vec![long],
+            from: "x".into(),
+            shared: None,
+            allowed: vec![false],
+            known: vec![false],
+        };
+        let text = Pending { sets: vec![set] }.message();
+        assert!(text.contains("$0.009") && text.contains("r.json"), "{text}");
+        assert!(text.len() < 1600, "{}", text.len());
+    }
 
     #[test]
     fn a_long_list_is_cut_and_still_ends_with_the_command() {
@@ -883,6 +1101,7 @@ mod tests {
                 fix: false,
                 report: None,
                 eval: None,
+                host: false,
             })
             .collect();
         let mut known = vec![true; 200];

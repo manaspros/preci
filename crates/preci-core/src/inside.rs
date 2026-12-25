@@ -1,11 +1,11 @@
-//! Paths that a config names and preci writes, empties or deletes must stay in the repo.
+//! Files that a config names and preci writes, empties or deletes.
 //!
-//! A `.preci.yml` can arrive with a pull, so the rules read the same on every system: `/` and `\`
-//! both separate folders, `:` is a drive or a stream, and Windows' device names are refused.
+//! A `.preci.yml` can arrive with a pull. preci changes such a file only when it can tell that the
+//! file is its own to change: inside the repo, outside git's folders, and not tracked. Else it keeps
+//! its hands off and reads what the check says.
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, ConfigError};
 use crate::git::Repo;
 use crate::proc::command;
 
@@ -25,7 +25,8 @@ fn walk(text: &str, depth: &mut usize) -> Option<&'static str> {
     if text.starts_with(['/', '\\']) {
         return Some("is an absolute path");
     }
-    if text.contains(':') {
+    // Elsewhere these are ordinary names.
+    if cfg!(windows) && text.contains(':') {
         return Some("names a drive or a stream");
     }
     for part in text.split(['/', '\\']) {
@@ -35,10 +36,10 @@ fn walk(text: &str, depth: &mut usize) -> Option<&'static str> {
                 Some(less) => *depth = less,
                 None => return Some("leads out of the repo"),
             },
-            _ if part.ends_with(['.', ' ']) => {
+            _ if cfg!(windows) && part.ends_with(['.', ' ']) => {
                 return Some("has a name that ends in a dot or a space");
             }
-            _ if is_device(part) => return Some("names a device"),
+            _ if cfg!(windows) && is_device(part) => return Some("names a device"),
             _ => *depth += 1,
         }
     }
@@ -48,9 +49,13 @@ fn walk(text: &str, depth: &mut usize) -> Option<&'static str> {
 fn is_device(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or(part).trim_end();
     let stem = stem.to_ascii_uppercase();
+    // Windows takes `COM¹` for a device as well.
+    let digit = |c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³');
     let numbered = |name: &str| {
-        stem.strip_prefix(name)
-            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        stem.strip_prefix(name).is_some_and(|n| {
+            let mut n = n.chars();
+            n.next().is_some_and(digit) && n.next().is_none()
+        })
     };
     matches!(
         stem.as_str(),
@@ -109,7 +114,8 @@ pub fn resolve(root: &Path, base: Option<&Path>, path: &Path) -> Result<PathBuf,
                         Err(_) if meta.is_symlink() => return Err(LINK),
                         Err(_) => next,
                     },
-                    Err(_) => next,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => next,
+                    Err(_) => return Err("can't be looked at"),
                 };
             }
         }
@@ -143,6 +149,7 @@ pub fn scratch_file(
         None => resolve(&repo.root, base, Path::new("."))?,
     };
     let named = folder.join(name);
+    let git_folders = git_folders(repo)?;
     for file in [&named, &target] {
         let inside = file
             .strip_prefix(&real)
@@ -153,19 +160,33 @@ pub fn scratch_file(
         if inside
             .components()
             .any(|c| is_git_dir(&c.as_os_str().to_string_lossy()))
+            || git_folders.iter().any(|dir| file.starts_with(dir))
         {
             return Err("is inside git's own folder");
         }
-        if tracked(repo, &real, file)? {
-            return Err("is a file that git tracks");
-        }
+        own_to_change(repo, &real, file)?;
     }
     Ok(named)
 }
 
-/// Whether the repo that holds `file` tracks it, or anything under it. A submodule is asked itself.
-fn tracked(repo: &Repo, real: &Path, file: &Path) -> Result<bool, &'static str> {
-    const UNKNOWN: &str = "can't be checked, because git doesn't say whether it tracks it";
+/// Where this repo keeps what git knows of it, wherever that is and whatever it is called.
+fn git_folders(repo: &Repo) -> Result<[PathBuf; 2], &'static str> {
+    let out = repo
+        .command()
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output();
+    let out = out.ok().filter(|out| out.status.success()).ok_or(UNKNOWN)?;
+    let own = String::from_utf8_lossy(&out.stdout);
+    let real = |dir: &Path| dir.canonicalize().map_err(|_| UNKNOWN);
+    Ok([real(Path::new(own.trim()))?, real(&repo.common_dir)?])
+}
+
+const UNKNOWN: &str = "can't be checked, because git doesn't say whether it tracks it";
+
+/// Whether git says that `file` is not one of its own: the list of the repo that holds it doesn't
+/// have the name, and a file that exists is named among the untracked ones. A submodule is asked
+/// itself.
+fn own_to_change(repo: &Repo, real: &Path, file: &Path) -> Result<(), &'static str> {
     let submodule = file
         .ancestors()
         .skip(1)
@@ -173,62 +194,46 @@ fn tracked(repo: &Repo, real: &Path, file: &Path) -> Result<bool, &'static str> 
         .find(|dir| dir.join(".git").exists());
     let holder = submodule.unwrap_or(real);
     let inside = file.strip_prefix(holder).map_err(|_| UNKNOWN)?;
-    let inside = inside.to_string_lossy().replace('\\', "/");
     // Where the file system doesn't tell `A` from `a`, neither may this.
-    let magic = match cfg!(any(windows, target_os = "macos")) {
-        true => ":(literal,icase)",
-        false => ":(literal)",
+    let folded = cfg!(any(windows, target_os = "macos"));
+    let fold = |name: &str| match folded {
+        true => name.to_lowercase(),
+        false => name.to_string(),
     };
-    let mut ask = match submodule {
-        Some(dir) => {
-            let mut git = command("git");
-            git.arg("-C").arg(dir);
-            git
-        }
-        None => repo.command(),
+    let inside = fold(&inside.to_string_lossy().replace('\\', "/"));
+    let list = |args: &[&str]| {
+        let mut ask = match submodule {
+            Some(dir) => {
+                let mut git = command("git");
+                git.arg("-C").arg(dir);
+                git
+            }
+            None => repo.command(),
+        };
+        let out = ask.args(["ls-files", "-z"]).args(args).output();
+        let out = out.ok().filter(|out| out.status.success()).ok_or(UNKNOWN)?;
+        let names = String::from_utf8_lossy(&out.stdout);
+        let names = names.split('\0').filter(|n| !n.is_empty());
+        Ok::<Vec<String>, &str>(names.map(fold).collect())
     };
-    let out = ask
-        .args(["ls-files", "-z", "--"])
-        .arg(format!("{magic}{inside}"))
-        .output()
-        .map_err(|_| UNKNOWN)?;
-    match out.status.success() {
-        true => Ok(!out.stdout.is_empty()),
-        false => Err(UNKNOWN),
+    let under = format!("{inside}/");
+    let is_it = |name: &String| *name == inside || name.starts_with(&under);
+    if list(&[])?.iter().any(is_it) {
+        return Err("is a file that git tracks");
     }
-}
-
-impl Config {
-    /// Every path of this config that preci writes to, or has a tool write to, stays in the repo.
-    /// What only the disk can tell, links and tracked files, is checked right before each write.
-    pub fn check_paths(&self) -> Result<(), ConfigError> {
-        for (name, def) in &self.checks {
-            let cwd = def.cwd.as_deref();
-            if let Some(cwd) = cwd
-                && let Some(why) = why_outside(None, cwd)
-            {
-                return Err(ConfigError::plain(format!(
-                    "check `{name}` has `cwd: {}`, which {why}; preci makes folders there. Write a folder of the repo, such as `cwd: web`",
-                    cwd.display()
-                )));
-            }
-            if let Some(report) = &def.report
-                && let Some(why) = why_no_file(cwd, &report.path)
-            {
-                return Err(ConfigError::plain(format!(
-                    "check `{name}` has `report.path: {}`, which {why}; preci deletes and writes that file. Write a path inside the repo, such as `path: .preci/out/{name}.xml`",
-                    report.path.display()
-                )));
-            }
-            if let Some(output) = def.eval.as_ref().and_then(|e| e.output.as_deref())
-                && let Some(why) = why_outside(None, output)
-            {
-                return Err(ConfigError::plain(format!(
-                    "check `{name}` has `eval.output: {}`, which {why}. Write a relative path, such as `output: results.json`",
-                    output.display()
-                )));
-            }
+    match file.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("can't be looked at"),
+        // git has to name it: that no list has it may also mean that the list is wrong.
+        Ok(_) => {
+            let magic = match folded {
+                true => ":(literal,icase)",
+                false => ":(literal)",
+            };
+            let spec = format!("{magic}{inside}");
+            let others = list(&["--others", "--", &spec])?;
+            let named = others.contains(&inside);
+            named.then_some(()).ok_or(UNKNOWN)
         }
-        Ok(())
     }
 }

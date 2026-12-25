@@ -74,6 +74,15 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     // trusts it looks up by id.
     if git {
         cmd.arg("--no-replace-objects");
+        // These change what a path means to git, and git sets them for its hooks.
+        for var in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            cmd.env_remove(var);
+        }
     }
     cmd
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::hint::hinted;
 use crate::main_branch;
 use crate::shared;
-use crate::trust::{Command, Own, Source, commands_of};
+use crate::trust::{Command, Own, Source, add_missing, commands_of, through_proxy};
 use crate::verify::fork::{fetch_tip, is_shallow};
 use anyhow::{Result, anyhow};
 use indexmap::IndexMap;
@@ -444,18 +444,8 @@ pub(crate) fn has_no_config(repo: &Repo) -> bool {
     approved.is_ok_and(|approved| approved.text.is_none())
 }
 
-/// [`resolve_unchecked`], refusing a config that names a file or folder outside the repo.
-fn resolve_with(
-    repo: &Repo,
-    working: impl Fn(Option<&String>) -> Option<String>,
-) -> Result<Resolved> {
-    let resolved = resolve_unchecked(repo, working)?;
-    resolved.config.check_paths()?;
-    Ok(resolved)
-}
-
 /// `working` gives the working copy's `.preci.yml` from the one on the base branch.
-fn resolve_unchecked(
+fn resolve_with(
     repo: &Repo,
     working: impl Fn(Option<&String>) -> Option<String>,
 ) -> Result<Resolved> {
@@ -744,9 +734,11 @@ fn checkout(
     let here = read_working_copy(repo).ok().flatten();
     let texts = before.into_iter().chain(here);
     let configs = texts.filter_map(|text| parse_config(&text).ok());
-    let mut all: Vec<Command> = configs.filter_map(|c| commands(&c)).flatten().collect();
+    let mut all: Vec<Command> = Vec::new();
+    for list in configs.filter_map(|c| commands(&c)) {
+        add_missing(&mut all, &list);
+    }
     all.sort();
-    all.dedup();
     all
 }
 
@@ -1146,7 +1138,10 @@ fn with_org(
         shared_missing: None,
         broken: None,
         sources: vec![Source {
-            commands: commands_of(&approved.config),
+            commands: through_proxy(
+                commands_of(&approved.config),
+                approved.model_proxy.as_ref().map(|_| &org.server),
+            ),
             from,
             own: Own::Nothing,
             shared: None,

@@ -69,7 +69,7 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 
 ## `report`
 
-The format of the report, and where the check writes it.
+The format of the report, and where the check writes it. preci deletes the file before the check and writes it for `go-test-json`, only when it is inside the repo, outside git's folders and not a file that git tracks. Else the check runs, and preci reads its output.
 
 | Key | Value | Default | What it does |
 |---|---|---|---|

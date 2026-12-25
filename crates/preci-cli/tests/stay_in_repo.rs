@@ -83,11 +83,14 @@ impl World {
     }
 }
 
+/// The check ran and passed, and one line says what to change.
 #[track_caller]
-fn refused(said: &str, code: Option<i32>, parts: &[&str]) {
-    assert_ne!(code, Some(0), "{said}");
+fn left_alone(said: &str, code: Option<i32>, parts: &[&str]) {
+    assert_eq!(code, Some(0), "{said}");
+    let line = said.lines().find(|l| l.contains("report.path"));
+    let line = line.unwrap_or_else(|| panic!("nothing about `report.path`: {said}"));
     for part in parts {
-        assert!(said.contains(part), "no `{part}` in: {said}");
+        assert!(line.contains(part), "no `{part}` in: {line}");
     }
 }
 
@@ -99,6 +102,22 @@ fn kept(file: &Path) {
     assert_eq!(fs::read_to_string(file).unwrap(), "secret\n", "{file:?}");
 }
 
+/// A folder of the repo that leads to `target`.
+fn link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", text(&made));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 #[test]
 fn a_report_path_above_the_repo_deletes_nothing() {
     let world = World::new();
@@ -106,11 +125,7 @@ fn a_report_path_above_the_repo_deletes_nothing() {
     world.check(&report("../home/id_key"));
     let (code, said) = world.run();
     kept(&file);
-    refused(
-        &said,
-        code,
-        &[".preci.yml", "report.path", "../home/id_key"],
-    );
+    left_alone(&said, code, &[".preci.yml", "../home/id_key", "leads out"]);
 }
 
 #[test]
@@ -121,42 +136,54 @@ fn an_absolute_report_path_empties_nothing() {
     world.check(&report(&path).replace("junit", "go-test-json"));
     let (code, said) = world.run();
     kept(&file);
-    refused(&said, code, &[".preci.yml", "report.path"]);
+    left_alone(&said, code, &[".preci.yml"]);
 }
 
+/// The command and its folder are what a person approved, and preci writes nothing there.
 #[test]
-fn a_working_folder_outside_the_repo_is_refused() {
+fn a_check_may_work_in_a_folder_outside_the_repo() {
     let world = World::new();
     let file = world.outside();
-    world.check(&format!("    cwd: ../home\n{}", report("id_key")));
+    world.check("    cwd: ../home\n");
     let (code, said) = world.run();
     kept(&file);
-    refused(&said, code, &[".preci.yml", "cwd", "../home"]);
+    assert_eq!(code, Some(0), "{said}");
 }
 
-/// A folder of the repo that is a junction or a link to a folder outside.
 #[test]
 fn a_report_path_through_a_link_that_leaves_the_repo_deletes_nothing() {
     let world = World::new();
     let file = world.outside();
-    let target = file.parent().unwrap();
-    let link = world.repo().join("out");
     world.check(&report("out/id_key"));
-    #[cfg(windows)]
-    {
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{}", text(&made));
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, &link).unwrap();
+    link(&world.repo().join("out"), file.parent().unwrap());
     let (code, said) = world.run();
     kept(&file);
-    refused(&said, code, &["report.path", "out/id_key", "link"]);
+    left_alone(&said, code, &["out/id_key", "link"]);
+}
+
+/// The link is made after preci looked at the path, by the check itself.
+#[test]
+fn a_link_that_the_check_makes_is_not_written_through() {
+    let world = World::new();
+    let file = world.outside();
+    let target = file.parent().unwrap().display().to_string();
+    let target = match cfg!(windows) {
+        true => target.replace('/', "\\"),
+        false => target,
+    };
+    let run = match cfg!(windows) {
+        true => format!("[cmd, /C, mklink, /J, out, '{target}']"),
+        false => format!("[ln, -s, '{target}', out]"),
+    };
+    let yml = format!(
+        "version: 1\nchecks:\n  unit:\n    run: {run}\n    report: {{ format: go-test-json, path: out/id_key }}\n"
+    );
+    world.write(".preci.yml", &yml);
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "base"]);
+    let (_, said) = world.run();
+    assert!(world.repo().join("out").exists(), "{said}");
+    kept(&file);
 }
 
 #[test]
@@ -167,8 +194,81 @@ fn a_report_path_that_git_tracks_is_not_deleted() {
         world.check(&report("src/keep.txt").replace("junit", format));
         let (code, said) = world.run();
         kept(&world.repo().join("src/keep.txt"));
-        refused(&said, code, &["report.path", "src/keep.txt", "git tracks"]);
+        left_alone(&said, code, &["src/keep.txt", "git tracks"]);
     }
+}
+
+/// git passes this variable on to its hooks after `git --literal-pathspecs`.
+#[test]
+fn a_tracked_report_is_kept_when_git_reads_pathspecs_literally() {
+    for name in ["GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"] {
+        let world = World::new();
+        world.write("src/keep.txt", "secret\n");
+        world.check(&report("src/keep.txt"));
+        let mut cmd = preci_command();
+        cmd.current_dir(world.repo()).arg("run").env(name, "1");
+        let out = cmd.output().unwrap();
+        kept(&world.repo().join("src/keep.txt"));
+        left_alone(&text(&out), out.status.code(), &["git tracks"]);
+    }
+}
+
+#[test]
+fn a_git_folder_with_another_name_is_git_s_own_folder() {
+    let world = World::new();
+    git(&world.repo(), &["init", "-q", "--separate-git-dir=gd"]);
+    let config = world.repo().join("gd/config");
+    let before = fs::read_to_string(&config).unwrap();
+    world.write(".gitignore", "gd\n");
+    world.check(&report("gd/config"));
+    let (code, said) = world.run();
+    assert_eq!(fs::read_to_string(&config).ok(), Some(before), "{said}");
+    left_alone(&said, code, &["gd/config", "git's own folder"]);
+}
+
+#[test]
+fn a_report_that_preci_may_not_delete_is_not_read_either() {
+    let world = World::new();
+    world.write(
+        "out.xml",
+        "<testsuite tests=\"1\" failures=\"1\"><testcase name=\"from_long_ago\"><failure message=\"old\"/></testcase></testsuite>\n",
+    );
+    let yml = format!(
+        "version: 1\nchecks:\n  unit:\n    run: [{}, --exit, \"1\"]\n{}",
+        tool(),
+        report("out.xml")
+    );
+    world.write(".preci.yml", &yml);
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "base"]);
+    let (_, said) = world.run();
+    assert!(!said.contains("from_long_ago"), "{said}");
+}
+
+/// preci writes this file itself for go, so without it the output is read as it is.
+#[test]
+fn go_tests_are_read_from_the_output_when_their_report_can_not_be_written() {
+    let world = World::new();
+    world.write("src/keep.txt", "secret\n");
+    world.write(
+        "go.jsonl",
+        "{\"Action\":\"run\",\"Package\":\"p\",\"Test\":\"TestOdd\"}\n{\"Action\":\"fail\",\"Package\":\"p\",\"Test\":\"TestOdd\",\"Elapsed\":0}\n",
+    );
+    let yml = format!(
+        "version: 1\nchecks:\n  unit:\n    run: [{}, --stdout-file, go.jsonl, --exit, \"1\"]\n    report: {{ format: go-test-json, path: src/keep.txt }}\n",
+        tool()
+    );
+    world.write(".preci.yml", &yml);
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "base"]);
+    let (code, said) = world.run();
+    kept(&world.repo().join("src/keep.txt"));
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("p.TestOdd") || said.contains("TestOdd"),
+        "{said}"
+    );
+    assert!(said.contains("report.path"), "{said}");
 }
 
 /// A replacement ref of this clone must not change what the base branch's `.preci.yml` says.
