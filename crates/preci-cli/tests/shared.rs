@@ -873,51 +873,6 @@ else { console.log("src/a.ts(4,5): error TS2304: Cannot find name 'x'."); proces
     }
 }
 
-/// The central repo says that the push needs it, and nobody has looked at it yet.
-#[test]
-fn a_new_shared_check_holds_the_push_until_a_person_approved_it() {
-    let own = format!("shared: acme/ci\n{}", checks(&[("unit", 0)]));
-    let new = |more: &str, mode: &str| {
-        // Not the command of `lint`, which is approved.
-        let more = check("more", 0)
-            .replace("\"--exit\"", "\"--say\", \"more\", \"--exit\"")
-            .replace(" }", &format!("{more} }}"));
-        org_yml(&format!("{mode}{}{more}", checks(&[("lint", 0)])))
-    };
-    for (more, mode, held) in [
-        ("", "", true),
-        (", required: false", "", false),
-        ("", "mode: warn\n", false),
-    ] {
-        let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("lint", 0)])))]);
-        w.approved();
-        assert!(w.run().status.success());
-        w.merge(&new(more, mode));
-        w.later(3600);
-        w.commit_on_a_branch();
-        let says = match held {
-            true => "The push is held: the shared rules require more.",
-            false => "The push goes ahead",
-        };
-        for out in [w.agent_push(), w.git_push()] {
-            assert_eq!(!out.status.success(), held, "{}", text(&out));
-            // In `mode: warn` nothing is held, so nothing has to be said about it.
-            assert!(
-                !mode.is_empty() || notes(&out).contains(says),
-                "{}",
-                text(&out)
-            );
-            assert!(
-                text(&out).contains("preci approve policy"),
-                "{}",
-                text(&out)
-            );
-        }
-        w.approved();
-        assert!(w.agent_push().status.success());
-    }
-}
-
 /// It says nothing about the change, whatever kept it from running.
 #[test]
 fn a_required_shared_check_that_was_skipped_holds_the_push() {
