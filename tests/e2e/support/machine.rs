@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
-use preci_testkit::{built_preci, sandboxed};
+#[cfg(unix)]
+use preci_testkit::write_program;
+use preci_testkit::{built_preci, install_program, sandboxed};
 use serde_json::{Value, json};
 
 /// One throwaway machine: a home, a `bin` on PATH and the installed `preci`.
@@ -36,7 +38,7 @@ impl Machine {
             .path()
             .join("bin")
             .join(format!("preci{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(built, &preci).expect("install preci");
+        install_program(built, &preci);
         let machine = Machine {
             root,
             preci,
@@ -194,13 +196,9 @@ fn stub_claude(bin: &Path) {
     .expect("write the claude stub");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let path = bin.join("claude");
-        fs::write(
-            &path,
+        write_program(
+            bin.join("claude"),
             "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/claude-calls.txt\"\n",
-        )
-        .expect("write the claude stub");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod the stub");
+        );
     }
 }

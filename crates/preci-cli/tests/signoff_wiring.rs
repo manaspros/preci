@@ -18,7 +18,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use preci_agents::githook::script;
-use preci_testkit::{FixtureRepo, fake_tool_path, fixture};
+use preci_testkit::{FixtureRepo, fake_tool_path, fixture, write_program};
 use serde_json::json;
 
 const AGENT_ENV: [&str; 5] = [
@@ -82,14 +82,11 @@ fn stub_gh(dir: &Path) {
     .unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("gh");
-        std::fs::write(
+        preci_testkit::write_program(
             &path,
             "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/gh-calls.txt\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 }
 
@@ -380,12 +377,7 @@ fn the_git_pre_push_hook_only_posts_it_never_amends() {
     let hooks = w.fx.repo.common_dir.join("hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("pre-push");
-    std::fs::write(&hook, script(&preci_exe())).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&hook, script(&preci_exe()));
     let sha = git_out(w.dir(), &["rev-parse", "HEAD"]);
 
     w.real_push();
@@ -408,12 +400,7 @@ fn the_git_pre_push_hook_posts_nothing_when_signoff_is_off_or_red() {
         let hooks = w.fx.repo.common_dir.join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         let hook = hooks.join("pre-push");
-        std::fs::write(&hook, script(&preci_exe())).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&hook, script(&preci_exe()));
         w.real_push();
         w.assert_no_status_call();
     }

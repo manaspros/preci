@@ -7,6 +7,7 @@ pub mod atomic;
 pub mod config;
 pub mod git;
 pub mod hash;
+pub mod lock;
 pub mod paths;
 pub mod policy;
 pub mod proc;
