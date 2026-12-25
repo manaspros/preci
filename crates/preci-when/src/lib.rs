@@ -49,6 +49,16 @@ const TYPE_NAMES: [&str; 10] = [
     "uint",
 ];
 
+/// Whether the condition asks for nothing but the changed files. Then its answer is about the
+/// change, and the same on every branch.
+pub fn only_files(text: &str) -> bool {
+    // CEL has no other way to spell a name, so a condition without the word doesn't use it.
+    When::parse(text).is_ok()
+        && text.contains("files")
+        && !text.contains("repo")
+        && !text.contains("branch")
+}
+
 /// What a condition is asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {

@@ -29,14 +29,19 @@ fn scope(scope: i8) -> Command {
 pub(crate) fn commands(text: &str) -> Option<Vec<Command>> {
     let mut parser = Parser {
         chars: text.chars().peekable(),
+        depth: 0,
         out: vec![],
     };
     parser.list(false)?;
     Some(parser.out)
 }
 
+/// More brackets inside of each other are not worth the stack of this program.
+const DEEPEST: usize = 100;
+
 struct Parser<'a> {
     chars: Peekable<Chars<'a>>,
+    depth: usize,
     out: Vec<Command>,
 }
 
@@ -113,8 +118,13 @@ impl Parser<'_> {
 
     /// Commands up to a `)`.
     fn nested(&mut self) -> Option<()> {
+        self.depth += 1;
+        if self.depth > DEEPEST {
+            return None;
+        }
         self.out.push(scope(1));
         self.list(true)?;
+        self.depth -= 1;
         self.out.push(scope(-1));
         Some(())
     }
@@ -209,7 +219,13 @@ impl Parser<'_> {
                 '"' => return Some(()),
                 '\\' => match self.chars.next()? {
                     '\n' => {}
-                    c => now.push(c.encode_utf8(&mut [0; 4])),
+                    c => {
+                        // In front of any other letter it stays, as in `"C:\tools"`.
+                        if !['$', '`', '"', '\\'].contains(&c) {
+                            now.push("\\");
+                        }
+                        now.push(c.encode_utf8(&mut [0; 4]));
+                    }
                 },
                 '`' => self.backticks(now)?,
                 '$' => self.dollar(now)?,
@@ -316,7 +332,8 @@ mod tests {
 
     #[test]
     fn commands_are_split_as_a_shell_does() {
-        let cases: [(&str, &[&str]); 12] = [
+        let cases: [(&str, &[&str]); 13] = [
+            (r#""C:\a b\c.exe" "x\"\$y""#, &[r#"C:\a b\c.exe|x"$y"#]),
             (
                 "npm ci\nnpm test -- 'a b' # no; not this",
                 &["npm|ci", "npm|test|--|a b"],
@@ -357,5 +374,11 @@ mod tests {
         ] {
             assert_eq!(split(text), None, "{text}");
         }
+        // Deeper than the stack: that can't be caught, and the hook of a push would be gone.
+        for (open, close) in [("( ", " )"), ("$(", ")"), ("\"$(", ")\""), ("<(", ")")] {
+            let text = format!("{}:{}", open.repeat(20_000), close.repeat(20_000));
+            assert_eq!(split(&text), None, "{open}");
+        }
+        assert!(split(&format!("{}a{}", "(".repeat(90), ")".repeat(90))).is_some());
     }
 }

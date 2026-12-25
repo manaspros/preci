@@ -221,7 +221,10 @@ mod tests {
 
     #[test]
     fn values_under_any_name_are_hidden_but_logs_stay_readable() {
-        let here = std::env::current_dir().unwrap();
+        // Not the folder of the crate: its name is the value of a variable that cargo-nextest sets
+        // for tests, and the redactor reads the variables of this process too.
+        let here = tempfile::tempdir().unwrap();
+        let here = here.path();
         let here = here.to_str().unwrap();
         let r = with(&[
             ("GH_PAT", "ghp-12345678"),

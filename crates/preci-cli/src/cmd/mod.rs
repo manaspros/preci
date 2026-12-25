@@ -19,16 +19,22 @@ pub mod fix;
 pub mod history;
 pub mod hook;
 pub mod host;
+pub mod hosted;
 pub mod init;
 pub mod log;
 pub mod login;
 pub mod mcp;
 pub mod optional;
+mod pattern;
+mod policies;
 pub mod policy;
 pub mod policy_workflows;
 pub mod propose;
 pub mod quarantine;
+mod refused;
+mod rules;
 pub mod run;
+mod run_command;
 pub mod search;
 pub mod setup;
 pub mod signoff;
@@ -37,6 +43,8 @@ pub mod status;
 mod store;
 pub mod verify;
 pub mod wait;
+mod words;
+mod wsl;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -48,6 +56,13 @@ pub struct Cli {
     /// With no command, preci opens a guided setup.
     #[command(subcommand)]
     pub command: Option<Commands>,
+    /// Run one command of your own, and keep it from running the computer out of memory:
+    /// `preci -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there is
+    /// no result, for example because there was not enough memory.
+    // Not behind `preci run`: a permission rule for `preci run` allows the checks of the repo, and must
+    // not allow every command.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub typed: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -93,7 +108,9 @@ pub enum Commands {
     /// Entry points that coding agents call.
     #[command(hide = true)]
     Hook(hook::HookArgs),
-    /// Print the workflow snippet that skips CI for commits preci verified.
+    /// Show what GitHub Actions does for this repo, and turn the workflows that only check off or on.
+    Hosted(hosted::HostedArgs),
+    /// Say what the commit status `preci` is, or post it for HEAD.
     Signoff(signoff::SignoffArgs),
     /// Connect this computer to your org's preci server.
     Login(login::LoginArgs),
@@ -125,6 +142,7 @@ pub fn run_cli(cli: Cli) -> i32 {
     crate::machine::enable();
     match cli.command {
         Some(command) => dispatch(command),
+        None if !cli.typed.is_empty() => run_command::run_command(cli.typed),
         None => setup::setup(),
     }
 }
@@ -152,6 +170,7 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Add(args) => add::add(args),
         Commands::Remove(args) => add::remove_cmd(args),
         Commands::Hook(args) => hook::hook(args),
+        Commands::Hosted(args) => hosted::hosted(args),
         Commands::Signoff(args) => signoff::signoff(args),
         Commands::Login(args) => login::login(args),
         Commands::Logout => login::logout(),

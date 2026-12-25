@@ -302,6 +302,52 @@ All preci runs of your user share one memory budget. A check that doesn't fit wa
 the report says `NOT CHECKED`, which is never a pass. [Memory](guides/memory.md) has the rules, and the table that says
 when the push goes ahead.
 
+### Your own commands
+
+`preci -- <command>` runs any one command with the same protection, also outside a git repo:
+
+```sh
+preci -- cargo test --workspace
+```
+
+- It shares the budget and the line with all checks, gets the same limits for its workers and the same
+  lower priority. preci remembers how much memory it needed.
+- Input, output and exit code are those of the command. In Git Bash a program that a signal ended gives 128 plus the
+  number of the signal, as it does there without preci. preci writes only to stderr, and only when the
+  command has to wait, gets fewer workers or is stopped.
+- When memory runs out, preci stops the command and ends with exit code 3. It says that this is no
+  failure of the code, what used most of the memory, and what to run next. That is never a pass.
+- A build, test or lint that preci knows then runs once more, alone and with fewer workers. That happens only
+  if the first try can't change the second: no input from a pipe or a file, and nothing written yet to a file.
+  If stdout or stderr is a pipe, preci can't tell, so there is no second try. Any other command can have
+  changed something, so it never runs twice. Without a second try the next run gets fewer workers.
+- If the command fails by itself while little memory was left, its own exit code stays, with a hint.
+- It is no run of the checks: it isn't in `preci status`, and doesn't count for a push, a saved pass
+  or a signoff.
+- The command ends when the shell or the agent that started it does. preci says so, with exit code 3. With
+  `nohup` in front the command goes on. If you started the agent itself with `nohup`, preci can't see
+  another `nohup` on macOS and Linux, and stops the command when the agent ends.
+- On Windows, preci can miss that the agent was killed when one Git Bash runs inside of another. Windows
+  doesn't know there who started what. Then the command goes on to its end. End it in the Task Manager.
+- When the command has ended by itself, preci leaves alone what it left running, such as the servers of Gradle,
+  MSBuild or sccache.
+- Both ends of a pipe may use preci: `preci -- a | preci -- b` don't wait for each other.
+- Nothing waits for a dev server or a watcher that preci knows, such as `npm run dev`. preci can't know every
+  server, so start servers without it. If something waits for one, the line says so at once.
+- The time in the line, up to 10 minutes, counts for the time limit of an agent's shell tool. If the agent
+  gives up, the command ends too.
+- On macOS and Linux the command gets a session of its own. It can read what you type, and Ctrl C reaches
+  it. It can't open `/dev/tty`, so a program that asks for a password there fails at once, and Ctrl Z
+  doesn't pause it.
+- `preci run` never takes a command. It runs the checks of the repo and nothing else.
+
+The permission rules of an agent are about the command as it is typed. A rule for `npm test` says nothing
+about `preci -- npm test`. For Claude Code, preci
+[keeps to your rules by itself](agents/claude-code.md#your-permission-rules), and starts nothing when one could be about
+the command. It can't read the rules of other agents, so there allow only whole commands behind `preci --`.
+
+`preci add memory` lets [Claude Code](agents/claude-code.md#safe-builds) do this by itself.
+
 ## Long runs
 
 When a coding agent's shell is about to stop waiting, the run goes on in the background, and `preci wait` takes it up.
@@ -379,10 +425,23 @@ turns it off and deletes the history of this repo.
 
 | Level | How a local pass reaches the PR | What it proves |
 |---|---|---|
-| `signoff` | A `Preci-Verified:` commit trailer and a `preci` commit status posted with your `gh` login | Only that the person who pushed says the checks passed. It is an honor system. |
+| `signoff` | A `preci` commit status posted with your `gh` login | Only that the person who pushed says the checks passed. It is an honor system. |
 | `verified` | `preci verify` checks a clean copy of the commit and signs the result. Your [org server](getting-started/org-self-host.md) checks the signature and posts `preci/verified`. | Who claimed which result, for which commit, with which approved checks. Not that the run was honest: the developer controls the computer. |
 
-How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twice).
+How to use them is in [Stop paying twice](guides/ci-cost.md#stop-paying-twice).
+
+With signoff on (`preci add signoff`), a push gets the status if every required check passed or wasn't
+needed, and the checks ran with exactly the files of the commit. Files that are new and not ignored
+count as uncommitted. It needs the `gh` CLI and a GitHub remote.
+
+`preci hosted` is on the same level. It lets GitHub skip the jobs whose checks passed here, for one
+commit at a time. The mark is a repo variable `PRECI_PASSED_<commit>`, which each job looks up in its
+`if:`. Everyone who can write to the repo can set it. preci deletes marks after 3 days and keeps at
+most 300. A mark that is gone means that GitHub runs the job.
+
+One case is not covered: you run a skipped job again by hand on GitHub and it fails, and then a new
+event starts the workflow for the same commit, such as a pull request that is opened later. GitHub
+then skips the job again. Push a fix, and the new commit is checked as always.
 
 ## Other limits
 

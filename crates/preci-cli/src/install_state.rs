@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use preci_agents::claude::registration::config_dir_var;
-use preci_agents::claude::{ClaudePart, SKILL};
+use preci_agents::claude::{ClaudePart, MemoryPart, SKILL};
 use preci_agents::claude_like::{self, LikePart};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
@@ -246,6 +246,7 @@ pub(crate) fn planned(name: &str, project: bool, ctx: &InstallCtx) -> Vec<Edit> 
         "skill" => Box::new(SkillPart),
         "git-hook" => Box::new(GitHookPart::new()),
         "mcp" => Box::new(McpPart::detected().claude_config_dir(config_dir_var())),
+        "memory" => Box::new(MemoryPart::default().config_dir(config_dir_var())),
         name => match claude_like::by_name(name) {
             Some(like) => Box::new(LikePart::new(like)),
             None => return vec![],

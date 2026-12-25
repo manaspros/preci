@@ -67,6 +67,7 @@ impl World {
             .args(args)
             .env("PRECI_CONFIG_DIR", self.cfg.path())
             .env("PRECI_TEST_POLL_MS", "100")
+            .env("PRECI_TEST_POLLER_LOG", self.cfg.path().join("posters.txt"))
             .env("PRECI_TEST_GITHUB_REPO", "octo/repo")
             .env("PATH", self.path_with_stub())
             .env("GIT_AUTHOR_NAME", "t")
@@ -142,16 +143,20 @@ impl World {
         )
     }
 
-    fn message(&self) -> String {
-        git_out(self.dir(), &["log", "-1", "--format=%B"])
+    /// Whether a commit status was asked for, for the last commit in `dir`.
+    fn marked_in(&self, dir: &Path) -> bool {
+        let log = std::fs::read_to_string(self.cfg.path().join("posters.txt")).unwrap_or_default();
+        log.contains(&git_out(dir, &["rev-parse", "HEAD"]))
+    }
+
+    fn marked(&self) -> bool {
+        self.marked_in(self.dir())
     }
 }
 
 /// Passes when `needed.txt` exists.
 const NEEDS_FILE: &str =
     "version: 1\nmode: block\nchecks:\n  fast:\n    run: [git, hash-object, needed.txt]\n";
-
-const TRAILER: &str = "Preci-Verified";
 
 /// Fails while `bad.txt` is on the disk. git starts a shell for such an alias on every system.
 const NO_BAD: &str = "version: 1\nmode: block\nchecks:\n  fast:\n    run: [git, -c, 'alias.x=!test ! -e bad.txt', x]\n";
@@ -160,13 +165,13 @@ const NO_BAD: &str = "version: 1\nmode: block\nchecks:\n  fast:\n    run: [git, 
 const SAYS_GOOD: &str = "version: 1\nmode: block\nchecks:\n  fast:\n    run: [git, grep, --no-index, -q, good, --, work.txt]\n";
 
 fn assert_not_marked(w: &World, said: &str) {
-    assert!(!w.message().contains(TRAILER), "{}\n{said}", w.message());
+    assert!(!w.marked(), "{said}");
 }
 
 fn assert_marked(w: &World, command: &str) {
     let (code, said) = w.agent(command);
     assert_eq!(code, 0, "{said}");
-    assert!(w.message().contains(TRAILER), "{}\n{said}", w.message());
+    assert!(w.marked(), "{said}");
 }
 
 /// `git update-index --skip-worktree` hides an edit from `git status` and from `git add --all`.
@@ -368,32 +373,6 @@ fn no_status_from_checks_that_a_push_would_not_accept() {
     );
 }
 
-/// `--all`, `--mirror` and a pattern send the other branch without its name.
-#[test]
-fn an_old_mark_on_another_branch_holds_a_push_of_all() {
-    let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n")]);
-    git_out(w.dir(), &["checkout", "-q", "-b", "other"]);
-    w.fx.write("more.txt", "x\n");
-    git_out(w.dir(), &["add", "-A"]);
-    git_out(
-        w.dir(),
-        &["commit", "-qm", "more\n\nPreci-Verified: r_0123abcd"],
-    );
-    git_out(w.dir(), &["checkout", "-q", "feat"]);
-    let mut through = Vec::new();
-    for command in [
-        "git push --all origin",
-        "git push --mirror origin",
-        "git push origin 'refs/heads/*'",
-        "git push origin :",
-    ] {
-        if w.agent(command).0 == 0 {
-            through.push(command);
-        }
-    }
-    assert!(through.is_empty(), "{through:?}");
-}
-
 /// Nothing of HEAD goes out, so there is no reason to change it.
 #[test]
 fn a_push_that_sends_no_branch_leaves_head_alone() {
@@ -413,83 +392,6 @@ fn a_push_that_sends_no_branch_leaves_head_alone() {
         }
     }
     assert!(changed.is_empty(), "{changed:?}");
-}
-
-/// Mark a commit, then give its message to other files with `steps`: the git hook holds the push, and
-/// the agent's hook replaces the mark.
-fn moved_mark(steps: &[&[&str]]) {
-    let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n"), ("seen.txt", "x\n")]);
-    w.signoff();
-    assert_marked(&w, "git push origin feat");
-    let squash = format!(
-        "Squashed commit of the following:\n\ncommit 1\n\n    {}\n",
-        w.message().replace('\n', "\n    ")
-    );
-    std::fs::write(w.dir().join(".git/SQUASH"), squash).unwrap();
-    git_out(w.dir(), &["checkout", "-q", "-b", "up", "origin/main"]);
-    w.fx.write("up.txt", "x\n");
-    git_out(w.dir(), &["add", "-A"]);
-    git_out(w.dir(), &["commit", "-qm", "up"]);
-    git_out(w.dir(), &["checkout", "-q", "feat"]);
-    for step in steps {
-        git_out(w.dir(), step);
-    }
-    assert!(w.message().contains(TRAILER), "control: {}", w.message());
-    let branch = git_out(w.dir(), &["branch", "--show-current"]);
-    let (code, said) = git_hook(&w, &branch);
-    assert_eq!(code, 1, "{said}");
-    let (code, said) = w.agent(&format!("git push origin {branch}"));
-    assert_eq!(code, 0, "{said}");
-    let tree = git_out(w.dir(), &["rev-parse", "HEAD^{tree}"]);
-    let message = w.message();
-    assert!(message.contains(&tree), "{message}");
-    assert_eq!(message.matches(TRAILER).count(), 1, "{message}");
-}
-
-#[test]
-fn a_mark_that_moved_with_an_amend_is_held() {
-    moved_mark(&[
-        &["rm", "-q", "seen.txt"],
-        &["commit", "-q", "--amend", "--no-edit"],
-    ]);
-}
-
-#[test]
-fn a_mark_that_moved_with_a_copied_message_is_held() {
-    moved_mark(&[&["rm", "-q", "seen.txt"], &["commit", "-q", "-C", "HEAD"]]);
-}
-
-#[test]
-fn a_mark_that_moved_with_a_squash_is_held() {
-    moved_mark(&[
-        &["rm", "-q", "seen.txt"],
-        &["reset", "-q", "--soft", "origin/main"],
-        &["commit", "-q", "-F", ".git/SQUASH"],
-    ]);
-}
-
-#[test]
-fn a_mark_that_moved_with_a_rebase_is_held() {
-    moved_mark(&[&["rebase", "-q", "up"]]);
-}
-
-#[test]
-fn a_mark_that_moved_with_a_cherry_pick_is_held() {
-    moved_mark(&[&["checkout", "-q", "up"], &["cherry-pick", "feat"]]);
-}
-
-fn git_hook(w: &World, branch: &str) -> (i32, String) {
-    let id = git_out(w.dir(), &["rev-parse", branch]);
-    let line = format!(
-        "refs/heads/{branch} {id} refs/heads/{branch} {}\n",
-        "0".repeat(40)
-    );
-    let out = w.preci_in(w.dir(), &["hook", "git", "pre-push", "origin"], &line);
-    let said = [out.stdout, out.stderr].concat();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&said).into_owned(),
-    )
 }
 
 /// The other way: ordinary commits still get their mark.
@@ -536,8 +438,7 @@ fn a_commit_in_a_second_worktree_gets_its_mark() {
         path.replace('\\', "/")
     ));
     assert_eq!(code, 0, "{said}");
-    let message = git_out(&tree, &["log", "-1", "--format=%B"]);
-    assert!(message.contains(TRAILER), "{message}\n{said}");
+    assert!(w.marked_in(&tree), "{said}");
     assert_not_marked(&w, &said);
 }
 
@@ -568,7 +469,7 @@ fn state_of(dir: &Path) -> String {
 }
 
 #[test]
-fn a_run_the_stop_hook_and_clear_leave_the_index_and_files_alone() {
+fn a_run_and_the_stop_hook_leave_the_index_and_files_alone() {
     let files = [
         ("needed.txt", "x\n"),
         ("a.txt", "a\n"),
@@ -576,16 +477,6 @@ fn a_run_the_stop_hook_and_clear_leave_the_index_and_files_alone() {
         ("c.txt", "c\n"),
     ];
     let w = World::new(NEEDS_FILE, &files);
-    git_out(
-        w.dir(),
-        &[
-            "commit",
-            "-q",
-            "--amend",
-            "-m",
-            "work\n\nPreci-Verified: r_0123abcd",
-        ],
-    );
     w.fx.write("a.txt", "staged\n");
     git_out(w.dir(), &["add", "a.txt"]);
     w.fx.write("a.txt", "staged and edited\n");
@@ -600,37 +491,6 @@ fn a_run_the_stop_hook_and_clear_leave_the_index_and_files_alone() {
     w.stop_in(w.dir());
     assert_eq!(state_of(w.dir()), before);
     assert!(index == std::fs::read(w.dir().join(".git/index")).unwrap());
-    let out = w.preci_in(w.dir(), &["signoff", "--clear"], "");
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(w.message(), "work");
-    let without_count = |s: &str| {
-        let lines = s.lines().filter(|l| !l.contains("kilobytes"));
-        lines.map(String::from).collect::<Vec<_>>()
-    };
-    assert_eq!(without_count(&state_of(w.dir())), without_count(&before));
-}
-
-/// A mark, then a message that a squash or a tool puts text behind. GitHub's `contains` finds it
-/// anywhere, and a workflow from before the tree id skips on that alone.
-fn old_mark_with_text_behind(message: &str) {
-    let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n")]);
-    git_out(w.dir(), &["commit", "-q", "--amend", "-m", message]);
-    let (code, said) = git_hook(&w, "feat");
-    assert_eq!(code, 1, "{said}");
-}
-
-#[test]
-fn an_old_mark_in_a_squash_of_two_commits_is_held() {
-    old_mark_with_text_behind(
-        "Squashed commit of the following:\n\ncommit 2\n\n    second\n    \n    Preci-Verified: r_0123abcd 97af40e6891f46c2cdba90496b0c5f182f1ab27b\n\ncommit 1\n\n    first",
-    );
-}
-
-#[test]
-fn an_old_mark_with_other_trailers_in_a_paragraph_behind_it_is_held() {
-    old_mark_with_text_behind(
-        "work\n\nPreci-Verified: r_0123abcd 97af40e6891f46c2cdba90496b0c5f182f1ab27b\n\nCo-authored-by: t <t@example.com>",
-    );
 }
 
 /// Told to skip it, but nobody edited it: nothing is wrong with the commit.
@@ -643,24 +503,6 @@ fn a_skipped_file_without_an_edit_costs_no_mark() {
         assert_marked(&w, "git push origin feat");
         let listed = git_out(w.dir(), &["ls-files", "-v", "local.txt"]);
         assert!(!listed.starts_with('H'), "{flag} is gone: {listed}");
-    }
-}
-
-/// A comment is no option: this push sends the branch.
-#[test]
-fn a_comment_behind_a_push_does_not_let_an_old_mark_out() {
-    for command in [
-        "git push origin feat # not --delete",
-        "git push origin feat # -n would only try",
-    ] {
-        let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n")]);
-        let old = format!("work\n\n{TRAILER}: r_0123abcd {}", "1".repeat(40));
-        git_out(w.dir(), &["commit", "-q", "--amend", "-m", &old]);
-        let (code, said) = w.agent(command);
-        assert!(
-            code == 2 || !w.message().contains(TRAILER),
-            "{command}: {code} {said}"
-        );
     }
 }
 
@@ -790,22 +632,6 @@ fn a_saved_pass_does_not_hide_an_edit_in_a_skipped_submodule() {
         std::fs::remove_file(w.dir().join("sub").join("needed.txt")).unwrap();
         assert_ne!(run(), Some(0), "{flag}: an old pass was used");
     }
-}
-
-/// Two pushes in one command: a mark of a branch that neither sends is nobody's business, and one of
-/// the second push is.
-#[test]
-fn two_pushes_in_one_command_look_at_the_branches_they_send() {
-    let w = World::new(NEEDS_FILE, &[("needed.txt", "x\n")]);
-    git_out(w.dir(), &["checkout", "-q", "-b", "third"]);
-    let old = format!("third\n\n{TRAILER}: r_0123abcd {}", "1".repeat(40));
-    git_out(w.dir(), &["commit", "-q", "--allow-empty", "-m", &old]);
-    git_out(w.dir(), &["checkout", "-q", "feat"]);
-    let (code, said) = w.agent("git push --delete origin old && git push origin feat");
-    assert_eq!(code, 0, "{said}");
-    let (code, said) = w.agent("git push origin feat && git push origin third");
-    assert_eq!(code, 2, "{said}");
-    assert!(said.contains("`third`"), "{said}");
 }
 
 /// What a build leaves in a submodule is part of no commit. The run of a push stays good.

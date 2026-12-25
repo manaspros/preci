@@ -8,6 +8,7 @@
 pub mod budget;
 pub mod cache;
 mod capture;
+pub mod command;
 mod dag;
 mod governor;
 pub mod history;
@@ -16,6 +17,7 @@ mod process;
 mod shell;
 #[cfg(windows)]
 mod starve;
+mod streams;
 pub mod tame;
 pub mod trouble;
 mod watch;
@@ -262,7 +264,7 @@ pub async fn execute(
             let turn = opts
                 .governed
                 .as_ref()
-                .map(|by| Turn::join(by, &name, def, &plan.repo_root, get));
+                .map(|by| Turn::join(by, &name, def, &plan.repo_root, None, get));
             started.insert(name.clone(), Instant::now());
             running.push(run_in_turn(name, def, plan, opts, turn, on_event));
         }

@@ -24,7 +24,7 @@
 //! file's own contents are ignored. Deleting a file that is already absent is not an error.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::{Mutex, OnceLock};
@@ -98,6 +98,19 @@ fn cargo() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())
 }
 
+/// Takes out of `cmd` what `cargo test` and `cargo run` set for the program that they start. A
+/// `cargo build` with those has another environment than one from a shell, and `ring`'s build script
+/// watches it: it and all above it would compile again on every change from one to the other.
+pub fn as_from_a_shell(cmd: &mut StdCommand) -> &mut StdCommand {
+    for (name, _) in std::env::vars_os() {
+        let name_text = name.to_string_lossy();
+        if name_text.starts_with("CARGO_PKG_") || name_text.starts_with("CARGO_MANIFEST_") {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
+}
+
 /// Build `package` and return the executable of its binary `bin`, taken from cargo's own
 /// `compiler-artifact` message so it works whatever the target/build-dir layout is.
 /// `own_target` names a folder under the target dir to build in instead of the shared one.
@@ -106,6 +119,27 @@ fn cargo_bin(package: &str, bin: &str, own_target: Option<&str>) -> PathBuf {
     let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, path)) = cache.iter().find(|(k, _)| k == bin) {
         return path.clone();
+    }
+    // cargo-nextest runs each test in its own process, and every `cargo build` waits for the one
+    // lock of the target folder. So the first test of a run builds, and the others take its result.
+    let shared = std::env::var("NEXTEST_RUN_ID")
+        .ok()
+        .map(|run| std::env::temp_dir().join(format!("preci-built-{run}-{bin}")));
+    let _lock = shared.as_ref().map(|stamp| {
+        DirLock::acquire(
+            stamp.with_extension("lock"),
+            STALE_LOCK_AFTER,
+            HEARTBEAT_EVERY,
+        )
+    });
+    if let Some(path) = shared
+        .as_ref()
+        .and_then(|stamp| fs::read_to_string(stamp).ok())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        cache.push((bin.to_string(), path.clone()));
+        return path;
     }
     let mut cmd = StdCommand::new(cargo());
     cmd.args([
@@ -124,7 +158,7 @@ fn cargo_bin(package: &str, bin: &str, own_target: Option<&str>) -> PathBuf {
     if !cfg!(debug_assertions) {
         cmd.arg("--release");
     }
-    let out = cmd.output().expect("run cargo build");
+    let out = as_from_a_shell(&mut cmd).output().expect("run cargo build");
     assert!(
         out.status.success(),
         "building {package} failed: {}",
@@ -143,6 +177,9 @@ fn cargo_bin(package: &str, bin: &str, own_target: Option<&str>) -> PathBuf {
         .next_back()
         .unwrap_or_else(|| panic!("cargo reported no executable for {package}:{bin}"));
     assert!(path.is_file(), "missing {}", path.display());
+    if let Some(stamp) = &shared {
+        fs::write(stamp, path.to_string_lossy().as_bytes()).expect("note what was built");
+    }
     cache.push((bin.to_string(), path.clone()));
     path
 }
@@ -158,6 +195,15 @@ const CALLER_GIT_ENV: [&str; 7] = [
     "GIT_NAMESPACE",
     "GIT_CONFIG_PARAMETERS",
 ];
+
+const FIXTURE_CONFIG: &str = "[core]
+	autocrlf = false
+[user]
+	name = preci test
+	email = test@preci.invalid
+[commit]
+	gpgsign = false
+";
 
 fn git(dir: &Path, args: &[&str]) {
     let mut cmd = StdCommand::new("git");
@@ -244,11 +290,13 @@ pub fn fixture(name: &str) -> FixtureRepo {
         .expect("create temp dir");
     copy_tree(&base, dir.path()).expect("copy fixture base");
     git(dir.path(), &["init", "-q", "-b", "main"]);
-    git(dir.path(), &["config", "core.autocrlf", "false"]);
-    // CI runners often have no global git identity; later tasks run plain `git commit` here.
-    git(dir.path(), &["config", "user.name", "preci test"]);
-    git(dir.path(), &["config", "user.email", "test@preci.invalid"]);
-    git(dir.path(), &["config", "commit.gpgsign", "false"]);
+    // Written in one go: four `git config` calls are four more processes in every fixture. CI
+    // runners often have no global git identity, and later tests run a plain `git commit` here.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join(".git/config"))
+        .and_then(|mut config| config.write_all(FIXTURE_CONFIG.as_bytes()))
+        .expect("write the fixture's git config");
     git(dir.path(), &["add", "-A"]);
     git(dir.path(), &["commit", "-q", "-m", "base"]);
     let repo = Repo::discover(dir.path())
@@ -540,12 +588,30 @@ pub fn built_server() -> PathBuf {
 /// Works from any crate's tests: the path comes from cargo's artifact output, not from guessing
 /// the target layout.
 pub fn fake_tool_path() -> PathBuf {
-    cargo_bin("preci-fake-tool", "preci-fake-tool", None)
+    tool_path("preci-fake-tool", "preci-fake-tool")
+}
+
+/// The binary `bin` of `package`, which stands in for a tool in tests. With cargo-nextest it is built
+/// once in a run: cargo puts the file there anew on macOS with each build, also when nothing changed,
+/// and a test that starts it at that moment finds none.
+pub fn tool_path(package: &str, bin: &str) -> PathBuf {
+    cargo_bin(package, bin, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nested_cargo_build_gets_the_environment_of_a_shell() {
+        let mut cmd = StdCommand::new("cargo");
+        as_from_a_shell(&mut cmd);
+        // `cargo test` sets it for this program.
+        assert!(
+            cmd.get_envs()
+                .any(|(name, value)| name == "CARGO_MANIFEST_DIR" && value.is_none())
+        );
+    }
 
     const SLOW: Duration = Duration::from_secs(60);
 
