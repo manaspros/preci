@@ -1071,6 +1071,31 @@ impl Repo {
 
     /// The contents of `path` at `rev`. `Ok(None)` when the file does not exist at that rev.
     pub fn show(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        let Some((_, id)) = self.entry_at(rev, path)? else {
+            return Ok(None);
+        };
+        self.git_ok(&["cat-file", "blob", &id]).map(Some)
+    }
+
+    /// [`Repo::show`] for a file that need not be text, with what is not UTF-8 replaced. A folder
+    /// or a submodule at `path` is no file.
+    pub fn show_lossy(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        let Some((kind, id)) = self.entry_at(rev, path)? else {
+            return Ok(None);
+        };
+        if kind != "blob" {
+            return Ok(None);
+        }
+        let args = ["cat-file", "blob", &id];
+        self.ask(&args, |out| match out.code {
+            0 if !complains(&out.stderr) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            _ => Err(failed(&args, &out)),
+        })
+        .map(Some)
+    }
+
+    /// The type and the id that `rev` has for `path`.
+    fn entry_at(&self, rev: &str, path: &str) -> Result<Option<(String, String)>> {
         // `git show <rev>:<path>` says that the file isn't there also when it can't read the list of
         // files. This says nothing then, and ends with 0 only when it could.
         let listed = self.git_ok(&["ls-tree", "-z", "--full-tree", rev, "--", path])?;
@@ -1078,8 +1103,8 @@ impl Repo {
         let Some((about, _)) = listed.split_once('\t') else {
             return Ok(None);
         };
-        let id = about.rsplit(' ').next().unwrap_or_default();
-        self.git_ok(&["cat-file", "blob", id]).map(Some)
+        let mut words = about.split(' ').skip(1).map(str::to_string);
+        Ok(words.next().zip(words.next()))
     }
 
     /// Files changed relative to `base`: committed since the merge-base with `base`, plus staged,
