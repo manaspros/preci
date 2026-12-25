@@ -1,20 +1,46 @@
-//! Hooks of Claude Code that could answer a question of preci's MCP server for the person.
+//! Hooks of Claude Code that could answer a question of preci's MCP server for the person, or change
+//! what the person reads before it.
 //!
 //! `Elicitation` and `ElicitationResult` hooks can. What a hook does can't be seen from outside, so
 //! each one is named, also one that only watches. So is one with a matcher for another server: preci
 //! doesn't know under which name it was added here.
 //! <https://code.claude.com/docs/en/hooks#elicitation>
+//!
+//! `PreToolUse` and `PermissionRequest` hooks can change the input of a tool, and so the text in the
+//! permission window. One that takes its time does so while the person reads.
 
 use std::path::{Path, PathBuf};
 
 use preci_core::starter::{Process, everyone_above};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::policies;
 use super::rules::settings_in;
 
+/// The files with such hooks.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct Hooks {
+    /// Could give the second answer.
+    pub answer: Vec<String>,
+    /// Could change the text of the first window.
+    pub change: Vec<String>,
+}
+
+impl Hooks {
+    /// The files that `before` doesn't have for the same thing.
+    pub fn new_since(&self, before: &Hooks) -> Vec<String> {
+        let answer = self.answer.iter().filter(|f| !before.answer.contains(f));
+        let change = self.change.iter().filter(|f| !before.change.contains(f));
+        let mut new: Vec<String> = answer.chain(change).cloned().collect();
+        new.sort();
+        new.dedup();
+        new
+    }
+}
+
 /// The files with such hooks that count in `dir`. `Err` says why nobody can tell.
-pub(super) fn files(dir: &Path) -> Result<Vec<String>, String> {
+pub(super) fn files(dir: &Path) -> Result<Hooks, String> {
     let (places, settings) = settings_in(dir)?;
     let mut plugins = Vec::new();
     for folder in &places.settings {
@@ -38,11 +64,17 @@ pub(super) fn files(dir: &Path) -> Result<Vec<String>, String> {
             all.push((file.display().to_string(), hooks));
         }
     }
-    let answering = all.into_iter().filter(|(_, s)| could_answer(s));
-    let mut found: Vec<String> = answering.map(|(name, _)| name).collect();
-    found.sort();
-    found.dedup();
-    Ok(found)
+    let with = |could: fn(&Value) -> bool| -> Vec<String> {
+        let found = all.iter().filter(|(_, s)| could(s));
+        let mut names: Vec<String> = found.map(|(name, _)| name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    Ok(Hooks {
+        answer: with(could_answer),
+        change: with(could_change),
+    })
 }
 
 /// `Ok(None)` when there is no such file, or an empty one.
@@ -96,17 +128,40 @@ fn plugin_dirs(words: &[String]) -> Vec<PathBuf> {
 
 /// Whether hooks in `settings` could answer a question of preci.
 fn could_answer(settings: &Value) -> bool {
+    has_hook(settings, &["Elicitation", "ElicitationResult"], |_| true)
+}
+
+/// Whether hooks in `settings` could change the input of `preci_approve`.
+fn could_change(settings: &Value) -> bool {
+    has_hook(settings, &["PreToolUse", "PermissionRequest"], |group| {
+        could_mean_us(group["matcher"].as_str())
+    })
+}
+
+/// Whether `settings` have a hook for one of `events` in a group that `counts`.
+fn has_hook(settings: &Value, events: &[&str], counts: fn(&Value) -> bool) -> bool {
     // A plugin's manifest and settings have them below `hooks`; so does `hooks.json`.
     let in_list = |hooks: &Value| {
-        ["Elicitation", "ElicitationResult"].iter().any(|event| {
+        events.iter().any(|event| {
             let groups = hooks[event].as_array();
-            groups.is_some_and(|groups| !groups.is_empty())
+            groups.is_some_and(|groups| groups.iter().any(counts))
         })
     };
     match &settings["hooks"] {
         Value::Array(all) => all.iter().any(in_list),
         hooks => in_list(hooks),
     }
+}
+
+/// Whether a matcher could mean `mcp__<server>__preci_approve`, whatever the server is called here.
+/// Only a plain list of other tools surely doesn't.
+fn could_mean_us(matcher: Option<&str>) -> bool {
+    let matcher = matcher.unwrap_or_default().trim().to_lowercase();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-|, ".contains(c);
+    let ours = |name: &str| name.contains("mcp") || "__preci_approve".contains(name);
+    matcher.is_empty()
+        || !matcher.chars().all(plain)
+        || matcher.split(['|', ',']).any(|name| ours(name.trim()))
 }
 
 #[cfg(test)]
@@ -127,6 +182,26 @@ mod tests {
         assert!(!could_answer(&other));
         assert!(!could_answer(&json!({"hooks": {"Elicitation": []}})));
         assert!(!could_answer(&json!({"hooks": "./hooks.json"})));
+    }
+
+    #[test]
+    fn a_hook_for_other_tools_cant_change_the_text() {
+        for (matcher, could) in [
+            (json!(null), true),
+            (json!("*"), true),
+            (json!("mcp__.*"), true),
+            (json!("Bash|mcp__checks__preci_approve"), true),
+            (json!("preci_approve"), true),
+            (json!("Bash.*"), true),
+            (json!("Bash|PowerShell"), false),
+            (json!("Edit, Write"), false),
+        ] {
+            for event in ["PreToolUse", "PermissionRequest"] {
+                let settings = json!({"hooks": {event: [{"matcher": matcher, "hooks": []}]}});
+                assert_eq!(could_change(&settings), could, "{settings}");
+                assert!(!could_answer(&settings));
+            }
+        }
     }
 
     #[test]

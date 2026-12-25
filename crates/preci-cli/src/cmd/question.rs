@@ -34,6 +34,7 @@ pub(super) enum Question {
 
 /// A piece of the text that must not be torn apart.
 pub(super) struct Piece {
+    /// The first one names the item.
     pub lines: Vec<String>,
     /// What a yes to this piece approves, as in [`Question::items`].
     pub item: Option<String>,
@@ -128,6 +129,17 @@ impl Question {
         }
     }
 
+    /// The same where there is little room.
+    pub fn short_title(&self) -> String {
+        match self {
+            Question::Replaced { .. } => "Use the new history?".into(),
+            Question::Commands(p) => format!("Run {}?", count_of(p.count(), "command")),
+            Question::Flags { flags, .. } => {
+                format!("Pass {}?", count_of(flags.len(), "guard finding"))
+            }
+        }
+    }
+
     /// Where it comes from and what it is, new things first.
     pub fn body(&self, repo: &Repo) -> Vec<Piece> {
         match self {
@@ -144,12 +156,10 @@ impl Question {
                         ),
                         "Someone rewrote it, or another owner now has that name.".into(),
                         "Look at that repo before you go on.".into(),
+                        format!("  in use: {}{}", change.from, by(&change.from)),
                     ]),
                     Piece {
-                        lines: vec![
-                            format!("  in use: {}{}", change.from, by(&change.from)),
-                            format!("  new:    {}{}", change.to, by(&change.to)),
-                        ],
+                        lines: vec![format!("  new:    {}{}", change.to, by(&change.to))],
                         item: Some(self.hash()),
                     },
                 ]
@@ -158,7 +168,9 @@ impl Question {
             Question::Flags { flags, .. } => flags
                 .iter()
                 .map(|f| {
-                    let message = harmless(&secrets::in_script(&f.message));
+                    let message = harmless(&secrets::in_script(&f.message, &|word| {
+                        secrets::is_name(repo, word)
+                    }));
                     Piece {
                         lines: vec![format!("  {}: {message}", rule_name(f.rule))],
                         item: Some(canonical_hash(f)),
@@ -285,7 +297,8 @@ fn of_set(repo: &Repo, set: &PendingSet) -> Vec<Piece> {
     let by = by.map_or_else(String::new, |by| format!(", last changed by {by}"));
     let from = format!("From {}{}:", harmless(&set.from), harmless(&by));
     let mut pieces = vec![words(vec![from])];
-    let shown = |command: &Command| secrets::hide(command).describe();
+    let is_name = |word: &str| secrets::is_name(repo, word);
+    let shown = |command: &Command| secrets::hide(command, &is_name).describe();
     let mut gone: Vec<&Command> = set.gone.iter().collect();
     let any_known = set.known.contains(&true) || !gone.is_empty();
     let (known, new): (Vec<_>, Vec<_>) =
@@ -389,7 +402,7 @@ mod tests {
         let bad = |c: char| c.is_control() && c != '\n' || ('\u{202a}'..='\u{202e}').contains(&c);
         assert!(!text.contains(bad), "{text:?}");
         assert!(
-            !text.contains("ghp_") && !text.contains("hunter2"),
+            !text.contains("ghp_a") && !text.contains("hunter2"),
             "{text}"
         );
         assert_eq!(harmless("a\u{2067}\u{200b}\tb"), r"a\u{2067}\u{200b}\tb");

@@ -41,6 +41,9 @@ pub struct Via {
     /// Files with hooks that could have given the second answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<String>,
+    /// Files with hooks that could have changed the first window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changing_hooks: Vec<String>,
 }
 
 impl std::fmt::Display for Via {
@@ -52,13 +55,14 @@ impl std::fmt::Display for Via {
         if let Some(version) = &self.version {
             write!(f, " {}", version.escape_debug())?;
         }
-        if !self.hooks.is_empty() {
-            let files = self.hooks.join(", ");
-            write!(
-                f,
-                ", with a hook that could have given the second answer ({})",
-                harmless(&files)
-            )?;
+        for (files, what) in [
+            (&self.hooks, "given the second answer"),
+            (&self.changing_hooks, "changed the first window"),
+        ] {
+            if !files.is_empty() {
+                let files = harmless(&files.join(", "));
+                write!(f, ", with a hook that could have {what} ({files})")?;
+            }
         }
         Ok(())
     }

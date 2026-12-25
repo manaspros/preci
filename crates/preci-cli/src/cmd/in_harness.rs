@@ -21,6 +21,7 @@ use preci_core::report::count_of;
 use preci_core::starter::{Process, everyone_above};
 use preci_mcp::{Answer, Client, Person};
 
+use super::answering_hooks::Hooks;
 use super::question::{POLICY, Question, of_run};
 use super::store::Store;
 use crate::given::{Via, harmless};
@@ -56,6 +57,8 @@ const MOST_REFUSALS: u32 = 3;
 
 /// The window of the second question shows no more of its text.
 const ROWS: usize = 3;
+/// Beside the answer there is room for one short line.
+const NOTE: usize = 55;
 
 /// What happened since the server started, by what was asked about: see [`Question::subject`].
 #[derive(Default)]
@@ -71,6 +74,8 @@ struct Asked {
     seen: BTreeSet<String>,
     /// The hooks that could have answered for any part, also of an earlier cut.
     hooks: BTreeSet<String>,
+    /// Those that could have changed the first window of any part.
+    changing_hooks: BTreeSet<String>,
     /// How often there was no yes.
     refused: u32,
 }
@@ -109,7 +114,7 @@ struct Shown {
     cut: String,
     /// The start of `cut`, in every part and in the second question.
     code: String,
-    hooks: Vec<String>,
+    hooks: Hooks,
     parts: Vec<Part>,
 }
 
@@ -205,16 +210,12 @@ pub(super) fn approve(
 
     // The person took their time. What they agreed to has to be what is there now.
     let hooks = super::answering_hooks::files(&repo.root).map_err(|why| terminal(&why))?;
-    let new: Vec<&str> = hooks
-        .iter()
-        .filter(|h| !shown.hooks.contains(h))
-        .map(String::as_str)
-        .collect();
+    let new = hooks.new_since(&shown.hooks);
     if !new.is_empty() {
         return refuse(
             asked,
             format!(
-                "a hook that can answer for the person appeared meanwhile, in {}",
+                "a hook that can answer for the person, or change what they read, appeared meanwhile, in {}",
                 harmless(&new.join(", "))
             ),
         );
@@ -225,7 +226,9 @@ pub(super) fn approve(
     }
     asked.agreed = part + 1;
     asked.seen.extend(shown.parts[part].items.iter().cloned());
-    asked.hooks.extend(shown.hooks.iter().cloned());
+    asked.hooks.extend(shown.hooks.answer.iter().cloned());
+    let changing = shown.hooks.change.iter().cloned();
+    asked.changing_hooks.extend(changing);
     if let Some(next) = shown.parts.get(asked.agreed) {
         let said = format!(
             "The person agreed to part {} of {}. Nothing is approved before the last one. Call preci_approve with what=\"{what}\" and this text, unchanged:\n\n{}",
@@ -242,7 +245,9 @@ pub(super) fn approve(
         return Err("preci: nothing was approved, because the person did not see all of it. Call preci_waiting to start at the first part.".into());
     }
     session.set(&shown, Asked::default());
-    via.hooks = asked.hooks.iter().map(|file| below_home(file)).collect();
+    let files = |all: &BTreeSet<String>| all.iter().map(|file| below_home(file)).collect();
+    via.hooks = files(&asked.hooks);
+    via.changing_hooks = files(&asked.changing_hooks);
     let said = shown
         .question
         .agree(repo, via)
@@ -313,7 +318,7 @@ fn harness(person: &dyn Person) -> Result<Via, String> {
     Ok(Via {
         harness: Some(harness.shown.into()),
         version: Some(client.version),
-        hooks: Vec::new(),
+        ..Via::default()
     })
 }
 
@@ -347,11 +352,10 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     // With the hash, or a change in something hidden would not change the code.
     let code = canonical_hash(&(&hash, &hooks, lines))[..12].to_string();
     let mut end: Vec<String> = Vec::new();
-    if !hooks.is_empty() {
-        let files: Vec<String> = hooks.iter().map(|file| below_home(file)).collect();
-        let files = harmless(&files.join(", "));
+    if !hooks.answer.is_empty() {
         end.push(format!(
-            "Hooks could answer the second question for you: {files}"
+            "Hooks could answer the second question for you: {}",
+            files_of(&hooks.answer)
         ));
     }
     end.extend(question.covers());
@@ -373,16 +377,31 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     let room = LINES.saturating_sub(around_it);
     let mut pages: Vec<(Vec<String>, Part)> = vec![Default::default()];
     let mut used = 0;
+    // The first window can lie then, so the second one has to show all of it.
+    let only_second = !hooks.change.is_empty();
+    let mut used_there = 0;
     for piece in body {
         let lines: usize = piece.lines.iter().map(|l| height(l)).sum();
         if lines > room {
             return Err("it is too long for the window here".into());
         }
-        if used + lines > room {
+        let there = match &piece.item {
+            Some(_) if only_second => height(piece.lines[0].trim_start()),
+            _ => 0,
+        };
+        if there > ROWS - 1 {
+            return Err(format!(
+                "a hook could change what the first window shows ({}), and it is too long for the second one",
+                files_of(&hooks.change)
+            ));
+        }
+        if used + lines > room || used_there + there > ROWS - 1 {
             pages.push(Default::default());
             used = 0;
+            used_there = 0;
         }
         used += lines;
+        used_there += there;
         let (page, part) = pages.last_mut().expect("never empty");
         if let Some(item) = piece.item {
             part.items.push(item);
@@ -411,6 +430,12 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
         hooks,
         parts,
     })
+}
+
+/// `files` for a line of text.
+fn files_of(files: &[String]) -> String {
+    let files: Vec<String> = files.iter().map(|file| below_home(file)).collect();
+    harmless(&files.join(", "))
 }
 
 /// `~/.claude/settings.json` for a file in the home folder.
@@ -454,6 +479,16 @@ fn message(shown: &Shown, part: usize, note: &str) -> String {
         of => format!(" Part {} of {of}.", part + 1),
     };
     let mut rows = vec![format!("{}{of} [{}]", shown.question.title(), shown.code)];
+    if !shown.hooks.change.is_empty() {
+        // `show` cut the parts so that the lines fit. What else there is to say stands at the answer.
+        rows[0] = format!(
+            "{} Only this list counts.{of} [{}]",
+            shown.question.short_title(),
+            shown.code
+        );
+        rows.extend(shown.parts[part].lines.iter().cloned());
+        return rows.join("\n");
+    }
     if !note.is_empty() {
         rows.push(note.to_string());
     }
@@ -469,6 +504,27 @@ fn message(shown: &Shown, part: usize, note: &str) -> String {
         rows.push(format!("and {} more", lines.len() - whole));
     }
     rows.join("\n")
+}
+
+/// Which hooks could have changed the first window, at the answer.
+fn note(shown: &Shown) -> Option<String> {
+    let first = shown.hooks.change.first()?;
+    let more = match shown.hooks.change.len() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
+    };
+    let text = |file: &str| format!("Window 1 can be changed by {file}{more}");
+    let file = harmless(&below_home(first));
+    // Of a long path, the end says which file it is.
+    let room = NOTE.saturating_sub(text("").chars().count());
+    let length = file.chars().count();
+    Some(match length <= room {
+        true => text(&file),
+        false => {
+            let end: String = file.chars().skip(length - (room - 1)).collect();
+            text(&format!("…{end}"))
+        }
+    })
 }
 
 /// `line` in one row, with a sign when something is missing.
@@ -492,10 +548,22 @@ fn ask(shown: &Shown, part: usize, refused: u32, person: &dyn Person) -> Result<
         0 => String::new(),
         n => format!("You did not say yes {} before.", times(n)),
     };
-    let mut reply = person.ask(&message(shown, part, &before), "Your answer");
+    let beside = note(shown);
+    // With such hooks the message has no room for more than the list.
+    let title = |short: &'static str| match beside {
+        Some(_) => short,
+        None => "Your answer",
+    };
+    let asked = title(if refused == 0 {
+        "Your answer"
+    } else {
+        "Asked again"
+    });
+    let mut reply = person.ask(&message(shown, part, &before), asked, beside.as_deref());
     if reply.answer == Answer::Yes && reply.after < TOO_FAST {
         let note = "That yes came in under 2 seconds. Is it yours?";
-        reply = person.ask(&message(shown, part, note), "Your answer");
+        let title = title("Under 2 s. Yours?");
+        reply = person.ask(&message(shown, part, note), title, beside.as_deref());
         if reply.answer == Answer::Yes && reply.after < TOO_FAST {
             return Err(
                 "the yes came in under 2 seconds, twice, so it may not be a person's".into(),

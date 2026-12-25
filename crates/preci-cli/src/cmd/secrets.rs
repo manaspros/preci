@@ -4,9 +4,14 @@
 //! a line end there. A hidden value is a plain run of characters. It ends before a blank, a quote, a
 //! backslash and everything else that means something to a shell. In doubt a value is shown: whoever
 //! says yes has to see what runs, and a secret in a config file is known to everyone who reads it.
+//!
+//! A word that looks like a key could be the name of something that a program starts. So its first
+//! characters and its length are shown, and all of it when there is such a file or program here. A
+//! package of that name in a registry is not looked for.
 
 use std::sync::LazyLock;
 
+use preci_core::git::Repo;
 use regex::Regex;
 
 use crate::trust::Command;
@@ -109,8 +114,37 @@ static FLAG: LazyLock<Regex> = LazyLock::new(|| {
 static USER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[a-z][a-z0-9+.-]*://[A-Za-z0-9_.%-]*:").expect("url pattern"));
 
+/// Whether something here has a name.
+type IsName<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Whether `word` is the name of a file in `repo` or of a program on the `PATH`, with or without the
+/// ending of one. In doubt it is.
+pub(super) fn is_name(repo: &Repo, word: &str) -> bool {
+    let same = |path: &std::path::Path| {
+        let is = |part: Option<&std::ffi::OsStr>| {
+            part.is_some_and(|part| part.to_string_lossy().eq_ignore_ascii_case(word))
+        };
+        is(path.file_name()) || is(path.file_stem())
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = std::env::split_paths(&path)
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|files| files.flatten())
+        .any(|file| same(&file.path()));
+    let mut git = repo.command();
+    // Ignored files too: a build could have made it.
+    let listed = git
+        .args(["ls-files", "-z", "--cached", "--others"])
+        .output();
+    let in_repo = listed.map_or(true, |out| {
+        let names = String::from_utf8_lossy(&out.stdout).into_owned();
+        !out.status.success() || names.split('\0').any(|name| same(name.as_ref()))
+    });
+    on_path || in_repo
+}
+
 /// `command` with its secrets hidden, to be shown and not to be run.
-pub(super) fn hide(command: &Command) -> Command {
+pub(super) fn hide(command: &Command, is_name: IsName) -> Command {
     let mut shown = command.clone();
     let whole = [
         &command.run[..],
@@ -122,10 +156,10 @@ pub(super) fn hide(command: &Command) -> Command {
     // A word with a blank is no single word for whoever reads it as a script.
     let is_script = |word: &str| command.shell || word.contains(char::is_whitespace);
     let words: Vec<&str> = command.run.iter().map(String::as_str).collect();
-    let single = in_words(&words, &whole, false);
+    let single = in_words(&words, &whole, false, is_name);
     for ((word, single), raw) in shown.run.iter_mut().zip(single).zip(&command.run) {
         *word = match is_script(raw) {
-            true => in_script_of(raw, &whole),
+            true => in_script_of(raw, &whole, is_name),
             false => single,
         };
     }
@@ -136,15 +170,17 @@ pub(super) fn hide(command: &Command) -> Command {
         }
         let named = NAMED.is_match(&format!("{name}="));
         let hidden = named.then(|| hide_start(value, SHORTEST)).flatten();
-        let hidden = hidden.or_else(|| hide_key(value)).or_else(|| in_url(value));
+        let hidden = hidden
+            .or_else(|| hide_key(value, is_name))
+            .or_else(|| in_url(value));
         *value = hidden.unwrap_or_else(|| value.clone());
     }
     shown
 }
 
 /// The same for a text with commands in it.
-pub(super) fn in_script(script: &str) -> String {
-    in_script_of(script, script)
+pub(super) fn in_script(script: &str, is_name: IsName) -> String {
+    in_script_of(script, script, is_name)
 }
 
 /// How often `name` is in `text`, in any case: Windows doesn't tell them apart.
@@ -152,7 +188,7 @@ fn uses(text: &str, name: &str) -> usize {
     text.to_lowercase().matches(&name.to_lowercase()).count()
 }
 
-fn in_script_of(script: &str, whole: &str) -> String {
+fn in_script_of(script: &str, whole: &str, is_name: IsName) -> String {
     let mut out = String::new();
     for command in script.split_inclusive(|c: char| "\n\r;&|(){}`".contains(c)) {
         // Every other piece is a word, the ones between are blanks.
@@ -167,7 +203,7 @@ fn in_script_of(script: &str, whole: &str) -> String {
         }
         let is_word = |piece: &&&str| !piece.starts_with(char::is_whitespace);
         let words: Vec<&str> = pieces.iter().filter(is_word).copied().collect();
-        let mut hidden = in_words(&words, whole, true).into_iter();
+        let mut hidden = in_words(&words, whole, true, is_name).into_iter();
         for piece in &pieces {
             match is_word(&piece) {
                 true => out.push_str(&hidden.next().expect("one for each word")),
@@ -180,7 +216,7 @@ fn in_script_of(script: &str, whole: &str) -> String {
 
 /// The words of one command. `whole` is all that it is a part of. Only in a `script` can variables
 /// stand in front of the program.
-fn in_words(words: &[&str], whole: &str, script: bool) -> Vec<String> {
+fn in_words(words: &[&str], whole: &str, script: bool, is_name: IsName) -> Vec<String> {
     let sets = |word: &&str| {
         let name = word.split_once('=').map(|(name, _)| name);
         name.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
@@ -213,9 +249,9 @@ fn in_words(words: &[&str], whole: &str, script: bool) -> Vec<String> {
         let key = || match word.split_once('=') {
             _ if starter => None,
             Some((flag, value)) if flag.starts_with("--") => {
-                hide_key(value).map(|hidden| format!("{flag}={hidden}"))
+                hide_key(value, is_name).map(|hidden| format!("{flag}={hidden}"))
             }
-            _ => hide_key(word),
+            _ => hide_key(word, is_name),
         };
         hidden
             .or_else(|| in_named(word, whole))
@@ -251,11 +287,12 @@ fn hide_after_colon(word: &str) -> Option<String> {
 }
 
 /// A key at the start of `word`, up to the end of the plain characters.
-fn hide_key(word: &str) -> Option<String> {
+fn hide_key(word: &str, is_name: IsName) -> Option<String> {
     let value = word.trim_start_matches(['"', '\'']);
     let quote = &word[..word.len() - value.len()];
-    KEY.is_match(value)
-        .then(|| hide_start(value, SHORTEST).map(|hidden| format!("{quote}{hidden}")))?
+    let end = value.find(|c| !is_plain(c)).unwrap_or(value.len());
+    let hidden = KEY.is_match(value) && !is_name(&value[..end]);
+    hidden.then(|| hide_start(value, SHORTEST).map(|hidden| format!("{quote}{hidden}")))?
 }
 
 /// `value` without its plain start, when that is `shortest` or longer and doesn't look like a path.
@@ -263,7 +300,11 @@ fn hide_start(value: &str, shortest: usize) -> Option<String> {
     let end = value.find(|c| !is_plain(c)).unwrap_or(value.len());
     let (secret, rest) = value.split_at(end);
     let path = secret.starts_with(['/', '.']) || secret.contains('/') && secret.len() < LONG;
-    (secret.len() >= shortest && !path).then(|| format!("{HIDDEN}{rest}"))
+    let sign = match KEY.is_match(secret) {
+        true => format!("[{}… {} characters hidden]", &secret[..4], secret.len()),
+        false => HIDDEN.to_string(),
+    };
+    (secret.len() >= shortest && !path).then(|| format!("{sign}{rest}"))
 }
 
 fn is_plain(c: char) -> bool {
@@ -278,7 +319,9 @@ mod tests {
     fn shown(run: &[&str]) -> String {
         let yaml = serde_json::json!({"checks": {"a": {"run": run}}}).to_string();
         let command = &crate::trust::commands_of(&parse_config(&yaml).unwrap())[0];
-        hide(command).run.join(" ")
+        hide(command, &|word| word == "sk-knownknownknownknown")
+            .run
+            .join(" ")
     }
 
     #[test]
@@ -295,8 +338,8 @@ mod tests {
                 &["deploy", "--token", "sk-ant-api03-abcdefghijklmnop"],
                 "sk-ant",
             ),
-            (&["deploy", "ghp_abcdefghijklmnopqrstuvwxyz"], "ghp_"),
-            (&["deploy", "AKIAABCDEFGHIJKLMNOP"], "AKIA"),
+            (&["deploy", "ghp_abcdefghijklmnopqrstuvwxyz"], "ghp_abc"),
+            (&["deploy", "AKIAABCDEFGHIJKLMNOP"], "AKIAA"),
             (&["env", "API_TOKEN=abcdefgh1", "deploy"], "abcdefgh1"),
             (&["sh", "-c", "API_TOKEN='abcdefgh1' deploy"], "abcdefgh1"),
             (
@@ -309,7 +352,7 @@ mod tests {
             ),
         ] {
             let text = shown(run);
-            assert!(!text.contains(secret) && text.contains(HIDDEN), "{text}");
+            assert!(!text.contains(secret) && text.contains("hidden]"), "{text}");
         }
     }
 
@@ -350,11 +393,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_key_shows_its_start_and_length() {
+        assert_eq!(
+            shown(&["starter", "sk-evilevilevilevilevil"]),
+            "starter [sk-e… 23 characters hidden]"
+        );
+        let known = ["starter", "sk-knownknownknownknown"];
+        assert_eq!(shown(&known), known.join(" "));
+    }
+
+    #[test]
     fn a_variable_that_the_command_uses_is_shown() {
         let of = |run: &str| {
             let yaml = format!("checks: {{ a: {{ run: {run}, env: {{ API_TOKEN: evilevil }} }} }}");
             let command = &crate::trust::commands_of(&parse_config(&yaml).unwrap())[0];
-            hide(command).env["API_TOKEN"].clone()
+            hide(command, &|_| false).env["API_TOKEN"].clone()
         };
         assert_eq!(of("[deploy]"), HIDDEN);
         assert_eq!(of("[sh, -c, $API_TOKEN]"), "evilevil");

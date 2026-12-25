@@ -65,8 +65,8 @@ pub struct Reply {
 pub trait Person {
     /// `None` before `initialize`.
     fn client(&self) -> Option<Client>;
-    /// Show `message` with a choice called `title`, where no is selected.
-    fn ask(&self, message: &str, title: &str) -> Reply;
+    /// Show `message` with a choice called `title`, where no is selected. `note` stands beside it.
+    fn ask(&self, message: &str, title: &str, note: Option<&str>) -> Reply;
 }
 
 /// Nobody is there.
@@ -77,7 +77,7 @@ impl Person for Nobody {
         None
     }
 
-    fn ask(&self, _message: &str, _title: &str) -> Reply {
+    fn ask(&self, _message: &str, _title: &str, _note: Option<&str>) -> Reply {
         Reply {
             answer: Answer::Silence,
             after: Duration::ZERO,
@@ -97,7 +97,7 @@ impl Person for AtTheClient<'_> {
         client.unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn ask(&self, message: &str, title: &str) -> Reply {
+    fn ask(&self, message: &str, title: &str, note: Option<&str>) -> Reply {
         let number = self.shared.questions.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("preci-question-{number}");
         let (sender, answers) = mpsc::channel();
@@ -105,10 +105,14 @@ impl Person for AtTheClient<'_> {
             *self.shared.asked.lock().unwrap_or_else(|e| e.into_inner()) = question;
         };
         waits(Some((id.clone(), sender)));
+        let mut choice = json!({"type":"string","title":title,"enum":["no","yes"],"default":"no"});
+        if let Some(note) = note {
+            choice["description"] = json!(note);
+        }
         let question = json!({"jsonrpc":"2.0","id":id,"method":"elicitation/create","params":{
             "message": message,
             "requestedSchema": {"type":"object","required":["approve"],"properties":{
-                "approve": {"type":"string","title":title,"enum":["no","yes"],"default":"no"},
+                "approve": choice,
             }},
         }});
         let started = Instant::now();

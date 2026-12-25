@@ -17,7 +17,8 @@ Both need a yes. A long list comes in parts, with both windows for each. If a li
 scroll up. The text is made for a window of at least 24 lines and 80 columns.
 
 preci takes only its own text, character for character, so the agent can't add anything to it. Values that look like a
-password or a key are shown as `[hidden]`. What could be a command is always shown, even if it looks like one.
+password are shown as `[hidden]`, and of a key you see the start and the length. A path, a file of the repo or a program on
+your `PATH` is shown whole, even if its name looks like a key. preci can't know the names of packages in a registry.
 
 A yes in under 2 seconds is asked about once more. After a no, the agent may only ask again when you tell it to, and after
 three times preci stops asking in that session.
@@ -51,8 +52,10 @@ can answer for you, just as one with a terminal of its own can type the code.
 Hooks for `Elicitation` and `ElicitationResult` can answer the second window. If you have some, for whichever server, the
 first window names their files, and `preci status` says so later. If one appears while you are asked, nothing is approved.
 
-A hook for `PermissionRequest` can change the text of the first window while you read it. What it shows when you say yes is
-what preci gets.
+Hooks for `PreToolUse` and `PermissionRequest` can change the text of the first window, even while you read it. If you have
+some that could mean preci's tool, the second window says so, names the file and shows every command whole: only that list
+counts. The parts are smaller then, up to two commands each. What doesn't fit goes to a terminal. `preci status` names these
+files too.
 
 Trusting a server on a [build host](../build-hosts.md) stays in a terminal: it lets the host run whatever an org's policy
 says from then on, and you compare keys for it.

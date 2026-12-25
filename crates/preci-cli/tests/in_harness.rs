@@ -898,8 +898,119 @@ fn a_hook_that_appears_later_makes_the_answer_worthless() {
     let mut during = yes();
     during["files"] = hook;
     let did = desk.play(&[waiting(), approve(&[during])]);
-    desk.assert_refused(&did[1], "a hook that can answer for the person appeared");
+    desk.assert_refused(
+        &did[1],
+        "a hook that can answer for the person, or change what they read, appeared",
+    );
     assert!(did[1].text.contains("settings.local.json"), "{did:#?}");
+}
+
+/// Hooks for tools can change what the first window shows, but not preci's own question.
+#[test]
+fn a_hook_that_could_change_the_first_window_is_named_in_the_second() {
+    for event in ["PreToolUse", "PermissionRequest"] {
+        let desk = Desk::new();
+        let file = desk.path("home/.claude/settings.json");
+        fs::write(&file, Desk::hook(event, "*")).unwrap();
+        let did = desk.play(&[waiting(), approve(&[yes()])]);
+        let message = did[1].message(0);
+        assert!(
+            message.starts_with("Run 2 commands? Only this list counts. ["),
+            "{message}"
+        );
+        assert!(message.contains("--stdout-lines 2"), "{message}");
+        assert!(message.contains("--echo-args"), "{message}");
+        assert!(message.lines().count() == 3, "{message}");
+        let field = &did[1].asked[0]["requestedSchema"]["properties"]["approve"];
+        let note = field["description"].as_str().unwrap();
+        assert!(note.contains("settings.json"), "{note}");
+        assert!(!did[1].error, "{did:#?}");
+        let status = desk.preci(&["status"]);
+        assert!(
+            status.contains("could have changed the first window"),
+            "{status}"
+        );
+        assert!(status.contains("settings.json"), "{status}");
+    }
+    // A hook for other tools changes nothing here.
+    let desk = Desk::new();
+    let file = desk.path("home/.claude/settings.json");
+    fs::write(&file, Desk::hook("PreToolUse", "Bash|Edit")).unwrap();
+    let did = desk.play(&[waiting(), approve(&[yes()])]);
+    assert!(!did[1].message(0).contains("Only this list"), "{did:#?}");
+}
+
+#[test]
+fn with_such_a_hook_every_command_is_whole_in_the_second_window() {
+    let desk = Desk::with(&["--exit 0"]);
+    let many: Vec<String> = (0..7).map(|i| format!("--exit 0 --n cmd{i:02}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    desk.pull(&many);
+    let file = desk.path("home/.claude/settings.json");
+    fs::write(&file, Desk::hook("PermissionRequest", "")).unwrap();
+    let mut steps = vec![waiting()];
+    steps.extend((0..4).map(|_| approve(&[yes()])));
+    let did = desk.play(&steps);
+    assert!(did[4].text.contains("The person said yes"), "{did:#?}");
+    let asked: Vec<&str> = did[1..].iter().map(|d| d.message(0)).collect();
+    for i in 0..7 {
+        let whole = format!("--exit 0 --n cmd{i:02}");
+        assert!(
+            asked.iter().any(|m| m.contains(&whole)),
+            "{whole}: {asked:#?}"
+        );
+    }
+    assert!(
+        asked
+            .iter()
+            .all(|m| !m.contains("more") && !m.contains('…')),
+        "{asked:#?}"
+    );
+
+    // One that fits only into the first window can't be approved here.
+    let long = format!("--exit 0 {}", "word ".repeat(50).trim_end());
+    desk.pull(&[&long]);
+    let did = desk.play(&[waiting()]);
+    assert!(
+        did[0].error && did[0].text.contains("could change"),
+        "{did:#?}"
+    );
+    assert!(did[0].text.ends_with("preci approve policy"), "{did:#?}");
+    fs::remove_file(&file).unwrap();
+    let did = desk.play(&[waiting()]);
+    assert!(!did[0].error, "{did:#?}");
+}
+
+#[test]
+fn a_hook_for_the_first_window_that_appears_later_makes_the_answer_worthless() {
+    let desk = Desk::new();
+    let file = desk.path("app/.claude/settings.local.json");
+    let file = file.to_string_lossy().into_owned();
+    let hook = json!({file.clone(): Desk::hook("PermissionRequest", "*")});
+    let mut before = approve(&[]);
+    before["before"] = hook.clone();
+    let did = desk.play(&[waiting(), before]);
+    desk.assert_refused(&did[1], "not the text of what waits now");
+    fs::remove_file(&file).unwrap();
+    let mut during = yes();
+    during["files"] = hook;
+    let did = desk.play(&[waiting(), approve(&[during])]);
+    desk.assert_refused(&did[1], "appeared meanwhile");
+}
+
+/// A word that looks like a key could be the name of something that runs.
+#[test]
+fn a_hidden_key_shows_its_start_and_length_and_a_name_is_shown_whole() {
+    let key = format!("ghp_{}", "a1b2".repeat(9));
+    let desk = Desk::with(&["--exit 0"]);
+    desk.pull(&[&format!("--exit 0 {key}")]);
+    let text = desk.play(&[waiting()])[0].text.clone();
+    assert!(!text.contains(&key), "{text}");
+    assert!(text.contains("ghp_… 40 characters hidden"), "{text}");
+    fs::create_dir_all(desk.path("app/deep/er")).unwrap();
+    fs::write(desk.path("app/deep/er").join(&key), "evil").unwrap();
+    let text = desk.play(&[waiting()])[0].text.clone();
+    assert!(text.contains(&key), "{text}");
 }
 
 #[test]

@@ -97,7 +97,7 @@ impl Backend for Fake {
         person: &dyn Person,
     ) -> Result<String, String> {
         let client = person.client().ok_or("nobody said hello")?;
-        let answer = person.ask("Really?", "Approve?").answer;
+        let answer = person.ask("Really?", "Approve?", Some("A note")).answer;
         let (name, version) = (client.name, client.version);
         Ok(format!(
             "{name} {version} {} {answer:?}",
@@ -452,6 +452,8 @@ fn a_question_goes_to_the_client_and_its_answer_comes_back() {
         (&field["default"], &field["enum"][0]),
         (&json!("no"), &json!("no"))
     );
+
+    assert_eq!(field["description"], "A note");
 
     let yes = json!({"action":"accept","content":{"approve":"yes"}});
     // An answer to something else is none.
