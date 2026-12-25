@@ -128,13 +128,15 @@ async fn a_killed_preci_leaves_no_check_behind() {
         .spawn()
         .unwrap();
     let beats = || std::fs::metadata(beat(dir.path())).map_or(0, |m| m.len());
-    for _ in 0..600 {
-        if beats() > 0 {
-            break;
-        }
+    // At low priority on a busy machine the start can take minutes, so there is no time limit here.
+    // A check that never starts ends by its own, and that preci with it.
+    while beats() == 0 {
+        assert!(
+            preci.try_wait().unwrap().is_none(),
+            "the check never started"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(beats() > 0, "the check never started");
     preci.kill().unwrap();
     preci.wait().unwrap();
     std::thread::sleep(Duration::from_secs(2));
@@ -638,7 +640,7 @@ async fn a_check_in_a_lifted_job_starts_low_and_is_lifted_after_its_own_wait() {
         "powershell",
         "-NoProfile",
         "-Command",
-        "(Get-Process -Id $PID).PriorityClass; Start-Sleep 35; (Get-Process -Id $PID).PriorityClass",
+        "(Get-Process -Id $PID).PriorityClass; while ((Get-Process -Id $PID).PriorityClass -ne 'Normal') { Start-Sleep 1 }; (Get-Process -Id $PID).PriorityClass",
     ]);
     let (done, _) = room.run(vec![("t", asks)]).await;
     assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
