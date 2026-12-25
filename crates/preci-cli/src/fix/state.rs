@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{Glob, GlobSetBuilder};
 use preci_core::git::Repo;
+use preci_core::lock::LockFile;
 use preci_core::paths::{PreciPaths, shown};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -217,7 +218,7 @@ const COPIES_KEPT: usize = 5;
 pub(crate) struct Store<'a> {
     repo: &'a Repo,
     dir: PathBuf,
-    _lock: File,
+    _lock: LockFile,
 }
 
 impl<'a> Store<'a> {
@@ -234,6 +235,7 @@ impl<'a> Store<'a> {
                 )
             })?;
         let lock = File::create(home.join(format!("{key}.lock")))
+            .map(LockFile::new)
             .context("could not create the lock file of `preci fix`. Run `preci doctor`")?;
         if lock.try_lock().is_err() {
             bail!(

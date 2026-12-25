@@ -10,7 +10,7 @@
 //! thing a stranger would do is turn checks off.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use preci_client::state::{Saved, read_json, state_dir};
 use preci_core::git::Repo;
+use preci_core::lock::LockFile;
 use preci_core::policy::{PolicySet, is_policy_file};
 use preci_core::proc::command;
 use preci_core::repo_name::RepoName;
@@ -680,7 +681,7 @@ fn size_of(dir: &Path) -> u64 {
         .sum()
 }
 
-fn locked(dir: &Path, until: Instant) -> Result<File> {
+fn locked(dir: &Path, until: Instant) -> Result<LockFile> {
     let failed = |e: std::io::Error| {
         anyhow!(
             "could not write to {}: {e}. Check that the folder is writable, then run `preci doctor`",
@@ -694,6 +695,7 @@ fn locked(dir: &Path, until: Instant) -> Result<File> {
         .write(true)
         .open(dir.join("lock"))
         .map_err(failed)?;
+    let file = LockFile::new(file);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),

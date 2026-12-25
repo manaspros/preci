@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::machine::Machine;
+use preci_core::lock::LockFile;
 
 /// Set for every check: the id of the preci that started it.
 pub const INSIDE: &str = "PRECI_INSIDE";
@@ -221,7 +222,7 @@ pub(crate) struct Budget {
 struct Shared {
     dir: PathBuf,
     /// Locked until this process ends.
-    _alive: File,
+    _alive: LockFile,
 }
 
 /// The time, or a little later: no two calls in this process get the same one, however fast they
@@ -396,7 +397,7 @@ impl Shared {
         std::fs::create_dir_all(dir)?;
         // Without this the whole run would plan alone, so it is worth some patience.
         hold_within(dir, TRIES * STUCK, || {
-            let alive = open(&dir.join(format!("{id}.alive")))?;
+            let alive = LockFile::new(open(&dir.join(format!("{id}.alive")))?);
             // Never a wait: every other preci needs the folder that is held here.
             alive.try_lock()?;
             Ok(Shared {
@@ -452,7 +453,7 @@ fn hold<T>(dir: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
 }
 
 fn hold_within<T>(dir: &Path, tries: u32, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let file = open(&dir.join("lock"))?;
+    let file = LockFile::new(open(&dir.join("lock"))?);
     for _ in 0..tries {
         match file.try_lock() {
             Ok(()) => return f(),
@@ -471,7 +472,10 @@ fn lives(dir: &Path, id: &str) -> bool {
     else {
         return false;
     };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    matches!(
+        LockFile::new(file).try_lock(),
+        Err(TryLockError::WouldBlock)
+    )
 }
 
 /// The claims of all living processes except `me`. Clears away what the others left behind. Call
