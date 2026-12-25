@@ -57,6 +57,8 @@ fn check(
         fixable: false,
         ran_on: None,
         resources: None,
+        on_base: None,
+        central: false,
     }
 }
 

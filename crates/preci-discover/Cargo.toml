@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 preci-core.workspace = true
+preci-when.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true

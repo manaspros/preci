@@ -1,0 +1,7 @@
+Checking formatting...
+[[31merror[39m] bad2/parse.js: SyntaxError: Unexpected token (1:7)
+[[31merror[39m] > 1 | const = 1;
+[[31merror[39m]     |       ^
+[[31merror[39m]   2 |
+[[33mwarn[39m] src/one.js
+Error occurred when checking code style in the above file.

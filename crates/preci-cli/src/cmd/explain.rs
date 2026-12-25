@@ -368,6 +368,9 @@ fn explain_check(r: &RunReport, name: &str) -> Option<String> {
             why.reason, why.fix
         ));
     }
+    if let Some(about) = preci_digest::old::about(c, r) {
+        text.push_str(&format!(" {}", upper(&about)));
+    }
     text.push_str(&outdated_note(r));
     text.push_str(&format!(" Next: {}", next_step(r, Some(name))));
     Some(text)

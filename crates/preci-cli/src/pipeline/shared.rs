@@ -36,6 +36,13 @@ impl Lead {
     }
 }
 
+/// What another run of the same commit found before this one had to stop waiting for it.
+#[derive(Debug, Clone)]
+pub struct FailedThere {
+    pub run_dir: PathBuf,
+    pub failed: Vec<String>,
+}
+
 pub(super) enum Shared {
     /// Run the checks. Keep this until the report is saved.
     Run(Option<Lead>),
@@ -87,6 +94,16 @@ pub(super) async fn join(repo: &Repo, resolved: &Resolved, opts: &mut PipelineOp
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(_)) => return Shared::Run(None),
+        }
+        if opts.deadline.is_some_and(|d| d.is_over()) {
+            // What it knows already counts here too.
+            let id = std::fs::read_to_string(&note).unwrap_or_default();
+            if is_id(&id) {
+                let run_dir = paths.runs.join(id);
+                let failed = super::progress::finished(&run_dir).failed;
+                opts.failed_there = Some(FailedThere { run_dir, failed });
+            }
+            return Shared::Run(None);
         }
         waited = true;
         if says_so.is_none()
@@ -201,12 +218,14 @@ fn is_id(id: &str) -> bool {
 /// What two runs must have in common for one to take the result of the other.
 fn key_of(repo: &Repo, resolved: &Resolved, opts: &PipelineOpts) -> Option<String> {
     let files = Snapshot::take(repo).ok()?;
-    // The branch and the like can differ between two worktrees of one commit.
+    // These can differ between two worktrees of one commit. The changed files can't: the commit and
+    // the base are the same.
+    let own = |when: &String| when.contains("branch") || when.contains("repo");
     let conditions = resolved
         .config
         .checks
         .values()
-        .any(|def| def.when.is_some());
+        .any(|def| def.when.as_ref().is_some_and(own));
     if !files.is_clean() || conditions {
         return None;
     }

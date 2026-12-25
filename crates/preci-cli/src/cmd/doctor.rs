@@ -263,6 +263,7 @@ fn print_findings(findings: &[Finding]) {
 fn check_all(repo: Option<&Repo>, git: &GitVersion) -> Vec<Finding> {
     let config = config_dir();
     let mut out = vec![check_path()];
+    out.extend(repo.and_then(check_other_preci));
     let now = match super::add::install_ctx() {
         Ok(ctx) => match look(&ctx) {
             Ok(now) => Some(now),
@@ -314,8 +315,8 @@ fn check_all(repo: Option<&Repo>, git: &GitVersion) -> Vec<Finding> {
 // ---------------------------------------------------------------------------------------------
 // preci on PATH
 
-fn find_on_path(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+/// How a program can be called in a folder.
+fn file_names(program: &str) -> Vec<String> {
     let exts: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")
             .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
@@ -325,11 +326,35 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
     } else {
         vec![String::new()]
     };
-    std::env::split_paths(&path).find_map(|dir| {
-        exts.iter()
-            .map(|ext| dir.join(format!("{program}{ext}")))
-            .find(|p| p.is_file())
-    })
+    exts.iter().map(|ext| format!("{program}{ext}")).collect()
+}
+
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let names = file_names(program);
+    std::env::split_paths(&path)
+        .find_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| p.is_file()))
+}
+
+/// A program in the repo that somebody can start who types `preci` there. cmd looks in the current
+/// folder first, and other shells do when the `PATH` says so.
+fn check_other_preci(repo: &Repo) -> Option<Finding> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let here =
+        |dir: PathBuf| dir.as_os_str().is_empty() || dir == Path::new(".") || dir == repo.root;
+    if !cfg!(windows) && !std::env::split_paths(&path).any(here) {
+        return None;
+    }
+    let mut files = file_names("preci").into_iter().map(|n| repo.root.join(n));
+    let file = files.find(|p| p.is_file())?;
+    Some(Finding::bad(
+        "path",
+        format!(
+            "{} is a program in this repo, and typing `preci` here can start it instead of the installed one. The hooks of Claude Code don't start it",
+            shown(&file)
+        ),
+        format!("find out who added it, then: {}", remove_file_cmd(&file)),
+    ))
 }
 
 fn check_path() -> Finding {

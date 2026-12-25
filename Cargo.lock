@@ -2542,6 +2542,7 @@ dependencies = [
  "indexmap 2.15.0",
  "preci-core",
  "preci-testkit",
+ "preci-when",
  "serde",
  "serde_json",
  "serde_norway",

@@ -314,7 +314,7 @@ fn one_of_two_tests_with_the_same_name_proves_nothing_for_the_other() {
     let picked = env.save("picked.xml", &junit(&[test(blog, None)]));
     let whole = env.save("whole.xml", &junit(&[test(blog, None), test(slug, bad)]));
     env.vitest(&format!(
-        "to=.preci/out/vitest-junit.xml\nif [ $n = 1 ]; then cp '{first}' $to; exit 1; fi\ncase \"$*\" in *'.test.tsx'*|*' -t '*) cp '{picked}' $to; exit 0 ;; esac\ncp '{whole}' $to; exit 1"
+        "for a; do case $a in --outputFile*=*) to=${{a#*=}} ;; esac; done\nif [ $n = 1 ]; then cp '{first}' $to; exit 1; fi\ncase \"$*\" in *'.test.tsx'*|*' -t '*) cp '{picked}' $to; exit 0 ;; esac\ncp '{whole}' $to; exit 1"
     ));
     env.commit();
     let check = env.check();

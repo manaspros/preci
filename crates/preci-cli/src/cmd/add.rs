@@ -209,6 +209,8 @@ fn dry_run_note(add_cmd: &str) -> String {
     format!("preci: dry run, nothing was changed. Run `{add_cmd}` to install.")
 }
 
+/// About a project install, whose files call preci by its name.
+pub(crate) const NOT_ON_PATH: &str = "`preci` is not on your PATH, so the hooks of this project do nothing here. Add the folder of the preci program to PATH, then start Claude Code again.";
 pub(crate) const CODEX_STEP: &str = "Codex: open Codex and run /hooks to review and trust preci's hooks. It runs them only after that.";
 pub(crate) const SIGNOFF_STEP: &str = "Signoff: your CI workflow needs a small snippet to skip commits preci verified. Print it with `preci signoff`.";
 
@@ -382,6 +384,9 @@ pub(crate) fn add_claude(opts: AddOpts) -> PartOutcome {
         }
         Err(e) => failed(e),
     };
+    if opts.project && !ClaudePart::name_on_path() {
+        out.notes.push(format!("preci: {NOT_ON_PATH}"));
+    }
     if cli_missing {
         out.notes.push("preci: Claude Code CLI not found, so the MCP server was not registered. Install it, then run: preci add claude".into());
     }

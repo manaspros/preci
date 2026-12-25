@@ -115,6 +115,7 @@
 ## A failure that already exists on base still blocks: labelled BASE-FAILING, not waived
 
 - Date: 2026-12-22
+- Replaced on 2026-12-24 by "What was already broken on the base warns", for the push. What it says about the exit code and about marks still holds.
 - Decision: a check that fails only with failures the base branch also has still fails. `preci run` exits 1 and a `mode: block` hook blocks the push; the digest tags those failures `BASE-FAILING`.
 - Reason: the exit codes are fixed ("1 checks failed", one failed check gives 1), and a green result also drives signoff and later the verified attestation, so a run with a failing check must never report as passing: hosted CI would still be red.
 - Trade-off: a red `main` blocks every push until it is fixed, or until the check is removed on the base branch.
@@ -1066,6 +1067,59 @@
 - Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
 - Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.
 
+## Old lint, formatting and type errors warn, and don't hold a push
+
+- Date: 2026-12-24
+- Decision, by the owner: lint that was already broken doesn't stop a push, it warns. The check stays failed, `preci run` exits 1, no pass is saved and the commit gets no mark.
+- Scope: only static checks, and only a check that is one known tool. The table is `TOOLS` in `pipeline/known_tool.rs`: eslint, prettier, tsc, ruff check, ruff format. Tests, builds, evals and scripts with several commands hold the push as before, and `BASE-FAILING` is only information there.
+- Reason: a test or a build that fails says little about what it didn't get to, and a line that looks like an error is not all errors. An earlier version of this decision covered them, and its review found several ways to push something new behind something old.
+- Not in the table: golangci-lint (it stops at 50 findings of a linter and 3 of the same text), mypy (its packages can come from any Python), clippy and other compilers (they stop at the first broken crate).
+- Proof: the check runs on the base commit, in a clean worktree. Each finding (file, rule, whole message) has to be there on the same line, and the exit code has to be the same. A diff from the base to the files as they are says where a line was. A finding on a line that the push added or changed is new, whatever the count says. One without a line proves nothing if the push touches its file.
+- Formatters: they name only files. A file that was already unformatted keeps warning when the push edits it, because the owner doesn't want old formatting to block. So worse formatting in such a file goes out with a warning.
+- The base commit has to be on a remote. Without `origin/main` the base can be a local commit that goes out with this push.
+- Reports: each run of a check, also a second try and the one on the base, writes a report of its own in `.preci/out/<id>/`, and it is read when the run ends. For a `report.path` from `.preci.yml` that two checks share while both can run, preci reads the logs and can't tell what is old.
+- Time: in a push, the base is asked while other checks still run. The answer counts only if no file changed by the end.
+- "Can't tell" holds the push and names the reason: an unknown flag or output line, `--max-warnings`, a tool that stopped early, a rule or type error that can depend on a file that is not in the commit, a changed manifest, lockfile or settings file, an installed package that is a folder of the repo, a flag that writes into `node_modules`, a check that needs files of another one, a build host, five minutes without a result.
+- tsc: `--showConfig` and `--listFilesOnly` run first. With `declaration` tsc hides declaration errors behind type errors, and it can read files that git ignores.
+- Saved answers: only a proven failure, for one hour, with the versions of preci and of the tool, the command, the base commit and the state of the installed packages in the key.
+- Later steps: a failed static check doesn't stop the checks that need it, because in a workflow "needs" is often only the order. This also holds for a `depends_on` that somebody wrote. A push never goes ahead because of an old failure while a check was skipped for a failed one.
+- Central rules: a check that an org policy or a central repo defines and requires holds the push as before.
+- Affects: `RunReport::lets_push_through`, `OnBase` in `report.rs`, `pipeline/known_tool.rs`, `pipeline/on_base.rs`, `RunOptions::blocks_nothing`, `tests/old_failures.rs`, `tests/known_tools/`.
+
+## A required central check that did not run holds the push
+
+- Date: 2026-12-24
+- Decision: a check that an org policy or a central repo defines and requires holds the push when it was skipped because a check it needs failed, whatever that failure was, and when it wasn't finished by the time the push stopped waiting.
+- Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off.
+- Not changed: a central check with `required: false` holds nothing, and one that is limited to other files or another system is not needed for this push, so it holds nothing. When memory or disk space ran out, `on_no_resources` still decides, because an org can set that itself.
+- The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
+- Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.
+
+## The path filter of a workflow becomes `when`, not `paths`
+
+- Date: 2026-12-24
+- Decision: `on.push.paths` decides only whether the checks of the workflow run here.
+- Reason: `paths` also says which files a saved pass depends on. A filter says nothing about what a test reads, so a change of another file would have found an old pass.
+- Sharing: a condition that asks only about the changed files no longer keeps two pushes of one commit from sharing a run. One with `branch` or `repo` still does.
+- Affects: `path_filter.rs` in `preci-discover`, `key_of` in `pipeline/shared.rs`, `tests/workflow_filter.rs`.
+
+## At the time limit, what is known to fail holds the push
+
+- Date: 2026-12-24
+- Decision: after 25 minutes a push goes ahead with what is not finished, but not when a check has already failed for a reason that isn't old, or when central rules require one that isn't finished. A failure counts too when only another run of the same commit knows it, or when there was no time for a report.
+- How: a run writes each finished check to `finished.txt` in its folder. Whoever stops waiting reads it.
+- Affects: `pipeline/progress.rs`, `pipeline/shared.rs`, `no_report` in `cmd/hook.rs`, `tests/hook.rs`.
+
+## Shared settings call `preci` by its bare name on Windows too
+
+- Date: 2026-12-24
+- Question: can a `preci.exe` that somebody commits to the repo folder be started by the hooks or the MCP server of the shared settings?
+- Tried on Windows with Claude Code 2.1.358 and 2.1.139, with a planted `preci.exe` in the repo folder. With another one on the `PATH`, that one started for hooks with `args`, and in 2.1.358 also for bash hooks, PowerShell hooks and the MCP server. Without another one, nothing started: hooks with `args` said `Executable not found in $PATH`, and 2.1.358 refused the MCP server.
+- The docs say the same of hooks with `args`: Claude Code "resolves `command` as an executable on `PATH` and spawns it directly".
+- Decision: the bare name stays. `preci doctor` names a `preci` program in the repo folder, because cmd starts that one when somebody types `preci` there.
+- Limit: other versions were not tried.
+- Affects: `check_other_preci` in `cmd/doctor.rs`.
+
 ## Any coding agent: git hook, one skill, and few adapters
 
 - Date: 2026-12-24
@@ -1081,6 +1135,13 @@
 - Decision: no A2A and no ACP. A2A lets agents give each other tasks, and ACP connects an editor with an agent. In both, preci would have to be an agent or sit between the two, and neither one sees a `git push` that the agent runs in its shell. The command line, the git hook and the MCP server reach the same agents without that.
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
+
+## A command that waits for approval stops every check
+
+- Date: 2026-12-25
+- Decision: as long as a command that is new on the default branch waits for a person, no check runs and the push is held.
+- Tried and dropped: to run the approved checks and let the push go while a new check waited. preci had to prove that the check was new and not a changed one. Names and commands can't prove that, and three reviews each found more ways to get a changed, broken check out as new.
+- Affects: nothing. `trust.rs` is as before.
 
 ## Nothing from a fetched file or a git server reaches past the repo
 
