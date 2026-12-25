@@ -466,6 +466,35 @@ fn has_git_folder(start: &Path) -> bool {
         .any(|dir| dir.join(".git").symlink_metadata().is_ok())
 }
 
+/// Whether git can look everywhere for `id` that belongs to the folder `objects`, also in those that
+/// its `info/alternates` names, up to `depth` folders on, as git does. A folder that is gone has
+/// nothing that git could send.
+fn packs_can_be_read(objects: &Path, id: &str, depth: u8) -> bool {
+    let list = |dir: PathBuf| match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(vec![]),
+        read => read.ok()?.map(|entry| Some(entry.ok()?.path())).collect(),
+    };
+    let (Some(packs), Some(_)) = (
+        list(objects.join("pack")),
+        list(objects.join(id.get(..2).unwrap_or_default())),
+    ) else {
+        return false;
+    };
+    if packs.iter().any(|pack| std::fs::File::open(pack).is_err()) {
+        return false;
+    }
+    let others = match std::fs::read_to_string(objects.join("info/alternates")) {
+        Ok(text) => text,
+        Err(e) => return e.kind() == ErrorKind::NotFound,
+    };
+    let mut others = others
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    // git takes a name in quotes apart, and preci doesn't.
+    let plain = |other: &str| depth > 0 && !other.starts_with('"');
+    others.all(|other| plain(other) && packs_can_be_read(&objects.join(other), id, depth - 1))
+}
+
 /// git doesn't look for a repo on another disk than the one it starts on.
 #[cfg(unix)]
 fn same_disk(a: &Path, b: &Path) -> bool {
@@ -714,6 +743,18 @@ impl Repo {
             return Ok(None);
         }
         found
+    }
+
+    /// Whether the object `id` is surely not in this repo. git says the same about one whose pack it
+    /// can't open, so that counts only when every pack can be read.
+    pub fn surely_lacks(&self, id: &str) -> Result<bool> {
+        let args = ["cat-file", "-e", id];
+        self.ask(&args, |out| {
+            if out.code != 1 || !out.stdout.is_empty() || complains(&out.stderr) {
+                return Ok(false);
+            }
+            Ok(packs_can_be_read(&self.common_dir.join("objects"), id, 5))
+        })
     }
 
     /// The files that differ from `HEAD`, also staged ones, and the new ones that git doesn't ignore.

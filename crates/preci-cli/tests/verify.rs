@@ -2386,8 +2386,11 @@ fn sweep(c: &Clone, who: &str, turn: usize) -> (Vec<String>, usize) {
             let what = format!("call {at}, `git {question}` ends {code}");
             // Without a run there is one line that ends with the next command.
             if ["verify", "run"].contains(&who) && said.starts_with("preci: ") {
-                let waits = "preci: waiting for another verified run";
-                let error = said.lines().filter(|line| !line.starts_with(waits));
+                // Runs at the same time also say that one waits for another.
+                let waits = ["waiting for ", "so this run takes its result"];
+                let error = said
+                    .lines()
+                    .filter(|line| !waits.iter().any(|wait| line.contains(wait)));
                 has_one_next_step(&what, &error.collect::<Vec<_>>().join("\n"));
             }
             if passes {
