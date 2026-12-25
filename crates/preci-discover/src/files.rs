@@ -16,14 +16,42 @@ thread_local! {
     static UNREAD: RefCell<Vec<(String, Error)>> = RefCell::default();
 }
 
-/// Has to be called at the start of a discovery.
 pub(crate) fn forget() {
     UNREAD.take();
+}
+
+/// Whether everything could be read since [`forget`].
+pub(crate) fn all_read() -> bool {
+    UNREAD.with_borrow(Vec::is_empty)
+}
+
+/// Does `work` for each of `parts` on a thread of its own. What could not be read there counts here.
+pub(crate) fn on_threads<P: Send, T: Send>(
+    parts: impl Iterator<Item = P>,
+    work: impl Fn(P) -> T + Sync,
+) -> Vec<T> {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let start = |part| scope.spawn(move || (work(part), UNREAD.take()));
+        let started: Vec<_> = parts.map(start).collect();
+        let ended = started.into_iter().map(|part| {
+            let (done, unread) = part.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            UNREAD.with_borrow_mut(|all| all.extend(unread));
+            done
+        });
+        ended.collect()
+    })
 }
 
 /// `rel` could not be read, or not be asked about.
 pub(crate) fn note(rel: &str, why: Error) {
     UNREAD.with_borrow_mut(|all| all.push((rel.to_string(), why)));
+}
+
+/// The same error once more.
+pub(crate) fn same(e: &Error) -> Error {
+    let of_system = e.raw_os_error().map(Error::from_raw_os_error);
+    of_system.unwrap_or_else(|| Error::new(e.kind(), e.to_string()))
 }
 
 /// Nothing of that name is there, or nothing can have such a name.

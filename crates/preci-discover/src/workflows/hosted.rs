@@ -8,10 +8,11 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use preci_core::git::Repo;
 use serde_norway::Value;
 
 use super::{Job, WRAPPERS, Workflow, is_setup, may_write, stringify_env};
-use crate::{NotHere, Why, shell, shows, verdict};
+use crate::{DiscoverError, NotHere, Why, files, shell, shows, verdict};
 
 /// One workflow file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +162,26 @@ pub(super) fn not_a_check(
         .chain(verdict::judge_but(text, dir, FINE).err())
         .chain(verdict::production(text, env))
         .chain(shows::on_github(root, dir, text, FINE))
+        .chain(unread(root))
         .min_by_key(|reason| Reverse(reason.why.weight()))
+}
+
+/// A file of the repo that a step may use and that can't be read now. The next question reads again.
+fn unread(root: &Path) -> Option<NotHere> {
+    if files::all_read() {
+        return None;
+    }
+    let unknown = |path: &str| NotHere::new(Why::Unclear, format!("{path}: preci can't read it"));
+    let why = match Repo::discover(root) {
+        Ok(Some(repo)) => match files::unread(&repo) {
+            Ok(()) => return None,
+            Err(DiscoverError::Io { path, .. }) => unknown(&path),
+            Err(_) => unknown("."),
+        },
+        _ => unknown("."),
+    };
+    shows::forget();
+    Some(why)
 }
 
 /// Whether each command of a step is one that preci knows as a check, or as one that only prepares.
