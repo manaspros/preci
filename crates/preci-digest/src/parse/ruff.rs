@@ -27,6 +27,6 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
         .collect();
     Some(Report {
         failures,
-        tests_run: None,
+        ..Report::default()
     })
 }

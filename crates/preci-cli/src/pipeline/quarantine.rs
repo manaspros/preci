@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 
 use super::{Ctx, Evidence, Ran};
 use crate::prep::Prepared;
-use crate::select::tool_position;
+use crate::select::{harmless, through_a_shell, tool_position};
 
 impl Ctx<'_> {
     /// Let a failed check pass if the org excuses all of its failures and nothing else is wrong.
@@ -145,6 +145,7 @@ pub(crate) fn without(argv: &[String], ids: &BTreeSet<&str>) -> Option<Vec<Strin
     if ids.is_empty() {
         return None;
     }
+    let shell = through_a_shell(argv);
     let (start, tool) = tool_position(argv)?;
     let has = |flag: &str| {
         let with_value = format!("{flag}=");
@@ -157,13 +158,21 @@ pub(crate) fn without(argv: &[String], ids: &BTreeSet<&str>) -> Option<Vec<Strin
             if has("-t") || has("--testNamePattern") {
                 return None;
             }
-            let names: Vec<String> = ids
+            // Through a shell a `.` for each sign. That can leave out more tests than one, which
+            // the count of the second run shows.
+            let names: Option<Vec<String>> = ids
                 .iter()
-                .map(|id| escape(&id.replace(" › ", " ")))
+                .map(|id| match shell {
+                    true => dotted(id),
+                    false => Some(escape(&id.replace(" › ", " "))),
+                })
                 .collect();
+            let names = names?;
             let pattern = format!("^(?!(?:{})$)", names.join("|"));
             insert(&mut out, start, ["-t".to_string(), pattern]);
         }
+        // These get the names whole.
+        _ if shell && !ids.iter().all(|id| harmless(id)) => return None,
         "pytest" => {
             // `--deselect` also takes every test whose id starts like this one; the count shows it.
             if !ids.iter().all(|id| id.contains("::")) {
@@ -197,6 +206,26 @@ pub(crate) fn without(argv: &[String], ids: &BTreeSet<&str>) -> Option<Vec<Strin
         _ => return None,
     }
     Some(out)
+}
+
+/// A pattern for `name` with a `.` for each sign that a shell could read. It matches the whole name.
+fn dotted(name: &str) -> Option<String> {
+    let kept = |c: char| c.is_alphanumeric() || " _-".contains(c);
+    // `.` matches no line end.
+    let line_end = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if name.contains(line_end) || !name.contains(char::is_alphanumeric) {
+        return None;
+    }
+    // node counts a character outside the first plane as two.
+    Some(
+        name.replace(" › ", " ")
+            .chars()
+            .map(|c| match kept(c) {
+                true => c.to_string(),
+                false => ".".repeat(c.len_utf16()),
+            })
+            .collect(),
+    )
 }
 
 /// Behind the tool's own arguments, before a `--`.
@@ -247,8 +276,8 @@ mod tests {
     #[test]
     fn names_are_whole_escaped_and_anchored() {
         assert_eq!(
-            joined("npx vitest run", &["auth › rejects (old) token"]),
-            "npx vitest run -t ^(?!(?:auth rejects \\(old\\) token)$)"
+            joined("vitest run", &["auth › rejects (old) token"]),
+            "vitest run -t ^(?!(?:auth rejects \\(old\\) token)$)"
         );
         assert_eq!(
             joined("jest --ci -- x", &["a", "b"]),
@@ -282,6 +311,68 @@ mod tests {
         assert_eq!(cut("go test -skip=TestB .", &["p.TestA"]), None);
         assert_eq!(cut("pytest", &["not a node id"]), None);
         assert_eq!(cut("pytest", &[]), None);
+    }
+
+    /// What a shell could take for a command doesn't get to one: only words of the name do.
+    #[test]
+    fn a_name_that_a_shell_reads_keeps_one_dot_for_each_sign() {
+        for (name, dots) in [
+            ("a; touch pwned", "a. touch pwned"),
+            ("$(id)", "..id."),
+            ("%PATH%", ".PATH."),
+            ("a \"b\"", "a .b."),
+            ("rejects (old)", "rejects .old."),
+        ] {
+            for command in ["npx vitest run", "C:/tools/jest.cmd --ci"] {
+                let pattern = format!("^(?!(?:{dots})$)");
+                assert!(
+                    cut(command, &[name]).unwrap().contains(&pattern),
+                    "{command}: {name}: {:?}",
+                    cut(command, &[name])
+                );
+            }
+            assert!(cut("vitest run", &[name]).is_some());
+        }
+        assert_eq!(cut("npx vitest run", &["; & |"]), None);
+    }
+
+    /// The test is left out only when its pattern matches its own name, in node as the tools do.
+    #[test]
+    fn every_pattern_matches_its_own_name() {
+        const NAMES: [&str; 9] = [
+            "rejects (old)",
+            "parses add()",
+            "handles empty input.",
+            ".env [a] {b}",
+            "a \"b\" and 'c' `d`",
+            "100% of %PATH%",
+            "costs $5 $(id) ^ & | < > ! ; * ?",
+            "back\\slash, café",
+            "smile 😀 .",
+        ];
+        for command in ["npx vitest run", "vitest run"] {
+            for name in NAMES {
+                let argv = cut(command, &[name]).unwrap();
+                let pattern = argv.last().unwrap();
+                let script = "const [p, n] = process.argv.slice(1); process.exit(new RegExp(p).test(n) ? 1 : 0)";
+                let out = std::process::Command::new("node")
+                    .args(["-e", script, "--", pattern, name])
+                    .status()
+                    .unwrap();
+                // The pattern is of all tests but this one.
+                assert!(out.success(), "{command}: {name}: {pattern}");
+            }
+        }
+    }
+
+    /// Only what is harmless for every shell gets through from a name, as in a second try.
+    #[test]
+    fn a_name_through_a_shell_has_only_harmless_signs() {
+        assert_eq!(
+            joined("npx vitest run", &["auth › rejects (old) * token"]),
+            "npx vitest run -t ^(?!(?:auth rejects .old. . token)$)"
+        );
+        assert_eq!(cut("C:/tools/pytest.cmd", &["t.py::test_a[x y]"]), None);
     }
 
     #[test]

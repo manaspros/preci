@@ -1,0 +1,31 @@
+
+running 2 tests
+test tests::multiplies ... FAILED
+test tests::first_of_one ... FAILED
+
+failures:
+
+---- tests::multiplies stdout ----
+
+thread 'tests::multiplies' (48544) panicked at src\lib.rs:9:9:
+assertion `left == right` failed
+  left: 253
+ right: 750
+
+---- tests::first_of_one stdout ----
+
+thread 'tests::first_of_one' (49424) panicked at src\lib.rs:2:30:
+index out of bounds: the len is 1 but the index is 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::first_of_one
+    tests::multiplies
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling app v0.1.0 (\work\app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.13s
+     Running unittests src\lib.rs (target\debug\deps\app-5721fe7615c8db2d.exe)
+error: test failed, to rerun pass `--lib`

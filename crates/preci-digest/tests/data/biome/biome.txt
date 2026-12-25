@@ -1,0 +1,66 @@
+src\a.js:2:5 lint/suspicious/noDoubleEquals  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Using == may be unsafe if you are relying on type coercion.
+  
+    1 │ export const a=1;
+  > 2 │ if(a==2){debugger}
+      │     ^^
+    3 │ export const o={x:1,x:2};
+    4 │ 
+  
+  i == is only allowed when comparing against null.
+  
+  i Unsafe fix: Use === instead.
+  
+    2 │ if(a===2){debugger}
+      │       +            
+
+src\a.js:2:10 lint/suspicious/noDebugger  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This is an unexpected use of the debugger statement.
+  
+    1 │ export const a=1;
+  > 2 │ if(a==2){debugger}
+      │          ^^^^^^^^
+    3 │ export const o={x:1,x:2};
+    4 │ 
+  
+  i A debugger statement pauses the program when a debugger is open. It is meant for debugging only, and it should not be left in code that is shipped.
+  
+  i Unsafe fix: Remove debugger statement
+  
+    2 │ if(a==2){debugger}
+      │          -------- 
+
+src\a.js:3:17 lint/suspicious/noDuplicateObjectKeys  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This property is later overwritten by an object member with the same name.
+  
+    1 │ export const a=1;
+    2 │ if(a==2){debugger}
+  > 3 │ export const o={x:1,x:2};
+      │                 ^^^
+    4 │ 
+  
+  i Overwritten with this property.
+  
+    1 │ export const a=1;
+    2 │ if(a==2){debugger}
+  > 3 │ export const o={x:1,x:2};
+      │                     ^^^
+    4 │ 
+  
+  i If an object property with the same name is defined multiple times (except when combining a getter with a setter), only the last definition makes it into the object and previous definitions are ignored.
+  
+  i Unsafe fix: Remove this property.
+  
+    3 │ export·const·o={x:1,x:2};
+      │                 ----     
+
+Checked 4 files in 1020ms. No fixes applied.
+Found 3 errors.
+lint ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.
+  
+

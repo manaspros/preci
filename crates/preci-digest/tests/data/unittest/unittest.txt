@@ -1,0 +1,39 @@
+FFE
+======================================================================
+ERROR: test_user (test_shop.T.test_user)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "\work\unittest\test_shop.py", line 8, in test_user
+    self.assertEqual(user({'profile':{'name':'ana'}}),'ana')
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "\work\unittest\shop.py", line 5, in user
+    return u['profil']['name']
+           ~^^^^^^^^^^
+KeyError: 'profil'
+
+======================================================================
+FAIL: test_cart (test_shop.T.test_cart)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "\work\unittest\test_shop.py", line 10, in test_cart
+    self.assertEqual(cart(),{'items':[1,2],'total':350,'currency':'EUR'})
+AssertionError: {'items': [1, 2], 'total': 350, 'currency': 'USD'} != {'items': [1, 2], 'total': 350, 'currency': 'EUR'}
+- {'currency': 'USD', 'items': [1, 2], 'total': 350}
+?                ^^
+
++ {'currency': 'EUR', 'items': [1, 2], 'total': 350}
+?               + ^
+
+
+======================================================================
+FAIL: test_price (test_shop.T.test_price)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "\work\unittest\test_shop.py", line 6, in test_price
+    self.assertEqual(price(250,3),750)
+AssertionError: 253 != 750
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.005s
+
+FAILED (failures=2, errors=1)

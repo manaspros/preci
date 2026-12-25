@@ -1,0 +1,68 @@
+     Running tests\memory.rs (target\debug\deps\memory-584f560d9b0afdf9.exe)
+
+running 9 tests
+test the_repo_and_the_user_win ... ok
+test an_ordinary_failure_stays_one ... ok
+test a_cancelled_run_gives_its_memory_back_and_leaves_no_process ... ok
+test a_limit_holds_for_what_a_line_of_a_shell_text_starts ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.46s
+
+     Running tests\review_g.rs (target\debug\deps\review_g-9365295b62b3df27.exe)
+
+running 24 tests
+test a_folder_that_stays_locked_keeps_no_check_from_running ... ignored, takes 40 seconds
+test a_check_marked_alone_runs_beside_nothing ... ok
+test a_kernel_kill_in_a_cgroup_of_the_user_is_not_the_computers ... ok
+test a_name_in_the_command_is_the_users_choice ... ok
+test an_own_limit_is_the_reason_also_when_one_large_allocation_failed ... ok
+
+running 1 test
+test a_check_cannot_say_that_it_belongs_to_another_preci has been running for over 60 seconds
+test a_full_disk_is_not_tried_again has been running for over 60 seconds
+test a_killed_preci_leaves_no_check_behind has been running for over 60 seconds
+test an_early_failure_teaches_nothing_about_the_need has been running for over 60 seconds
+test an_own_limit_bounds_what_is_planned has been running for over 60 seconds
+test checks_run_with_a_low_priority has been running for over 60 seconds
+test heavy_checks_with_a_number_of_their_own_run_one_after_the_other has been running for over 60 seconds
+test the_second_try_gets_more_heap_and_is_the_last has been running for over 60 seconds
+test the_second_try_waits_until_it_is_alone has been running for over 60 seconds
+test a_killed_preci_leaves_no_check_behind has been running for over 60 seconds
+test a_killed_preci_leaves_no_check_behind ... FAILED
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 70.75s
+
+test checks_run_with_a_low_priority ... FAILED
+
+failures:
+
+---- a_killed_preci_leaves_no_check_behind stdout ----
+
+thread 'a_killed_preci_leaves_no_check_behind' (47452) panicked at crates\preci-runner\tests\review_g.rs:137:5:
+the check never started
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- checks_run_with_a_low_priority stdout ----
+
+thread 'checks_run_with_a_low_priority' (6576) panicked at crates\preci-runner\tests\review_g.rs:576:5:
+assertion `left == right` failed
+  left: "Normal"
+ right: "BelowNormal"
+
+
+failures:
+    a_killed_preci_leaves_no_check_behind
+    checks_run_with_a_low_priority
+
+test result: FAILED. 21 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 76.40s
+
+error: test failed, to rerun pass `-p preci-runner --test review_g`
+     Running tests\review_shell.rs (target\debug\deps\review_shell-13e5b3e98db9edbb.exe)
+
+running 6 tests
+test a_very_long_text_is_not_cut_off ... ok
+test the_path_that_an_eval_adds_arrives_whole ... ok
+test a_good_text_is_not_red ... ok
+test a_script_runs_in_the_bash_of_git_whatever_the_path_says ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.39s

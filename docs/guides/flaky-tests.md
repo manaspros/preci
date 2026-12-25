@@ -51,12 +51,29 @@ One pass in the two tries is enough for a test. The whole check then has to pass
 
 ## What it needs
 
-preci has to know which tests failed. It reads the output or the report of pytest, Jest, Vitest, `go test`,
-`cargo test` and any tool that writes JUnit. When it finds no test names in the log, it doesn't try again, and the
-failure counts.
+preci has to know which tests failed. It reads the output of Vitest, Jest, Mocha, `node --test`, pytest, unittest,
+`go test` and `cargo test`, and the report of any tool that writes JUnit. When it finds no test names in the log, it
+doesn't try again, and the failure counts.
 
-It runs only the failed tests again when the check calls the test tool directly, such as `run: [pytest]`. Behind a
-script, such as `npm test`, the whole check runs again.
+It runs only the failed tests again when the check calls one of these tools directly, such as `run: [pytest]`, or
+through a package.json script that is a single command, such as `npm test` with `"test": "vitest run"`.
+
+The whole check runs again instead:
+
+- behind `make`, or with several commands in one check or script,
+- with `shell: true`,
+- when the second try didn't run one of the failed tests,
+- when a test name or a path has characters that a shell could take for a command, and a shell reads the command:
+  `npx`, `npm`, `pnpm`, `yarn`, `bun` or a `.cmd` file. For Vitest, Jest, Mocha and `node --test`, one failed name is
+  still picked by its words. With Vitest and Jest and several names, only their files run.
+
+A check that passes on the second try passes, and preci says that it did. Nothing of it is labelled `NEW`.
+
+A test counts as passed only when the output or the report of that run names it. A tool that prints a dot for a
+test that passes doesn't do that. Then there is no `FLAKY`, but a check whose own command passes in the second try
+still passes. Where the check names a report, that try must write it anew: an old report makes it prove nothing.
+
+A test that has failed in three runs on the same files, and never passed, isn't tried again.
 
 ## Failures that are older than your change
 

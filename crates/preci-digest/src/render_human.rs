@@ -276,6 +276,9 @@ fn passed_with(out: &mut Vec<String>, c: &CheckResult, p: &Paint) {
     {
         out.push(format!("    {used}"));
     }
+    if crate::render_agent::passed_on_a_second_try(c) {
+        out.push("    passed on a second try; the first one failed".to_string());
+    }
     for test in &c.quarantined {
         let until = c.quarantine_ends.get(test).map_or_else(String::new, |day| {
             p.dim(&format!("  (failed, excused until {day})"))
