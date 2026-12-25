@@ -39,11 +39,13 @@ No. Checks run directly on your computer, with the tools that you have. So they 
 
 Yes: `git push --no-verify`. To let failing pushes through in general, set [`mode: warn`](concepts.md#modes).
 
-### A test was broken before my change. Does it stop me?
+### Something was broken before my change. Does it stop me?
 
-Yes. preci marks it `BASE-FAILING`, so you and your agent know that it isn't yours. It still stops the push.
+Lint, formatting and type errors don't, if preci can prove that they were all there before. The push then goes ahead with
+a warning. A broken test or build does stop it, and so does one new error. The report says which it is:
+[Old failures](concepts.md#old-failures).
 
-- Now: `git push --no-verify`, in your own terminal.
+- To push all the same: `git push --no-verify`, in your own terminal.
 - For good: repair the test, or [turn the check off](guides/checks.md#turn-a-check-off) with a reason. That counts for
   everyone once it is merged.
 

@@ -43,8 +43,8 @@ back a code. An agent can't.
 
 | Where | What |
 |---|---|
-| `preci/` in the repo's git folder | Logs, reports and the search index of the last 50 runs, up to 500 MB. Also saved passes, the history of tests, approvals and the log of hook errors |
-| `.preci/out/` in the repo | Reports that preci asks test tools to write. git doesn't see the folder: preci adds a line to `.git/info/exclude` |
+| `preci/` in the repo's git folder | Logs, reports (also those that preci asks tools to write) and the search index of the last 50 runs, up to 500 MB. Also saved passes, the history of tests, approvals and the log of hook errors |
+| `.preci/out/` in the repo | Only where a check writes its report there: its command names it, or `report.path` in `.preci.yml` does. git doesn't see it: preci adds a line to `.git/info/exclude` |
 | `preci/` in your config folder | What preci installed, your switches, copies of files it replaced, approved commands, copies of shared checks, the memory budget and, if you turned it on, the counts of `stats` |
 | `preci/` in your cache folder | Clean copies of a commit, for the base branch and `preci verify` |
 | Settings of your coding agents, `.git/hooks/pre-push` | Only with `preci add` or the guided setup. `preci remove` takes it out again |
@@ -79,10 +79,12 @@ What the org server gets and keeps is in [SECURITY.md](../SECURITY.md#what-leave
 
 ## When preci itself breaks
 
-The push is blocked, and the message says why and what to run next. The same happens when the checks take
-longer than 25 minutes in a hook. preci never says that all is well when it doesn't know. You can still push
-from your own terminal: the message has the command. Only when the `preci` program itself is gone does the
-push go ahead.
+The push is blocked, and the message says why and what to run next. preci never says that all is well when it
+doesn't know. You can still push from your own terminal: the message has the command. Only when the `preci`
+program itself is gone does the push go ahead.
+
+When the checks take longer than 25 minutes in a hook, the push goes ahead, unless one has failed by then or
+the shared rules require one that isn't finished. preci names what was not checked.
 
 ## Next
 

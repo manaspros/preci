@@ -10,6 +10,7 @@ pub mod add;
 mod agent_setup;
 pub mod approve;
 pub mod ci;
+pub mod ci_only;
 pub mod clean;
 pub mod digest;
 pub mod doctor;
@@ -59,6 +60,8 @@ pub enum Commands {
     Mcp,
     /// Show why a hosted GitHub Actions run failed (the part `ci`).
     Ci(ci::CiArgs),
+    /// Leave a check that takes too long to hosted CI.
+    CiOnly(ci_only::CiOnlyArgs),
     /// Show what preci stopped and skipped (the part `stats`).
     Stats(stats::StatsArgs),
     /// Repair what a formatter or linter found, and run the check again (the part `fix`).
@@ -133,6 +136,7 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Wait(args) => wait::wait(args),
         Commands::Mcp => mcp::run(),
         Commands::Ci(args) => ci::ci(args),
+        Commands::CiOnly(args) => ci_only::ci_only(args),
         Commands::Stats(args) => stats::stats(args),
         Commands::Fix(args) => fix::fix(args),
         Commands::Digest(args) => digest::digest(args),

@@ -200,7 +200,6 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
     // Read, compare and write under one lock: another run may be saving a newer version.
     let locked = lock(&path);
     let (mut cache, damaged) = read_cache(&path);
-    let saved_before = damaged || cache.envelope.is_some();
     let never_had = not_from_there && !damaged && served.is_none() && cache.envelope.is_none();
     let mut fresh = None;
     if let Some(envelope) = served {

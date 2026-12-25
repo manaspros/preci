@@ -1,0 +1,4 @@
+Checking formatting...
+[[33mwarn[39m] src/one.js
+[[33mwarn[39m] src/two.ts
+[[33mwarn[39m] Code style issues found in 2 files. Run Prettier with --write to fix.

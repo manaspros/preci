@@ -840,3 +840,48 @@ fn a_push_stands_alone_when_nothing_before_or_in_it_changes_what_goes_out() {
         assert!(!alone(command), "{command}");
     }
 }
+
+/// A run that is no pass and doesn't hold the push: something was already broken, or not checked.
+struct NoPass(Uncommitted);
+
+impl HookBackend for NoPass {
+    fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Applies>, BackendError> {
+        self.0.mode(cwd, trigger)
+    }
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
+        Ok(RunSummary {
+            exit_code: 1,
+            digest: "nothing new found\n".into(),
+            warned: false,
+            unchecked: true,
+        })
+    }
+    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError> {
+        self.0.start_detached(cwd)
+    }
+    fn stop_status(&self, cwd: Option<&Path>) -> Result<StopStatus, BackendError> {
+        self.0.stop_status(cwd)
+    }
+    fn left_out(
+        &self,
+        cwd: Option<&Path>,
+        sources: &[String],
+    ) -> Result<Option<LeftOut>, BackendError> {
+        self.0.left_out(cwd, sources)
+    }
+}
+
+#[test]
+fn a_push_that_goes_ahead_without_a_pass_is_asked_what_it_leaves_out() {
+    for holds in [true, false] {
+        let backend = NoPass(Uncommitted {
+            mode: Mode::Block,
+            holds,
+        });
+        let r = pre_tool_use(&payload("Bash", "git push origin main"), &backend);
+        let said = format!("{}{}", r.stdout, r.stderr);
+        assert_eq!(r.exit_code, if holds { 2 } else { 0 }, "{said}");
+        assert!(said.contains("a.txt is not committed"), "{said}");
+        assert!(said.contains("nothing new found"), "{said}");
+    }
+}

@@ -19,9 +19,11 @@ use preci_core::paths::PreciPaths;
 use preci_core::proc::command;
 use preci_core::report::{CheckStatus, RunReport};
 use preci_core::retry::again;
+use preci_runner::Deadline;
 
 use crate::fix::state::key;
 use crate::output::{OutputMode, render};
+use crate::pipeline::progress::Finished;
 use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full};
 use crate::resolve::{
     Blocked, NoPolicy, Resolved, Unread, Unsearched, has_approved, head_of, resolve_for_push,
@@ -147,6 +149,78 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
         log_error("claude", payload_cwd.as_deref(), &event, cause);
     }
     emit(&response)
+}
+
+/// How long a push waits for its checks. Debug builds can shorten it for tests (R7).
+fn push_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(limit) = std::env::var("PRECI_TEST_PUSH_LIMIT")
+        .ok()
+        .and_then(|text| humantime::parse_duration(&text).ok())
+    {
+        return limit;
+    }
+    RUN_TIMEOUT
+}
+
+/// After the limit: time to stop the checks, look at the files once more and save the report.
+const WRAP_UP: Duration = Duration::from_secs(40);
+
+/// Said when there is no report in time, for example because `setup` took all of it. An error when it
+/// can't be told which checks are required.
+fn no_report(repo: &Repo, run_id: &str, deadline: Deadline) -> Result<RunSummary, BackendError> {
+    let resolved = resolve_for_push(repo).map_err(|e| why_not(&e))?;
+    let run_dir = PreciPaths::for_repo(repo).runs.join(run_id);
+    let finished = crate::pipeline::progress::finished(&run_dir).map_err(|e| {
+        BackendError::Internal(format!(
+            "the checks took too long, and what is done of them can't be read in {}: {e}",
+            run_dir.display()
+        ))
+    })?;
+    let required = resolved.approved().and_then(|approved| {
+        let central = &approved.from_policy;
+        let mut checks = resolved.config.checks.iter();
+        let open = checks.find(|(name, def)| {
+            def.required && central.contains(*name) && !finished.all.contains(name)
+        });
+        open.map(|(name, _)| name.clone())
+    });
+    let names = resolved.config.checks.into_keys().collect();
+    let why = deadline.shortage().why;
+    Ok(without_report(names, &finished, required.as_deref(), &why))
+}
+
+/// The push goes ahead, unless a check is known to have failed, or the shared rules require one that
+/// was not finished: `required`.
+fn without_report(
+    mut names: Vec<String>,
+    finished: &Finished,
+    required: Option<&str>,
+    why: &str,
+) -> RunSummary {
+    names.retain(|name| !finished.all.contains(name));
+    let open = match names.is_empty() {
+        true => String::new(),
+        false => format!(" Not finished: {}.", names.join(", ")),
+    };
+    let failed = finished.failed.join(", ");
+    let digest = match (failed.is_empty(), required) {
+        (true, Some(check)) => format!(
+            "preci ⚠ not checked: {why}.{open}\nThe push is held: the shared rules require {check}. Run `preci run`, which waits until all checks are done, then push again.\n"
+        ),
+        (true, None) => format!(
+            "preci ⚠ not checked: {why}.{open}\nThe push goes ahead, and hosted CI checks it. To see what takes so long, run `preci run`.\n"
+        ),
+        (false, _) => format!(
+            "preci ✗ failed: {failed}. There was no time for a report ({why}).{open}\nThe push is held. Run `preci run`, fix what it finds, then push again.\n"
+        ),
+    };
+    RunSummary {
+        exit_code: 1,
+        digest,
+        warned: false,
+        unchecked: finished.failed.is_empty() && required.is_none(),
+    }
 }
 
 /// `cwd` of the hook payload (only read after the fast path, or for non-PreToolUse events).
@@ -428,7 +502,7 @@ impl HookBackend for CliBackend {
             Ok(files) => {
                 return Ok(Some(LeftOut {
                     text: format!(
-                        "preci: the checks passed only with what `preci fix` changed, and the commit you push doesn't have that: {}. Run `{}`, then push again.\n",
+                        "preci: the checks ran with what `preci fix` changed, and the commit you push doesn't have that: {}. Run `{}`, then push again.\n",
                         preci_core::report::name_some(&files),
                         crate::fix::commit_command(&files)
                     ),
@@ -703,16 +777,20 @@ impl CliBackend {
         remote: Option<&str>,
     ) -> Result<RunSummary, BackendError> {
         let repo = repo_to_check(cwd)?.ok_or("git finds no repo here any more")?;
+        let deadline = Deadline::after(push_limit());
+        let run_id = new_run_id();
         let opts = PipelineOpts {
             only: Vec::new(),
             all: false,
             trigger: Some(trigger),
             agent: out == OutputMode::Agent,
-            run_id: None,
+            run_id: Some(run_id.clone()),
             on_event: None,
             at: None,
             approved: true,
             fresh: false,
+            deadline: Some(deadline),
+            failed_there: None,
         };
         let look = || {
             Ok((
@@ -722,10 +800,11 @@ impl CliBackend {
             ))
         };
         let (approved, verified, head) = look().map_err(|e: anyhow::Error| why_not(&e))?;
-        // Dropping the pipeline future on timeout kills every check's process tree (the runner
+        // The pipeline ends by itself at the deadline. This is for what it can't cut short, such as
+        // `setup`. Dropping the pipeline future on timeout kills every check's process tree (the runner
         // wraps each check in a job object / kill-on-drop), so nothing is left running.
         let run = super::runtime().block_on(async {
-            tokio::time::timeout(RUN_TIMEOUT, async {
+            tokio::time::timeout_at((deadline.at + WRAP_UP).into(), async {
                 if verified {
                     let how = crate::verify::How {
                         approved,
@@ -743,10 +822,7 @@ impl CliBackend {
             .await
         });
         let Ok(run) = run else {
-            return Err(BackendError::Internal(format!(
-                "the checks ran longer than {} minutes and were stopped. Run `preci run` to see what takes so long, or set `mode: async` in .preci.yml.",
-                RUN_TIMEOUT.as_secs() / 60
-            )));
+            return no_report(&repo, &run_id, deadline);
         };
         // Both triggers hold a push or a pull request back.
         if let Ok(checked) = &run {
@@ -849,6 +925,13 @@ impl CliBackend {
             return Ok(StopStatus::Nothing);
         };
         if !has_commits(&repo)? {
+            return Ok(StopStatus::Nothing);
+        }
+        // Nothing is left to push, so a run would come too late: whoever only read or answered
+        // something isn't asked for one.
+        if repo.not_committed().is_ok_and(|files| files.is_empty())
+            && preci_agents::signoff::is_pushed(&repo, "HEAD").unwrap_or(false)
+        {
             return Ok(StopStatus::Nothing);
         }
         let base = crate::resolve::read(repo.default_branch()).map_err(|e| why_not(&e))?;
@@ -976,11 +1059,15 @@ fn checked_and_green(runs: &Path, config: &Config) -> Vec<RunReport> {
         .filter_map(|e| {
             let dir = e.path();
             let code = std::fs::read_to_string(dir.join("done")).ok()?;
-            if code.trim() != "0" || dir.join("error.txt").exists() {
+            if !matches!(code.trim(), "0" | "1" | "2") || dir.join("error.txt").exists() {
                 return None;
             }
             let report: RunReport =
                 serde_json::from_slice(&std::fs::read(dir.join("report.json")).ok()?).ok()?;
+            // Another run would not help: a person has to approve something, or the base is broken.
+            if code.trim() != "0" && !report.only_old() {
+                return None;
+            }
             missing_checks(&report, config).is_empty().then_some(report)
         })
         .collect()
@@ -1101,7 +1188,41 @@ fn run_with(runs: &Path, file: &str, text: &str, cutoff: SystemTime) -> Option<P
 
 #[cfg(test)]
 mod tests {
-    use super::append_capped;
+    use super::{Finished, append_capped, without_report};
+
+    #[test]
+    fn without_a_report_a_known_failure_holds_the_push() {
+        let names = |all: &[&str]| all.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let checks = || names(&["lint", "unit", "e2e"]);
+        let nothing = without_report(checks(), &Finished::default(), None, "over 25 minutes");
+        assert!(nothing.unchecked, "{}", nothing.digest);
+        assert!(nothing.digest.contains("Not finished: lint, unit, e2e."));
+        assert!(nothing.digest.contains("The push goes ahead"));
+
+        let required = without_report(checks(), &Finished::default(), Some("e2e"), "x");
+        assert!(!required.unchecked, "{}", required.digest);
+        let says = "The push is held: the shared rules require e2e.";
+        assert!(required.digest.contains(says), "{}", required.digest);
+
+        let mut finished = Finished {
+            all: names(&["lint"]),
+            failed: vec![],
+        };
+        let some = without_report(checks(), &finished, None, "over 25 minutes");
+        assert!(some.unchecked && some.digest.contains("Not finished: unit, e2e."));
+
+        finished.all.push("unit".into());
+        finished.failed.push("unit".into());
+        let held = without_report(checks(), &finished, None, "over 25 minutes");
+        assert!(!held.unchecked, "{}", held.digest);
+        assert!(held.digest.contains("failed: unit."), "{}", held.digest);
+        assert!(
+            held.digest.contains("Not finished: e2e."),
+            "{}",
+            held.digest
+        );
+        assert!(held.digest.contains("The push is held."), "{}", held.digest);
+    }
 
     #[test]
     fn the_error_log_drops_its_oldest_half_at_the_cap() {

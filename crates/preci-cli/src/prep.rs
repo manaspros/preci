@@ -16,6 +16,8 @@ use crate::trust::quoted;
 pub struct Prepared {
     pub def: CheckDef,
     pub report: Option<ReportSpec>,
+    /// preci asked for the report, so its path is only a pattern: see [`with_own_report`].
+    pub own_report: bool,
     /// Set when a program the check needs is known to be missing; `def` then only says so.
     pub not_started: Option<NotStarted>,
     /// A config names the report's path. preci only reads there.
@@ -106,6 +108,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
     let mut def = orig.clone();
     let cwd = cwd_of(root, orig);
     let mut not_started = None;
+    let mut own_report = false;
     if !def.shell {
         if def.report.is_none()
             && let Some((argv, spec)) =
@@ -113,6 +116,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
         {
             def.run = argv;
             def.report = Some(spec);
+            own_report = true;
         }
         if let Err(why) = resolve_program(&cwd, &mut def.run) {
             def.run = failing_command(&format!("preci: {}. {}.", why.reason, why.fix));
@@ -123,6 +127,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
     Prepared {
         def,
         report,
+        own_report,
         not_started,
         named: orig.report.is_some(),
         dropped: None,
@@ -139,14 +144,48 @@ pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
     Prepared {
         def,
         report: None,
+        own_report: false,
         not_started: looked_up.err(),
         named: false,
         dropped: None,
     }
 }
 
+/// `def` for one run, with a report file that no other run writes to: another check can use the same
+/// tool. `spec` is the report that [`prepare`] asked for. The file is in `run_dir` and not with the
+/// files of the repo: `prettier --check .` reads all of those, also a report that is being written.
+pub fn with_own_report(
+    def: &CheckDef,
+    spec: &ReportSpec,
+    run_dir: &Path,
+) -> (CheckDef, ReportSpec) {
+    let pattern = spec.path.to_string_lossy().replace('\\', "/");
+    let file = pattern.rsplit('/').next().unwrap_or(&pattern);
+    let folder = run_dir.join("reports").join(crate::pipeline::new_run_id());
+    let own = folder.join(file).to_string_lossy().replace('\\', "/");
+    let mut def = def.clone();
+    for arg in &mut def.run {
+        *arg = arg.replace(&pattern, &own);
+    }
+    let spec = ReportSpec {
+        path: own.into(),
+        ..spec.clone()
+    };
+    def.report = Some(spec.clone());
+    (def, spec)
+}
+
+/// Where the report will be written, as an absolute path.
+pub fn report_path(cwd: &Path, spec: &ReportSpec) -> PathBuf {
+    cwd.join(&spec.path)
+}
+
 /// The report's file, if preci may write or delete it now: see [`inside::scratch_file`].
 pub fn report_file(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Option<PathBuf> {
+    // An absolute path that no config names is preci's own, in the folder of this run.
+    if spec.path.is_absolute() {
+        return Some(spec.path.clone());
+    }
     inside::scratch_file(repo, def.cwd.as_deref(), &spec.path).ok()
 }
 

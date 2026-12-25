@@ -24,8 +24,9 @@ hooks of Claude Code and Codex have no such switch: push from your own terminal.
 A required check failed. The last line of the report names the next command. Fix what it shows, commit,
 push again.
 
-- `NEW` is yours. `BASE-FAILING` was broken before you, and still stops the push.
-  [What the labels mean](concepts.md#the-digest)
+- `NEW` is yours. `BASE-FAILING` was broken before you. Lint, formatting and type errors of that kind only warn. Tests
+  and builds still hold the push. The line `The push goes ahead.` or `The push is held.` says what happens:
+  [Old failures](concepts.md#old-failures)
 - To let failing pushes through for everyone, set `mode: warn`. See [Modes](concepts.md#modes).
 
 ### `blocked by <n> guard flag`
@@ -69,7 +70,7 @@ then push.
 If a check itself writes a file that is in git, such as a coverage report, the next run accepts it. To stop
 this for good, take the file out of git: `git rm --cached <file>`, then add it to `.gitignore`.
 
-### ``the checks passed only with what `preci fix` changed``
+### ``the checks ran with what `preci fix` changed``
 
 `preci fix` repaired files that you haven't committed. Run the `git add` and `git commit` that the message
 shows, then push again.
@@ -81,8 +82,7 @@ mostly a mistake in [`.preci.yml`](#something-is-wrong-in-preciyml) or a folder 
 [git doesn't trust](#git-refuses-to-use-this-repo-because-another-user-owns-the-folder).
 
 If git can't read one of its files, another program may have had it open. Push again. If it stays, run the git
-command in the message yourself, or `git fsck`. If the checks need more than 25 minutes, see
-[Slow checks](guides/slow-tests.md).
+command in the message yourself, or `git fsck`.
 
 ## The push went ahead, but was not checked
 
@@ -103,6 +103,14 @@ version. Put the hook back with `preci add git-hook`.
 
 At the end of an agent's turn it means that preci itself broke. Nothing was pushed. Run `preci doctor`. The
 cause is in `preci/hook-errors.log` in the repo's git folder.
+
+### `not checked: over 25 minutes`
+
+The push went ahead, because nothing had failed by then. The named checks were not finished. What passed is saved, so
+the next run goes on from there. [Slow checks](guides/slow-tests.md)
+
+If the report says `The push is held: the shared rules require ...`, that check was not finished either. Run
+`preci run`, which has no such limit, then push again.
 
 ### `this push changes only CI files`
 

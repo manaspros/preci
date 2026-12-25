@@ -339,9 +339,13 @@ async fn run_on_copy(
     };
     // Nothing is said about a commit that this computer could not check. Hosted CI does that.
     let short = outcome.report.only_short();
+    let unfinished = outcome.report.only_unfinished();
 
     let signed = match (ticket, result) {
         (Err(why), _) => Err(why),
+        (Ok(_), Some(_)) if short && unfinished => {
+            Err("the checks were not finished when the push stopped waiting.".to_string())
+        }
         (Ok(_), Some(_)) if short => {
             Err("this computer lacked the memory or disk space for it.".to_string())
         }
@@ -667,6 +671,8 @@ fn setup_failed(
         not_started: exec.not_started,
         eval: None,
         quarantined: Vec::new(),
+        on_base: None,
+        central: false,
         quarantine_ends: Default::default(),
         ran_on: None,
         fixable: false,
@@ -685,6 +691,8 @@ fn setup_failed(
         not_started: None,
         eval: None,
         quarantined: Vec::new(),
+        on_base: None,
+        central: false,
         quarantine_ends: Default::default(),
         ran_on: None,
         fixable: false,

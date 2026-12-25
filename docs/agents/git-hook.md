@@ -19,10 +19,9 @@ and changes only which `preci` the hook calls. If the hook no longer calls preci
 replaces it, after copying your version to `replaced/` in preci's config folder. It prints the path.
 `preci remove git-hook` leaves an edited hook in place and says so.
 
-The hook records the path of the `preci` you ran. [Install preci](../getting-started/install.md)
-to a fixed place before `preci add git-hook`. The same
-goes for the agent hooks. If that path goes away, for example after switching Node versions with
-nvm, the hook lets every push through. Run `preci add git-hook` again.
+The hook records the path of the `preci` you ran, and so do the agent hooks. [Install preci](../getting-started/install.md)
+to a fixed place first: one in a `target` folder goes away with the next `cargo clean`. If the path is gone, for example
+after switching Node versions with nvm, the hook lets every push through. Run `preci add git-hook` again.
 
 ## What it does
 
@@ -56,8 +55,8 @@ preci: pushing a commit other than HEAD — not checked (run preci run on it fir
 - A `.preci.yml` that preci cannot use blocks the push. The message names the file and what is wrong.
 - If git refuses the repo because another user owns it, the push is blocked with git's own command to
   trust the folder. With `mode: warn` or `async` the hook only warns.
-- A push goes ahead only when preci knows why it may. If git can't answer, or preci itself breaks or runs
-  past 25 minutes, the push is blocked. preci tries an unreadable file once more before that. The message
+- A push goes ahead only when preci knows why it may. If git can't answer, or preci itself breaks, the
+  push is blocked. preci tries an unreadable file once more before that. The message
   has the reason and the next command.
 - With `mode: warn` or `async` in the `.preci.yml` of the default branch, such an error lets the push go. The
   first thing the hook says is `nothing was checked`. A repo without a `.preci.yml` is the same.

@@ -85,7 +85,7 @@ const MANIFESTS: [&str; 51] = [
 
 /// Whether the file at `path` is one of [`MANIFESTS`], or a list of Python packages such as
 /// `requirements-dev.txt` and `requirements/dev.in`.
-fn is_manifest(path: &str) -> bool {
+pub(crate) fn is_manifest(path: &str) -> bool {
     let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
     let python = (name.starts_with("requirements") || name.starts_with("constraints"))
         || folder.rsplit('/').next() == Some("requirements");
