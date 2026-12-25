@@ -1076,3 +1076,15 @@
 - Decision: no A2A and no ACP. A2A lets agents give each other tasks, and ACP connects an editor with an agent. In both, preci would have to be an agent or sit between the two, and neither one sees a `git push` that the agent runs in its shell. The command line, the git hook and the MCP server reach the same agents without that.
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
+
+## Not known is not "none"
+
+- Date: 2026-12-25
+- Problem: when one git call failed, preci took the default branch, `.preci.yml` on it or the address of the remote for missing. An org repo then had "no checks to run here", and `preci verify` ended with 0. A policy that could not be had ended the same way.
+- Decision: while preci finds out which checks count, "there is none" needs a clear answer: git's silent exit code 1, or its message that the file isn't in that commit. Everything else is an error. `preci run` and `preci verify` end with 1 and say what could not be read.
+- Decision: something here can't be read (git, a saved policy, a login file, the workflows folder) = the push is held. preci does not try again by itself, so the reason is seen.
+- Decision: the server can't be reached or nobody is logged in, and this computer never had a policy = the push goes ahead unverified. Somebody without a login must be able to push, and hosted CI still runs. The hook says that nothing was checked, why, and the next command. No run, no mark and no signed result come from it. A server without a released policy counts the same.
+- Decision: a policy that the server offers and that is refused, such as one with a wrong signature, holds the push when there is no saved one and the repo has no checks of its own.
+- Decision: with checks of its own, or with a saved policy, the repo is checked with those, as before.
+- Limit: a hook still fails open when preci has a problem of its own after the checks are chosen, such as making the clean copy.
+- Affects: `preci_core::git`, `RepoName::read_of_remote`, `preci_client::Current::never_had`, `resolve.rs`, the hooks.

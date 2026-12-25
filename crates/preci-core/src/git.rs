@@ -212,6 +212,25 @@ fn failed(args: &[&str], out: &Output) -> GitError {
     }
 }
 
+/// Whether git has an answer, for a question asked with `--quiet`: it says "there is none" with
+/// exit code 1 and no complaint. Whatever else goes wrong says nothing about the question.
+fn has_answer(args: &[&str], out: &Output) -> Result<bool> {
+    match out.code {
+        0 => Ok(true),
+        1 if !complains(&out.stderr) => Ok(false),
+        _ => Err(failed(args, out)),
+    }
+}
+
+/// Other lines come from `GIT_TRACE`, or are about something else.
+fn complains(stderr: &str) -> bool {
+    let is_one = |line: &str| {
+        let starts = ["fatal: ", "error: ", "warning: ignoring broken ref "];
+        starts.iter().any(|start| line.starts_with(start))
+    };
+    stderr.lines().any(is_one)
+}
+
 fn text(args: &[&str], bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| GitError::NotUtf8 {
         args: args.join(" "),
@@ -346,10 +365,39 @@ impl Repo {
         Ok(self.git_ok(&["rev-parse", "HEAD"])?.trim().to_string())
     }
 
+    /// A setting of git. `Ok(None)` when it is not set, or empty.
+    pub fn setting(&self, name: &str) -> Result<Option<String>> {
+        let args = ["config", "--get", name];
+        let out = self.git(&args)?;
+        if !has_answer(&args, &out)? {
+            return Ok(None);
+        }
+        let value = text(&args, out.stdout)?.trim().to_string();
+        Ok((!value.is_empty()).then_some(value))
+    }
+
+    /// The commit id `HEAD` points at. `Ok(None)` in a repo with no commits yet.
+    pub fn head_if_any(&self) -> Result<Option<String>> {
+        let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        let out = self.git(&args)?;
+        if has_answer(&args, &out)? {
+            return Ok(Some(text(&args, out.stdout)?.trim().to_string()));
+        }
+        // git gives the same silent answer when the file of the branch is damaged.
+        if let Some(branch) = self.current_branch()? {
+            let branch = format!("refs/heads/{branch}");
+            if self.is_branch(&branch)? {
+                return self.commit_of(&branch);
+            }
+        }
+        Ok(None)
+    }
+
     /// The branch to compare against, as a name usable with `merge_base` and `changed_files`.
     /// In order: what `origin/HEAD` names, `origin/main` or `origin/master` (a pushed repo often
     /// has no `origin/HEAD`), the remote branch that the local `main` or `master` follows, that
-    /// local branch, `None`. A remote name that does not resolve to a commit is skipped.
+    /// local branch, `None`. A remote name that does not resolve to a commit is skipped, but one of
+    /// the branches that is there and can't be read is an error.
     pub fn default_branch(&self) -> Result<Option<String>> {
         let args = [
             "symbolic-ref",
@@ -358,20 +406,23 @@ impl Repo {
             "refs/remotes/origin/HEAD",
         ];
         let out = self.git(&args)?;
-        if out.code == 0 {
+        if has_answer(&args, &out)? {
             let name = text(&args, out.stdout)?.trim().to_string();
-            if !name.is_empty() && self.resolves_to_commit(&name)? {
+            if !name.is_empty()
+                && (self.resolves_to_commit(&name)?
+                    || self.is_branch(&format!("refs/remotes/{name}"))?)
+            {
                 return Ok(Some(name));
             }
         }
         for candidate in ["main", "master"] {
-            if self.resolves_to_commit(&format!("refs/remotes/origin/{candidate}"))? {
+            if self.is_branch(&format!("refs/remotes/origin/{candidate}"))? {
                 return Ok(Some(format!("origin/{candidate}")));
             }
         }
         for candidate in ["main", "master"] {
             let refname = format!("refs/heads/{candidate}");
-            if self.resolves_to_commit(&refname)? {
+            if self.is_branch(&refname)? {
                 let upstream = self.remote_upstream(&refname)?;
                 return Ok(Some(upstream.unwrap_or_else(|| candidate.to_string())));
             }
@@ -382,14 +433,10 @@ impl Repo {
     /// The remote branch that the local branch `refname` follows, such as `company/main`, when
     /// it has been fetched.
     fn remote_upstream(&self, refname: &str) -> Result<Option<String>> {
-        let args = ["for-each-ref", "--format=%(upstream)", refname];
-        let out = self.git(&args)?;
-        if out.code != 0 {
-            return Ok(None);
-        }
-        let full = text(&args, out.stdout)?.trim().to_string();
+        let full = self.git_ok(&["for-each-ref", "--format=%(upstream)", refname])?;
+        let full = full.trim().to_string();
         match full.strip_prefix("refs/remotes/") {
-            Some(name) if self.resolves_to_commit(&full)? => Ok(Some(name.to_string())),
+            Some(name) if self.is_branch(&full)? => Ok(Some(name.to_string())),
             _ => Ok(None),
         }
     }
@@ -398,7 +445,7 @@ impl Repo {
     pub fn current_branch(&self) -> Result<Option<String>> {
         let args = ["symbolic-ref", "--quiet", "HEAD"];
         let out = self.git(&args)?;
-        if out.code != 0 {
+        if !has_answer(&args, &out)? {
             return Ok(None);
         }
         let full = text(&args, out.stdout)?;
@@ -407,6 +454,27 @@ impl Repo {
 
     fn resolves_to_commit(&self, name: &str) -> Result<bool> {
         Ok(self.commit_of(name)?.is_some())
+    }
+
+    /// Whether the branch `refname` is there. An error when it is, but its commit can't be read.
+    fn is_branch(&self, refname: &str) -> Result<bool> {
+        if self.resolves_to_commit(refname)? {
+            return Ok(true);
+        }
+        // git gives the same silent answer for a branch whose commit is missing.
+        let named = self.git_ok(&["for-each-ref", "--format=%(refname)", refname])?;
+        // The pattern also finds `main/x`.
+        if named.lines().any(|name| name == refname) {
+            // Fails, and git says why.
+            self.git_ok(&["cat-file", "-e", &format!("{refname}^{{commit}}")])?;
+        }
+        Ok(false)
+    }
+
+    /// The address that a push to `remote` goes to, after `insteadOf`.
+    pub fn push_url(&self, remote: &str) -> Result<String> {
+        let url = self.git_ok(&["remote", "get-url", "--push", remote])?;
+        Ok(url.lines().next().unwrap_or_default().trim().to_string())
     }
 
     /// The commit `rev` names, looking through annotated tags. `Ok(None)` when it names none.
@@ -423,7 +491,9 @@ impl Repo {
         let spec = format!("{rev}^{{{kind}}}");
         let args = ["rev-parse", "--verify", "--quiet", &spec];
         let out = self.git(&args)?;
-        if out.code != 0 {
+        // `HEAD:file` is there, but it is no commit.
+        let other_kind = out.code == 1 && out.stderr.contains("but the object dereferences to");
+        if other_kind || !has_answer(&args, &out)? {
             return Ok(None);
         }
         Ok(Some(text(&args, out.stdout)?.trim().to_string()))
@@ -653,6 +723,12 @@ impl Repo {
             1 if out.stderr.is_empty() => Ok(None),
             _ => Err(failed(&args, &out)),
         }
+    }
+
+    /// Whether `old` is part of the history of `new`, or the same commit.
+    pub fn is_ancestor(&self, old: &str, new: &str) -> Result<bool> {
+        let args = ["merge-base", "--is-ancestor", old, new];
+        has_answer(&args, &self.git(&args)?)
     }
 
     /// The contents of `path` at `rev`. `Ok(None)` when the file does not exist at that rev.

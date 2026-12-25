@@ -203,11 +203,17 @@ impl Outer {
 
 pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let dir = root.join(".github").join("workflows");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    if !dir.is_dir() && !dir.is_symlink() {
         return Ok(vec![]);
+    }
+    let unreadable = |source| DiscoverError::Io {
+        path: ".github/workflows".to_string(),
+        source,
     };
+    let entries = std::fs::read_dir(&dir).map_err(unreadable)?;
+    let entries: Vec<_> = entries.collect::<Result<_, _>>().map_err(unreadable)?;
     let mut files: Vec<String> = entries
-        .filter_map(Result::ok)
+        .into_iter()
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))

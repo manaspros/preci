@@ -344,3 +344,67 @@ fn a_repo_without_commits_inside_counts() {
     assert_ne!(repo.files_id().unwrap(), one);
     assert_ne!(Some(one), repo.tree_of("HEAD").unwrap());
 }
+
+/// A branch that is there but can't be read is not a missing one.
+#[test]
+fn a_broken_default_branch_is_an_error() {
+    let dir = init_repo();
+    git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "x"]);
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    let place = dir.path().join(".git/refs/remotes/origin");
+    std::fs::create_dir_all(&place).unwrap();
+    // Names a commit that isn't here, then nothing at all.
+    for text in ["12".repeat(20) + "\n", String::new()] {
+        std::fs::write(place.join("main"), text).unwrap();
+        let said = repo.default_branch().unwrap_err().to_string();
+        assert!(said.contains("origin/main"), "{said}");
+    }
+    std::fs::remove_file(place.join("main")).unwrap();
+    // Another branch, whose name only starts the same.
+    git(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/main/x", "HEAD"],
+    );
+    assert_eq!(repo.default_branch().unwrap(), Some("main".to_string()));
+}
+
+#[test]
+fn a_repo_without_commits_has_no_head() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    assert_eq!(repo.head_if_any().unwrap(), None);
+    assert_eq!(repo.setting("preci.nothing").unwrap(), None);
+    git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert_eq!(repo.head_if_any().unwrap(), Some(repo.head().unwrap()));
+}
+
+/// `origin/HEAD` names a branch that is there, and its commit is missing. `origin/main` is another
+/// branch, so it is no answer.
+#[test]
+fn a_broken_branch_of_origin_head_is_no_reason_to_take_another() {
+    let dir = init_repo();
+    let p = dir.path();
+    git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(
+        p,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    );
+    let missing = "12".repeat(20) + "\n";
+    std::fs::write(p.join(".git/refs/remotes/origin/trunk"), missing).unwrap();
+    let repo = Repo::discover(p).unwrap().unwrap();
+    let said = repo.default_branch().unwrap_err().to_string();
+    assert!(said.contains("origin/trunk"), "{said}");
+}
+
+#[test]
+fn a_damaged_branch_is_not_a_repo_without_commits() {
+    let dir = init_repo();
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    std::fs::write(dir.path().join(".git/refs/heads/main"), "").unwrap();
+    assert!(repo.head_if_any().is_err());
+}

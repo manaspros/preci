@@ -56,6 +56,8 @@ preci: pushing a commit other than HEAD — not checked (run preci run on it fir
 - A `.preci.yml` that preci cannot use blocks the push. The message names the file and what is wrong.
 - If git refuses the repo because another user owns it, the push is blocked with git's own command to
   trust the folder. With `mode: warn` or `async` the hook only warns.
+- If git can't say which checks count, for example because the default branch can't be read, the push is
+  blocked. The message has git's reason.
 - A push from a bare repo has no files to check. The hook says so and lets it go.
 - If the `preci` binary is missing or preci itself fails, the push goes ahead with
   `preci: internal error, not blocking (see preci doctor)`.
@@ -65,7 +67,9 @@ preci: pushing a commit other than HEAD — not checked (run preci run on it fir
 
 This holds for the hooks of Claude Code and Codex, too. With an `org:` block at stage `report` or `enforce`, a push runs `preci verify`: the checks run on a
 clean copy of the commit and the signed result goes to your server, which posts `preci/verified`.
-If the server can't be reached, the push goes ahead unverified and hosted CI runs. See the
+If the server can't be reached, the push goes ahead unverified and hosted CI runs. The same holds without a
+login. When this computer never had the policy and the repo has no checks of its own, the hook says
+`nothing was checked` and why. A saved policy that can't be read blocks the push. See the
 [self-hosting guide](../getting-started/org-self-host.md).
 
 ## Other hook tools

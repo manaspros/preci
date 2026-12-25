@@ -11,6 +11,7 @@ use preci_core::git::Repo;
 use super::store::fail;
 use crate::output::{OutputMode, current_mode, render, use_color};
 use crate::pipeline::PipelineOpts;
+use crate::resolve::head_of;
 use crate::verify::outbox::{self, Sent};
 use crate::verify::{How, remarks, run_verified_as, save_for_sending};
 
@@ -63,9 +64,12 @@ pub fn verify(args: VerifyArgs) -> i32 {
         fresh: args.fresh,
         unsigned: args.no_submit,
     };
-    let head = repo.head().unwrap_or_default();
-    let run = match super::runtime().block_on(run_verified_as(&repo, &head, opts, how)) {
-        Ok(run) => run,
+    let done = head_of(&repo).and_then(|head| {
+        let run = super::runtime().block_on(run_verified_as(&repo, &head, opts, how))?;
+        Ok((head, run))
+    });
+    let (head, run) = match done {
+        Ok(done) => done,
         Err(e) => return super::run::explain_no_run(&repo, args.run_id.as_deref(), &e),
     };
     let outcome = &run.outcome;

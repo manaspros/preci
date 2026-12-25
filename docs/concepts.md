@@ -282,6 +282,7 @@ How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twi
 - The git hook checks your working tree as it is, including uncommitted changes.
 - `git push --no-verify` skips the git hook.
 - Hooks fail open: if preci itself breaks or runs past 25 minutes, the push goes ahead.
+  Not knowing which checks count is different: when git or a saved policy can't be read, the push is blocked.
 - Checks run directly on your machine, not in a sandbox.
 - A local pass says nothing about other operating systems.
 

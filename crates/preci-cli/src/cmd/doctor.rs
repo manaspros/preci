@@ -557,12 +557,17 @@ fn check_config(repo: Option<&Repo>, now: Option<&Installed>) -> Finding {
     let Some(repo) = repo else {
         return Finding::skipped("config", "checks: skipped (not in a git repo)");
     };
-    match crate::resolve_config(repo) {
-        Ok((config, ..)) if config.checks.is_empty() => Finding::info(
+    match crate::resolve::resolve(repo).map(|r| (r.config, r.no_policy)) {
+        Ok((config, Some(missing))) if config.checks.is_empty() => Finding::bad(
+            "config",
+            "this repo has no checks of its own, and there is no org policy that says which ones count",
+            missing.why,
+        ),
+        Ok((config, _)) if config.checks.is_empty() => Finding::info(
             "config",
             "no checks were found in this repo, so pushes are not checked — add some: preci init",
         ),
-        Ok((config, ..)) => {
+        Ok((config, _)) => {
             let n = config.checks.len();
             let s = if n == 1 { "" } else { "s" };
             let from = if repo.root.join(".preci.yml").exists() {

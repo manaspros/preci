@@ -11,7 +11,7 @@ mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -2233,4 +2233,223 @@ fn without_a_base_nothing_is_signed() {
     let said = c.verify(0, &[]);
     assert!(said.contains("could not be read from `origin`"), "{said}");
     assert!(org.submitted().is_empty());
+}
+
+// ---- what can't be read ---------------------------------------------------------------------
+
+/// A git in which one call fails, first on `PATH`.
+struct FailingGit(TempDir);
+
+impl FailingGit {
+    /// The call with the number `at` fails, counted from 1.
+    fn new(at: usize) -> FailingGit {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("git{}", std::env::consts::EXE_SUFFIX);
+        let path = std::env::var_os("PATH").unwrap();
+        let real = std::env::split_paths(&path)
+            .map(|d| d.join(&name))
+            .find(|p| p.is_file())
+            .unwrap();
+        std::fs::write(dir.path().join("real-git"), real.to_str().unwrap()).unwrap();
+        std::fs::write(dir.path().join("fail-at"), at.to_string()).unwrap();
+        preci_testkit::install_program(preci_stubs::git_path(), dir.path().join(&name));
+        FailingGit(dir)
+    }
+
+    fn put_on_path(&self, cmd: &mut Command) {
+        let path = std::env::var_os("PATH").unwrap();
+        let folders =
+            std::iter::once(self.0.path().to_path_buf()).chain(std::env::split_paths(&path));
+        cmd.env("PATH", std::env::join_paths(folders).unwrap());
+    }
+
+    /// What the call with the number `at` was.
+    fn call(&self, at: usize) -> Option<String> {
+        std::fs::read_to_string(self.0.path().join(format!("call-{at}"))).ok()
+    }
+}
+
+/// Starts `cmd` with its git call number `at` failing.
+fn with_a_failing_call(at: usize, (mut cmd, input): (Command, String)) -> (FailingGit, Child) {
+    let git = FailingGit::new(at);
+    git.put_on_path(&mut cmd);
+    let piped = cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = piped.stderr(Stdio::piped()).spawn().unwrap();
+    // One that ends without reading it is fine.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    (git, child)
+}
+
+/// Lets each git call of `cmd` fail that comes before the clean copy is made, so while preci finds
+/// out which checks count. Gives how it ended every time.
+fn without_one_answer(cmd: impl Fn() -> (Command, String)) -> Vec<String> {
+    let (git, run) = with_a_failing_call(0, cmd());
+    let out = run.wait_with_output().unwrap();
+    let copies = |call: &String| call.contains("--no-replace-objects");
+    let asks = (1..)
+        .map_while(|at| git.call(at))
+        .take_while(|c| !copies(c));
+    let last = asks.count();
+    assert!(
+        git.call(last + 1).is_some(),
+        "no clean copy: {}",
+        text(&out)
+    );
+    let (mut all, mut wrong) = (Vec::new(), Vec::new());
+    let calls: Vec<usize> = (1..=last).collect();
+    // Most of them end early, so a few at once don't wait for each other.
+    for some in calls.chunks(4) {
+        let runs: Vec<_> = some
+            .iter()
+            .map(|at| (at, with_a_failing_call(*at, cmd())))
+            .collect();
+        for (at, (git, run)) in runs {
+            let out = run.wait_with_output().unwrap();
+            let call = git.call(*at).unwrap();
+            let said = text(&out);
+            // The check fails here, so to end with 0 is wrong whatever happened.
+            if out.status.code() == Some(0) {
+                wrong.push(format!("{call}: {said}"));
+            }
+            all.push(said);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    all
+}
+
+#[test]
+fn verify_is_never_green_after_a_git_call_that_failed() {
+    let (_org, c) = Org::with(&enforced(&check("test", 1)));
+    c.push();
+    let all = without_one_answer(|| (c.preci(&["verify", "--no-submit"]), String::new()));
+    let unknown = |said: &&String| said.contains("could not tell which checks count here");
+    let unknown: Vec<_> = all.iter().filter(unknown).collect();
+    assert!(unknown.len() > 5, "{all:#?}");
+    for said in unknown {
+        // One line, that ends with what to do.
+        assert_eq!(said.trim_end().lines().count(), 1, "{said}");
+        assert!(said.trim_end().ends_with("run `preci doctor`."), "{said}");
+        assert!(said.contains("made to fail"), "{said}");
+    }
+}
+
+#[test]
+fn a_push_is_held_when_git_could_not_say_which_checks_count() {
+    let (_org, c) = Org::with(&enforced(&check("test", 1)));
+    c.push();
+    let all = without_one_answer(|| c.hook_command());
+    let held = |said: &&String| said.contains("could not tell which checks count here");
+    assert!(all.iter().filter(held).count() > 5, "{all:#?}");
+}
+
+/// The branch is there, but the commit that it names is not: nobody knows what its `.preci.yml`
+/// says.
+#[test]
+fn a_default_branch_that_cannot_be_read_is_not_a_missing_one() {
+    let (_org, c) = Org::with(&enforced(&check("test", 1)));
+    c.push();
+    std::fs::write(
+        c.path().join(".git/refs/remotes/origin/main"),
+        format!("{}\n", "12".repeat(20)),
+    )
+    .unwrap();
+    let said = c.verify(1, &[]);
+    assert!(said.contains("could not tell which checks count"), "{said}");
+    let said = c.hook(2);
+    assert!(said.contains("nothing could be checked"), "{said}");
+}
+
+/// The org's saved policy on this computer.
+fn saved_policy(c: &Clone) -> PathBuf {
+    let config = c.preci(&[]);
+    let (_, dir) = config
+        .get_envs()
+        .find(|(name, _)| *name == "PRECI_CONFIG_DIR")
+        .unwrap();
+    let folder = Path::new(dir.unwrap()).join("preci/bundles");
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap()
+}
+
+#[test]
+fn a_saved_policy_that_cannot_be_read_holds_the_push() {
+    let (mut org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    let file = saved_policy(&c);
+    let whole = std::fs::read(&file).unwrap();
+    // Half replaced: the server still has it.
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    c.verify(0, &[]);
+    org.only();
+
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    org.fake.stop();
+    let said = c.verify(1, &[]);
+    assert!(
+        said.contains("doesn't know which checks count here"),
+        "{said}"
+    );
+    assert!(said.contains("can't be read"), "{said}");
+    assert!(said.trim_end().ends_with("run `preci doctor`."), "{said}");
+    let said = c.hook(2);
+    assert!(said.contains("can't be read"), "{said}");
+}
+
+/// Somebody without a login, or with a server that is down, must be able to push. Nothing says that
+/// it passed.
+#[test]
+fn without_any_policy_a_push_goes_ahead_and_says_that_nothing_was_checked() {
+    let mut org = Org::new();
+    org.release(1, &enforced(&check("test", 0)));
+    let c = Clone::new(&org.block());
+    c.push();
+    let nobody = tempfile::tempdir().unwrap();
+    let no_login = |cmd: &mut Command| {
+        cmd.env("PRECI_CONFIG_DIR", nobody.path());
+    };
+    let verify = |set: &dyn Fn(&mut Command)| {
+        let mut cmd = c.preci(&["verify"]);
+        set(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        text(&out)
+    };
+    let said = c.hook_with(0, no_login);
+    assert!(said.contains("nothing was checked"), "{said}");
+    assert!(said.contains("Run `preci login`"), "{said}");
+    let said = verify(&no_login);
+    assert!(
+        said.contains("doesn't know which checks count here"),
+        "{said}"
+    );
+    assert!(said.trim_end().ends_with("Run `preci login`."), "{said}");
+
+    org.fake.stop();
+    let said = c.hook(0);
+    assert!(said.contains("nothing was checked"), "{said}");
+    assert!(said.contains("could not be reached"), "{said}");
+    assert!(verify(&|_| {}).contains("could not be reached"));
+    let out = c.preci(&["run", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let said = text(&c.preci(&["doctor"]).output().unwrap());
+    assert!(!said.contains("no checks were found"), "{said}");
+    assert!(
+        said.contains("there is no org policy that says which"),
+        "{said}"
+    );
+    assert!(c.outbox().is_empty());
+    assert!(org.submitted().is_empty());
+}
+
+/// There is no org and there are no checks: that is known, so nothing changes here.
+#[test]
+fn a_repo_without_org_and_checks_is_as_before() {
+    let c = Clone::new("version: 1\n");
+    let said = c.verify(0, &[]);
+    assert!(said.contains("no checks to run here"), "{said}");
+    assert_eq!(c.hook(0), "");
 }

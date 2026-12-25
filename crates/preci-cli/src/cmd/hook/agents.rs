@@ -553,7 +553,8 @@ fn pre_push(refs: &str, remote: Option<&str>) -> Result<HookResponse, BackendErr
 /// `None`: they can't run this way.
 fn within(patience: std::time::Duration, mode: Mode, refs: &str) -> Result<Option<Within>, String> {
     // A signed run starts over each time.
-    let Some(repo) = super::repo_at(None)? else {
+    // When git can't tell, the usual run says so.
+    let Ok(Some(repo)) = super::repo_at(None) else {
         return Ok(None);
     };
     if crate::verify::wanted(&repo).unwrap_or(true) || crate::machine::inside_a_check() {

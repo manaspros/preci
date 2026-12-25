@@ -317,6 +317,12 @@ preci signoff --clear
 
 ## Org server
 
+### `doesn't know which checks count here`
+
+The repo belongs to an org, has no checks of its own, and there is no policy to look in. Nothing was checked.
+The rest of the line says why. `preci verify` ends with 1. A push goes ahead when you aren't logged in or the server
+doesn't answer, because hosted CI still runs. It is blocked when something on your computer can't be read.
+
 ### `, so hosted CI will run the checks`
 
 The checks passed, but the server got no signed result. The rest of the line says why, mostly that you aren't
