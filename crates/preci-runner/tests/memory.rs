@@ -208,7 +208,9 @@ async fn a_limit_holds_for_what_a_line_of_a_shell_text_starts() {
 /// would take.
 async fn passes_on_the_second_try() {
     let room = Room::new();
-    let mut def = check(&["--allocate-mb-per-worker", "60"]);
+    // It holds what it took for a while: where the system sets no limit, preci only looks twice a
+    // second, and a tool that is gone by then was never too large.
+    let mut def = check(&["--allocate-mb-per-worker", "60", "--sleep-ms", "3000"]);
     let cores = preci_runner::machine::cores() as u64;
     if cores < 4 {
         return;
