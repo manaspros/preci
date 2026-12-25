@@ -113,7 +113,7 @@ The same schema is in [`schemas/policy.schema.json`](../../schemas/policy.schema
 | `overridable` | list of `run`, `shell`, `cwd`, `env`, `timeout`, `depends_on`, `paths`, `report`, `parser`, `rerun_failed`, `required`, `where`, `os`, `kind`, `replaces`, `eval`, `host`, `when`, `fix`, `memory` | `[]` | The fields of this check that lower files may change. |
 | `parser` | `tsc`, `pytest`, `mypy`, `golangci-lint`, `generic` | none | A text parser, for tools without a structured report. |
 | `paths` | list of string | `[]` | Globs, counted from the repo root, in which `*` also matches `/`. The check is skipped when none of them match a changed file. |
-| `replaces` | list of string | `[]` | Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. |
+| `replaces` | list of string | `[]` | Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. With a step, as in `ci.yml/test: npm test`, it says that this check does the same as that step, so that GitHub can skip the job after a passing run here (`preci hosted`). |
 | `report` | `format` and `path` | none | A structured report the check writes. |
 | `required` | `true` or `false` | `true` | A failing required check fails the run. Defaults to true. |
 | `rerun_failed` | whole number | none | Re-runs of failed tests, used to spot flaky tests. Defaults to 1 for `kind: test`, else 0. |

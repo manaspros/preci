@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::{Args, Subcommand, ValueEnum};
 use preci_agents::claude::hook::{
     BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, LeftOut, Matched, RUN_TIMEOUT,
-    RunSummary, Sends, StopStatus, guarded, holds_push, match_pre_tool_use, pre_tool_use,
+    RunSummary, StopStatus, guarded, holds_push, match_pre_tool_use, pre_tool_use,
     pre_tool_use_in_claude, stop,
 };
 use preci_core::config::{Config, ConfigError, Mode, Trigger, parse_config};
@@ -27,6 +27,7 @@ use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full
 use crate::resolve::{Blocked, Resolved, has_approved, resolve_for_push};
 
 mod agents;
+mod memory;
 
 #[derive(Args, Debug)]
 pub struct HookArgs {
@@ -70,6 +71,8 @@ pub enum ClaudeEvent {
     Stop,
     /// Background companion of `pre-tool-use` for `mode: async`.
     Rewake,
+    /// Before a shell command: start a build or a test with `preci --`.
+    Memory,
 }
 
 pub fn hook(args: HookArgs) -> i32 {
@@ -90,9 +93,20 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
     let stdin = read_stdin();
     let shared = match claude.event {
         ClaudeEvent::Stop => agents::CodexEvent::Stop,
-        ClaudeEvent::PreToolUse | ClaudeEvent::Rewake => agents::CodexEvent::PreToolUse,
+        ClaudeEvent::PreToolUse | ClaudeEvent::Rewake | ClaudeEvent::Memory => {
+            agents::CodexEvent::PreToolUse
+        }
     };
     let guest = agents::Guest::of(&stdin);
+    if claude.event == ClaudeEvent::Memory {
+        // Another agent that loads these hooks has its own rules for commands, and preci can't
+        // read them.
+        return if guest.is_some() {
+            0
+        } else {
+            memory::hook(&stdin)
+        };
+    }
     match guest {
         // Only Claude Code waits for this one.
         Some(_) if claude.event == ClaudeEvent::Rewake => return 0,
@@ -124,6 +138,7 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
             quiet_panics();
             guarded(HOOK_TIMEOUT, move || stop(&stdin, &CliBackend))
         }
+        ClaudeEvent::Memory => HookResponse::pass(),
         ClaudeEvent::Rewake => {
             let Some(mut m) = match_pre_tool_use(&stdin) else {
                 return 0;
@@ -497,85 +512,43 @@ impl HookBackend for CliBackend {
         Some(LeftOut { text, holds: false })
     }
 
-    /// Signoff, step one: add the `Preci-Verified` trailer while the agent's `git push` is still
-    /// held (the amend must come before git picks the commit to send), then start the poster
-    /// that posts the status once the amended commit is on the remote.
+    /// Tell GitHub which hosted jobs passed here, and with signoff start the poster of the commit
+    /// status, which waits until the commit is on the remote.
     fn after_green_push(
         &self,
         cwd: Option<&Path>,
         push: &Matched,
     ) -> Result<Option<String>, String> {
-        if !preci_agents::settings::load_default().signoff || signs_results(cwd) {
-            return Ok(None);
+        let mut said: Vec<String> = self.tell_github(cwd, push).into_iter().collect();
+        if preci_agents::settings::load_default().signoff && !signs_results(cwd) {
+            if push.settled {
+                // Signoff never changes what the hook decides: its failures are logged, not raised.
+                match self.sign_off(cwd, push.remote.as_deref()) {
+                    Ok(note) => said.extend(note),
+                    Err(cause) => log_error("signoff", cwd, "PreToolUse", &cause),
+                }
+            } else {
+                said.push("preci: not marked: something runs before the push and can change the commit. To get the mark, run `git push` on its own.".into());
+            }
         }
-        if !push.settled {
-            return Ok(Some(
-                "preci: not marked: something runs before the push and can change the commit. To get the mark, run `git push` on its own.".into(),
-            ));
-        }
-        // Signoff never changes what the hook decides: its failures are logged, not raised.
-        Ok(self.signoff_before_push(cwd, push).unwrap_or_else(|cause| {
-            log_error("signoff", cwd, "PreToolUse", &cause);
-            None
-        }))
+        Ok((!said.is_empty()).then(|| said.join("\n")))
     }
 
-    /// Also without signoff: a mark can come from another computer, or from before it was off.
-    fn old_mark(&self, cwd: Option<&Path>, push: &Matched) -> Option<LeftOut> {
-        use preci_agents::signoff::{
-            Mark, OffOutcome, is_pushed, mark_of, marked_branches, take_mark_off,
-        };
+    fn before_pull_request(&self, cwd: Option<&Path>) -> Option<LeftOut> {
+        crate::hosted_mark::before_pull_request(&repo_at(cwd).ok()??)
+    }
+
+    fn before_push(&self, cwd: Option<&Path>, push: &Matched) -> Option<String> {
+        if crate::hosted_mark::looked() {
+            return None;
+        }
         let repo = repo_at(cwd).ok()??;
+        // Else the git hook does it a moment later.
+        if !crate::hosted_mark::wanted(&repo) || git_hook_works(&repo) {
+            return None;
+        }
         let head = repo.head().ok()?;
-        let held = |text| Some(LeftOut { text, holds: true });
-        let every = push.sends == Sends::Every || (push.sources.is_empty() && pushes_more(&repo));
-        let mut sends_head = every || push.sources.is_empty();
-        let names = match every {
-            true => marked_branches(&repo).unwrap_or_default(),
-            false => push.sources.clone(),
-        };
-        for name in &names {
-            let Some(commit) = repo.commit_of(name).ok().flatten() else {
-                // A variable, or a branch that the command makes first.
-                sends_head = true;
-                continue;
-            };
-            if commit == head {
-                sends_head = true;
-            } else if has_old_mark(&repo, &commit) && !is_pushed(&repo, &commit).unwrap_or(false) {
-                return held(held_for_mark(
-                    &format!("The last commit of `{name}`"),
-                    &format!("Check it out with `git switch {name}`, then push it from there"),
-                ));
-            }
-        }
-        if !sends_head {
-            return None;
-        }
-        // `git commit --amend --no-edit && git push` takes a good mark along to other files.
-        let marked = mark_of(&repo, &head).is_ok_and(|mark| mark != Mark::None);
-        if !(has_old_mark(&repo, &head) || (marked && !push.settled)) {
-            return None;
-        }
-        match take_mark_off(&repo, &push.sources, false) {
-            Ok(OffOutcome::Off) => Some(LeftOut {
-                text: "preci: took an old `Preci-Verified:` line off the last commit, because no passing run checked exactly its files. Hosted CI checks it.\n".into(),
-                holds: false,
-            }),
-            Ok(OffOutcome::Pushed) => None,
-            Ok(OffOutcome::Stuck(_)) if !push.settled => held(held_for_mark(
-                "The last commit",
-                "The command can take that line along to other files. Run what comes before the push first, then `git push` on its own",
-            )),
-            Ok(OffOutcome::Stuck(how)) => held(held_for_mark("The last commit", &how)),
-            Err(e) => {
-                log_error("signoff", cwd, "PreToolUse", &e.to_string());
-                held(held_for_mark(
-                    "The last commit",
-                    "git could not change the message. To see why, run `preci signoff --clear`",
-                ))
-            }
-        }
+        crate::hosted_mark::forget(&repo, &[head], push.remote.as_deref())
     }
 }
 
@@ -634,8 +607,20 @@ fn pushes_more(repo: &Repo) -> bool {
     !default.is_ok_and(|text| text != "matching") || !remotes.is_ok_and(|text| text.is_empty())
 }
 
-/// True where the org server gets signed results. Signoff is off there: its trailer would change
-/// the commit that was signed.
+/// Whether git calls preci itself before a push from `repo`.
+fn git_hook_works(repo: &Repo) -> bool {
+    let ctx = super::add::install_ctx().map(|ctx| preci_agents::InstallCtx {
+        repo: Some(repo.clone()),
+        ..ctx
+    });
+    let state = ctx
+        .ok()
+        .and_then(|ctx| crate::install_state::look(&ctx).ok());
+    state.is_some_and(|now| now.part("git-hook").works)
+}
+
+/// True where the org server gets signed results. Signoff is off there: the signed
+/// result says more.
 fn signs_results(cwd: Option<&Path>) -> bool {
     let Ok(Some(repo)) = repo_at(cwd) else {
         return false;
@@ -644,53 +629,50 @@ fn signs_results(cwd: Option<&Path>) -> bool {
 }
 
 impl CliBackend {
-    /// Returns why the commit got no mark, if there is something to say.
-    fn signoff_before_push(
-        &self,
-        cwd: Option<&Path>,
-        push: &Matched,
-    ) -> Result<Option<String>, String> {
-        use preci_agents::signoff::{TrailerOutcome, default_push_remote, maybe_add_trailer};
+    /// Tell GitHub which hosted jobs passed here, unless the git hook does it a moment later.
+    fn tell_github(&self, cwd: Option<&Path>, push: &Matched) -> Option<String> {
+        let repo = repo_at(cwd).ok()??;
+        if !crate::hosted_mark::wanted(&repo) {
+            return None;
+        }
+        if git_hook_works(&repo) {
+            return None;
+        }
+        if !push.settled || !push.alone {
+            return Some("preci: GitHub runs all jobs of this push, because the command does more than push. To skip there what passed here, run `git push` on its own.".into());
+        }
+        let branch = repo.current_branch().ok()??;
+        let sends = |name: &String| *name == branch || matches!(name.as_str(), "HEAD" | "@");
+        if !push.sources.is_empty() && !push.sources.iter().any(sends) {
+            return None;
+        }
+        crate::hosted_mark::before_push(&repo, &[branch], push.remote.as_deref())
+    }
+
+    /// Start the poster of the commit status, only when the run vouches for this exact, clean HEAD.
+    /// Returns why not, if there is something to say.
+    fn sign_off(&self, cwd: Option<&Path>, remote: Option<&str>) -> Result<Option<String>, String> {
+        use preci_agents::signoff::{
+            WhyNot, default_push_remote, is_pushed, not_committed_note, why_not,
+        };
         let Some(repo) = repo_at(cwd)? else {
             return Ok(None);
         };
-        let Some((report, config)) = run_of(&repo, "HEAD")? else {
+        // It got its status when it was first pushed.
+        if is_pushed(&repo, "HEAD").map_err(|e| e.to_string())? {
             return Ok(None);
-        };
-        let outcome =
-            maybe_add_trailer(&repo, &report, &config, &push.sources).map_err(|e| e.to_string())?;
-        let mut note = None;
-        match outcome {
-            TrailerOutcome::Added | TrailerOutcome::SkippedAlreadyPresent => {}
-            // The run is good, only the message stays. The status needs no amend.
-            TrailerOutcome::SkippedTied(_) => note = outcome.note(),
-            // It was signed off when it was first pushed.
-            TrailerOutcome::SkippedAlreadyPushed => return Ok(None),
-            other => return Ok(other.note()),
         }
-        let sha = repo.head().map_err(|e| e.to_string())?;
-        let remote = push.remote.clone();
-        let remote = remote.unwrap_or_else(|| default_push_remote(&repo));
-        super::signoff::spawn_status_post(&repo, &sha, &remote)?;
-        Ok(note)
-    }
-
-    /// Signoff for the git pre-push hook, which cannot amend (git has already chosen the commit
-    /// to send): only start the poster, and only when the run vouches for this exact, clean HEAD.
-    fn signoff_from_pre_push(&self, remote: Option<&str>) -> Result<Option<String>, String> {
-        use preci_agents::signoff::{TrailerOutcome, default_push_remote, why_not};
-        let Some(repo) = repo_at(None)? else {
-            return Ok(None);
-        };
         let head = repo.head().map_err(|e| e.to_string())?;
         let Some((report, config)) = run_of(&repo, "HEAD")? else {
             return Ok(None);
         };
+        let why = why_not(&repo, &report, &config, &head).map_err(|e| e.to_string())?;
         let left = repo.not_committed().map_err(|e| e.to_string())?;
-        if !left.is_empty() {
-            return Ok(TrailerOutcome::SkippedDirtyTree(left).note());
+        // Files that are left over are the reason for other files, and say more.
+        if !left.is_empty() && !matches!(why, Some(WhyNot::NotRun(_) | WhyNot::LeftOut(_))) {
+            return Ok(Some(not_committed_note(&left)));
         }
-        if let Some(why) = why_not(&repo, &report, &config, &head).map_err(|e| e.to_string())? {
+        if let Some(why) = why {
             return Ok(why.note());
         }
         let remote = remote.map_or_else(|| default_push_remote(&repo), str::to_string);
@@ -940,39 +922,6 @@ pub(crate) fn run_of(repo: &Repo, commit: &str) -> Result<Option<(RunReport, Con
     let run = runs.swap_remove(runs.iter().position(same).unwrap_or(0));
     let config = resolve_for_push(repo).map_err(|e| format!("{e:#}"))?.config;
     Ok(Some((run, config)))
-}
-
-/// Whether hosted CI must not skip `commit`, although it has a mark with the id of its files: the
-/// newest run of these files found something. One that says nothing changes nothing.
-fn failed_since(repo: &Repo, commit: &str) -> bool {
-    let Ok(Some((run, config))) = run_of(repo, commit) else {
-        return false;
-    };
-    let files = repo.tree_of(commit).ok().flatten();
-    files.is_some()
-        && run.tree == files
-        && !run.only_short()
-        && !matches!(
-            preci_agents::signoff::why_not(repo, &run, &config, commit),
-            Ok(None)
-        )
-}
-
-/// Whether `commit` has a mark that must not go out.
-fn has_old_mark(repo: &Repo, commit: &str) -> bool {
-    use preci_agents::signoff::{Mark, mark_of};
-    match mark_of(repo, commit) {
-        Ok(Mark::None) | Err(_) => false,
-        Ok(Mark::Old) => true,
-        Ok(Mark::Current) => failed_since(repo, commit),
-    }
-}
-
-/// Said when a push is held for a mark. `what` names the commit, `how` ends without a full stop.
-fn held_for_mark(what: &str, how: &str) -> String {
-    format!(
-        "preci: this push was stopped. {what} says `Preci-Verified:`, but no passing run checked exactly its files, and hosted CI skips a commit with that line. {how}.\n"
-    )
 }
 
 /// The passing runs that cover every check of `config`. A run of only some checks

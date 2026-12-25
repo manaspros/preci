@@ -211,6 +211,15 @@ pub(crate) async fn run_resolved(
     }
     let on_no_resources = crate::machine::on_no_resources(repo, &config, compliance);
     let mut selected: IndexMap<String, CheckDef> = config.checks.clone();
+    // They stand in for steps on GitHub, which have this. It is part of what a result is about.
+    let workflows = crate::cmd::hosted::workflow_texts(repo);
+    for name in
+        preci_discover::skip::stand_ins(&repo.root, &workflows, &config, crate::hosted_mark::here())
+    {
+        if let Some(def) = selected.get_mut(&name) {
+            def.env.entry("CI".into()).or_insert_with(|| "true".into());
+        }
+    }
     if !opts.only.is_empty() {
         for name in &opts.only {
             if let Some(off) = off.iter().find(|off| off.name == *name) {
@@ -944,7 +953,11 @@ impl Ctx<'_> {
         ran.extend(from_hosts.ran);
         ran.sort_by_key(|r| self.selected.get_index_of(&r.name));
         for entry in &ran {
+            // Without enough memory the first try can have ended for a reason of its own, so a pass
+            // of the second one isn't proof for the next run.
+            let retried = entry.resources.as_ref().is_some_and(|r| r.retried);
             if entry.clean_pass
+                && !retried
                 && self.opts.at.is_none()
                 && let Some(hash) = hashes.get(&entry.name)
                 && let Some(now) = &after

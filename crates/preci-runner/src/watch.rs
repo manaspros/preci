@@ -84,7 +84,7 @@ fn group_now(group: u32) -> Option<u64> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn group_now(group: u32) -> Option<u64> {
-    let mut cmd = preci_core::proc::command("ps");
+    let mut cmd = preci_core::proc::system("ps");
     cmd.args(["-axo", "pgid=,rss="]);
     Some(sum_of_ps(&crate::machine::told_by(&mut cmd)?, group))
 }
@@ -235,7 +235,7 @@ fn largest_programs() -> Vec<String> {
     return largest(crate::win32::programs().into_iter());
     #[cfg(unix)]
     {
-        let mut cmd = preci_core::proc::command("ps");
+        let mut cmd = preci_core::proc::system("ps");
         cmd.args(["-axo", "rss=,comm="]);
         let text = crate::machine::told_by(&mut cmd).unwrap_or_default();
         largest(text.lines().filter_map(of_ps))

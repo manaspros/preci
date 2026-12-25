@@ -209,6 +209,31 @@ fn the_second_try_leaves_no_pass_behind() {
     assert!(!all(&out).contains("\"cached\""), "{}", all(&out));
 }
 
+/// Nor is it one when the computer ran out of memory and the check passed after that.
+#[test]
+fn a_second_try_for_lack_of_memory_leaves_no_pass_behind() {
+    let tool = fake_tool_path().to_string_lossy().replace('\\', "/");
+    let script = format!(
+        "if [ -f DIR/once ]; then exit 0; fi; touch DIR/once; exec {tool} --allocate-mb 260 --sleep-ms 60000"
+    );
+    let place = Place::new(
+        "",
+        &format!("  unit:\n    run: [git, \"-c\", \"alias.p=!{script}\", p]\n"),
+    );
+    place.computer(16_000, 200);
+    let json = |place: &Place| {
+        let out = place.preci(&["run", "--json"]).output().unwrap();
+        let read = serde_json::from_slice::<serde_json::Value>(&out.stdout);
+        read.unwrap_or_else(|_| panic!("{}", all(&out)))["checks"][0].clone()
+    };
+    let first = json(&place);
+    assert_eq!(first["resources"]["retried"], true, "{first}");
+    assert_eq!(first["status"], "passed", "{first}");
+    place.computer(16_000, 12_000);
+    let second = json(&place);
+    assert_eq!(second["status"], "passed", "{second}");
+}
+
 #[test]
 fn nothing_that_depends_on_the_failed_check_runs() {
     let script = "if [ -f DIR/once ]; then exit 0; fi; touch DIR/once; echo MemoryError; exit 1";

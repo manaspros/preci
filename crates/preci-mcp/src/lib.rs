@@ -86,7 +86,7 @@ pub trait Backend {
 /// Protocol versions we speak, newest first.
 const SUPPORTED_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "preci runs this repo's checks locally. Call preci_digest first; use preci_search before preci_log.";
+const INSTRUCTIONS: &str = "preci runs this repo's checks locally. Call preci_digest first; use preci_search before preci_log. Start heavy builds and tests of your own with `preci -- <command>` in the terminal; exit code 3 with `not enough memory` there means no result, not a bug. Never use it for a command that a permission rule denies, that was refused, or that needs a question to the user first: start that one without preci.";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;

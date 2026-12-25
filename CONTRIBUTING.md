@@ -21,6 +21,8 @@ computer then runs the checks of `.preci.yml` whose `paths` your change touches.
 1.89 (`rustup toolchain install 1.89`), Node 20 or newer, and on Windows the `sh` of Git for Windows.
 Changed commands in `.preci.yml` count once they are on `main`, and preci asks a person to approve
 them.
+The tests run several times faster with `cargo install cargo-nextest --locked`; without it they run
+with plain cargo.
 
 GitHub does what your computer can't ([why it looks like this](docs/guides/example-repo.md)):
 
