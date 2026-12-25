@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use preci_core::config::{CheckKind, ReportFormat};
-use preci_core::report::{CheckResult, CheckStatus, Novelty, RunId, RunReport};
+use preci_core::report::{CheckResult, CheckStatus, Novelty, OnBase, RunId, RunReport};
 use preci_digest::parse::{ParseInput, parse_in};
 use preci_digest::{fallback_failures, output, render_agent, render_agent_with_logs};
 
@@ -887,6 +887,61 @@ fn a_quoted_output_keeps_the_hint_and_the_build_host() {
         let report = run(vec![ran]);
         for shown in [render_agent_with_logs(&report), render_agent(&report)] {
             says(&shown, &["may have run out of memory", "bigbox"]);
+        }
+    }
+}
+
+/// The skill tells agents to look for these lines, so each is a line of its own in every form.
+#[test]
+fn whether_the_push_goes_ahead_is_a_line_of_its_own_in_every_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = |name: &str, kind: CheckKind, text: &str| {
+        let log = dir.path().join(format!("{name}.log"));
+        std::fs::write(&log, text).unwrap();
+        let mut c = check(kind, &log, None, "/repo");
+        c.name = name.into();
+        for f in &mut c.failures {
+            f.novelty = Novelty::BaseFailing;
+        }
+        c
+    };
+    let lint = CheckKind::Typecheck;
+    let tsc = "src/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+    let crash = "MemoryError\n";
+    let long: String = (0..400)
+        .map(|i| format!("Fatal error: step {i} of the compiler crashed\n"))
+        .collect();
+    let forms = [
+        vec![made("one", lint, crash)],
+        vec![made(
+            "lines",
+            lint,
+            "Fatal error: crashed\nno more to say\n",
+        )],
+        vec![made("listed", lint, tsc)],
+        vec![made("lines", lint, &long)],
+        vec![
+            made("lines", lint, "Fatal error: a\nb\n"),
+            made("listed", lint, tsc),
+        ],
+    ];
+    for checks in forms {
+        for old in [false, true] {
+            let mut checks = checks.clone();
+            let wanted = if old {
+                checks
+                    .iter_mut()
+                    .for_each(|c| c.on_base = Some(OnBase::Same));
+                "The push goes ahead."
+            } else {
+                "The push is held."
+            };
+            let report = run(checks);
+            for shown in [render_agent_with_logs(&report), render_agent(&report)] {
+                let whole = shown.lines().filter(|l| *l == wanted).count();
+                assert_eq!(whole, 1, "{wanted}\n{shown}");
+                assert!(!shown.contains(".."), "{shown}");
+            }
         }
     }
 }

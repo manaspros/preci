@@ -677,7 +677,9 @@ fn layout<'a>(
     if let Some(quote) = only_quote {
         if quote.one_line().is_none() {
             let title = quote.title(true);
-            header.push_str(&format!(". {}: {title}", units[0].label));
+            // A second line of the head is a sentence that stays whole: the decision about the push.
+            let gap = if header.contains('\n') { "\n" } else { ". " };
+            header.push_str(&format!("{gap}{}: {title}", units[0].label));
         }
         footer.clear();
     }
