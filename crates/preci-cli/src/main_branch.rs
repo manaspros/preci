@@ -783,6 +783,7 @@ fn try_again(here: &Here, why: &str) -> String {
         "terminal prompts disabled",
         "could not read Username",
         "could not read Password",
+        "unable to get password",
         "Authentication failed",
         "Cannot prompt",
         "interactivity has been disabled",
@@ -1122,6 +1123,9 @@ mod tests {
         assert!(next(github, login).contains("`gh auth setup-git`"));
         let other = next("https://git.acme.test/app.git", login);
         assert!(other.contains("credential.helper"), "{other}");
+        // As git says it on Linux, when it may ask nobody.
+        let none = next(github, "fatal: unable to get password from user");
+        assert!(none.contains("`gh auth setup-git`"), "{none}");
         let ssh = "git@github.com: Permission denied (publickey).";
         assert!(next("git@github.com:acme/app", ssh).contains("`ssh-add`"));
         let gone = next(github, "fatal: unable to access: Could not resolve host");

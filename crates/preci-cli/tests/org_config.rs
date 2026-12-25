@@ -245,6 +245,18 @@ fn assert_asks(c: &Clone, command: &str) {
     assert!(said.trim_end().ends_with("preci approve policy"), "{said}");
 }
 
+/// The newer command waits, and the checks approved earlier ran instead.
+fn assert_runs_the_earlier(c: &Clone) {
+    let out = c.run();
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains("newer checks from origin/main wait"),
+        "{said}"
+    );
+    assert!(said.contains("preci approve policy"), "{said}");
+}
+
 // ---- which checks run, and the label --------------------------------------------------------
 
 #[test]
@@ -731,8 +743,7 @@ fn changed_base_config_needs_approval() {
         std::fs::remove_dir_all(c.path().join(".git/preci/runs")).unwrap();
         c.write(".preci.yml", &changed);
         c.commit_on_main();
-        assert_asks(&c, "preci-fake-tool");
-        assert_nothing_ran(&c);
+        assert_runs_the_earlier(&c);
         c.approved();
         let out = c.run();
         assert_ne!(out.status.code(), Some(2), "{}", text(&out));
@@ -815,8 +826,7 @@ fn a_local_repair_of_a_broken_base_config_still_asks() {
     std::fs::remove_dir_all(c.path().join(".git/preci/runs")).unwrap();
     assert!(text(&c.run()).contains("not a valid glob"));
     c.write(".preci.yml", &yml("2", "**"));
-    assert_asks(&c, "--stdout-lines 2");
-    assert_nothing_ran(&c);
+    assert_runs_the_earlier(&c);
     // A repair of the glob alone brings no new command.
     c.write(".preci.yml", &yml("1", "**"));
     let out = c.run();

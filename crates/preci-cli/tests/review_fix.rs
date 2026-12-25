@@ -378,20 +378,21 @@ fn a_command_approved_as_a_fix_is_not_approved_as_a_check() {
 #[test]
 fn a_new_fix_command_waits_for_a_person() {
     let w = with_remote();
+    // It would leave a file behind.
     let other = format!(
-        "[\"{}\", --stdout-lines, \"1\", --write-file, a.txt, --from, good.txt]",
+        "[\"{}\", --write-file, proof.txt, --from, good.txt]",
         tool()
     );
     pulled(&w, &yml(&other));
     for args in [&["fix", "fmt"][..], &["run", "--agent"]] {
         let out = w.command(args).output().unwrap();
-        assert_ne!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+        // The checks approved earlier run as a whole, with their `fix`.
         assert!(
             text(&out).contains("preci approve policy"),
             "{args:?}: {}",
             text(&out)
         );
-        assert_eq!(w.read("a.txt").as_deref(), Some(BAD), "{args:?}");
+        assert_eq!(w.read("proof.txt"), None, "{args:?}: {}", text(&out));
     }
 }
 
