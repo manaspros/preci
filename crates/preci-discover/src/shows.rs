@@ -190,7 +190,18 @@ impl Reader<'_> {
     fn text(&mut self, folder: &str, text: &str, manager: &str) {
         self.judge(folder, text, manager);
         let mut folder = folder.to_string();
-        for piece in verdict::pieces(text) {
+        // The folders to go back to where a `(` ends.
+        let mut folders: Vec<String> = vec![];
+        let ends = ['\n', ';', '&', '|', ')', '(', '`'];
+        let mut before = None;
+        for part in text.split_inclusive(ends) {
+            match before {
+                Some('(') => folders.push(folder.clone()),
+                Some(')') => folder = folders.pop().unwrap_or(folder),
+                _ => {}
+            }
+            before = part.chars().last();
+            let piece = part.trim_end_matches(ends).trim();
             if self.read.commands.len() >= MOST_COMMANDS {
                 self.read.whole = false;
                 return;
@@ -596,13 +607,18 @@ impl Reader<'_> {
     }
 
     fn whole_file(&mut self, folder: &str, path: &str, text: &str) {
+        let first = text.lines().next().unwrap_or("");
+        // `#!/usr/bin/env ruby`
+        let other = first.starts_with("#!") && !first.contains("sh");
         let lines: Vec<&str> = text.lines().filter(|l| !is_comment(l)).collect();
         let text = lines.join("\n");
         if !self.show(path, &text) {
             return;
         }
         let shell = path.ends_with(".sh")
-            || (!path.rsplit('/').next().unwrap_or(path).contains('.') && !path.ends_with("file"));
+            || (!other
+                && !path.rsplit('/').next().unwrap_or(path).contains('.')
+                && !path.ends_with("file"));
         if shell {
             self.text(folder, &text, "npm");
         } else if let Some((why, line)) = verdict::harm_anywhere(&text) {

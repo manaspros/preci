@@ -353,5 +353,20 @@ fn ordinary_checks_run_here() {
     let (unasked, refused) = common::unasked_and_refused(&steps);
     assert!(refused.is_empty(), "{refused:#?}");
     // Most of them are only offered. These run.
-    assert_eq!(unasked, [""; 0]);
+    let runs = [
+        "python3 -m pytest tests/",
+        "pytest --cov=src --cov-report=xml",
+        "cargo nextest run --all-features",
+        "cargo test --release",
+        "cargo doc --no-deps",
+        "dotnet test --configuration Release",
+        "dotnet format --verify-no-changes",
+        "dart analyze",
+        "swift test",
+        "helm lint chart",
+        "vendor/bin/phpstan analyse",
+        "deno lint",
+        "shellcheck scripts/*.sh",
+    ];
+    assert_eq!(unasked, runs);
 }

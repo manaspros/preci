@@ -96,8 +96,8 @@ fn found_too(found: &mut Vec<DiscoveredCheck>, check: Option<DiscoveredCheck>) {
     let twin = |c: &DiscoveredCheck| {
         c.def.run.join(" ") == check.def.run.join(" ") && c.def.cwd == check.def.cwd
     };
-    // Nothing runs twice, and nobody is asked twice about the same command.
-    if found.iter().any(|c| twin(c) && (runs(c) || !runs(&check))) {
+    // Nothing runs twice.
+    if found.iter().any(|c| twin(c) && runs(c)) {
         return;
     }
     let same = found.iter_mut().find(|c| {
@@ -236,11 +236,15 @@ fn hold(check: &mut DiscoveredCheck, reason: Option<NotHere>) {
     }
 }
 
-/// `API_KEY: ${{ secrets.KEY }}` is no database, but `DATABASE_URL: ${{ steps.db.outputs.url }}` is.
+/// `API_KEY: ${{ secrets.KEY }}` and `FEATURES: a,b` are no database, but
+/// `DATABASE_URL: ${{ steps.db.outputs.url }}` and `services: postgres` are.
 fn why_of_setting(line: &str) -> Why {
     let (name, value) = line.split_once(": ").unwrap_or((line, ""));
-    match value.contains("${{") && !verdict::names_a_service(name, value) {
+    let variable = !value.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase());
+    match value.contains("${{") {
+        _ if verdict::names_a_service(name, value) => Why::Services,
         true => Why::OnlyOnGitHub,
+        false if variable => Why::Unclear,
         false => Why::Services,
     }
 }

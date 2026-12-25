@@ -470,7 +470,8 @@ fn new_developer(w: &World, web: &Path, api: &Path) {
     assert!(table.contains("`preci init --yes`"), "{table}");
     assert!(!web.join(".preci.yml").exists());
 
-    laptop.says(web, 0, &["init", "--yes"]);
+    // The test is a script of the project, `node test.js`, so a person has to pick it.
+    laptop.says(web, 0, &["init", "--yes", "--pick", "test"]);
     let written = fs::read_to_string(web.join(".preci.yml")).expect("init wrote the file");
     let shared = format!("version: 1\nshared: {CENTRAL}\n");
     let config = written.replacen("version: 1\n", &shared, 1);

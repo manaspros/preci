@@ -490,7 +490,10 @@ fn job_checks(
                 // A linter does the same without a setting that the project made up.
                 let own = !value.contains("${{") && !known::variable(name, value);
                 // Another version of the tool is another check.
-                let version = verdict::has(name, "toolchain version");
+                let version = verdict::listed(
+                    "RUSTUP_TOOLCHAIN GOTOOLCHAIN PYENV_VERSION RBENV_VERSION UV_PYTHON",
+                    name,
+                );
                 let spare = (github || (reads && own && !version)) && !text.contains(&**name);
                 if spare {
                     without.push(name.clone());

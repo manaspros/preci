@@ -377,7 +377,8 @@ fn what_is_known_through_every_level_still_runs() {
     }
     let make = "GO ?= go\nPKGS := ./...\n.PHONY: test\ntest: vet ## Tests\n\t@$(GO) test -race $(PKGS)\nvet:\n\t$(GO) vet $(PKGS)\n";
     let files = [("Makefile", make), ("go.mod", "module x\n")];
-    assert_eq!(runs(&files), [""; 0]);
+    // What is usual for the language runs, and not the recipe.
+    assert_eq!(runs(&files), ["test: go test ./..."]);
 }
 
 /// A comment isn't run, also not in a script that preci can't read.

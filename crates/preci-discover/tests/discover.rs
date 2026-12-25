@@ -407,7 +407,7 @@ fn real_workflows() {
             "on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n      - name: Install dependencies\n        run: |\n          python -m pip install --upgrade pip\n          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi\n      - name: Lint with flake8\n        run: |\n          # stop the build if there are errors\n          flake8 . --count --select=E9 --show-source\n          flake8 . --count --exit-zero\n      - name: Test with pytest\n        run: pytest\n",
             &[
                 "build/install-dependencies = Installs: python -m pip install --upgrade pip",
-                "build/lint-with-flake8 = local",
+                "build/lint-with-flake8 = Unclear: # stop the build if there are errors",
                 "build/test-with-pytest = local",
             ],
         ),
@@ -415,8 +415,8 @@ fn real_workflows() {
             "starter: npm publish",
             "on: push\njobs:\n  build:\n    steps:\n      - run: npm ci\n      - run: npm test\n  publish-npm:\n    needs: build\n    steps:\n      - run: npm ci\n      - run: npm publish\n        env:\n          NODE_AUTH_TOKEN: ${{secrets.npm_token}}\n",
             &[
-                "build/npm-ci = local",
-                "build/npm-test = local",
+                "build/npm-ci = Unclear: npm ci",
+                "build/npm-test = Unclear: npm test",
                 "publish-npm/npm-ci = ReleaseJob: publish-npm",
                 "publish-npm/npm-publish = Publishes: npm publish",
             ],
@@ -426,7 +426,7 @@ fn real_workflows() {
             "on: pull_request\njobs:\n  build:\n    steps:\n      - run: chmod +x gradlew\n      - run: ./gradlew build\n      - run: dotnet test --no-build --verbosity normal\n",
             &[
                 "build/chmod-x-gradlew = Unclear: chmod +x gradlew",
-                "build/gradlew-build = local",
+                "build/gradlew-build = Unclear: ./gradlew build",
                 "build/dotnet-test-no-build-verbosity-normal = local",
             ],
         ),
@@ -434,8 +434,8 @@ fn real_workflows() {
             "starter: laravel",
             "on: push\njobs:\n  tests:\n    steps:\n      - name: Copy .env\n        run: php -r \"file_exists('.env') || copy('.env.example', '.env');\"\n      - name: Execute tests\n        env:\n          DB_CONNECTION: sqlite\n        run: vendor/bin/phpunit\n",
             &[
-                "tests/copy-env = Unclear: php -r file_exists('.env') || copy('.env.example', '.env');",
-                "tests/execute-tests = local",
+                "tests/copy-env = Unclear: php -r \"file_exists('.env') || copy('.env.example', '.env');\"",
+                "tests/execute-tests = Unclear: DB_CONNECTION: sqlite",
             ],
         ),
         (
@@ -444,7 +444,7 @@ fn real_workflows() {
             &[
                 "test/go-test-coverprofile-c-out = local",
                 "test/codecov-action = Action: codecov/codecov-action@v5",
-                "test/bash-curl-s-https-codecov-io-bash = Installs: bash $()",
+                "test/bash-curl-s-https-codecov-io-bash = Installs: bash <(curl -s https://codecov.io/bash)",
             ],
         ),
         (
@@ -455,7 +455,7 @@ fn real_workflows() {
                 "plan/terraform-init = Unclear: terraform init",
                 "plan/terraform-plan-input-false = Unclear: terraform plan -input=false",
                 "site/npm-run-build = ReleaseJob: environment: github-pages",
-                "comment/npm-test = local",
+                "comment/npm-test = Unclear: npm test",
                 "comment/scripts-ci-sh = Unclear: ./scripts/ci.sh",
             ],
         ),
@@ -463,7 +463,7 @@ fn real_workflows() {
             "names of jobs",
             "on: push\njobs:\n  build-and-deploy:\n    steps:\n      - run: npm run build\n      - run: ./ci.sh\n      - run: npx wrangler deploy\n  staging:\n    name: Deploy to staging\n    steps:\n      - run: npm run build\n      - uses: golangci/golangci-lint-action@v6\n",
             &[
-                "build-and-deploy/npm-run-build = local",
+                "build-and-deploy/npm-run-build = Unclear: npm run build",
                 "build-and-deploy/ci-sh = Unclear: ./ci.sh",
                 "build-and-deploy/npx-wrangler-deploy = Publishes: npx wrangler deploy",
                 "staging/npm-run-build = ReleaseJob: Deploy to staging",
@@ -917,6 +917,11 @@ fn package_scripts_are_read() {
     fx.write(
         "package.json",
         r#"{"scripts":{"ci":"npm run lint && npm test","lint":"eslint . --fix","test":"jest"}}"#,
+    );
+    // `npx` would fetch a package that the lock file doesn't have.
+    fx.write(
+        "package-lock.json",
+        r#"{"packages":{"node_modules/eslint":{"version":"9.0.0"}}}"#,
     );
     let checks = discover(&fx.repo).unwrap();
     assert_eq!(names(&checks), ["test", "lint", "ci"]);

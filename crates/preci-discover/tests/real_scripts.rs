@@ -49,7 +49,7 @@ fn tests_that_need_a_browser_or_an_app_are_only_offered() {
     assert_eq!(here(&files), [""; 0]);
     let there = [&files[..], &[("run-tests.ts", "import './a.test';\n")]].concat();
     assert_eq!(here(&there), [""; 0]);
-    assert_eq!(held(&there), ["j/npm-test: Unclear"]);
+    assert_eq!(held(&there), ["j/npm-test: Unclear", "test: Unclear"]);
     let ci = job(
         "",
         &[
@@ -163,20 +163,21 @@ end
     let steps = format!("ENV_OF_TESTS = \"PAID=false\"\n{steps}");
     let steps = &steps[..];
     let files = [("bin/ci", runner), ("config/ci.rb", steps)];
-    // Programs of the repo itself: a person is asked about each step.
+    // It says to GitHub that all is well, so nobody is asked about it.
     assert_eq!(here(&files), [""; 0]);
+    assert_eq!(held(&files), ["ci: Publishes"]);
+    // Without that, a person is asked, and sees the steps.
+    let steps = steps.replace("gh signoff", "bin/rails zeitwerk:check");
+    let files = [("bin/ci", runner), ("config/ci.rb", &*steps)];
+    assert_eq!(here(&files), [""; 0]);
+    assert_eq!(held(&files), ["ci: Unclear"]);
     let all = found(&files);
-    let asked = all.iter().filter(|c| common::runs_or_asks(c));
-    let asked: Vec<_> = asked
-        .map(|c| format!("{}: {}", c.name, c.def.run.join(" ")))
-        .collect();
-    for good in [
-        "style-ruby: bin/rubocop",
-        "tests-models: PAID=false bin/rails test test/models",
-    ] {
-        assert!(asked.contains(&good.to_string()), "{asked:?}");
-    }
-    assert!(asked.iter().all(|c| !c.contains("gh signoff")), "{asked:?}");
+    let offers = preci_discover::offers(&all);
+    assert_eq!(offers.len(), 1, "{offers:?}");
+    assert!(
+        offers[0].script.iter().any(|t| t.contains("bin/rubocop")),
+        "{offers:?}"
+    );
 }
 
 #[test]

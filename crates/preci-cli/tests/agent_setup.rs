@@ -70,7 +70,7 @@ fn an_agent_learns_what_was_not_taken_and_why() {
         assert!(!step["reason"].as_str().unwrap().is_empty(), "{step}");
     }
     let person = v["person_must"].to_string();
-    assert!(person.contains("When the person agrees"), "{person}");
+    assert!(person.contains("Only when they agree"), "{person}");
 }
 
 /// An agent reads the scripts before it proposes a check, and learns which ones nobody may pick.

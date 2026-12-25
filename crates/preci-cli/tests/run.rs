@@ -469,7 +469,7 @@ fn discovered_checks_say_so_once_and_still_fail_with_one() {
         return;
     }
     let fx = fixture("empty");
-    fx.write("package.json", "{\"scripts\": {\"test\": \"exit 1\"}}");
+    fx.write("package.json", "{\"scripts\": {\"test\": \"jest\"}}");
     git(fx.dir.path(), &["add", "-A"]);
     git(fx.dir.path(), &["commit", "-q", "-m", "scripts"]);
     let out = preci(&fx)

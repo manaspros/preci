@@ -467,7 +467,39 @@ fn ordinary_checks_stay() {
     let (unasked, refused) = common::unasked_and_refused(&steps);
     assert!(refused.is_empty(), "{refused:#?}");
     // Most of them are only offered. These run.
-    assert_eq!(unasked, [""; 0]);
+    let runs = [
+        "cargo fmt --all --check",
+        "cargo clippy --all-targets --all-features -- -D warnings",
+        "cargo test --no-default-features",
+        "cargo nextest run --workspace --all-features",
+        "cargo doc --no-deps --document-private-items",
+        "cargo check --target wasm32-unknown-unknown",
+        "cargo deny check advisories",
+        "go test -v -covermode=atomic -coverprofile=coverage.out ./...",
+        "go test -race -count=1 -timeout 10m ./...",
+        "golangci-lint run --timeout=5m",
+        "pytest -n auto --dist loadfile",
+        "pytest -m \"not slow\" -x -vv",
+        "pytest --cov=src --cov-report=xml --cov-report=term-missing",
+        "flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics",
+        "ruff format --check --diff .",
+        "next lint",
+        "vendor/bin/phpstan analyse --memory-limit=1G",
+        "vendor/bin/pint --test",
+        "vendor/bin/php-cs-fixer fix --dry-run --diff",
+        "dotnet test --no-build --verbosity normal",
+        "dotnet format --verify-no-changes",
+        "swift test --enable-code-coverage",
+        "flutter analyze --fatal-infos",
+        "flutter test --coverage",
+        "dart format --output=none --set-exit-if-changed .",
+        "shellcheck scripts/*.sh",
+        "actionlint -color",
+        "terraform validate -no-color",
+        "terraform fmt -check -recursive -diff",
+        "helm lint charts/app",
+    ];
+    assert_eq!(unasked, runs);
 }
 
 #[test]

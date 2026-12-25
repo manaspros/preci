@@ -1669,6 +1669,8 @@ fn program(words: &[&str], depth: i32) -> Result<(), Why> {
             is("pip tool python") && said.get(1) == Some(&"install"),
             Why::Installs,
         )?,
+        // Browsers, into the folder of the person, and with an option packages of the system.
+        "playwright" | "cypress" => when(command == "install", Why::Installs)?,
         "make" | "gmake" | "ninja" => when(is("install"), Why::Installs)?,
         "bundle" => when(command.is_empty() || command == "install", Why::Installs)?,
         "cargo" => {

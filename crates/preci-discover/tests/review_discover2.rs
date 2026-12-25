@@ -299,5 +299,12 @@ fn ordinary_checks_stay() {
     let (unasked, refused) = common::unasked_and_refused(&steps);
     assert!(refused.is_empty(), "{refused:#?}");
     // Most of them are only offered. These run.
-    assert_eq!(unasked, [""; 0]);
+    let runs = [
+        "cargo test",
+        "tsc --noEmit",
+        "cargo test --workspace",
+        "cargo build\ncargo test",
+        "go test ./...",
+    ];
+    assert_eq!(unasked, runs);
 }

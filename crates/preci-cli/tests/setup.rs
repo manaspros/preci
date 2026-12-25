@@ -1229,6 +1229,6 @@ fn a_key_is_never_shown_whole() {
         shown(&["init", "--yes", "--pick", name]);
     }
     let said = shown(&["init", "--yes"]);
-    assert!(said.contains("STRIPE_KEY: sk_live_***"), "{said}");
+    assert!(said.contains("STRIPE_KEY: ***"), "{said}");
     shown(&["doctor"]);
 }

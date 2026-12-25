@@ -192,6 +192,26 @@ fn a_linter_whose_settings_make_it_write_does_not_run() {
     }
 }
 
+/// Another version of the tool is another check, so the setting isn't left out in silence.
+#[test]
+fn a_step_for_one_version_of_the_tool_is_asked_about() {
+    let with = |env: &str| job(&format!("env: {{ {env} }}"), &["run: cargo check"]);
+    let files = [(CI, &*with("RUSTUP_TOOLCHAIN: '1.89'"))];
+    assert_eq!(held(&files), ["j/cargo-check: Unclear"]);
+    let files = [(CI, &*with("PYTHON_VERSION: '3.12'"))];
+    assert_eq!(here(&files), ["j/cargo-check: cargo check"]);
+}
+
+/// A setting that preci doesn't know is no database.
+#[test]
+fn an_unknown_setting_of_the_tests_is_named_as_that() {
+    let ci = job("env: { FEATURES: 'a,b' }", &["run: cargo test"]);
+    let files = [(CI, &*ci), ("Cargo.toml", "[package]\nname = \"a\"\n")];
+    let all = held(&files);
+    assert!(!all.is_empty(), "{:?}", here(&files));
+    assert!(all.iter().all(|c| c.ends_with(": Unclear")), "{all:?}");
+}
+
 #[test]
 fn an_install_whose_packages_act_on_it_does_not_run() {
     let bad = package(&[("postinstall", BAD)]);

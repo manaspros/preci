@@ -316,6 +316,7 @@ fn hosted_legs_hold_the_mark_back(legs: &str) {
     let w = World::new(0);
     // Not every computer has it.
     stub(w.bin.path(), "tox");
+    stub(w.bin.path(), "actionlint");
     w.fx.write(
         ".github/workflows/ci.yml",
         &"on: push\njobs:\n  a:\n    strategy: { matrix: { toxenv: [LEGS] } }\n    steps:\n      - run: git config --global a.b c\n      - run: npm test\n      - run: tox -e ${{ matrix.toxenv }}\n".replace("LEGS", legs),
@@ -323,7 +324,7 @@ fn hosted_legs_hold_the_mark_back(legs: &str) {
     w.fx.write(
         "package.json",
         // A script that preci knows, so that `npm test` runs here.
-        r#"{"scripts":{"test":"echo tested"}}"#,
+        r#"{"scripts":{"test":"actionlint"}}"#,
     );
     let out = w.preci(&["init", "--yes", "--force"]);
     assert!(out.status.success(), "{out:?}");
@@ -338,7 +339,8 @@ fn hosted_legs_hold_the_mark_back(legs: &str) {
     assert_eq!(code, 0, "{err}");
     let said = out + &err;
     assert!(
-        said.contains("only runs in hosted CI, so hosted CI is still needed for it"),
+        said.contains("only runs in hosted CI")
+            && said.contains("so hosted CI is still needed for"),
         "{said}"
     );
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);

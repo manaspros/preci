@@ -26,7 +26,7 @@ fn rails_steps_in_single_quotes_are_read() {
     let steps = "CI.run do\n  step 'Style', 'bin/rubocop'\n  step 'Deploy', 'kamal deploy'\nend\n";
     let files = [("bin/ci", runner), ("config/ci.rb", steps)];
     assert_eq!(here(&files), [""; 0]);
-    assert_eq!(held(&files), ["style: Unclear", "deploy: Publishes"]);
+    assert_eq!(held(&files), ["ci: Publishes"]);
     // A line that is no plain step isn't guessed.
     let odd = "CI.run do\n  step 'Style', 'bin/rubocop'\n  step(\"Deploy\", *deploy)\nend\n";
     let files = [("bin/ci", runner), ("config/ci.rb", odd)];

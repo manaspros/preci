@@ -464,7 +464,38 @@ fn ordinary_checks_stay() {
     let (unasked, refused) = common::unasked_and_refused(&steps);
     assert!(refused.is_empty(), "{refused:#?}");
     // Most of them are only offered. These run.
-    assert_eq!(unasked, [""; 0]);
+    let runs = [
+        "cargo test",
+        "cargo clippy",
+        "cargo build",
+        "cargo fetch\ncargo build\ncargo test",
+        "eslint . --max-warnings=0",
+        "ruff check .",
+        "ruff format --check .",
+        "black --check .",
+        "black . --check --diff",
+        "isort --check-only .",
+        "isort -c .",
+        "mypy .",
+        "pytest -q",
+        "pytest -m \"not integration\"",
+        "gofmt -l .",
+        "go build ./...",
+        "golangci-lint run",
+        "cargo fmt --check",
+        "cargo fmt --all -- --check",
+        "cargo clippy -- -D warnings",
+        "cargo test --release",
+        "cargo test --doc",
+        "terraform fmt -check",
+        "terraform fmt -check -recursive",
+        "dotnet format --verify-no-changes",
+        "vendor/bin/pint --test",
+        "vendor/bin/php-cs-fixer fix --dry-run",
+        "shellcheck x.sh",
+        "shfmt -d .",
+    ];
+    assert_eq!(unasked, runs);
 }
 
 /// Known and left for later (K-4 of the review), so that a change of one of them is seen. They were
