@@ -88,7 +88,11 @@ main() {
     fi
     base=${PRECI_DOWNLOAD_BASE:-$release}
     base=${base%/}
-    retry="curl -fsSL $release/install.sh | sh"
+    if command -v curl >/dev/null 2>&1; then
+        retry="curl -fsSL $release/install.sh | sh"
+    else
+        retry="wget -qO- $release/install.sh | sh"
+    fi
 
     [ -n "${HOME:-}" ] || die "HOME is not set, so there is nowhere to install to." "export HOME=/path/to/your/home"
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
