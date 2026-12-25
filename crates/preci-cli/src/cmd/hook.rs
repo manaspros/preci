@@ -425,7 +425,7 @@ impl HookBackend for CliBackend {
                 crate::ci_change::no_mistake(repo)?;
                 resolve_for_push(repo)
             },
-            crate::trust::admit,
+            |repo, r| crate::trust::admit(repo, r, trigger),
         )?;
         let config = &resolved.config;
         if config.checks.is_empty()
@@ -455,9 +455,18 @@ impl HookBackend for CliBackend {
         if !has_commits(&repo)? {
             return Ok(None);
         }
-        let config = resolve_as(&repo, resolve_for_push, crate::trust::admit)?.config;
+        let resolved = resolve_as(&repo, resolve_for_push, |repo, r| {
+            crate::trust::admit(repo, r, trigger)
+        })?;
+        let config = &resolved.config;
         let none = config.checks.is_empty() && config.triggers.contains(&trigger);
-        Ok(none.then(|| unchecked_message(NO_CHECKS)))
+        // What keeps the newest checks out is why there are none, if something does.
+        let why = resolved.broken.as_deref().map(|why| {
+            let mut rest = why.chars();
+            let first = rest.next().map(|c| c.to_ascii_uppercase());
+            first.into_iter().chain(rest).collect::<String>() + "."
+        });
+        Ok(none.then(|| unchecked_message(why.as_deref().unwrap_or(NO_CHECKS))))
     }
 
     fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, BackendError> {
@@ -622,7 +631,7 @@ impl HookBackend for CliBackend {
 fn resolve_as(
     repo: &Repo,
     how: impl Fn(&Repo) -> anyhow::Result<Resolved>,
-    admit: fn(&Repo, &Resolved) -> anyhow::Result<Admission>,
+    admit: impl Fn(&Repo, &Resolved) -> anyhow::Result<Admission>,
 ) -> Result<Resolved, BackendError> {
     let resolved = how(repo).and_then(|r| match admit(repo, &r)? {
         Admission::Nothing(waiting) => {

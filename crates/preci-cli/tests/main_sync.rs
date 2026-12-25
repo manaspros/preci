@@ -169,6 +169,14 @@ impl World {
 
     /// `app` becomes a clone that has no file but the ones that are checked out.
     fn partial(&self) {
+        self.partial_clone();
+        git(&self.app(), &["checkout", "-q", "-b", "feat"]);
+        write(&self.app(), "work.txt", "work\n");
+        self.commit("work");
+    }
+
+    /// The clone of [`World::partial`], still on `main`.
+    fn partial_clone(&self) {
         for key in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
             git(&self.remote(), &["config", key, "true"]);
         }
@@ -182,9 +190,20 @@ impl World {
             "core.autocrlf=false",
         ];
         git(self.tmp.path(), &[&clone[..], &[&url, "app"]].concat());
-        git(&self.app(), &["checkout", "-q", "-b", "feat"]);
-        write(&self.app(), "work.txt", "work\n");
-        self.commit("work");
+    }
+
+    /// The loose object `id` of `app` is gone.
+    fn lose(&self, id: &str) {
+        let object = self
+            .app()
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]);
+        let mut permissions = fs::metadata(&object).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&object, permissions).unwrap();
+        fs::remove_file(object).unwrap();
     }
 
     /// The remote can't be reached any more.
@@ -505,11 +524,11 @@ fn a_branch_that_edits_a_workflow_runs_its_own_and_says_so() {
 fn a_step_on_main_is_judged_by_the_scripts_that_would_run() {
     let scripts = |go: &str| format!("{{\"scripts\": {{\"go\": \"{go}\"}}}}\n");
     let w = World::new(&[
-        ("package.json", &scripts("npm publish")),
+        ("package.json", &scripts("git init -q published")),
         (WORKFLOW, &workflow(&["node --test version.test.js"])),
     ]);
     w.merged(&[
-        ("package.json", &scripts("echo hi")),
+        ("package.json", &scripts("node --test files.test.js")),
         (
             WORKFLOW,
             &workflow(&["node --test version.test.js", "npm run go"]),
@@ -1570,4 +1589,77 @@ fn a_look_that_cannot_keep_its_lock_is_said() {
         "{said}"
     );
     assert!(said.contains("preci doctor"), "{said}");
+}
+
+/// A repo of an org with a `lint` that fails. `feat` has edited `.preci.yml` and is pushed, and
+/// `main` has a newer one, so the file where `feat` began is in neither of the two.
+fn org_with_an_edited_file() -> World {
+    let key = preci_attest::keys::SecretKey::generate().public();
+    let org = format!("org: {{ server: \"https://preci.test\", bundle_keys: [\"{key}\"] }}\n");
+    let first = format!("version: 1\n{org}checks:\n{}", check("lint", 1));
+    let w = World::new(&[(".preci.yml", &first)]);
+    write(&w.app(), ".preci.yml", &format!("{first}# mine\n"));
+    w.commit("mine");
+    git(&w.app(), &["push", "-q", "origin", "feat"]);
+    w.merged(&[(".preci.yml", &format!("{first}{}", check("unit", 0)))]);
+    w
+}
+
+/// Without the file where the branch began, nobody can tell which checks of the repo count.
+fn holds_for_the_file_where_the_branch_began(w: &World) {
+    for ((code, said), held) in [(w.git_push(), 1), (w.agent(), 2)] {
+        assert_eq!(code, held, "{said}");
+        assert!(said.contains("where this branch began"), "{said}");
+        assert!(said.contains(":.preci.yml`"), "{said}");
+    }
+}
+
+#[test]
+fn a_partial_clone_of_an_org_repo_without_the_file_it_began_with_holds_the_push() {
+    let w = org_with_an_edited_file();
+    w.partial_clone();
+    git(&w.app(), &["checkout", "-q", "feat"]);
+    write(&w.app(), "work.txt", "more\n");
+    w.commit("more");
+    holds_for_the_file_where_the_branch_began(&w);
+}
+
+#[test]
+fn a_lost_object_of_the_file_an_org_branch_began_with_holds_the_push() {
+    let w = org_with_an_edited_file();
+    git(&w.app(), &["fetch", "-q", "origin"]);
+    let id = git(&w.app(), &["rev-parse", "HEAD~1:.preci.yml"]);
+    w.lose(&id);
+    holds_for_the_file_where_the_branch_began(&w);
+}
+
+/// The newest workflow is there on `main` and can't be read, and this branch has none: that is why
+/// nothing is checked.
+#[test]
+fn a_new_workflow_that_cannot_be_read_is_said_to_be_why_nothing_is_checked() {
+    let w = World::new(&[]);
+    w.merged(&[(WORKFLOW, &workflow(&["node --test version.test.js"]))]);
+    git(&w.app(), &["fetch", "-q", "origin"]);
+    let id = git(&w.app(), &["rev-parse", &format!("origin/main:{WORKFLOW}")]);
+    w.lose(&id);
+    for (code, said) in [w.git_push(), w.agent()] {
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("The newest workflows"), "{said}");
+        assert!(!said.contains("This repo has no check"), "{said}");
+    }
+}
+
+/// It is there already. What is left to do is to approve it.
+#[test]
+fn a_held_address_is_not_said_to_count_once_it_is_on_the_default_branch() {
+    let key = preci_attest::keys::SecretKey::generate().public();
+    let org = format!("org: {{ server: \"https://preci.test\", bundle_keys: [\"{key}\"] }}\n");
+    for more in ["shared: acme/ci\n", &org] {
+        let first = config(&check("unit", 0));
+        let w = World::new(&[(".preci.yml", &first)]);
+        w.merged(&[(".preci.yml", &format!("{first}{more}"))]);
+        let (_, said) = w.git_push();
+        assert!(said.contains("is new here"), "{more}: {said}");
+        assert!(!said.contains("counts once it is on"), "{more}: {said}");
+    }
 }

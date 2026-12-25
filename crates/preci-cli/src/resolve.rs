@@ -319,6 +319,13 @@ impl Main {
             commit.map(|commit| (commit.id, file))
         };
         let (tip, here, own_here) = (next(), next(), next());
+        // Not the older one that is here: nobody would hear of it.
+        if let (Some(id), None) = (&id, &tip) {
+            return Err(Blocked(format!(
+                "git can't read {id}, the newest commit of `{branch}`, so nobody can tell which checks count. Run `git fetch`, then try again."
+            ))
+            .into());
+        }
         let here_id = here.as_ref().map(|(id, _)| id.clone());
         let is_past = |tip: &str| {
             let moved = here_id.is_some() && here_id != local && here_id.as_deref() != Some(tip);
@@ -652,12 +659,19 @@ fn resolve_from(
     if let Some((home, branch)) = &home
         && let Some(org) = &home.org
     {
+        // Never "no file" for one that can't be read: that would take the repo's own checks away.
+        let at_base = main.at_base(repo).clone().map_err(|why| {
+            let base = main.base.as_deref().unwrap_or("HEAD");
+            Blocked(format!(
+                "the .preci.yml where this branch began is not on this computer, so nobody can tell which checks count ({why}). Get it with `git show {base}:{REPO_CONFIG}`, then push again."
+            ))
+        })?;
         // The server goes by the default branch as it is now, mistakes included.
         let on_tip = main.now.clone().ok().flatten().or(approved);
         let mut resolved = in_org(
             repo,
             main.base.clone(),
-            before(),
+            at_base,
             on_tip,
             working,
             org,
@@ -885,6 +899,8 @@ fn without_org(
         own_source(repo, commands_of(&switch_off(&config).0), Own::AtFirst(own))
     });
     let mut basis = Basis::Unsure;
+    // What the default branch names already, a held address too, needs no `preci propose`.
+    let there = at_base.as_deref().and_then(|text| parse_config(text).ok());
     let (config, compliance) = match (at_base, working) {
         (Some(on_base), Some(local)) => {
             if lines(&on_base) == lines(&local) {
@@ -919,16 +935,23 @@ fn without_org(
     let mut notes: Vec<String> = old.iter().cloned().collect();
     if config.org.is_some() {
         config.check_names()?;
-        notes.push(
+        if there.as_ref().is_none_or(|there| there.org != config.org) {
+            notes.push(
             "the `org` block in .preci.yml counts once it is on the default branch. To get it there, run `preci propose`."
-                .to_string(),
-        );
+                    .to_string(),
+            );
+        }
     } else if let Some(shared) = &config.shared {
         config.check_names()?;
-        notes.push(format!(
+        if there
+            .as_ref()
+            .is_none_or(|there| there.shared != config.shared)
+        {
+            notes.push(format!(
             "`shared` in .preci.yml counts once it is on the default branch, so the shared checks of {} do not run yet. To get it there, run `preci propose`.",
             shared::shown(shared)
-        ));
+            ));
+        }
     }
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
@@ -1739,5 +1762,23 @@ fn detected(found: Vec<preci_discover::DiscoveredCheck>) -> Config {
         hosted_pull_requests: Default::default(),
         shared: None,
         disabled: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newest_commit_that_git_cannot_read_is_an_error() {
+        let fx = preci_testkit::fixture("empty");
+        let id = "1".repeat(40);
+        let tip = Tip {
+            id: id.clone(),
+            local: None,
+        };
+        TIPS.lock().unwrap().insert(fx.repo.root.clone(), tip);
+        let why = Main::of(&fx.repo).err().map(|e| e.to_string());
+        assert!(why.as_ref().is_some_and(|why| why.contains(&id)), "{why:?}");
     }
 }

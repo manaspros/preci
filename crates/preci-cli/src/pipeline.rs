@@ -167,7 +167,11 @@ pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<Ru
         false => resolve(repo)?,
     };
     // Before anything can run, whatever `--only` and the trigger select below.
-    let resolved = match crate::trust::admit(repo, &resolved)? {
+    let resolved = match crate::trust::admit(
+        repo,
+        &resolved,
+        opts.trigger.unwrap_or(preci_core::config::Trigger::Push),
+    )? {
         Admission::All => resolved,
         Admission::Earlier(earlier) => *earlier,
         Admission::Nothing(all) => {

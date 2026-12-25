@@ -260,13 +260,7 @@ impl Question {
     pub fn agree(self, repo: &Repo, via: Via) -> anyhow::Result<String> {
         Ok(match self {
             Question::Addresses(held) => {
-                for held in held {
-                    let (shared, server) = match &held {
-                        Held::Shared { new, .. } => (Some(new), None),
-                        Held::Server { new, .. } => (None, Some(new.as_str())),
-                    };
-                    crate::contacts::record(repo, shared, server)?;
-                }
+                crate::contacts::approved(repo, &held, via)?;
                 "preci may contact them now. Run `preci run` to check.".into()
             }
             Question::Replaced { name, change } => {

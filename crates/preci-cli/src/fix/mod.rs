@@ -140,7 +140,7 @@ pub(crate) async fn run(
         .into());
     }
     let resolved = resolve(repo)?;
-    let resolved = match crate::trust::admit(repo, &resolved)? {
+    let resolved = match crate::trust::admit(repo, &resolved, preci_core::config::Trigger::Push)? {
         Admission::All => resolved,
         Admission::Earlier(earlier) => *earlier,
         Admission::Nothing(all) => {

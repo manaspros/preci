@@ -115,8 +115,12 @@ impl World {
     }
 
     fn hook(&self, sub: &str) -> Output {
+        self.hook_of(sub, "git push")
+    }
+
+    fn hook_of(&self, sub: &str, command: &str) -> Output {
         let payload = json!({
-            "tool_name": "Bash", "tool_input": {"command": "git push"},
+            "tool_name": "Bash", "tool_input": {"command": command},
             "cwd": self.path().to_string_lossy(),
         });
         let mut child = self
@@ -583,6 +587,25 @@ fn a_set_that_runs_on_no_push_holds_the_push_while_newer_checks_wait() {
     let out = w.agent(&["hook", "git", "pre-push", "origin", "x"]);
     assert!(!out.status.success(), "{}", text(&out));
     assert!(text(&out).contains(APPROVE), "{}", text(&out));
+}
+
+#[test]
+fn a_set_that_runs_on_no_pull_request_holds_one_while_newer_checks_wait() {
+    let lint = check("lint", 0, "");
+    let w = approved_from(&format!("version: 1\ntriggers: [push]\nchecks:\n{lint}"));
+    let pr = || w.hook_of("pre-tool-use", "gh pr create --fill");
+    // Nothing on a pull request before and after: it goes as it would without anything waiting.
+    w.merged_file(&format!(
+        "version: 1\ntriggers: [push]\nchecks:\n{lint}{}",
+        unseen("first")
+    ));
+    let out = pr();
+    assert!(out.status.success(), "{}", text(&out));
+    w.merged(&(lint.clone() + &unseen("new")));
+    let out = pr();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains(APPROVE), "{}", text(&out));
+    w.goes();
 }
 
 #[test]

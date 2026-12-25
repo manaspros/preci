@@ -487,6 +487,62 @@ fn another_history_of_the_shared_checks_is_a_question_of_its_own() {
 // ---- no yes ----------------------------------------------------------------------------------
 
 #[test]
+fn an_address_is_asked_about_and_the_yes_is_written_down() {
+    let desk = Desk::with(&["--exit 0"]);
+    // Nothing here may reach a network.
+    let nowhere = desk.path("forge").to_string_lossy().replace('\\', "/");
+    let nowhere = format!("file:///{}/", nowhere.trim_start_matches('/'));
+    let config = format!("[url \"{nowhere}\"]\n\tinsteadOf = https://github.com/\n");
+    fs::write(desk.path("home/.gitconfig"), config).unwrap();
+    // `main` names it, and nothing here does.
+    let names = |name: &str| {
+        let yml = format!("shared: {name}\n{}", Desk::yml(&["--exit 0"]));
+        fs::write(desk.path("app/.preci.yml"), yml).unwrap();
+        desk.git(&["add", "-A"]);
+        desk.git(&["commit", "-q", "-m", "shared"]);
+        desk.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        desk.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    };
+    names("acme/ci");
+    let approved = || fs::read_to_string(desk.path("home/preci-config/trusted-commands.json")).ok();
+    let before = approved();
+
+    let did = desk.play(&[waiting(), approve(&[yes()])]);
+    let text = did[0].text.split_once("\n\n").unwrap().1;
+    // The code of the question ends one line.
+    let code = text.split_once(" [").unwrap().1.split_once(']').unwrap().0;
+    assert_eq!(
+        text.replace(&format!(" [{code}]"), "")
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "Let preci contact these addresses?",
+            "The default branch names addresses that preci has not contacted from here:",
+            "  shared: acme/ci",
+            "preci would fetch their checks and, for a server, send it results.",
+            "Yes lets preci contact them from this repo.",
+        ]
+    );
+    assert!(did[1].text.contains("The person said yes"), "{did:#?}");
+    let contacts = fs::read_to_string(desk.path("app/.git/preci/contacts.json")).unwrap();
+    assert!(contacts.contains("acme/ci"), "{contacts}");
+    assert_eq!(approved(), before);
+
+    let status = desk.preci(&["status"]);
+    let named = "the address shared: acme/ci approved in Claude Code 2.1.358";
+    assert!(status.contains(named), "{status}");
+    let run = desk.preci(&["run", "--fresh", "--agent"]);
+    assert!(
+        run.contains(&format!("new since the last run: {named}")),
+        "{run}"
+    );
+
+    names("acme/other");
+    let did = desk.play(&[waiting()]);
+    assert!(did[0].text.contains("  shared: acme/other"), "{did:#?}");
+}
+
+#[test]
 fn only_a_slow_yes_counts() {
     for (answers, why) in [
         (

@@ -14,6 +14,7 @@ use preci_core::git::Repo;
 use preci_core::repo_name::RepoName;
 use serde::{Deserialize, Serialize};
 
+use crate::given::Via;
 use crate::shared;
 
 /// What this repo has contacted before, or a person approved for it.
@@ -23,6 +24,9 @@ struct Known {
     shared: BTreeSet<String>,
     #[serde(default)]
     servers: BTreeSet<String>,
+    /// The addresses that a person said yes to, when and how.
+    #[serde(default)]
+    yes: Vec<(String, String, Via)>,
 }
 
 fn file(repo: &Repo) -> PathBuf {
@@ -44,13 +48,39 @@ pub(crate) fn record(repo: &Repo, shared: Option<&RepoName>, server: Option<&str
     if !new_shared && !new_server {
         return Ok(());
     }
+    save(repo, &known)
+}
+
+fn save(repo: &Repo, known: &Known) -> Result<()> {
     let file = file(repo);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     // A half written file reads as empty, and preci asks again.
-    std::fs::write(file, serde_json::to_string(&known)?)?;
+    std::fs::write(file, serde_json::to_string(known)?)?;
     Ok(())
+}
+
+/// A person said yes to these addresses: [`record`] them, and keep how they said it.
+pub(crate) fn approved(repo: &Repo, held: &[Held], via: Via) -> Result<()> {
+    for held in held {
+        match held {
+            Held::Shared { new, .. } => record(repo, Some(new), None)?,
+            Held::Server { new, .. } => record(repo, None, Some(new))?,
+        }
+    }
+    let mut known = load(repo);
+    for held in held {
+        known
+            .yes
+            .push((crate::approvals::now(), held.asks(), via.clone()));
+    }
+    save(repo, &known)
+}
+
+/// When, to which address and how, for each yes to one.
+pub(crate) fn given(repo: &Repo) -> Vec<(String, String, Via)> {
+    load(repo).yes
 }
 
 /// A server's address in the form in which two ways to write it compare equal. Another port, path

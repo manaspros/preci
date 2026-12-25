@@ -1402,6 +1402,7 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Threat model: this stops an agent that uses its tools as they are, not one that sets out to deceive. A copy of a program named `claude`, started so that nobody is above it, can answer itself. At a terminal the same agent can make a pseudo-terminal and type the code. Neither is tamper-proof, and the approval file never was.
 - Not here: `preci host trust`. It allows whatever an org's policy will say in future, on a machine that others use, and the person compares keys. That is worth a terminal.
 - Limit: a mod or a hook in the frontmatter of a skill or an agent isn't looked at. A wrapper that starts Claude Code's server for it is refused.
+- Decision: an address that only the default branch names is asked about in the same way, as a question of its own, before the commands of that repo. The yes is recorded with where it was given, as one to commands is.
 - Affects: `cmd/in_harness.rs`, `cmd/question.rs`, `cmd/secrets.rs`, `cmd/answering_hooks.rs`, `given.rs`, `preci_mcp::Person`.
 
 ## A push goes ahead only for a reason that is known

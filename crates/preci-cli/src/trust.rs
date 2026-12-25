@@ -776,32 +776,33 @@ pub const APPROVE: &str = "preci approve policy";
 /// How long the earlier checks stand in for the newer ones.
 const EARLIER_FOR: i64 = 7 * 24 * 60 * 60;
 
-/// [`gate`] for a caller that can run the checks approved earlier.
-pub fn admit(repo: &Repo, r: &Resolved) -> Result<Admission> {
-    decide(repo, r, gate(repo, r)?, true)
+/// [`gate`] for a caller that can run the checks approved earlier, for a push or a pull request.
+pub fn admit(repo: &Repo, r: &Resolved, trigger: Trigger) -> Result<Admission> {
+    decide(repo, r, gate(repo, r)?, trigger, true)
 }
 
 /// [`admit`] for the Stop hook, which runs at the end of each turn: it leaves the note about the
 /// set approved last to whoever runs or pushes, because asking for the newest commit takes gits.
 pub fn admit_at_stop(repo: &Repo, r: &Resolved) -> Result<Admission> {
-    decide(repo, r, look(repo, r, true, false)?, true)
+    decide(repo, r, look(repo, r, true, false)?, Trigger::Push, true)
 }
 
 /// [`admit`] for a caller that only tells. Reads only.
 pub fn admission(repo: &Repo, r: &Resolved) -> Result<Admission> {
-    decide(repo, r, pending(repo, r)?, false)
+    decide(repo, r, pending(repo, r)?, Trigger::Push, false)
 }
 
 fn decide(
     repo: &Repo,
     r: &Resolved,
     waiting: Option<Pending>,
+    trigger: Trigger,
     about_to_run: bool,
 ) -> Result<Admission> {
     let Some(waiting) = waiting else {
         return Ok(Admission::All);
     };
-    Ok(match earlier(repo, r, &waiting, about_to_run)? {
+    Ok(match earlier(repo, r, &waiting, trigger, about_to_run)? {
         Some(earlier) => Admission::Earlier(Box::new(earlier)),
         None => Admission::Nothing(waiting),
     })
@@ -813,6 +814,7 @@ fn earlier(
     repo: &Repo,
     r: &Resolved,
     waiting: &Pending,
+    trigger: Trigger,
     about_to_run: bool,
 ) -> Result<Option<Resolved>> {
     if r.org.is_some() || waiting.sets.iter().any(|set| set.shared.is_some()) {
@@ -852,9 +854,10 @@ fn earlier(
     if earlier.config.checks.is_empty() || earlier.shared_missing.is_some() {
         return Ok(None);
     }
-    // A set that no push runs would let one go unchecked, while the checks that count now ask for it.
-    let pushes = |c: &Config| c.triggers.contains(&Trigger::Push);
-    if pushes(&r.config) && !r.config.checks.is_empty() && !pushes(&earlier.config) {
+    // A set that doesn't run for this would let it go unchecked, while the checks that count now ask
+    // for it.
+    let runs = |c: &Config| c.triggers.contains(&trigger);
+    if runs(&r.config) && !r.config.checks.is_empty() && !runs(&earlier.config) {
         return Ok(None);
     }
     // Shared checks count as they are now, and they may wait themselves.
