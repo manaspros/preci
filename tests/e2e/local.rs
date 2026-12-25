@@ -485,7 +485,7 @@ fn new_developer(w: &World, web: &Path, api: &Path) {
     }
     assert!(asked.ends_with("preci approve policy"), "{asked}");
     let refused = laptop.says(web, 1, &["approve", "policy"]);
-    assert!(refused.contains("a human at a terminal"), "{refused}");
+    assert!(refused.contains("needs a person's yes"), "{refused}");
     let approved = laptop.approve(web);
     assert!(approved.contains(CENTRAL), "{approved}");
 

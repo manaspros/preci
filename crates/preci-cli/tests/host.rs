@@ -631,7 +631,7 @@ fn agent_cannot_trust() {
         let out = cmd.output().unwrap();
         let said = text(&out);
         assert_eq!(out.status.code(), Some(1), "{said}");
-        assert!(said.contains("needs a human at a terminal"), "{said}");
+        assert!(said.contains("needs a person's yes"), "{said}");
         assert!(said.contains("preci host trust http"), "{said}");
         assert!(!said.contains("approve"), "{said}");
     };

@@ -149,7 +149,7 @@ repo and writes none of its files to a working folder.
 The shared checks run on your computer as you. preci shows them and asks a person once, before the
 first run and when a command is new. If the history of the central repo no longer contains the version
 you use, someone rewrote it or another repo took its name. preci then keeps the old version until a
-person agrees with `preci approve policy`.
+person [agrees](agents/saying-yes.md).
 
 An [org server](getting-started/org-self-host.md) is optional. If a repo names one, its signed policy
 counts instead of `shared`, and preci says so.
@@ -412,11 +412,10 @@ out of the commit. `preci explain
 
 ## Approving a guard finding
 
-An approval is only needed when the guard blocks. A person runs `preci approve <run>` in a terminal and types back a code that preci shows there.
-The approval covers only that exact state of the repo.
+An approval is only needed when the guard blocks. In Claude Code a person says yes in the session. Everywhere else they run
+`preci approve <run>` in a terminal and type back a code. The approval covers only that exact state of the repo.
 
-This stops an agent that runs commands without a terminal. The approval file is not tamper-proof
-against a local user who writes it by hand.
+[Saying yes](agents/saying-yes.md) shows both ways, and what they don't stop.
 
 ## Flaky history
 

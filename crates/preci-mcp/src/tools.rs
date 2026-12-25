@@ -1,8 +1,8 @@
-//! The seven tools, and `preci_ci` when offered: their descriptions, input schemas, argument parsing and the output cap.
+//! The tools, `preci_ci` only when offered: their descriptions, input schemas, argument parsing and the output cap.
 
 use serde_json::{Value, json};
 
-use crate::{Backend, Cancel};
+use crate::{Backend, Cancel, Person};
 
 /// Hard cap on the text of any tool result, in characters. Enforced in [`finish`] only.
 pub const MAX_OUTPUT_CHARS: usize = 4000;
@@ -11,6 +11,8 @@ pub const MAX_SEARCH_LIMIT: usize = 20;
 const DEFAULT_SEARCH_LIMIT: usize = 5;
 /// Longest a single `preci_wait` may block, in seconds. Longer waits are repeated calls.
 pub const MAX_WAIT_S: u64 = 120;
+
+const WHAT: &str = "`policy` for commands, or a run such as r_1a2b3c4d, with `:rule` for one guard rule. Defaults to `policy`.";
 
 const HOW_TO_USE: &str = "Call preci_digest first; use preci_search before preci_log.";
 
@@ -76,6 +78,26 @@ pub fn list(ci: bool) -> Vec<Value> {
                 "test": {"type":"string","description":"The test name as shown in the digest."},
             }},
         }),
+        json!({
+            "name": "preci_waiting",
+            "description": "What waits for a person's yes: commands that came with shared checks, an org policy or a pull (what=policy), or the guard findings of a run (what=its id). Returns the text to pass to preci_approve. Changes nothing.",
+            "inputSchema": {"type":"object","properties":{
+                "what": {"type":"string","description":WHAT},
+            }},
+        }),
+        json!({
+            "name": "preci_approve",
+            // The person reads the first line below the text, in the window that Claude Code opens.
+            "description": "Asks you to approve the text above. A second question follows.\nFor the agent: call preci_waiting first and pass its text unchanged; preci compares it and refuses any other. Only the person can answer. After a no, don't call it again unless the person tells you to.",
+            "inputSchema": {"type":"object","required":["what","text"],"additionalProperties":false,"properties":{
+                "what": {"type":"string","description":"The same as for preci_waiting."},
+                "text": {"type":"string","description":"The text from preci_waiting, every character of it. The person reads it here."},
+                "again": {"type":"boolean","description":"Only when the person said no before and now tells you to ask again. Defaults to false."},
+            }},
+            // Claude Code then asks before every call, in every permission mode and whatever hooks say.
+            // <https://code.claude.com/docs/en/mcp#require-approval-for-a-specific-tool>
+            "_meta": {"anthropic/requiresUserInteraction": true},
+        }),
     ];
     if ci {
         tools.push(json!({
@@ -107,6 +129,7 @@ pub fn call(
     name: &str,
     args: &Value,
     cancel: &Cancel<'_>,
+    person: &dyn Person,
 ) -> Result<Outcome, CallError> {
     let result = match name {
         "preci_status" => backend.status(),
@@ -142,6 +165,12 @@ pub fn call(
             backend.rerun(opt_str(args, "check")?, all, fresh, &tests)
         }
         "preci_history" => backend.history(req_str(args, "test")?),
+        "preci_waiting" => backend.waiting(opt_str(args, "what")?.unwrap_or("policy"), person),
+        "preci_approve" => {
+            only_what_the_person_should_read(args)?;
+            let (what, text) = (req_str(args, "what")?, req_str(args, "text")?);
+            backend.approve(what, text, opt_bool(args, "again")?, person)
+        }
         "preci_ci" if backend.offers_ci() => backend.ci(opt_str(args, "target")?),
         other => return Err(CallError::UnknownTool(other.to_string())),
     };
@@ -171,6 +200,22 @@ fn cap(text: String) -> String {
     let mut out: String = text.chars().take(keep).collect();
     out.push_str(&note);
     out
+}
+
+/// The client shows the person every argument, so one that preci doesn't know could be the forged end
+/// of a text. The schema alone stops nobody.
+fn only_what_the_person_should_read(args: &Value) -> Result<(), CallError> {
+    let fits = |(name, value): (&String, &Value)| match name.as_str() {
+        "what" | "text" => value.is_string(),
+        "again" => value.is_boolean(),
+        _ => false,
+    };
+    match args.as_object().is_some_and(|all| all.iter().all(fits)) {
+        true => Ok(()),
+        false => Err(CallError::BadArgs(
+            "preci: nothing was approved and nobody was asked. preci_approve takes only `what` and `text`, both strings, and `again`, true or false. The person reads all of it, so nothing can be added.".into(),
+        )),
+    }
 }
 
 fn bad(field: &str, want: &str) -> CallError {

@@ -1,0 +1,162 @@
+//! How a person gave each approval, and the news about it.
+//!
+//! An approval that nobody expected has to be seen: `preci status` lists them, and the next run in a
+//! repo names each new one once.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use preci_core::git::Repo;
+use preci_core::paths::PreciPaths;
+use preci_core::repo_name::RepoName;
+use preci_core::report::count_of;
+use serde::{Deserialize, Serialize};
+
+/// On one line, with nothing in it that could move a cursor or turn the reading direction.
+pub(crate) fn harmless(text: &str) -> String {
+    let show = |c: char| match c {
+        ' ' | '"' | '\'' | '\\' => c.to_string(),
+        c if looks_blank(c) => c.escape_unicode().to_string(),
+        c => c.escape_debug().to_string(),
+    };
+    text.chars().map(show).collect()
+}
+
+/// Letters and signs that show nothing, and that Rust prints as they are.
+fn looks_blank(c: char) -> bool {
+    matches!(
+        c,
+        '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{fffc}' | '\u{1d159}'
+            // Signs that only place hieroglyphs.
+            | '\u{13430}'..='\u{1345f}'
+    )
+}
+
+/// Where the person said yes. It says what preci was told, and is as good as that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Via {
+    /// `None` is a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Files with hooks that could have given the second answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<String>,
+    /// Files with hooks that could have changed the text of the first window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changing_hooks: Vec<String>,
+}
+
+impl std::fmt::Display for Via {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(harness) = &self.harness else {
+            return write!(f, "at a terminal");
+        };
+        write!(f, "in {}", harness.escape_debug())?;
+        if let Some(version) = &self.version {
+            write!(f, " {}", version.escape_debug())?;
+        }
+        for (files, what) in [
+            (&self.hooks, "given the second answer"),
+            (&self.changing_hooks, "changed the first window"),
+        ] {
+            if !files.is_empty() {
+                let files = harmless(&files.join(", "));
+                write!(f, ", with a hook that could have {what} ({files})")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One approval that counts here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Given {
+    pub at: String,
+    pub what: String,
+    pub how: String,
+    /// Not at a terminal, so an agent had a hand in it.
+    in_harness: bool,
+}
+
+impl std::fmt::Display for Given {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 2026-12-25T10:36:16Z
+        let at = self.at.get(..16).unwrap_or(&self.at).replace('T', " ");
+        write!(f, "{} approved {}, {at} UTC", self.what, self.how)
+    }
+}
+
+/// The approvals that count in `repo`, the newest first. Those from before preci wrote down how they
+/// were given are left out.
+pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
+    let mut found = Vec::new();
+    for (at, commands, via) in crate::trust::given(repo, shared) {
+        found.push(Given {
+            at,
+            what: count_of(commands, "command"),
+            in_harness: via.harness.is_some(),
+            how: via.to_string(),
+        });
+    }
+    if let Some((at, commit, via)) = shared.and_then(crate::shared::accepted) {
+        found.push(Given {
+            at,
+            what: format!(
+                "the new history of {} ({})",
+                shared.map(crate::shared::shown).unwrap_or_default(),
+                commit.get(..7).unwrap_or(&commit)
+            ),
+            in_harness: via.harness.is_some(),
+            how: via.to_string(),
+        });
+    }
+    for approval in crate::approvals::all(&PreciPaths::for_repo(repo)) {
+        if let Some(via) = approval.via {
+            found.push(Given {
+                at: approval.approved_at,
+                what: format!(
+                    "{} of run {}",
+                    count_of(approval.flags.len(), "guard finding"),
+                    approval.run
+                ),
+                in_harness: via.harness.is_some(),
+                how: via.to_string(),
+            });
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    found
+}
+
+fn told_file(paths: &PreciPaths, agent: bool) -> PathBuf {
+    // Not in `approvals`: a change in there starts a run anew.
+    paths.state.join(match agent {
+        true => "approvals-told-agent",
+        false => "approvals-told",
+    })
+}
+
+/// The approvals that no run in `repo` has named yet, to a person or to an `agent`. After this they
+/// count as named. An agent that hears of one doesn't keep it from the person. It hears only of those
+/// from a harness, so that a good push after an approval at a terminal stays silent.
+pub fn news(repo: &Repo, shared: Option<&RepoName>, agent: bool) -> Vec<String> {
+    let file = told_file(&PreciPaths::for_repo(repo), agent);
+    let told = std::fs::read_to_string(&file).unwrap_or_default();
+    let told: BTreeSet<&str> = told.lines().collect();
+    let mut now = all(repo, shared);
+    now.retain(|given| given.in_harness || !agent);
+    let now: Vec<String> = now.iter().map(Given::to_string).collect();
+    let new: Vec<&String> = now.iter().filter(|g| !told.contains(g.as_str())).collect();
+    if new.is_empty() {
+        return Vec::new();
+    }
+    // When this can't be written, the next run says it again.
+    let _ = preci_core::atomic::write(&file, now.join("\n") + "\n");
+    new.iter()
+        .map(|given| {
+            format!("new since the last run: {given}. If that wasn't you, run `preci status`")
+        })
+        .collect()
+}

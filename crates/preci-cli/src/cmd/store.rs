@@ -1,5 +1,6 @@
 //! What the read commands share: the repo's run store, and how errors are printed.
 
+use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_core::report::RunReport;
 use preci_index::Index;
@@ -32,6 +33,12 @@ pub(crate) struct Store {
 
 pub(crate) const NO_RUNS: &str = "there are no runs in this repo yet, so there is nothing to show. Run `preci run` to make the first one.";
 
+fn no_run(id: &str) -> String {
+    format!(
+        "there is no run called {id} in this repo's history. It may have been pruned (preci keeps the last 50 runs). Run `preci digest` to see the latest run."
+    )
+}
+
 impl Store {
     /// Open the store. `Err(code)` means a message was already printed and `code` is the exit
     /// code to return.
@@ -52,15 +59,15 @@ impl Store {
             }
             Err(e) => return Err(fail(format!("{e:#}. Run `preci doctor`."))),
         };
-        let paths = PreciPaths::for_repo(&repo);
-        let index = if paths.index_db.is_file() {
-            match Index::open(&paths.index_db) {
-                Ok(ix) => Some(ix),
-                Err(e) => return Err(fail(format!("{e:#}. Run `preci doctor`."))),
-            }
-        } else {
-            None
-        };
+        Store::of(&repo).map_err(fail)
+    }
+
+    /// The store of `repo`. Prints nothing.
+    pub fn of(repo: &Repo) -> Result<Store, String> {
+        let paths = PreciPaths::for_repo(repo);
+        let there = paths.index_db.is_file();
+        let index = there.then(|| Index::open(&paths.index_db)).transpose();
+        let index = index.map_err(|e| format!("{e:#}. Run `preci doctor`."))?;
         Ok(Store { paths, index })
     }
 
@@ -81,11 +88,18 @@ impl Store {
             None => index.latest().map_err(|e| db_error(&e))?,
         };
         found.ok_or_else(|| match run {
-            Some(id) => fail(format!(
-                "there is no run called {id} in this repo's history. It may have been pruned (preci keeps the last 50 runs). Run `preci digest` to see the latest run."
-            )),
+            Some(id) => fail(no_run(id)),
             None => fail(NO_RUNS),
         })
+    }
+
+    /// The named run. Prints nothing.
+    pub fn find_report(&self, id: &str) -> Result<RunReport, String> {
+        let index = self.index.as_ref().ok_or(NO_RUNS)?;
+        let found = index
+            .report(id)
+            .map_err(|e| format!("{e:#}. Run `preci doctor`."))?;
+        found.ok_or_else(|| no_run(id))
     }
 
     /// The notes `preci run` saved for a run (such as "checks modified locally").
