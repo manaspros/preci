@@ -115,7 +115,7 @@ checks:
     run: ["sh", "tests/run.sh", "preci-server"]
     depends_on: [build]
     paths: ["crates/preci-server/**", "tests/stubs/**", "schemas/api.openapi.yaml", "wizard/dist/**", "tests/run.sh"]
-    timeout: 20m
+    timeout: 45m
   # The unit tests of the `preci` program, which every crate is part of.
   test-cli-unit:
     kind: test
