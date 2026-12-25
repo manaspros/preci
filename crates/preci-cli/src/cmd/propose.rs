@@ -12,7 +12,7 @@ use std::process::Stdio;
 
 use clap::Args;
 use preci_core::config::{CheckDef, parse_config};
-use preci_core::git::{NO_UPKEEP, PLAIN_OUTPUT, Repo};
+use preci_core::git::{NO_UPKEEP, PLAIN_OUTPUT, Repo, is_object_id};
 use preci_core::policy::{
     OrgPolicy, PolicyLayer, PolicySet, Quarantined, check_names, is_policy_file,
 };
@@ -236,7 +236,7 @@ fn is_proposed(path: &str, in_policy_repo: bool) -> bool {
 /// what differs from the remote's newest commit: proposing that would undo what others merged.
 fn find_edit(repo: &Repo, remote: &str) -> Outcome<Edit> {
     let root = &repo.root;
-    let base = remote_base(root, remote)?;
+    let base = remote_base(repo, remote)?;
     let start = repo
         .merge_base(&base.tip)
         .map_err(|e| e.to_string())?
@@ -316,7 +316,8 @@ fn find_edit(repo: &Repo, remote: &str) -> Outcome<Edit> {
 
 /// Ask the remote for its default branch and fetch it. The fetch writes no ref, so nothing of
 /// the user's repo moves.
-fn remote_base(root: &Path, remote: &str) -> Outcome<Base> {
+fn remote_base(repo: &Repo, remote: &str) -> Outcome<Base> {
+    let root = &repo.root;
     let said = git(root, &["ls-remote", "--symref", remote, "HEAD"]).map_err(|why| {
         format!("the changes go to the remote `{remote}`, which could not be read: {why}. Check it with `git remote -v`.")
     })?;
@@ -330,12 +331,16 @@ fn remote_base(root: &Path, remote: &str) -> Outcome<Base> {
             }
         }
     }
+    // The remote chose both.
+    let branch = branch.filter(|name| repo.is_branch_ref(&format!("refs/heads/{name}")));
+    let tip = tip.filter(|id| is_object_id(id));
     let (Some(branch), Some(tip)) = (branch, tip) else {
         return Err(format!(
             "`{remote}` has no default branch with a commit, so there is nothing to open a pull request against. Push your main branch with `git push -u {remote} main`."
         ));
     };
-    let refname = format!("refs/heads/{branch}");
+    // Nothing after the colon: the fetch writes no ref.
+    let spec = format!("refs/heads/{branch}:");
     git(
         root,
         &[
@@ -344,8 +349,9 @@ fn remote_base(root: &Path, remote: &str) -> Outcome<Base> {
             "--no-tags",
             "--no-write-fetch-head",
             "--refmap=",
+            "--end-of-options",
             remote,
-            &refname,
+            &spec,
         ],
     )
     .map_err(|why| {
