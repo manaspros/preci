@@ -1,7 +1,7 @@
 //! What is left of the steps of all workflows: each command once, and none that only prepares when
 //! nothing here uses what it prepared.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use preci_core::config::Where;
 
@@ -18,55 +18,83 @@ fn here(check: &DiscoveredCheck) -> bool {
 /// The same command in two jobs runs once, also when two workflows call the same one. Twice in one
 /// job may be meant: before and after a build. It isn't when the step in between stays hosted.
 fn once(mut checks: Vec<DiscoveredCheck>) -> Vec<DiscoveredCheck> {
-    let mut i = 0;
-    while i < checks.len() {
+    // The checks by their numbers, so that nothing below looks for a name again and again.
+    let numbers: HashMap<String, usize> = checks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.clone(), i))
+        .collect();
+    let of = |c: &DiscoveredCheck| -> Vec<usize> {
+        let names = c.def.depends_on.iter();
+        names.filter_map(|n| numbers.get(n).copied()).collect()
+    };
+    let mut needs: Vec<Vec<usize>> = checks.iter().map(of).collect();
+    let mut gone = vec![false; checks.len()];
+    // Those that stay, by all that makes two steps the same.
+    let mut kept: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut last_here = None;
+    for i in 0..checks.len() {
+        if !here(&checks[i]) {
+            continue;
+        }
+        let def = &checks[i].def;
+        let key = format!("{:?}", (&def.run, def.shell, &def.cwd, &def.env));
+        let same = kept.entry(key).or_default();
         // The last step before this one that runs here, with a hosted one in between.
-        let last = (0..i).rfind(|&k| here(&checks[k]));
-        let last = last.filter(|k| k + 1 < i).map(|k| checks[k].name.as_str());
-        let same = |a: &DiscoveredCheck, b: &DiscoveredCheck| {
-            here(a)
-                && a.def.run == b.def.run
-                && a.def.shell == b.def.shell
-                && a.def.cwd == b.def.cwd
-                && a.def.env == b.def.env
-                && (a.origin != b.origin
-                    || last == Some(a.name.as_str())
-                    || !waits_for(&checks, &b.name, &a.name))
-        };
-        let first = (0..i).find(|&k| here(&checks[i]) && same(&checks[k], &checks[i]));
-        match first {
+        let last = last_here.filter(|k| (k + 1..i).any(|j| !gone[j]));
+        let mut first = None;
+        if !same.is_empty() {
+            let before = all_before(&needs, i);
+            let twice = |k: &usize| {
+                checks[*k].origin != checks[i].origin || last == Some(*k) || !before[*k]
+            };
             // The first one may wait for this one, by the `needs:` of its job.
-            Some(k) if !waits_for(&checks, &checks[k].name, &checks[i].name) => {
-                let name = checks[k].name.clone();
-                remove(&mut checks, i, Some(name));
+            first = same.iter().copied().find(twice);
+            first = first.filter(|k| !all_before(&needs, *k)[i]);
+        }
+        let Some(first) = first else {
+            same.push(i);
+            last_here = Some(i);
+            continue;
+        };
+        // Whatever waited for it waits for the first one, and for what it waited for itself.
+        gone[i] = true;
+        let own = std::mem::take(&mut needs[i]);
+        for (j, needs) in needs.iter_mut().enumerate() {
+            let Some(place) = needs.iter().position(|k| *k == i) else {
+                continue;
+            };
+            needs.remove(place);
+            for k in own.iter().chain([&first]) {
+                if !needs.contains(k) && *k != j {
+                    needs.push(*k);
+                }
             }
-            _ => i += 1,
         }
     }
+    let names: Vec<String> = checks.iter().map(|c| c.name.clone()).collect();
+    for (check, needs) in checks.iter_mut().zip(needs) {
+        check.def.depends_on = needs.into_iter().map(|k| names[k].clone()).collect();
+    }
+    let mut gone = gone.into_iter();
+    checks.retain(|_| gone.next() == Some(false));
     checks
 }
 
-/// Whether `name` runs after `other`.
-fn waits_for(checks: &[DiscoveredCheck], name: &str, other: &str) -> bool {
-    let by_name: HashMap<&str, &DiscoveredCheck> =
-        checks.iter().map(|c| (c.name.as_str(), c)).collect();
-    let mut seen = HashSet::new();
-    let mut next = vec![name];
-    while let Some(name) = next.pop() {
-        if name == other {
-            return true;
-        }
-        if seen.insert(name)
-            && let Some(check) = by_name.get(name)
-        {
-            next.extend(check.def.depends_on.iter().map(String::as_str));
+/// Which checks run before number `i`.
+fn all_before(needs: &[Vec<usize>], i: usize) -> Vec<bool> {
+    let mut before = vec![false; needs.len()];
+    let mut next = needs[i].clone();
+    while let Some(k) = next.pop() {
+        if !std::mem::replace(&mut before[k], true) {
+            next.extend(&needs[k]);
         }
     }
-    false
+    before
 }
 
-/// Whatever waited for it waits for `instead`, and for what it waited for itself.
-fn remove(checks: &mut Vec<DiscoveredCheck>, at: usize, instead: Option<String>) {
+/// Whatever waited for it waits for what it waited for itself.
+fn remove(checks: &mut Vec<DiscoveredCheck>, at: usize) {
     let gone = checks.remove(at);
     for check in checks {
         let deps = &mut check.def.depends_on;
@@ -74,7 +102,7 @@ fn remove(checks: &mut Vec<DiscoveredCheck>, at: usize, instead: Option<String>)
             continue;
         };
         deps.remove(place);
-        for dep in gone.def.depends_on.iter().chain(&instead) {
+        for dep in &gone.def.depends_on {
             if !deps.contains(dep) && *dep != check.name {
                 deps.push(dep.clone());
             }
@@ -96,7 +124,7 @@ fn without_idle(mut checks: Vec<DiscoveredCheck>) -> Vec<DiscoveredCheck> {
             .iter()
             .any(|c| here(c) && c.name != name && c.def.depends_on.iter().any(|d| d == name));
         if !used || says {
-            remove(&mut checks, i, None);
+            remove(&mut checks, i);
         }
     }
     checks
