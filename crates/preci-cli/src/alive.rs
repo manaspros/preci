@@ -1,8 +1,9 @@
 //! Whether the process of a run still lives. It holds a lock on `<run dir>/alive` until the run is
 //! done. The system frees the lock however the process ends, so a killed run is not waited for.
 
+use preci_core::lock::LockFile;
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -12,7 +13,7 @@ const FILE: &str = "alive";
 const LOOK_AGAIN: Duration = Duration::from_millis(150);
 
 /// What this process holds.
-static HELD: Mutex<Option<HashMap<PathBuf, File>>> = Mutex::new(None);
+static HELD: Mutex<Option<HashMap<PathBuf, LockFile>>> = Mutex::new(None);
 
 /// Say that this process does the run in `run_dir`, which has to exist.
 pub(crate) fn hold(run_dir: &Path) {
@@ -26,7 +27,7 @@ pub(crate) fn hold(run_dir: &Path) {
         .truncate(false)
         .write(true)
         .open(run_dir.join(FILE));
-    if let Ok(file) = open
+    if let Ok(file) = open.map(LockFile::new)
         && file.lock().is_ok()
     {
         held.insert(run_dir.to_path_buf(), file);
@@ -35,9 +36,8 @@ pub(crate) fn hold(run_dir: &Path) {
 
 pub(crate) fn release(run_dir: &Path) {
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(file) = held.as_mut().and_then(|held| held.remove(run_dir)) {
-        // Closing it is not enough while a program that was just started still has a copy.
-        let _ = file.unlock();
+    if let Some(held) = held.as_mut() {
+        held.remove(run_dir);
     }
 }
 
@@ -49,7 +49,7 @@ pub(crate) fn is_gone(run_dir: &Path) -> bool {
             .read(true)
             .write(true)
             .open(run_dir.join(FILE))
-            .is_ok_and(|file| file.try_lock_shared().is_ok())
+            .is_ok_and(|file| LockFile::new(file).try_lock_shared().is_ok())
             && !run_dir.join("done").exists()
     };
     free() && {
