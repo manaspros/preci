@@ -26,32 +26,88 @@ pub(crate) fn without_denials(value: &str) -> String {
     out.join(" ")
 }
 
+/// How the keys of known services start.
+const STARTS: [&str; 19] = [
+    "sk_live_",
+    "rk_live_",
+    "whsec_",
+    "sk-ant-",
+    "sk-proj-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "npm_",
+    "pypi-",
+    "-----BEGIN",
+];
+
+/// `text` for the screen, an agent or a name: `STRIPE_KEY: sk_live_***`. A key that a workflow or a
+/// script holds is not shown whole.
+pub fn without_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    // The last word, and whether a `=` or `:` came after it.
+    let (mut name, mut names) = ("", false);
+    let ends = |c: char| c.is_whitespace() || "\"'`=:,;(){}[]<>|&\\".contains(c);
+    for piece in text.split_inclusive(ends) {
+        let word = piece.trim_end_matches(ends);
+        if !word.is_empty() {
+            if names && real_key(name, word) && known_key(word).is_none() {
+                out.push_str("***");
+            } else {
+                out.push_str(&without_known_keys(word));
+            }
+            (name, names) = (word, false);
+        }
+        let end = &piece[word.len()..];
+        names |= end.contains(['=', ':']);
+        names &= !end.contains(['\n', ',', ';', '|', '&']);
+        out.push_str(end);
+    }
+    out
+}
+
+/// Where in a word a key of a known service stands: its start, the end of the known part, its end.
+fn known_key(word: &str) -> Option<(usize, usize, usize)> {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let found = STARTS.iter().flat_map(|start| {
+        let places = word.match_indices(start);
+        places.map(|(at, _)| (at, at + start.len()))
+    });
+    let mut keys = found.filter_map(|(at, known)| {
+        let apart = !word[..at].ends_with(part);
+        let end = word[at..].find(|c| !part(c)).map_or(word.len(), |n| at + n);
+        let key = &word[at..end];
+        // `npm_config_registry` is a name.
+        let random = key.len() >= 16 && key.contains(|c: char| c.is_ascii_digit());
+        (apart && random && !shown_as_an_example(key)).then_some((at, known, end))
+    });
+    keys.next()
+}
+
+fn without_known_keys(word: &str) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    while let Some((_, known, end)) = known_key(rest) {
+        out.push_str(&rest[..known]);
+        out.push_str("***");
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
 /// Whether the value looks like a key that opens something outside: it starts as the keys of a known
 /// service do, or it is random and its variable is not about the project's own signatures.
 ///
 /// A project's own secret, such as `JWT_SECRET`, opens nothing: the tests only sign with it.
 pub(crate) fn real_key(name: &str, value: &str) -> bool {
-    const STARTS: [&str; 19] = [
-        "sk_live_",
-        "rk_live_",
-        "whsec_",
-        "sk-ant-",
-        "sk-proj-",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "npm_",
-        "pypi-",
-        "-----BEGIN",
-    ];
     const SECRETS: &str = "\
         token secret key pass password pat credential credentials apikey auth webhook";
     const OWN: &str = "\
@@ -146,4 +202,39 @@ pub(crate) fn only_helps(name: &str) -> bool {
         COVERALLS_TOKEN CC_TEST_REPORTER_ID SCCACHE_BUCKET SCCACHE_REGION SCCACHE_ENDPOINT \
         BUNDLEWATCH_GITHUB_TOKEN";
     listed(NAMES, name) || name.starts_with("TURBO_") || name.starts_with("CODECOV_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_keys;
+
+    /// The keys are put together here, because GitHub's scanner refuses files that hold one.
+    #[test]
+    fn keys_are_cut_and_all_other_text_stays() {
+        let known = ["ghp_", "16C7e42F292c6912E7710c838347"].concat();
+        let random = ["a8Kx02mQpL5v", "Tz91RnYcW3eU"].concat();
+        for (text, shown) in [
+            (format!("A: {known} b"), "A: ghp_*** b".to_string()),
+            (
+                format!("git clone https://x:{known}@github.com/a/b"),
+                "git clone https://x:ghp_***@github.com/a/b".into(),
+            ),
+            (
+                format!("API_TOKEN=\"{random}\" jest"),
+                "API_TOKEN=\"***\" jest".into(),
+            ),
+            (format!("API_TOKEN: {random}"), "API_TOKEN: ***".into()),
+        ] {
+            assert_eq!(without_keys(&text), shown);
+        }
+        for text in [
+            "npm test -- --grep 'a: b'\n  echo é=…",
+            "JWT_SECRET: test-secret-not-for-production",
+            "KEY: ${{ secrets.STRIPE_KEY }}",
+            "uses: actions/checkout@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+            "npm_config_registry_of_the_project=x",
+        ] {
+            assert_eq!(without_keys(text), text);
+        }
+    }
 }

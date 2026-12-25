@@ -1193,3 +1193,41 @@ fn the_mcp_part_and_the_claude_part_share_one_registration_in_a_moved_folder() {
     let calls = fs::read_to_string(env.bin.path().join("claude-calls.txt")).unwrap();
     assert!(!calls.contains("mcp remove"), "{calls}");
 }
+
+/// A workflow or a script can hold a real key. What preci says about it goes to the screen, to an
+/// agent and into its logs, so no text shows the key whole.
+#[test]
+fn a_key_is_never_shown_whole() {
+    let env = Env::new();
+    let fx = fixture("empty");
+    let dir = fx.dir.path();
+    // Put together here, because GitHub's scanner refuses files that hold one.
+    let known = ["sk_live_", "4eC39HqLyjWDarjtT1zdp7dc"].concat();
+    let random = ["a8Kx02mQpL5v", "Tz91RnYcW3eU"].concat();
+    let workflow = format!(
+        "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n        env: {{ STRIPE_KEY: {known} }}\n      - run: PAY_TOKEN={random} npx jest --ci\n      - run: npm run unit\n"
+    );
+    fx.write(".github/workflows/ci.yml", &workflow);
+    let scripts = format!(
+        r#"{{"scripts":{{"test":"jest","unit":"cross-env PAYMENT={known} jest","ship":"PAY_TOKEN={random} vercel deploy"}}}}"#
+    );
+    fx.write("package.json", &scripts);
+    let shown = |args: &[&str]| {
+        let said = text_of(&env.preci(dir, args));
+        assert!(
+            [&known, &random].iter().all(|key| {
+                !said.contains(key.as_str()) && !said.contains(&key[8..].to_lowercase())
+            }),
+            "{args:?} shows a key whole"
+        );
+        said
+    };
+    let agent = shown(&["setup", "--agent"]);
+    assert!(agent.contains("sk_live_***"), "{agent}");
+    for name in ["ship", "a/npm-run-unit", "nothing"] {
+        shown(&["init", "--yes", "--pick", name]);
+    }
+    let said = shown(&["init", "--yes"]);
+    assert!(said.contains("STRIPE_KEY: sk_live_***"), "{said}");
+    shown(&["doctor"]);
+}

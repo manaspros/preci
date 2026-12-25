@@ -38,6 +38,7 @@ use preci_core::config::{CheckDef, CheckKind, ConfigError, Where, parse_config};
 use preci_core::git::Repo;
 
 pub use offers::{Offer, grouped, offers, pick, refused};
+pub use values::without_keys;
 
 /// Where a discovered check came from. Variants are in precedence order, highest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -463,7 +464,7 @@ pub(crate) fn infer_kind(text: &str) -> CheckKind {
 /// Lowercase `text` into a dash-separated slug of at most 40 characters.
 pub(crate) fn slugify(text: &str) -> String {
     let mut out = String::new();
-    for c in text.chars() {
+    for c in without_keys(text).chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
         } else if !out.is_empty() && !out.ends_with('-') {

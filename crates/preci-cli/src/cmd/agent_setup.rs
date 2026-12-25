@@ -196,10 +196,11 @@ fn not_run_here() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let found = super::open_repo().ok().flatten();
     let found = found.and_then(|repo| preci_discover::discover(&repo).ok());
     let found = found.unwrap_or_default();
+    let shown = |text: &str| preci_discover::without_keys(text);
     let offers = preci_discover::offers(&found);
     let others = found.iter().filter_map(|c| match &c.note {
         Some(preci_discover::Note::NotHere(n)) if !offers.iter().any(|o| o.name == c.name) => {
-            Some(json!({"name": c.name, "command": n.line, "reason": n.why.text()}))
+            Some(json!({"name": c.name, "command": shown(&n.line), "reason": n.why.text()}))
         }
         _ => None,
     });
@@ -207,10 +208,10 @@ fn not_run_here() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let can_pick = offers.iter().take(MOST_STEPS).map(|o| {
         json!({
             "name": o.name,
-            "command": o.command,
+            "command": shown(&o.command),
             "folder": o.cwd,
             "reason": o.why.text(),
-            "because_of": o.line,
+            "because_of": shown(&o.line),
             "runs": o.script,
         })
     });

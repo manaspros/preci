@@ -86,7 +86,7 @@ pub fn init(args: InitArgs) -> i32 {
             continue;
         }
         if !found.iter().any(runs) && !pick(&mut found, name) {
-            return fail(cannot_pick(name, &found));
+            return fail(preci_discover::without_keys(&cannot_pick(name, &found)));
         }
         picked.push(name.clone());
     }
@@ -633,6 +633,7 @@ fn command_of(check: &DiscoveredCheck) -> String {
 /// `text` on one line of at most `width` columns. Of a text with several lines it is the first,
 /// with `…` for the others.
 fn cut(text: &str, width: usize) -> String {
+    let text = preci_discover::without_keys(text);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let mut line: String = lines
         .next()

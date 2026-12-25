@@ -729,7 +729,8 @@ impl<'r> Reader<'r> {
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !is_comment(l))
                 .collect();
-            let text: String = lines.join("; ").chars().take(1000).collect();
+            let text = crate::without_keys(&lines.join("; "));
+            let text: String = text.chars().take(1000).collect();
             self.script.push(format!("{name}: {text}"));
         }
     }
