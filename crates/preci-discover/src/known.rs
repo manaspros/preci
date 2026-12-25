@@ -21,7 +21,7 @@ use crate::verdict::{has, listed};
 use crate::{needs, text_of};
 
 mod tools;
-use tools::{Kind, Rest, TOOLS, Tool};
+use tools::{BUILDS, Kind, Rest, TOOLS, Tool};
 
 /// How deep scripts may start each other.
 const MOST_DEEP: usize = 10;
@@ -53,6 +53,18 @@ pub(crate) fn step(root: &Path, dir: Option<&str>, text: &str) -> Option<Vec<Str
     for line in lines {
         reader.line(&folder, line, &[])?;
     }
+    (!reader.calls.is_empty()).then_some(reader.calls)
+}
+
+/// The calls of a command that a person started, when it may start a second time after it ran out of
+/// memory: whatever runs unasked, and also the plain builds of [`BUILDS`]. `folder` is the one that
+/// it starts in, seen from `root`.
+pub(crate) fn again(root: &Path, folder: &str, words: &[&str]) -> Option<Vec<String>> {
+    let mut reader = Reader {
+        builds: true,
+        ..reader(root)
+    };
+    reader.call(folder, words)?;
     (!reader.calls.is_empty()).then_some(reader.calls)
 }
 
@@ -263,6 +275,7 @@ fn reader(root: &Path) -> Reader<'_> {
     Reader {
         root,
         deep: 0,
+        builds: false,
         calls: vec![],
     }
 }
@@ -275,6 +288,8 @@ pub(crate) fn forget() {
 struct Reader<'r> {
     root: &'r Path,
     deep: usize,
+    /// The rows of [`BUILDS`] count too.
+    builds: bool,
     calls: Vec<String>,
 }
 
@@ -366,8 +381,6 @@ impl Reader<'_> {
                 && t.call.split(' ').count() <= words.len()
                 && t.call.split(' ').zip(words).all(|(a, b)| a == *b)
         };
-        let rows = TOOLS.iter().filter(fits);
-        let tool = rows.max_by_key(|t| t.call.len())?;
         // `cmd` takes a program of this folder before the one that is installed.
         let ends = ["", ".exe", ".cmd", ".bat", ".com"];
         let own = |end: &&str| self.is_file(folder, &format!("{}{end}", words[0]));
@@ -375,8 +388,11 @@ impl Reader<'_> {
             return None;
         }
         self.changes_nothing(folder, words)?;
-        let args = &words[tool.call.split(' ').count()..];
-        tool.takes(args)?;
+        let takes = |tools: &'static [Tool]| {
+            let tool = tools.iter().filter(fits).max_by_key(|t| t.call.len())?;
+            tool.takes(&words[tool.call.split(' ').count()..])
+        };
+        takes(TOOLS).or_else(|| takes(BUILDS).filter(|()| self.builds))?;
         self.calls.push(words.join(" "));
         Some(())
     }

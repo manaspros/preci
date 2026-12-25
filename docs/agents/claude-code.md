@@ -25,9 +25,15 @@ preci add claude --dry-run
   is not on your `PATH`, this step is skipped. `preci doctor` and `preci status` say so until you
   install it and run `preci add claude` again.
 
-It does not edit `CLAUDE.md`. `preci add claude --project` installs into the repo's `.claude/`
-instead. `preci remove claude` undoes what was added for you and in this repo, and names other repos
-that still have it.
+It does not edit `CLAUDE.md`. `preci remove claude` undoes what was added for you and in this repo,
+and names other repos that still have it.
+
+## For everyone who clones the repo
+
+`preci add claude --project` installs into the repo's `.claude/` and `.mcp.json` instead, so you can
+commit it. These files call `preci` by its name, not by the path on your computer. Whoever has `preci`
+on their `PATH` gets the checks. For everyone else nothing is blocked: Claude Code says that the
+hook and the MCP server could not start, and goes on.
 
 ## Your own changes
 
@@ -62,6 +68,84 @@ failing check should not stop Claude.
 A [test guard](../concepts.md#test-guard) finding alone depends on your setup. With no
 `.preci.yml`, or with the file `preci init` writes, a finding is only shown. In a file without a
 `guard` line, `mode: block` also blocks on findings. In `async` mode nothing is stopped.
+
+## Safe builds
+
+Claude also starts builds and tests of its own, and several at once can fill the memory. This part is off
+until you add it:
+
+```sh
+preci add memory
+```
+
+It adds one more `PreToolUse` hook. When Claude wants to run `npm test`, the hook turns that into
+`preci -- npm test`. [Your own commands](../concepts.md#your-own-commands) says what that does.
+`preci remove memory` takes the hook out again.
+
+The hook changes only one plain command that preci knows as a build, a test or a lint. It leaves everything
+else as it is: pipes, `&&`, redirections, variables, patterns such as `*.js`, dev servers, watchers,
+and package scripts that preci can't read to the end.
+
+Your permission rules stay as strict as they were. Claude Code looks them up for the changed command
+only, so the hook works around that:
+
+| Your settings | What the hook does |
+|---|---|
+| No rule is about the command | changes it; Claude Code asks you as always |
+| A `deny` or `ask` rule could be about it | nothing |
+| An `allow` rule is about only one of the two forms, or the mode is `auto` | tells Claude the safe command for the next time |
+| The mode is `plan` or `dontAsk`, or the sandbox is on | nothing |
+| Rules on the command line (`--allowedTools`, `--disallowedTools`, `--settings`), or settings that preci can't read | nothing |
+
+- When Claude Code asks about a changed command, you can choose not to be asked again. It then allows exactly
+  this command, `Bash(preci -- npm test)`, and the hook goes on changing it.
+- In PowerShell the hook leaves a command with `--` in it alone, such as `npm test -- --watch=false`. `npm` is a
+  script there, and PowerShell takes the first `--` out. Behind `preci --` it would stay.
+- The hook doesn't see functions and aliases of your shell, or rules that you allowed for one session only.
+- If another hook changes the same command, Claude Code takes one of the two changes.
+
+## Your permission rules
+
+Claude Code compares its rules with the command as it is typed. So `Bash(npm test)` as a `deny` rule doesn't stop
+`preci -- npm test`. That is why preci looks at your rules itself, before it starts anything. It always does,
+whoever starts it: Claude, a script, a command in the background or you in your own terminal.
+
+| Your settings | What `preci -- npm test` does |
+|---|---|
+| A `deny` or `ask` rule could be about `npm test` | starts nothing |
+| Any `deny` or `ask` rule about commands, and preci can't be certain what the command starts, as in `preci -- bash -c '$X; b'` | starts nothing |
+| A `deny` or `ask` rule about `Read`, `Edit` or `Write`, and a word of the command could name such a file | starts nothing |
+| Settings that preci can't read, or Claude Code was started with `--settings` or `--disallowedTools` | starts nothing |
+| None of these, or no settings of Claude Code at all | starts it |
+
+When it starts nothing, preci ends with exit code 2. It names the rule, the file with the rule, and the command
+without preci. For a rule with something that the shell replaces, such as `~`, it asks for the same line as typed
+instead. When Claude runs that one, Claude Code decides by your rules, and asks you if they say so. Only the
+memory limit is missing then. No option turns this off.
+
+- preci never allows anything. It aims to stop what Claude Code would have stopped, and no more.
+- A rule without `*` is stricter here than in Claude Code: `Bash(npm test)` also stops `npm test -- --watch`.
+- What a shell replaces, such as `$HOME`, `~` or `{a,b}`, stands for anything in a rule, because preci only sees the
+  result. `Bash(rm -rf ~/*)` stops `rm -rf` for every whole path, and not `rm -rf build`.
+- A rule about a whole line, such as `Bash(* | sh)`, stays with Claude Code. preci only sees one command of the line.
+- In a rule for PowerShell, `Remove-Item` and its short names such as `rm` are the same.
+- Code as in `python -c` is stopped when it names a program from one of your rules.
+- The settings of your organization can be files, a value in the registry of Windows or a configuration profile of
+  macOS. preci reads all of them.
+- It reads the settings of your organization, of your user and of the folder it starts in, with all folders above. When
+  it finds Claude Code among the programs that led to it, it also takes the settings of the folder where that one runs.
+- Rules about files: `eslint --config .env` doesn't run when a rule names `.env`. `npm start` and `node x.js` do. What a
+  program opens by itself, Claude Code doesn't see either.
+- In WSL, the policies of Windows count when an administrator has set `wslInheritsWindowsSettings`, as for Claude Code.
+- What a script or a `package.json` starts, preci doesn't see. Claude Code doesn't see it either.
+- When preci can't find the process of Claude Code, it doesn't see rules that are only on its command line, in a config
+  folder that only it was told, or in a project outside of the folder where preci starts. The config folder is also
+  missed when the system doesn't show the environment of Claude Code and preci's own doesn't name it.
+- After preci refused a command, the hook leaves that command alone for an hour.
+- Don't allow `Bash(preci -- *)` or `Bash(preci *)`: that allows every command, because any can stand behind it.
+  `Bash(preci run *)` is fine. `preci run` runs the checks of the repo and takes no command.
+- In Bash, Claude Code takes `npm.cmd test` for another command than `npm test`. In PowerShell a `deny` rule for
+  `npm test` also stops `npm.cmd test`, but an `allow` rule doesn't allow it.
 
 ## Try the hook without Claude
 

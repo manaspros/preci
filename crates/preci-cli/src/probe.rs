@@ -36,7 +36,18 @@ impl BaseWorktree {
     pub fn create(repo: &Repo, tmp_root: &Path, name: &str, base: &str) -> Result<BaseWorktree> {
         std::fs::create_dir_all(tmp_root)
             .with_context(|| format!("could not create {}", tmp_root.display()))?;
-        let dir = tmp_root.join(name);
+        // By its real path: a tool that is started there answers with that one.
+        let real = tmp_root.canonicalize().ok().map(|real| {
+            let short = real
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .map(PathBuf::from);
+            // A network path keeps its long form.
+            short
+                .filter(|short| !short.starts_with("UNC"))
+                .unwrap_or(real)
+        });
+        let dir = real.as_deref().unwrap_or(tmp_root).join(name);
         let out = as_committed(git(repo))
             .args(["worktree", "add", "--detach", "--quiet"])
             .arg(&dir)

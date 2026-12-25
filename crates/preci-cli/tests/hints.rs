@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, Parser};
-use preci_cli::cmd::Cli;
+use preci_cli::cmd::{Cli, Commands};
 use preci_core::config::{CheckKind, GuardMode};
 use preci_core::report::{
     CheckResult, CheckStatus, Compliance, Failure, GuardFlag, GuardRule, NotStarted, Novelty,
@@ -78,6 +78,8 @@ fn check(name: &str, status: CheckStatus, failures: Vec<Failure>) -> CheckResult
         not_started: None,
         eval: None,
         quarantined: vec![],
+        on_base: None,
+        central: false,
         quarantine_ends: Default::default(),
         ran_on: None,
         fixable: false,
@@ -189,7 +191,6 @@ fn the_last_line_of_every_digest_is_a_command_that_works() {
 
 #[test]
 fn a_hinted_check_name_reaches_the_command_unchanged() {
-    use preci_cli::cmd::Commands;
     for name in ["unit tests", "build (linux)", "it's", "$HOME", "-x"] {
         let r = report(vec![check(name, CheckStatus::Failed, vec![])]);
         let text = render_human(&r, false);
@@ -286,7 +287,11 @@ fn every_command_in_a_message_text_works() {
     }
     let bad: Vec<String> = hints
         .iter()
-        .filter(|(h, _)| Cli::try_parse_from(shell_split(&fill(h))).is_err())
+        .filter(|(h, _)| match Cli::try_parse_from(shell_split(&fill(h))) {
+            // `preci run` only parses a command to refuse it.
+            Ok(cli) => matches!(cli.command, Some(Commands::Run(args)) if !args.command.is_empty()),
+            Err(_) => true,
+        })
         .map(|(h, at)| format!("{h}   ({at})"))
         .collect();
     assert!(bad.is_empty(), "these do not work:\n{}", bad.join("\n"));

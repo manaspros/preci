@@ -135,7 +135,7 @@ A step with several lines runs in bash and ends at the first line that fails, as
 - **When it is a pass.** Only when every run that GitHub has begun for the commit is done.
 - **Pull request numbers.** The commit is the one GitHub names. For a moment after a push that can still
   be the one before: check out the branch and run `preci ci --wait` without a number.
-- **Skipped by signoff.** `preci ci` says that the commit was checked here, and by which run. That is a
+- **Skipped because it passed here.** `preci ci` says that the commit was checked here, and by which run. That is a
   pass only if this computer has that run, it was green, and it checked exactly the files of the commit.
   Otherwise the exit code is 3.
 - **Waiting.** `--wait` tries again when GitHub gives no answer, until its `--timeout`. It ends with 3

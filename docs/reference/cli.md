@@ -11,6 +11,7 @@ This document contains the help content for the `preci` command-line program.
 * [`preci wait`↴](#preci-wait)
 * [`preci mcp`↴](#preci-mcp)
 * [`preci ci`↴](#preci-ci)
+* [`preci ci-only`↴](#preci-ci-only)
 * [`preci stats`↴](#preci-stats)
 * [`preci fix`↴](#preci-fix)
 * [`preci digest`↴](#preci-digest)
@@ -25,6 +26,9 @@ This document contains the help content for the `preci` command-line program.
 * [`preci doctor`↴](#preci-doctor)
 * [`preci add`↴](#preci-add)
 * [`preci remove`↴](#preci-remove)
+* [`preci hosted`↴](#preci-hosted)
+* [`preci hosted off`↴](#preci-hosted-off)
+* [`preci hosted on`↴](#preci-hosted-on)
 * [`preci signoff`↴](#preci-signoff)
 * [`preci login`↴](#preci-login)
 * [`preci logout`↴](#preci-logout)
@@ -48,7 +52,7 @@ This document contains the help content for the `preci` command-line program.
 
 Local CI for coding agents: run your checks before you push.
 
-**Usage:** `preci [COMMAND]`
+**Usage:** `preci [-- <COMMAND>...] [COMMAND]`
 
 ###### **Subcommands:**
 
@@ -56,6 +60,7 @@ Local CI for coding agents: run your checks before you push.
 * `wait` — Wait for a run to finish and print its digest
 * `mcp` — Serve preci to coding agents over MCP (stdio). Started by the agent, not by hand
 * `ci` — Show why a hosted GitHub Actions run failed (the part `ci`)
+* `ci-only` — Leave a check that takes too long to hosted CI
 * `stats` — Show what preci stopped and skipped (the part `stats`)
 * `fix` — Repair what a formatter or linter found, and run the check again (the part `fix`)
 * `digest` — Show the digest of a finished run
@@ -70,7 +75,8 @@ Local CI for coding agents: run your checks before you push.
 * `doctor` — Check the install and fix what is wrong
 * `add` — Add a part of preci: a coding agent, a git hook, shared checks and more
 * `remove` — Undo `preci add`
-* `signoff` — Print the workflow snippet that skips CI for commits preci verified
+* `hosted` — Show what GitHub Actions does for this repo, and turn the workflows that only check off or on
+* `signoff` — Say what the commit status `preci` is, or post it for HEAD
 * `login` — Connect this computer to your org's preci server
 * `logout` — Disconnect this computer from your org's preci server
 * `verify` — Run the approved checks on a clean copy of a commit and send the signed result
@@ -79,6 +85,10 @@ Local CI for coding agents: run your checks before you push.
 * `policy` — Work on an org's policy repo
 * `host` — Run checks for other computers of your org
 * `quarantine` — Excuse a flaky test in the org's policy, for at most 30 days
+
+###### **Arguments:**
+
+* `<COMMAND>` — Run one command of your own, and keep it from running the computer out of memory: `preci -- npm test`. Its output and exit code stay as they are. Exit code 3 means that there is no result, for example because there was not enough memory
 
 ## `preci run`
 
@@ -131,6 +141,20 @@ Show why a hosted GitHub Actions run failed (the part `ci`)
 * `--wait` — Wait until the runs have finished and print one line
 * `--timeout <TIME>` — How long `--wait` waits, such as `10m` (default 30m)
 * `--json` — Print the result as JSON
+
+## `preci ci-only`
+
+Leave a check that takes too long to hosted CI
+
+**Usage:** `preci ci-only [OPTIONS] <CHECK>`
+
+###### **Arguments:**
+
+* `<CHECK>` — The check, as `preci status` names it
+
+###### **Options:**
+
+* `--undo` — Run it on this computer again
 
 ## `preci stats`
 
@@ -303,7 +327,7 @@ Add a part of preci: a coding agent, a git hook, shared checks and more
 
 ###### **Arguments:**
 
-* `<PART>` — What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server. Without it, preci lists them and says which are on
+* `<PART>` — What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server. Without it, preci lists them and says which are on
 * `<VALUE>` — For `shared`: the repo with the shared checks, as `owner/name` or `host/owner/name`
 
 ###### **Options:**
@@ -319,7 +343,7 @@ Undo `preci add`
 
 ###### **Arguments:**
 
-* `<PART>` — What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server
+* `<PART>` — What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server
 
 ###### **Options:**
 
@@ -328,16 +352,44 @@ Undo `preci add`
 * `--parts <PARTS>` — With `--agent`: the parts to remove, comma-separated. Without `--yes` nothing changes
 * `--yes` — With `--agent --parts`: remove them
 
+## `preci hosted`
+
+Show what GitHub Actions does for this repo, and turn the workflows that only check off or on
+
+**Usage:** `preci hosted [OPTIONS] [COMMAND]`
+
+###### **Subcommands:**
+
+* `off` — Turn the workflows that only check off on GitHub, for everyone. Asks first
+* `on` — Turn the workflows on again that preci turned off
+
+###### **Options:**
+
+* `--undo` — Take back what preci changed in the workflow files
+* `--agent` — Print the plan and the change as JSON, and ask nothing
+* `-y`, `--yes` — Write the change of the files without asking. An agent can do that only on a branch
+
+## `preci hosted off`
+
+Turn the workflows that only check off on GitHub, for everyone. Asks first
+
+**Usage:** `preci hosted off`
+
+## `preci hosted on`
+
+Turn the workflows on again that preci turned off
+
+**Usage:** `preci hosted on`
+
 ## `preci signoff`
 
-Print the workflow snippet that skips CI for commits preci verified
+Say what the commit status `preci` is, or post it for HEAD
 
 **Usage:** `preci signoff [OPTIONS]`
 
 ###### **Options:**
 
-* `--post` — Post the `preci` commit status for HEAD from the latest run of its files instead of printing the snippet
-* `--clear` — Take the `Preci-Verified` line off the last commit, so that hosted CI checks it
+* `--post` — Post the `preci` commit status for HEAD from the latest run of its files instead of saying what signoff is
 * `--remote <REMOTE>` — The remote whose GitHub repo gets the status. Default: where `git push` goes from the current branch, else `origin`
 * `--wait-remote <SHA>` — Post the status for this commit instead of HEAD, after waiting (up to 2 minutes) for the remote to have it. Started by the push hooks
 

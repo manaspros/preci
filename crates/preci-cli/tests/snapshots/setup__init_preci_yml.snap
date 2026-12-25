@@ -2,7 +2,7 @@
 source: crates/preci-cli/tests/setup.rs
 expression: written
 ---
-# Checks preci runs when an agent pushes or opens a PR. Edit freely.
+# The checks that preci runs on your computer before a push. Edit freely. Get preci: https://github.com/manaspros/preci
 version: 1
 checks:
   "test/format":

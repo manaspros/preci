@@ -115,6 +115,7 @@
 ## A failure that already exists on base still blocks: labelled BASE-FAILING, not waived
 
 - Date: 2026-12-22
+- Replaced on 2026-12-24 by "What was already broken on the base warns", for the push. What it says about the exit code and about marks still holds.
 - Decision: a check that fails only with failures the base branch also has still fails. `preci run` exits 1 and a `mode: block` hook blocks the push; the digest tags those failures `BASE-FAILING`.
 - Reason: the exit codes are fixed ("1 checks failed", one failed check gives 1), and a green result also drives signoff and later the verified attestation, so a run with a failing check must never report as passing: hosted CI would still be red.
 - Trade-off: a red `main` blocks every push until it is fixed, or until the check is removed on the base branch.
@@ -1066,6 +1067,156 @@
 - Limit: a verified run of an org repo leaves no such result. Its passes are saved as always.
 - Affects: `screen_defaults`, `agent_setup`, `leave_for_gits_hook` in `crates/preci-cli/src/pipeline/shared.rs`.
 
+## Old lint, formatting and type errors warn, and don't hold a push
+
+- Date: 2026-12-24
+- Decision, by the owner: lint that was already broken doesn't stop a push, it warns. The check stays failed, `preci run` exits 1, no pass is saved and the commit gets no mark.
+- Scope: only static checks, and only a check that is one known tool. The table is `TOOLS` in `pipeline/known_tool.rs`: eslint, prettier, tsc, ruff check, ruff format. Tests, builds, evals and scripts with several commands hold the push as before, and `BASE-FAILING` is only information there.
+- Reason: a test or a build that fails says little about what it didn't get to, and a line that looks like an error is not all errors. An earlier version of this decision covered them, and its review found several ways to push something new behind something old.
+- Not in the table: golangci-lint (it stops at 50 findings of a linter and 3 of the same text), mypy (its packages can come from any Python), clippy and other compilers (they stop at the first broken crate).
+- Proof: the check runs on the base commit, in a clean worktree. Each finding (file, rule, whole message) has to be there on the same line, and the exit code has to be the same. A diff from the base to the files as they are says where a line was. A finding on a line that the push added or changed is new, whatever the count says. One without a line proves nothing if the push touches its file.
+- Formatters: they name only files. A file that was already unformatted keeps warning when the push edits it, because the owner doesn't want old formatting to block. So worse formatting in such a file goes out with a warning.
+- The base commit has to be on a remote. Without `origin/main` the base can be a local commit that goes out with this push.
+- Reports: each run of a check, also a second try and the one on the base, writes a report of its own in `.preci/out/<id>/`, and it is read when the run ends. For a `report.path` from `.preci.yml` that two checks share while both can run, preci reads the logs and can't tell what is old.
+- Time: in a push, the base is asked while other checks still run. The answer counts only if no file changed by the end.
+- "Can't tell" holds the push and names the reason: an unknown flag or output line, `--max-warnings`, a tool that stopped early, a rule or type error that can depend on a file that is not in the commit, a changed manifest, lockfile or settings file, an installed package that is a folder of the repo, a flag that writes into `node_modules`, a check that needs files of another one, a build host, five minutes without a result.
+- tsc: `--showConfig` and `--listFilesOnly` run first. With `declaration` tsc hides declaration errors behind type errors, and it can read files that git ignores.
+- Saved answers: only a proven failure, for one hour, with the versions of preci and of the tool, the command, the base commit and the state of the installed packages in the key.
+- Later steps: a failed static check doesn't stop the checks that need it, because in a workflow "needs" is often only the order. This also holds for a `depends_on` that somebody wrote. A push never goes ahead because of an old failure while a check was skipped for a failed one.
+- Central rules: a check that an org policy or a central repo defines and requires holds the push as before.
+- Affects: `RunReport::lets_push_through`, `OnBase` in `report.rs`, `pipeline/known_tool.rs`, `pipeline/on_base.rs`, `RunOptions::blocks_nothing`, `tests/old_failures.rs`, `tests/known_tools/`.
+
+## A required central check that did not run holds the push
+
+- Date: 2026-12-24
+- Decision: a check that an org policy or a central repo defines and requires holds the push when it was skipped because a check it needs failed, whatever that failure was, and when it wasn't finished by the time the push stopped waiting.
+- Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off.
+- Not changed: a central check with `required: false` holds nothing, and one that is limited to other files or another system is not needed for this push, so it holds nothing. When memory or disk space ran out, `on_no_resources` still decides, because an org can set that itself.
+- The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
+- Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.
+
+## The path filter of a workflow becomes `when`, not `paths`
+
+- Date: 2026-12-24
+- Decision: `on.push.paths` decides only whether the checks of the workflow run here.
+- Reason: `paths` also says which files a saved pass depends on. A filter says nothing about what a test reads, so a change of another file would have found an old pass.
+- Sharing: a condition that asks only about the changed files no longer keeps two pushes of one commit from sharing a run. One with `branch` or `repo` still does.
+- Affects: `path_filter.rs` in `preci-discover`, `key_of` in `pipeline/shared.rs`, `tests/workflow_filter.rs`.
+
+## At the time limit, what is known to fail holds the push
+
+- Date: 2026-12-24
+- Decision: after 25 minutes a push goes ahead with what is not finished, but not when a check has already failed for a reason that isn't old, or when central rules require one that isn't finished. A failure counts too when only another run of the same commit knows it, or when there was no time for a report.
+- How: a run writes each finished check to `finished.txt` in its folder. Whoever stops waiting reads it.
+- Affects: `pipeline/progress.rs`, `pipeline/shared.rs`, `no_report` in `cmd/hook.rs`, `tests/hook.rs`.
+
+## Shared settings call `preci` by its bare name on Windows too
+
+- Date: 2026-12-24
+- Question: can a `preci.exe` that somebody commits to the repo folder be started by the hooks or the MCP server of the shared settings?
+- Tried on Windows with Claude Code 2.1.358 and 2.1.139, with a planted `preci.exe` in the repo folder. With another one on the `PATH`, that one started for hooks with `args`, and in 2.1.358 also for bash hooks, PowerShell hooks and the MCP server. Without another one, nothing started: hooks with `args` said `Executable not found in $PATH`, and 2.1.358 refused the MCP server.
+- The docs say the same of hooks with `args`: Claude Code "resolves `command` as an executable on `PATH` and spawns it directly".
+- Decision: the bare name stays. `preci doctor` names a `preci` program in the repo folder, because cmd starts that one when somebody types `preci` there.
+- Limit: other versions were not tried.
+- Affects: `check_other_preci` in `cmd/doctor.rs`.
+
+## `preci -- <command>` and the part `memory`
+
+- Date: 2026-12-24
+- Problem: builds and tests that an agent starts by itself were outside of the shared budget, and could still run the computer out of memory.
+- Decision: `preci -- <command>` puts one command under the protection of a check. Its streams are preci's own, so preci doesn't read the output. Only what preci measured makes a shortage, never the words of the command.
+- Decision: a shortage ends with exit code 3 and is no pass. Only a command that preci would run unasked itself, or a plain build that writes only its output, runs a second time. A deploy must never start twice, so whatever nobody has read gets no second try.
+- Decision: it stops the command when a shell or agent above it has ended. A killed agent leaves its shells behind, so looking at the parent alone isn't enough.
+- Decision: the part `memory` is a hook of its own and off by default, because it changes what the agent runs.
+- Decision: the hook never returns a permission decision. Claude Code checks its rules for the changed command only (tried with 2.1.358: a deny rule for the old command no longer worked). So the hook changes a command only after it has read all settings files and found no rule that could be about it. In doubt it does nothing.
+- Decision: no hook for Codex. It takes a changed command only together with `allow`, which would skip the person's approval.
+- Limit: rules that a person allowed for one session, aliases and functions of the shell, and changes by other hooks are not visible to the hook.
+- Limit: on macOS and Linux a command runs in its own session, without `/dev/tty` and Ctrl Z.
+- Affects: `preci_runner::command`, `preci_discover::typed`, `preci_core::starter`, `preci hook claude memory`.
+
+## A typed command never passes by its second try alone
+
+- Date: 2026-12-24
+- Problem: after a stop for memory, the second try got an empty input, because the first one had read the pipe. `echo "bad code" | preci -- node test.js` passed. The output of both tries also ended up in one report.
+- Decision: a second try only when stdin is a terminal, the null device or closed, and when stdout and stderr are each one of these or a file that has not changed since the start. A pipe counts as written, because nobody can tell. Otherwise exit code 3, and the next run gets a quarter of the workers.
+- Decision: after a normal end preci releases what the command left behind. Only a stop for memory or a lost starter kills the whole tree.
+- Decision: two commands in one pipeline don't wait for each other. preci knows them by a shell above both, a pipe on stdout of one and on stdin of the other. Commands that only share the pipes of their shell do wait. Both together may take too much, and then the watching stops one.
+- Decision: nothing waits for a command that is known as a server or a watcher. Its memory still counts. For a command that nobody knows, the waiting line says what to do if it is a server.
+- Decision: a command whose starter has ended says so and ends with 3. `nohup`, or SIGHUP ignored, turns that watching off. If the agent itself ignores SIGHUP, the command only got it from there, and the watching stays on.
+- Limit: agents often connect stdout to a pipe or a file, so a second try is rare there.
+- Affects: `preci_runner::command`, `streams`, `budget::Typed`, `Tree::release`, `preci_core::starter`, `preci hook claude memory`.
+
+## `preci run` takes no command, and preci is no way around a rule
+
+- Date: 2026-12-24
+- Problem: `preci run -- <command>` made every permission rule for `preci run` a rule for every command. Who had allowed `Bash(preci run *)` for the checks would have allowed `preci run -- rm -rf ~`.
+- Decision: `preci -- <command>` is the only form. `preci run` with a command says so and ends with 1.
+- Tried with Claude Code 2.1.358, what it offers for "don't ask again": `preci run *` for `preci run --agent`, which now is only about checks, and exactly the one command for `preci -- npm test` and for the form with preci's whole path.
+- Problem: a deny or ask rule for `npm test` is not about `preci -- npm test` for Claude Code.
+- Decision: preci itself keeps to the rules. See "`preci -- <command>` keeps to Claude Code's rules by itself".
+- Affects: `preci_cli::cmd::Cli::typed`, the skill, the MCP instructions.
+
+## `preci hosted off` turns workflows off on GitHub
+
+- Date: 2026-12-24
+- Decision: a person can have the checks run only on the computers of the team. `preci hosted off` turns the workflows that only check off with `gh workflow disable`, and `preci hosted on` takes back exactly that. An agent can do neither, and no option answers the question.
+- Decision: a workflow only checks when preci understands all of it, in the file here and in the one on the default branch: the events, each step, also those after a failure, and the scripts in `package.json` that they run. To install something is no reason to keep it. Everything else stays on, with the reason.
+- Decision: a workflow whose job is a required check stays on, also when only another protected branch or a rule wants it, or when a rule names the workflow itself. GitHub's docs say that a required check of a workflow that doesn't run stays pending and blocks the merge. They say it for path filters, not for a workflow that is turned off, but there the check can't be reported either. When GitHub doesn't say what is required, nothing is turned off.
+- Decision: the list of what is off is saved in the state folder of the repo before the first change, and after it only what GitHub shows as off stays in it.
+- Decision: before the question, each step that no check on this computer does is named. If the checks of the repo can't be read, nothing is turned off.
+- Limit: another clone doesn't know what this one turned off. There `preci hosted` shows it as off with the `gh` command that turns it on.
+- Affects: `crates/preci-cli/src/cmd/hosted.rs`, `crates/preci-discover/src/workflows/hosted.rs`.
+
+## This laptop is the default place for CI
+
+- Date: 2026-12-25
+- Decision: `preci setup` asks where CI runs, and the first and preselected answer is "On this laptop. GitHub runs only what didn't pass here". Then "On this laptop, then everything again on GitHub", then "Only on this laptop". Enter leads to the plan with the exact change. Nothing on GitHub or in the files changes without a yes to that.
+- Decision: the plan ends with three numbers: jobs that GitHub can skip, jobs that keep running and why, and what somebody without preci gets. `preci status` names the choice in one line, worked out from what is there and not from a saved answer.
+- Limit: pull requests run in full unless a person decides otherwise or the default branch only takes branches that are up to date. So with the first answer alone, a push to a branch with an open pull request saves nothing. The plan says so.
+- Affects: `crates/preci-cli/src/cmd/hosted.rs`, `crates/preci-cli/src/cmd/status.rs`.
+
+## GitHub skips jobs that passed here, per job and without changing the commit
+
+- Date: 2026-12-24
+- Decision: before a push preci sets the repo variable `PRECI_PASSED_<commit>` to the jobs whose checks passed, and an `if:` in each job looks it up. This replaces the `Preci-Verified:` trailer, which amended commits, skipped a whole workflow, and did not work for a push without an agent. The trailer, its snippet and `preci signoff --clear` are gone. The commit status `preci` stays as information.
+- Decision: one variable per commit, looked up by its name. GitHub prints the condition with its values into the log, and `toJSON(vars)` would print every variable of the repo.
+- Decision: a job is covered per step. A step counts only when a check here has the same command, folder, shell and variables under `env:`, or names the step in `replaces`. A command that no check does keeps the job running, unless it is on a short list that only `hosted` uses (`skip/prepares.rs`): installs from a registry or a lock file, `mkdir -p` and `echo`, each with its known arguments. The list of commands that discovery leaves out as glue is not used here, because `ls dist/index.js` and `sha256sum -c` on it can fail. The versions of the tools are not compared, only shown next to those on this computer. `replaces: ["ci.yml/test"]` without a step is only for the savings that `preci stats` shows. Matrix jobs, services, containers and unknown actions are not covered.
+- Decision: a job is a candidate only when every key and value in it, and at the top of its file, is on one list (`skip/known.rs`): keys of the workflow, the job and the step, events and their filters, permissions, actions and their inputs. Anything else runs on GitHub, with one line that names the key. Before, the code looked for what prevents a skip and let the rest pass, so a value with `${{ }}` in `env:` and a checkout of another repo went through.
+- Decision: a value with `${{ }}` keeps the job running, except where it changes nothing about the checks: the name of a step or run, concurrency, outputs, and where a cache or an artifact lies. Almost every cache key has an expression, so without this exception no job with a cache could be skipped. `${{ env.NAME }}` in an input counts when the file gives `NAME` a plain value.
+- Decision: a job on another system or processor needs the yes of a person, and that goes into `.preci.yml`. The yes ends with a short hash of the whole step (text, folder, variables, shell, action and its inputs), of `runs-on`, and of all that prepares the job: the actions that set up tools, by name and input, the commands from the short list, and the content of each version file, named or read by default (a table per action in `skip/known.rs`). Of `package.json` only the parts about versions count. The version of such an action (`@v4`) is not in it. When one of these changes, a new yes is needed. `timeout-minutes`, names and the like are not in the hash.
+- Limit: a job on the same system as this computer needs no yes, so a new version of a tool in it is shown and not asked about.
+- Decision: at the push every workflow file is judged as it is on the commit, not as `preci hosted` would make it. A job is marked only when each condition that asks for its mark is exactly the generated one for that file and job, apart from the person's own condition that the generated one keeps in it, and when each job after it is marked, too, or has a condition that lets it run. A job that was copied, renamed or added later could else be skipped by the mark of another one.
+- Decision: the shell of a step is compared. A check that goes on after a failure doesn't stand in for a step that stops.
+- Decision: installs count as proved by the default branch. If the push changes a manifest or a lock file that they read, the job isn't marked. Requirements files are followed through `-r` and `-c`. A job with one that can't be followed (missing, a URL, a variable, a folder of the repo, after `cd`) always runs. An install of Node.js packages that starts a script of the repo itself, or of a package in its workspace, isn't proved by the default branch, so that job runs, too. The same holds when a `package.json` or the settings of pnpm or yarn name a package with anything but a range of versions, a tag or `npm:<name>@<range>`: there are too many ways to write a folder. That keeps each job on GitHub that installs a `package.json` with `workspace:` or `catalog:`.
+- Decision: the person's own part of a condition may not have a mark in it. If it has, no job of that file that the mark is about is skipped, and preci names the line. A merge that was resolved badly can leave the condition of one job in the one of another.
+- Decision: a job that another one waits for, and that writes a cache or an artifact, keeps running. The paths aren't compared.
+- Decision: no mark for a commit with a submodule or with a `filter=` in a `.gitattributes`. A plain checkout on GitHub has other files than the one here.
+- Decision: the names of GitHub's own runners are a list. A larger runner has the name that its owner gave it, so `windows-my-pool` says nothing about its system.
+- Decision: while pull requests run in full, a push to a branch with an open pull request gets no mark for a workflow that also starts for pull requests. Both runs belong to the same workflow and commit. A pull request to another branch than the default one always runs in full, also with `hosted_pull_requests: skip` or the rule about branches that are up to date. So preci asks GitHub for all open pull requests of the branch at each such push. No answer, or 100 and more of them, means that everything runs.
+- Limit: a pull request that is opened after that question and before the run of the push has read the mark still gets both runs.
+- Limit: packages that were installed here before a pull changed the lock file are older than the ones GitHub installs. preci doesn't notice that.
+- Decision: a check that stands in for a hosted job runs with `CI=true`, and that is part of its cache key.
+- Decision: `--undo` removes a line only when it is what preci would write, with nothing behind it, and when nobody added a key to a block that preci made. Otherwise it changes nothing and names the lines.
+- Decision: a mark is about one look. Before each new look, and before every push of a commit that didn't pass, the hook deletes the variable of the commit. When that fails, or a write got no answer in time, it says so with the `gh variable delete` command, and the next push of the commit deletes it again. A push with `--no-verify` doesn't ask preci, so an earlier mark counts there. The commit did pass.
+- Limit: a write that arrives at GitHub after the time was up can make it skip jobs of that push. They are jobs whose checks passed here, but the look at the default branch was over by then.
+- Decision: no mark when two workflow files differ only in the case of their names, because GitHub compares without regard to it.
+- Decision: a workflow counts as a follower when its `workflow_run` names the workflow, or the path of its file. GitHub uses the path for a workflow without `name:` ([workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#name)). The followers on the default branch count as well, because GitHub starts them only from there.
+- Problem: GitHub tests a pull request as a merge with the default branch. A pull request that is opened after that branch moved is a merge that nobody checked. The condition can't see this. `github.event.pull_request.base.sha` can be older than the base of `refs/pull/N/merge`: GitHub's docs say that it doesn't update the base commit when the branch moves, and there are reports of a merge commit with a newer base. `github.sha` is the merge itself, which nobody knows before.
+- Decision: so an entry is for one kind of event, `push:refs/heads/<branch>:<file>/<job>;` or `pull_request:<branch>:<file>/<job>;`, and the second one is written in two cases only. (1) A fresh answer of GitHub says that the default branch takes only branches that are up to date. That saves the run for the push and for the pull request, and the gap can't reach the default branch, because the branch needs a new commit before the merge. (2) `hosted_pull_requests: skip` is in `.preci.yml` on the default branch. `preci hosted` asks for that, and the preselected answer is no. That saves the same, and the gap stays open: a pull request that is opened after the default branch moved is shown as passed without a test of that merge, and can be merged like that. (3) In all other cases pull requests run. That saves the run for the push, and nothing for a workflow that starts only for pull requests and on the default branch.
+- Decision: before `gh pr create` the hook of an agent takes the entries for pull requests back when the default branch moved or GitHub doesn't say. It looks at `HEAD` and at what GitHub has of the branch. When an entry can't be taken back, the hook holds the command once with the reason and the command that does it by hand. The second time it lets the command through, so a problem with GitHub never stops the work for good. Nothing does that for a pull request from a browser.
+- Limit: `gh pr create --head <other branch>` is looked at as if it were about the current branch.
+- Decision: the filter that starts one run per commit is added only when GitHub may skip pull requests. Otherwise it would remove the only run that can be skipped.
+- Decision: the concurrency group starts with the name of the file. `github.workflow` is the `name:`, and two files with the same one would cancel each other.
+- Decision: on the default branch each run has a concurrency group of its own. GitHub keeps at most one waiting run per group and cancels it when a newer one comes, also without `cancel-in-progress`.
+- Decision: no mark for a commit that a remote has. A run there may have failed, and GitHub reports a skipped job as passed.
+- Decision: no mark when `.preci.yml` or the workflow differs from the default branch, because a push could else choose what checks it.
+- Limit: a check here sees files that git ignores, and GitHub doesn't. `preci verify` checks a clean copy.
+- Decision: a job after a skipped one gets `!failure() && !cancelled()`, because GitHub skips it otherwise. If such a job deploys or has its own `if:`, the one before it keeps running.
+- Decision: marks go after 3 days, and beyond 300 the oldest. GitHub keeps 500 variables for a repo. A run gets at most 256 KB of variables of the repo and its organization, and above that the last ones in the order of their names are missing without a word ([limits](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)). So all marks together stay under 64 KB, and under what is left up to 192 KB beside the repo's own variables. One mark has at most 16 KB. The cleaning runs in the background.
+- Decision: a check that passed only on a second try for lack of memory isn't kept as a pass for the next run.
+- Limit: a job that was run again by hand and failed is skipped when a later event starts the workflow for the same commit.
+- Affects: `crates/preci-discover/src/workflows/skip.rs`, `crates/preci-cli/src/hosted_mark.rs`, `crates/preci-cli/src/cmd/hosted/plan.rs`.
+
 ## Any coding agent: git hook, one skill, and few adapters
 
 - Date: 2026-12-24
@@ -1109,6 +1260,40 @@
 - Limit: a script in another language than shell is offered with its text, and preci doesn't understand what it does.
 - Limit: preci doesn't follow a command into the program that it starts. A unit test that opens a database with nothing in the repo that says so still runs.
 - Affects: `preci_discover`, `preci init`, `preci setup --agent`, `preci doctor`, the hooks, `docs/concepts.md`. A `.preci.yml` that exists stays as it is.
+
+## A command that waits for approval stops every check
+
+- Date: 2026-12-25
+- Decision: as long as a command that is new on the default branch waits for a person, no check runs and the push is held.
+- Tried and dropped: to run the approved checks and let the push go while a new check waited. preci had to prove that the check was new and not a changed one. Names and commands can't prove that, and three reviews each found more ways to get a changed, broken check out as new.
+- Affects: nothing. `trust.rs` is as before.
+
+## `preci -- <command>` keeps to Claude Code's rules by itself
+
+- Date: 2026-12-25
+- Problem: Claude Code compares its rules with the text that was typed, so a deny rule for `npm test` says nothing about `preci -- npm test`. Three times the hooks tried to read that text and to find the command in it. Each time a review found spellings that got past, and everyday commands that led to a question. No reader of Bash, PowerShell and cmd text is ever complete.
+- Decision: the rules are applied where the command is certain, in `preci -- <command>`, which gets the real words from the system. When a rule could be about them, preci starts nothing, ends with 2 and names the command without preci. Claude Code then judges that one. A false alarm costs only the protection of the memory. The hooks no longer say anything about `preci --`.
+- Decision, the measure: `preci -- X` starts only what Claude Code would have let start for `X`, and refuses nothing that Claude Code lets start, except when preci can't tell. One exception: a rule without `*` also counts for the same command with more words behind it. To a person that is still the denied command.
+- Decision: a shell, or a program that starts another one, is only looked through when each command inside is as plain as `npm test`. `bash -c "a && b"` is two of them. Everything else is a doubt, and with any deny or ask rule about commands a doubt starts nothing. Behind any other program a word is only a word: `cargo test curl` has nothing to do with `Bash(curl *)`.
+- Decision: code for an interpreter is only stopped when it names a program of a rule as a word. Claude Code lets `python -c` start under `Bash(rm *)`.
+- Decision: what a shell replaces stands for anything in a rule: `$X`, `$(x)`, backticks, `{a,b}`, `[ab]`, `?`, and what follows a backslash. `~`, `$HOME` and, on Windows, a path with `/` in front (Git Bash rewrites those) stand for any path from the root or from a home, so that `Bash(rm -rf ~/*)` doesn't stop `rm -rf build`. When such a rule stops a command, preci doesn't name the line without preci: Claude Code would not know the rule in what the shell made of it (tried).
+- Decision: in a rule for PowerShell the built-in short names count as the command they stand for, in both directions.
+- Decision: the rules always count, whoever starts preci. A first version asked whether Claude Code was above it. A command in the background whose shell had ended had nobody above it, and so no rules. A person now gets the same answer as Claude, which costs only the memory limit. No option turns it off.
+- Decision: preci always reads the settings of the organization, of the user (the home folder from the system as well as from the environment) and of the folder it starts in, with all above. The process of Claude Code, when it is found, only adds places: its folder, its config folder and the rules on its command line. No typed command can change these. Tried with 2.1.358: the environment of a command has no folder of the project, and the folder of the process stays the same after a `cd`. Without any sign of Claude Code on the computer nothing is looked for.
+- Decision: on Windows the way up can have a gap, because a program of Git Bash that starts another one in its own place leaves a parent that has ended. The `ps` beside such a program knows the real one.
+- Decision: when Claude Code is found, and its folder or its settings can't be read, preci starts nothing. An environment that the system doesn't show is no reason: a program that Claude Code starts inherits it, so preci's own is used.
+- Decision: the settings of an organization are read wherever [Claude Code's docs](https://code.claude.com/docs/en/managed-settings) (read 2026-12-25) put them: the files, the text value `Settings` under `SOFTWARE\Policies\ClaudeCode` in the registry, and the profile `com.anthropic.claudecode` of macOS through `/usr/bin/plutil`. Claude Code takes only the highest source by default, and preci takes all, so it stops too much rather than too little. The registry of the user counts only when no administrator sets anything, as in the docs. A place that is there and can't be read stops the command, with its name.
+- Decision: a rule is compared without what the shell keeps to itself: variables in front, redirections, and `&&` or `|` between commands. Between quotes an operator is a letter like any other. A rule with an operator behind a quote that never closes can't be read, and stops everything. What is empty or only `*` then says nothing about a command and is dropped. A rule such as `* | sh`, with `*` in front of an operator, is about the line that Claude Code sees, and preci doesn't answer for it.
+- Decision: the hook of `memory` asks the same function. preci also notes for an hour which command it refused, and the hook doesn't change that one again, in no folder. So Claude is never sent from one to the other for ever, also when both see different settings.
+- Decision: in WSL the policies of Windows count as the docs of Claude Code say: when `wslInheritsWindowsSettings` is set in the registry of the computer or in a file below `C:\Program Files\ClaudeCode`. preci refuses only when they count and can't be read. Tested with made-up answers, never in a real WSL.
+- Decision, rules about files: Claude Code stops `cat .env` for `Read(./.env)`, and not `preci -- cat .env` (tried). preci starts nothing when a word of the command, or a part of one, could name such a file. For `cat`, `head`, `tail`, `sed`, `tee` and `grep` the name anywhere in a word is enough. Any other command runs: [Claude Code's docs](https://code.claude.com/docs/en/permissions) (read 2026-12-25) say that it doesn't see what a program opens by itself. A first version refused every command that was no known build, and with that `npm start` and `docker compose up`.
+- Decision: Git Bash reports a program that a signal ended as a number whose last 8 bits are 0, and the next shell keeps only these, as after a pass. preci makes 128 plus the signal of it, for checks as well, and 1 of any other such number.
+- Rejected: notes of the hooks about which session works in which folder. The process says it, without a file that can be old or missing.
+- The tool Monitor needs nothing: its commands reach a hook for `Bash` as `Bash`, and Bash rules hold for it (tried with 2.1.358).
+- Limit: when the process of Claude Code can't be found, preci doesn't see rules that are only on its command line, in a config folder that only it was told, or in a project outside of the folder where preci starts. The config folder is also missed when the system doesn't show the environment of Claude Code and preci's own doesn't name it. A process whose starter has ended isn't taken as a doubt: a service and a detached terminal look the same.
+- Limit: a command that a script or a file starts isn't seen, with or without preci.
+- Decision: a line to paste is only printed when the shell passes its words on unchanged. Not for `"` and `%` in cmd, and not for `--%`, a backslash before a quote or whitespace other than a space in PowerShell.
+- Affects: `cmd/rules.rs`, `cmd/pattern.rs`, `cmd/words.rs`, `cmd/policies.rs`, `cmd/wsl.rs`, `cmd/refused.rs`, `cmd/run_command.rs`, `preci_core::starter`.
 
 ## Nothing from a fetched file or a git server reaches past the repo
 

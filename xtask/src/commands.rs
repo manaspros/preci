@@ -151,12 +151,12 @@ fn doc_files(root: &Path) -> Result<Vec<PathBuf>> {
 /// Build a debug binary (only debug builds honor `PRECI_HOME`) and return its path.
 fn build(root: &Path, package: &str, bin: &str) -> Result<PathBuf> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args(["build", "-p", package, "--bin", bin])
+    let mut cmd = Command::new(cargo);
+    cmd.args(["build", "-p", package, "--bin", bin])
         .args(["--message-format=json-render-diagnostics"])
         .current_dir(root)
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
+        .stderr(std::process::Stdio::inherit());
+    let out = preci_testkit::as_from_a_shell(&mut cmd).output()?;
     if !out.status.success() {
         bail!("could not build {bin}");
     }
@@ -653,8 +653,17 @@ mod tests {
             let text = fs::read_to_string(&file).unwrap();
             for (line, words, in_block) in shown_commands(&text) {
                 checked += 1;
-                let Err(e) = preci_cli::cmd::Cli::try_parse_from(&words) else {
-                    continue;
+                let e = match preci_cli::cmd::Cli::try_parse_from(&words) {
+                    // `preci run` only parses a command to refuse it.
+                    Ok(cli) => {
+                        if let Some(preci_cli::cmd::Commands::Run(args)) = cli.command
+                            && !args.command.is_empty()
+                        {
+                            wrong.push(format!("{path}:{line}: {}", words.join(" ")));
+                        }
+                        continue;
+                    }
+                    Err(e) => e,
                 };
                 use clap::error::ErrorKind as Kind;
                 let fine = match e.kind() {

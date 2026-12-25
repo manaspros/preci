@@ -31,7 +31,7 @@ pub struct Settings {
     pub guard: bool,
     /// Keep the flaky-test history and label flaky tests. Default on.
     pub flaky: bool,
-    /// Add the `Preci-Verified` trailer and post the commit status after a green push. Default off.
+    /// Post the commit status after a green push. Default off.
     pub signoff: bool,
     /// `preci ci` and its MCP tool. Default off.
     pub ci: bool,

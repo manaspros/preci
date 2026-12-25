@@ -315,7 +315,7 @@
         },
         "replaces": {
           "default": [],
-          "description": "Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`.",
+          "description": "Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. With a step, as in `ci.yml/test: npm test`, it says that this check does the same as that step, so that GitHub can skip the job after a passing run here (`preci hosted`).",
           "items": {
             "type": "string"
           },

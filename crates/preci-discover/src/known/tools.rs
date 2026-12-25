@@ -936,3 +936,29 @@ pub(super) fn settings_are_known(file: &str, text: &str) -> bool {
             || listed(KNOWN, &key)
     })
 }
+
+/// Builds that write nothing but their output. preci never starts one unasked. When a person did and
+/// the memory ran out, it may start again.
+pub(super) const BUILDS: &[Tool] = &[
+    tool(Js, "tsc", "", TSC, TSC_VALUED, Nothing),
+    tool(Js, "vue-tsc", "", TSC, TSC_VALUED, Nothing),
+    tool(
+        Js,
+        "vite build",
+        "",
+        "--sourcemap --emptyOutDir",
+        "--mode -m --config -c --logLevel -l",
+        Nothing,
+    ),
+    tool(
+        Js,
+        "webpack",
+        "",
+        "--watch=false --no-watch --progress --color --no-color",
+        "--mode --config -c",
+        Nothing,
+    ),
+    tool(Js, "rollup", "-c --config", "--silent", "", Nothing),
+    tool(Js, "next build", "", "--turbopack --no-lint", "", Nothing),
+    tool(Other, "dotnet build", "", DOTNET, DOTNET_VALUED, Reads),
+];

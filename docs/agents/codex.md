@@ -50,6 +50,12 @@ in `async` mode preci only starts the checks and tells Codex the run id. Codex i
 Codex's own documentation calls hooks a guardrail, not a complete boundary. Add the
 [git hook](git-hook.md) if a push must be checked whatever the agent does.
 
+## Heavy builds and tests
+
+A Codex hook can only change a command if it also allows it, which would skip your approval, so preci can't start its builds and tests safely by itself. Tell it, for example in
+`AGENTS.md`, to start them with `preci -- <command>`. See
+[Your own commands](../concepts.md#your-own-commands).
+
 ## Windows
 
 `preci add codex` refuses to install if the path to `preci.exe` has spaces or shell characters

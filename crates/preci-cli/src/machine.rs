@@ -36,21 +36,27 @@ pub(crate) fn inside_a_check() -> bool {
 }
 
 pub(crate) fn governed(repo: &Repo, run: &str) -> Governed {
-    let name = |path: &std::path::Path| {
-        path.file_name().map_or_else(
-            || "a repo".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        )
-    };
     Governed {
-        governor: governor(),
-        run: run.to_string(),
-        place: name(&repo.root),
         // All worktrees of a repo have the same state folder.
         scope: PreciPaths::for_repo(repo)
             .state
             .to_string_lossy()
             .into_owned(),
+        ..governed_in(&repo.root, run)
+    }
+}
+
+/// The same for a folder that is no repo.
+pub(crate) fn governed_in(dir: &std::path::Path, run: &str) -> Governed {
+    let name = dir.file_name();
+    Governed {
+        governor: governor(),
+        run: run.to_string(),
+        place: name.map_or_else(
+            || "a repo".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        ),
+        scope: dir.to_string_lossy().into_owned(),
     }
 }
 

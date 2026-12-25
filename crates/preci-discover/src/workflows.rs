@@ -32,7 +32,9 @@ use crate::{
     read_optional, shows, slugify, values, verdict,
 };
 
+pub mod hosted;
 mod plan;
+pub mod skip;
 
 /// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
 /// Matched case-insensitively against the part of `uses:` before `@`.
@@ -110,6 +112,11 @@ struct Workflow {
     /// A string, a list of strings, or a map keyed by event name.
     #[serde(default)]
     on: Option<Value>,
+    /// Names can be numbers too.
+    #[serde(default)]
+    name: Option<Value>,
+    #[serde(default)]
+    permissions: Option<Value>,
     #[serde(default)]
     env: BTreeMap<String, Value>,
     #[serde(default)]
@@ -122,6 +129,9 @@ struct Workflow {
 struct Job {
     #[serde(default)]
     name: Option<Value>,
+    /// Without it, those of the workflow hold.
+    #[serde(default)]
+    permissions: Option<Value>,
     #[serde(default)]
     environment: Option<Value>,
     /// Databases and the like that GitHub starts for the job, empty.
@@ -154,7 +164,7 @@ struct Defaults {
     run: Option<RunDefaults>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct RunDefaults {
     #[serde(default)]
     shell: Option<String>,
@@ -247,9 +257,14 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
         // `release.yml` can build and test too, so its name alone doesn't rule out a job.
         let outer = Outer::default();
         let mut calls = vec![rel.clone()];
+        let when = crate::path_filter::of(workflow.on.as_ref());
+        let start = out.len();
         jobs(
             root, &rel, workflow, "", &outer, &mut calls, &mut used, &mut out,
         );
+        for check in &mut out[start..] {
+            check.def.when.clone_from(&when);
+        }
     }
     Ok(crate::tidy::tidy(out))
 }
@@ -693,6 +708,15 @@ fn release_job(id: &str, title: &str, environment: Option<&Value>) -> Option<Not
         .find(|n| verdict::names_a_release(n))?;
     let checks = [id, title].into_iter().any(verdict::names_a_check);
     (!checks).then(|| reason(Why::ReleaseJob, named))
+}
+
+/// Whether `permissions:` lets the job change something on GitHub.
+fn may_write(permissions: Option<&Value>) -> bool {
+    match permissions {
+        Some(Value::String(all)) => all == "write-all",
+        Some(Value::Mapping(map)) => map.values().any(|v| v.as_str() == Some("write")),
+        _ => false,
+    }
 }
 
 /// Set when the step can't do without a value that only GitHub can work out. A variable that the

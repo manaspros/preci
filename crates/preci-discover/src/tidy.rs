@@ -38,7 +38,7 @@ fn once(mut checks: Vec<DiscoveredCheck>) -> Vec<DiscoveredCheck> {
             continue;
         }
         let def = &checks[i].def;
-        let key = format!("{:?}", (&def.run, def.shell, &def.cwd, &def.env));
+        let key = format!("{:?}", (&def.run, def.shell, &def.cwd, &def.env, &def.when));
         let same = kept.entry(key).or_default();
         // The last step before this one that runs here, with a hosted one in between.
         let last = last_here.filter(|k| (k + 1..i).any(|j| !gone[j]));

@@ -19,8 +19,16 @@ const MOST_DEEP: u8 = 20;
 /// as it is. `Ok` doesn't mean that it may run: only [`crate::known`] says so. `dir` is the folder
 /// that it starts in.
 pub(crate) fn judge(text: &str, dir: Option<&str>) -> Result<(), NotHere> {
+    judge_but(text, dir, &[])
+}
+
+/// [`judge`] for a machine that is thrown away, where the reasons in `fine` are no harm.
+pub(crate) fn judge_but(text: &str, dir: Option<&str>, fine: &[Why]) -> Result<(), NotHere> {
     let mut worst: Option<NotHere> = None;
     let mut add = |why: Why, line: String| {
+        if fine.contains(&why) {
+            return;
+        }
         if worst.as_ref().is_none_or(|w| rank(why) > rank(w.why)) {
             worst = Some(NotHere::new(why, line));
         }
@@ -43,7 +51,7 @@ pub(crate) fn judge(text: &str, dir: Option<&str>) -> Result<(), NotHere> {
     if let Some(line) = shell::differs_in_cmd(text) {
         add(Why::Shell, line.to_string());
     }
-    if let Some((why, line)) = harm_anywhere(text) {
+    if let Some((why, line)) = harm_anywhere(text, fine) {
         add(why, line);
     }
     match shell::commands(text) {
@@ -80,6 +88,11 @@ pub(crate) fn judge(text: &str, dir: Option<&str>) -> Result<(), NotHere> {
                     add(why, piece.trim().to_string());
                 }
             }
+            // Also when each line alone would be fine.
+            add(
+                Why::Unclear,
+                text.trim().lines().next().unwrap_or("").to_string(),
+            );
         }
     }
     worst.map_or(Ok(()), |not_here| Err(NotHere { check, ..not_here }))
@@ -163,6 +176,91 @@ fn one(command: &Command, depth: &mut i32) -> Result<(), Why> {
         }
     }
     result
+}
+
+/// Whether a command is a build, a test or a lint by its program and the names in it, and not one
+/// that only looks at something: `ls tests`, `git diff`, `npm ls`. It says nothing about harm.
+pub(crate) fn works_on_the_project(words: &[&str], kind: CheckKind) -> bool {
+    // Heavy ones that `infer_kind` has no name for.
+    const ALSO: &str = "check vet verify validate assemble e2e integration compile bench";
+    let inner = innermost(words);
+    if inner.len() != words.len() && works_on_the_project(inner, kind) {
+        return true;
+    }
+    let [program, args @ ..] = words else {
+        return false;
+    };
+    let name = tool_name(program);
+    let said = plain(args, &[]);
+    let first = said.iter().find(|w| !w.starts_with('+')).copied();
+    let first = first.unwrap_or("");
+    let looks = |a: &str| ["--help", "-h", "--version", "-V", "help"].contains(&a);
+    if args.iter().any(|a| looks(a)) {
+        return false;
+    }
+    let named = kind != CheckKind::Other || said.iter().any(|w| listed(ALSO, w));
+    match name {
+        "diff" | "cmp" => false,
+        "cargo" => listed(
+            "build b test t check c clippy bench nextest fmt hack llvm-cov tarpaulin miri",
+            first,
+        ),
+        "go" => listed("build test vet", first),
+        _ if listed(CHECK_TOOLS, name) => true,
+        _ if listed(PACKAGE_MANAGERS, name) => {
+            named
+                && !listed(
+                    "ci clean-install install i add remove ls list outdated why audit pack show \
+                     publish lock update",
+                    first,
+                )
+        }
+        _ if listed(TASK_RUNNERS, name) || listed(SUBCOMMANDS, name) => named,
+        _ => named && listed("mvn mvnw tox nox", name),
+    }
+}
+
+/// Whether a command goes on until somebody stops it: a dev server, a watcher. Also true for one
+/// that starts others by names that nobody looks up here.
+pub(crate) fn endless(words: &[&str]) -> bool {
+    const SERVERS: &str = "\
+        nodemon ts-node-dev webpack-dev-server serve http-server live-server browser-sync \
+        concurrently npm-run-all run-p run-s watchexec entr cargo-watch wait-on \
+        start-server-and-test pm2 forever";
+    // For others it is the number of workers, or the root of the workspace.
+    const SHORT: &str = "tsc webpack rollup esbuild mocha tsup babel sass parcel vue-tsc";
+    let words = without_keywords(words);
+    let inner = innermost(words);
+    if inner.len() != words.len() && endless(inner) {
+        return true;
+    }
+    let [program, args @ ..] = words else {
+        return false;
+    };
+    let name = tool_name(program);
+    let name = name.split('@').next().unwrap_or(name);
+    let said = plain(args, &[]);
+    let first = said.first().copied().unwrap_or("");
+    // For most tools that check, the first word is a file or a folder: `pytest server`.
+    let modes = match name {
+        "vitest" => "dev watch",
+        "webpack" => "serve server s watch w",
+        "karma" | "storybook" => "start dev",
+        "ruff" => "server",
+        _ if listed(CHECK_TOOLS, name) || listed(HARMLESS, name) => "",
+        _ => "dev start serve server watch preview develop",
+    };
+    listed(SERVERS, name)
+        || listed(modes, first)
+        || (name == "vite" && !listed("build optimize", first))
+        || args.iter().any(|arg| {
+            let (option, value) = arg.split_once('=').unwrap_or((arg, ""));
+            let on = !["false", "0"].contains(&value);
+            let long = option.strip_prefix("--").unwrap_or("");
+            on && (long.starts_with("watch")
+                || ["serve", "ui", "open", "server"].contains(&long)
+                || (option == "-w" && listed(SHORT, name)))
+        })
 }
 
 fn change_folder(to: &str, depth: &mut i32) -> Result<(), Why> {
@@ -646,6 +744,20 @@ const HARMLESS: &str = "\
     whoami id which type basename dirname realpath readlink sha256sum shasum md5sum printenv \
     nproc df du for select";
 
+/// Every word after the options has to name a check: `make lint test`, `./gradlew check`.
+const TASK_RUNNERS: &str = "\
+    make gmake just task rake invoke inv gradle gradlew turbo nx lerna sbt ninja mage ant zig \
+    lein";
+
+/// The first word after the options has to name a check: `next build`, `flutter test`.
+const SUBCOMMANDS: &str = "\
+    vite next nuxt nuxi astro ng parcel remix rsbuild storybook docusaurus vitepress mkdocs \
+    playwright cypress buf deno dart flutter swift bazel bazelisk stack cabal mix \
+    hatch pdm poetry meson rails trunk dotnet moon artisan redocly pre-commit composer";
+
+/// Get what the project needs. Their first word may be `install` or, for a dry run, `publish`.
+const PACKAGE_MANAGERS: &str = "npm pnpm yarn bun cargo poetry pdm pipenv composer rye";
+
 /// Publish, deploy, change infrastructure or tell somebody, whatever their arguments are.
 const PUBLISHERS: &str = "\
     aws gcloud az gsutil s3cmd rclone rsync scp ssh sftp ftp lftp wrangler vercel netlify \
@@ -771,7 +883,15 @@ pub(crate) fn only_looks(text: &str) -> bool {
         })
 }
 
-fn prepares_or_publishes(words: &[&str]) -> bool {
+/// `echo`, `test -f x`, `cd web`: what stands between the checks of a step.
+pub(crate) fn is_glue(words: &[&str]) -> bool {
+    match words {
+        [] => true,
+        [name, ..] => listed(HARMLESS, name) || listed("cd pushd popd", name),
+    }
+}
+
+pub(crate) fn prepares_or_publishes(words: &[&str]) -> bool {
     const KEYWORDS: &str = "if then elif else fi while until do done ! { } time exec sudo doas env";
     // `test`, `[`, `exit`, `false` and `grep` are not here: a step can fail by them.
     const GLUE: &str = "\
@@ -1123,7 +1243,7 @@ pub(crate) fn without_keywords<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str
 /// language, so only programs together with their own words count.
 const MOST_WORDS: usize = 2000;
 
-pub(crate) fn harm_anywhere(text: &str) -> Option<(Why, String)> {
+pub(crate) fn harm_anywhere(text: &str, fine: &[Why]) -> Option<(Why, String)> {
     let comment = |l: &&str| l.starts_with(['#', '*']) || l.starts_with("//");
     let lines = text.lines().map(str::trim).filter(|l| !comment(l));
     lines.flat_map(|line| line.split("; ")).find_map(|line| {
@@ -1133,7 +1253,7 @@ pub(crate) fn harm_anywhere(text: &str) -> Option<(Why, String)> {
             ]
             .iter()
             .any(|s| line.contains(s));
-        if loads {
+        if loads && !fine.contains(&Why::Installs) {
             return Some((Why::Installs, line.to_string()));
         }
         pieces(line).find_map(|piece| {
@@ -1146,7 +1266,8 @@ pub(crate) fn harm_anywhere(text: &str) -> Option<(Why, String)> {
             {
                 return None;
             }
-            let why = (0..words.len()).find_map(|at| surely_harmful(&words[at..]))?;
+            let mut harm = (0..words.len()).filter_map(|at| surely_harmful(&words[at..]));
+            let why = harm.find(|why| !fine.contains(why))?;
             Some((why, piece.to_string()))
         })
     })
@@ -2213,7 +2334,7 @@ mod tests {
                 if crate::known::step(Path::new("no-such-folder"), None, text).is_some() {
                     wrong.push((text, "runs unasked", why));
                 }
-                let anywhere = harm_anywhere(text).map(|(why, _)| why);
+                let anywhere = harm_anywhere(text, &[]).map(|(why, _)| why);
                 let got = anywhere.map_or_else(|| judge(text, None).map_err(|n| n.why), Err);
                 if got != Err(*why) && *why != Why::Unclear {
                     wrong.push((text, got.map_or_else(|w| w.text(), |()| "no reason"), why));

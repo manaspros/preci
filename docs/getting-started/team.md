@@ -138,9 +138,9 @@ turn off a check of the central repo.
 
 ## Let hosted CI skip passed commits
 
-A commit that passed every required check on a laptop can skip its jobs in GitHub Actions. Each developer turns on
-`signoff`, and one of you adds a condition to the workflow. It is an honor system, so read the rules first:
-[Stop paying twice](../guides/ci-cost.md#stop-paying-twice).
+GitHub can skip each job whose checks passed on the computer that pushed. One of you runs `preci hosted`, looks at the
+change of the workflow files and merges it. After that it works for everyone who pushes with preci. It is an honor
+system, so read the rules first: [Stop paying twice](../guides/ci-cost.md#stop-paying-twice).
 
 ## What a new colleague does
 
@@ -151,6 +151,29 @@ A commit that passed every required check on a laptop can skip its jobs in GitHu
 
 Someone who does nothing pushes as before. Then only your hosted workflow checks the push. It doesn't know the shared
 checks, so keep the ones that matter in the workflow, too.
+
+## Run the checks only on your computers
+
+The third answer of `preci setup`. This turns off the workflows on GitHub that only check code:
+
+```sh
+preci hosted off
+```
+
+It lists each workflow with what happens to it, and asks. It applies to everyone who uses the repo,
+and colleagues and forks without preci then have no check at all. Only a person
+can answer, so a coding agent can't do it.
+
+These stay on, each with the reason: a workflow that releases, deploys, publishes, runs on a
+schedule or for tags, or that has a step preci doesn't understand; one that another workflow waits
+for; and one with a check that a protected branch or a rule requires, because without it no pull
+request could be merged. preci also names each step that no check on your computer does. preci needs
+`gh` with write access to the repo, and a git hook that works.
+
+`preci hosted on` turns on again what preci turned off, and nothing else. It works only in the clone
+where `preci hosted off` ran, because only that one has the list. In another clone `preci hosted` shows
+the `gh` command for each workflow that is off. `preci status` and
+`preci doctor` say so as long as something is off.
 
 ## Next
 

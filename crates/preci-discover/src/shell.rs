@@ -31,7 +31,7 @@ pub(crate) fn commands(text: &str) -> Option<Vec<Command>> {
 }
 
 /// More subshells in each other than this are not followed.
-const MOST_NESTED: usize = 30;
+const MOST_NESTED: usize = 100;
 
 fn commands_in(text: &str, deep: usize) -> Option<Vec<Command>> {
     let mut parser = Parser {
@@ -223,7 +223,13 @@ impl Parser<'_> {
                 '"' => return Some(()),
                 '\\' => match self.chars.next()? {
                     '\n' => {}
-                    c => now.push(c.encode_utf8(&mut [0; 4])),
+                    c => {
+                        // In front of any other letter it stays, as in `"C:\tools"`.
+                        if !['$', '`', '"', '\\'].contains(&c) {
+                            now.push("\\");
+                        }
+                        now.push(c.encode_utf8(&mut [0; 4]));
+                    }
                 },
                 '`' => self.backticks(now)?,
                 '$' => self.dollar(now)?,
@@ -333,7 +339,8 @@ mod tests {
 
     #[test]
     fn commands_are_split_as_a_shell_does() {
-        let cases: [(&str, &[&str]); 12] = [
+        let cases: [(&str, &[&str]); 13] = [
+            (r#""C:\a b\c.exe" "x\"\$y""#, &[r#"C:\a b\c.exe|x"$y"#]),
             (
                 "npm ci\nnpm test -- 'a b' # no; not this",
                 &["npm|ci", "npm|test|--|a b"],
@@ -374,5 +381,11 @@ mod tests {
         ] {
             assert_eq!(split(text), None, "{text}");
         }
+        // Deeper than the stack: that can't be caught, and the hook of a push would be gone.
+        for (open, close) in [("( ", " )"), ("$(", ")"), ("\"$(", ")\""), ("<(", ")")] {
+            let text = format!("{}:{}", open.repeat(20_000), close.repeat(20_000));
+            assert_eq!(split(&text), None, "{open}");
+        }
+        assert!(split(&format!("{}a{}", "(".repeat(90), ")".repeat(90))).is_some());
     }
 }

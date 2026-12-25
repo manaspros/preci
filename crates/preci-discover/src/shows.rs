@@ -113,13 +113,30 @@ fn find(root: &Path, dir: Option<&str>, step: &str) -> Read {
     read
 }
 
-/// The texts of a step, also of one that [`known`] matches.
-pub(crate) fn look_through(root: &Path, dir: Option<&str>, step: &str) -> Read {
+/// The reason that the scripts of a step give against it on a machine that is thrown away. `fine`
+/// is no harm there, unless a script does it. The step itself needs [`verdict::judge_but`] too.
+pub(crate) fn on_github(
+    root: &Path,
+    dir: Option<&str>,
+    step: &str,
+    fine: &'static [Why],
+) -> Option<NotHere> {
+    let (reader, _) = reader_of(root, dir, step, fine);
+    reader.worst.map(|(reason, _)| reason)
+}
+
+fn reader_of<'r>(
+    root: &'r Path,
+    dir: Option<&str>,
+    step: &str,
+    fine: &'static [Why],
+) -> (Reader<'r>, Option<String>) {
     let mut reader = Reader {
         root,
         seen: HashSet::new(),
         lines: 0,
         worst: None,
+        fine,
         read: Read {
             whole: true,
             ..Read::default()
@@ -127,6 +144,12 @@ pub(crate) fn look_through(root: &Path, dir: Option<&str>, step: &str) -> Read {
     };
     let start = enter("", dir.unwrap_or("."));
     reader.text(start.as_deref().unwrap_or(""), step, "npm");
+    (reader, start)
+}
+
+/// The texts of a step, also of one that [`known`] matches.
+pub(crate) fn look_through(root: &Path, dir: Option<&str>, step: &str) -> Read {
+    let (reader, start) = reader_of(root, dir, step, &[]);
     let mut read = reader.read;
     let reason = reader.worst.map(|(mut reason, folder)| {
         // The command would run in another folder than the step.
@@ -175,6 +198,8 @@ struct Reader<'r> {
     lines: usize,
     /// The heaviest reason, and the folder of its command.
     worst: Option<(NotHere, String)>,
+    /// What is no harm in the step itself. In the scripts that it starts it still is.
+    fine: &'static [Why],
     read: Read,
 }
 
@@ -235,7 +260,8 @@ impl Reader<'_> {
             CACHE.with_borrow_mut(|c| c.reasons.insert(key, found.clone()));
             found
         });
-        for reason in found.iter() {
+        let fine = std::mem::take(&mut self.fine);
+        for reason in found.iter().filter(|r| !fine.contains(&r.why)) {
             self.held(folder, reason.clone());
         }
     }
@@ -621,7 +647,7 @@ impl Reader<'_> {
                 && !path.ends_with("file"));
         if shell {
             self.text(folder, &text, "npm");
-        } else if let Some((why, line)) = verdict::harm_anywhere(&text) {
+        } else if let Some((why, line)) = verdict::harm_anywhere(&text, &[]) {
             self.held(folder, NotHere::new(why, line));
         }
     }

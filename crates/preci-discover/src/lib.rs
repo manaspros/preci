@@ -23,13 +23,17 @@ mod gaps;
 mod known;
 mod needs;
 mod offers;
+mod path_filter;
 mod scripts;
 mod shell;
 mod shows;
 mod tidy;
+pub mod typed;
 mod values;
 mod verdict;
 mod workflows;
+
+pub use workflows::{hosted, skip};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -48,6 +48,12 @@ pub(crate) static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
         .expect("ansi pattern")
 });
+
+/// `text` without colors and other codes for a terminal.
+pub fn without_colors(text: &str) -> std::borrow::Cow<'_, str> {
+    ANSI.replace_all(text, "")
+}
+
 static FILE_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?:^|[\s(\[])([\w./\\-]+\.[A-Za-z]{1,5}):(\d+)").expect("file:line pattern")
 });

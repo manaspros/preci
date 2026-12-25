@@ -22,9 +22,9 @@ use crate::ux::{copy, theme};
 
 /// The parts the setup screen offers, in the order it shows them. (`flaky` is on by default and
 /// has no checkbox; `preci remove flaky` turns it off.)
-pub const SCREEN_PARTS: [&str; 11] = [
+pub const SCREEN_PARTS: [&str; 12] = [
     "claude", "mcp", "guard", "codex", "git-hook", "signoff", "copilot", "cursor", "ci", "stats",
-    "fix",
+    "fix", "memory",
 ];
 
 /// The parts that are only a setting of preci's own.
@@ -587,7 +587,7 @@ pub fn setup() -> i32 {
 
     if let Some(checked) = test_selection() {
         print!("{}", render_header(&d));
-        return apply_and_show(&checked, &now);
+        return apply_and_ask(&checked, &now);
     }
     if let Some(why) = cannot_ask_now() {
         // A part that is on but broken is worth adding again.
@@ -638,7 +638,14 @@ pub fn setup() -> i32 {
     }
 
     // The menu is cleared when Enter is pressed.
-    apply_and_show(&checked, &now)
+    apply_and_ask(&checked, &now)
+}
+
+/// The parts first, then where CI should run. The answer to that changes nothing about the parts.
+fn apply_and_ask(checked: &[bool], now: &Installed) -> i32 {
+    let code = apply_and_show(checked, now);
+    super::hosted::ask_where();
+    code
 }
 
 /// Apply the choice and print what stands from the question down. Parts are applied without
@@ -832,7 +839,7 @@ mod tests {
         assert_eq!(
             on,
             [
-                false, false, true, false, true, true, false, false, false, false, false
+                false, false, true, false, true, true, false, false, false, false, false, false
             ]
         );
     }
@@ -930,12 +937,13 @@ mod tests {
  [x] Test guard    warn when tests are skipped or deleted
  [ ] Codex         same, for Codex
  [x] Git hook      run checks on every git push (humans too)
- [ ] Signoff       mark commits that passed locally so CI can skip them
+ [ ] Signoff       show reviewers on GitHub that the checks passed
  [ ] Copilot CLI   same, for Copilot CLI (beta)
  [ ] Cursor        same, for Cursor (beta)
  [ ] CI failures   a short digest of a failed GitHub Actions run, through gh
  [ ] Savings       count what preci stopped and skipped, on this computer only
  [ ] Fixes         repair what a formatter or linter found, with a way back
+ [ ] Safe builds   keep Claude's own builds and tests from filling the memory
 
 ✓ Done. Try it: ask Claude to push a change — or run `preci run` now.
 Undo anything with `preci remove <part>`.";
@@ -991,21 +999,6 @@ Undo anything with `preci remove <part>`.";
         );
         assert!(tail.contains("/hooks"));
         assert_eq!(exit_code(&out), 0, "a step to do is not a failure");
-    }
-
-    #[test]
-    fn signoff_names_the_snippet_command() {
-        let mut checked = vec![false; 6];
-        checked[5] = true;
-        let mut signoff = installed_ok();
-        signoff
-            .next_steps
-            .push(crate::cmd::add::SIGNOFF_STEP.into());
-        let out = run(&checked, &[], vec![("signoff", signoff)]);
-        let tail = tail_of(&checked, &out);
-        assert!(tail.contains("\n\nOne more step:\n  Signoff:"), "{tail}");
-        assert!(tail.contains("`preci signoff`"), "{tail}");
-        assert_eq!(exit_code(&out), 0);
     }
 
     #[test]

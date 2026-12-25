@@ -1,8 +1,7 @@
 //! Signoff wired into the push hooks (spec §6.9 solo flow), through the real binary with a stub
 //! `gh` on PATH and a local bare repository as the remote.
 //!
-//! - Agent PreToolUse hooks add the `Preci-Verified` trailer before the push, on a green run.
-//! - The git pre-push hook never amends (git has already chosen the commit); it only posts.
+//! - The hooks of agents and of git start the poster on a green run, and leave the commit alone.
 //! - The commit status is posted by a detached `preci signoff --post --wait-remote`, once the
 //!   commit is on the remote.
 //!
@@ -233,10 +232,6 @@ impl World {
         );
     }
 
-    fn head_message(&self) -> String {
-        git_out(self.dir(), &["log", "-1", "--format=%B"])
-    }
-
     fn wait_for_status_call(&self, sha: &str) -> String {
         assert!(
             self.poller_log().contains(sha),
@@ -273,7 +268,7 @@ impl World {
 }
 
 #[test]
-fn green_agent_push_adds_the_trailer_and_posts_the_status_for_the_amended_commit() {
+fn green_agent_push_leaves_the_commit_alone_and_posts_the_status() {
     for agent in ["claude", "codex"] {
         let w = World::new(0);
         w.install_signoff();
@@ -281,18 +276,12 @@ fn green_agent_push_adds_the_trailer_and_posts_the_status_for_the_amended_commit
 
         let (code, _out, err) = w.agent_push(agent, "git push origin main");
         assert_eq!(code, 0, "{agent}: {err}");
-        let message = w.head_message();
-        assert!(
-            message.contains("Preci-Verified: r_"),
-            "{agent}: the commit got the trailer before the push: {message}"
-        );
-        let amended = git_out(w.dir(), &["rev-parse", "HEAD"]);
-        assert_ne!(amended, before, "the amend made a new commit");
+        assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);
 
         w.real_push();
         let pushed = git_out(&w.remote, &["rev-parse", "refs/heads/main"]);
-        assert_eq!(pushed, amended, "the push sent the amended commit");
-        let calls = w.wait_for_status_call(&amended);
+        assert_eq!(pushed, before, "{agent}");
+        let calls = w.wait_for_status_call(&before);
         assert!(calls.contains("octo/repo"), "{calls}");
         assert!(
             calls.contains("state=success") && calls.contains("context=preci"),
@@ -344,7 +333,6 @@ fn hosted_legs_hold_the_mark_back(legs: &str) {
         "{said}"
     );
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);
-    assert!(!w.head_message().contains("Preci-Verified"));
     w.real_push();
     w.assert_no_status_call();
 }
@@ -357,38 +345,36 @@ fn the_remote_is_taken_from_the_push_command() {
     git_out(w.dir(), &["config", "branch.main.pushRemote", "elsewhere"]);
     let (code, _, err) = w.agent_push("claude", "git push origin main");
     assert_eq!(code, 0, "{err}");
-    let amended = git_out(w.dir(), &["rev-parse", "HEAD"]);
+    let head = git_out(w.dir(), &["rev-parse", "HEAD"]);
     w.real_push();
-    w.wait_for_status_call(&amended);
+    w.wait_for_status_call(&head);
 }
 
 #[test]
-fn without_signoff_there_is_no_trailer_and_no_gh_call() {
+fn without_signoff_there_is_no_gh_call() {
     let w = World::new(0);
     let before = git_out(w.dir(), &["rev-parse", "HEAD"]);
     let (code, _, err) = w.agent_push("claude", "git push origin main");
     assert_eq!(code, 0, "{err}");
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);
-    assert!(!w.head_message().contains("Preci-Verified"));
     w.real_push();
     w.assert_no_status_call();
 }
 
 #[test]
-fn a_red_run_gets_neither_trailer_nor_status() {
+fn a_red_run_gets_no_status() {
     let w = World::new(1);
     w.install_signoff();
     let before = git_out(w.dir(), &["rev-parse", "HEAD"]);
     let (code, _, _) = w.agent_push("claude", "git push origin main");
     assert_eq!(code, 0, "warn mode lets the push go on");
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);
-    assert!(!w.head_message().contains("Preci-Verified"));
     w.real_push();
     w.assert_no_status_call();
 }
 
 #[test]
-fn the_git_pre_push_hook_only_posts_it_never_amends() {
+fn the_git_pre_push_hook_posts_the_status() {
     let w = World::new(0);
     w.install_signoff();
     let hooks = w.fx.repo.common_dir.join("hooks");
@@ -398,10 +384,6 @@ fn the_git_pre_push_hook_only_posts_it_never_amends() {
     let sha = git_out(w.dir(), &["rev-parse", "HEAD"]);
 
     w.real_push();
-    assert!(
-        !w.head_message().contains("Preci-Verified"),
-        "git has already chosen the commit; the hook must not amend it"
-    );
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), sha);
     assert_eq!(git_out(&w.remote, &["rev-parse", "refs/heads/main"]), sha);
     w.wait_for_status_call(&sha);
