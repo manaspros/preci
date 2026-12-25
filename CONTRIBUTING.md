@@ -17,8 +17,9 @@ three.
 ## How changes are checked
 
 This repo uses preci. With preci installed, run `preci add git-hook`, and each push is checked on
-your computer with the checks in `.preci.yml`. A push of a branch without a pull request starts
-nothing on GitHub.
+your computer with the checks in `.preci.yml`: the quick ones, clippy, and the tests of the crates
+that the push changes. The whole test suite runs on GitHub, because it takes too long for a push. A
+push of a branch without a pull request starts nothing on GitHub.
 
 - A pull request runs on GitHub too, on Linux, macOS and Windows, because its author may not have
   preci: `ci.yml`, `e2e.yml`, `compose.yml`, `helm.yml`, and `vscode.yml` or `release.yml` when it
@@ -26,8 +27,8 @@ nothing on GitHub.
 - A release tag runs `before-release.yml` before it publishes. It calls the first five of those.
   Start it by hand when a change could behave differently elsewhere:
   `gh workflow run before-release.yml --ref <branch>`.
-- A merge into `main` starts only `site.yml`, which publishes the website, when the website's files
-  changed.
+- A merge into `main` runs `ci.yml` and `e2e.yml` again, because a pull request does not have to be
+  up to date with `main`. `site.yml` publishes the website when the website's files changed.
 
 The exit tests in `tests/e2e` are not in `.preci.yml`. Run one with
 `cargo test -p preci-e2e --test local -- --include-ignored` (also `phase1`, `phase2`, `phase3`).

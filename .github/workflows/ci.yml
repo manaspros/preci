@@ -1,9 +1,12 @@
 name: ci
 
-# preci checks our own pushes (.preci.yml), so a push starts nothing here. This runs for pull
-# requests, whose authors may not have preci, before a release and by hand.
+# The whole suite. A push to a branch is checked on the computer that pushes (.preci.yml), so here
+# it runs for pull requests, for main (a merge can differ from what its pull request tested),
+# before a release and by hand.
 # A pull request runs once per commit, and a newer commit stops the older run.
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_call:
   workflow_dispatch:
