@@ -170,3 +170,32 @@ test('every job that publishes is in the release environment', () => {
   );
   for (const job of publishes) assert.match(job, /^    environment: release( #.*)?$/m);
 });
+
+const workflow = (name) => fs.readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const jobsOf = (name) => Object.fromEntries(
+  workflow(name)
+    .split(/^jobs:\n/m)[1]
+    .split(/^(?=  [\w-]+:\n)/m)
+    .map((job) => [job.match(/^  ([\w-]+):/m)?.[1], job])
+    .filter(([name]) => name),
+);
+
+// A job that `needs` a failed or skipped job is skipped. That holds only without an `if:` that says
+// otherwise, and a skipped job inside a called workflow does not fail the call.
+test('nothing is published unless everything ran and was green', () => {
+  const release = jobsOf('release.yml');
+  assert.match(release['before-release'], /uses: \.\/\.github\/workflows\/before-release\.yml/);
+  assert.doesNotMatch(release['before-release'], /^    if:/m);
+  assert.match(release.release, /^    needs: \[assemble, installers, before-release\]$/m);
+  assert.doesNotMatch(workflow('release.yml'), /always\(\)|!cancelled\(\)/);
+  for (const job of ['publish-npm', 'publish-homebrew', 'publish-scoop', 'verify']) assert.match(release[job], /^    needs: \[.*\brelease\b.*\]$/m);
+  for (const [name, job] of Object.entries(jobsOf('before-release.yml'))) assert.doesNotMatch(job, /^    if:/m, name);
+});
+
+// Every `if:` of ci.yml that can skip a job or a check is true when the event is not a pull request,
+// so none of them can skip for a release.
+test('a release run of ci.yml skips nothing', () => {
+  for (const [, condition] of workflow('ci.yml').matchAll(/^ {4}(?: {4})?(?:- )?if: (.*)$/gm)) {
+    assert.match(condition, /github\.event_name != 'pull_request'|env\.ALL == 'true'|!cancelled\(\)/);
+  }
+});

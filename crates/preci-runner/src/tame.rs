@@ -22,6 +22,9 @@ struct Knob {
 }
 
 const CARGO_JOBS: &str = "CARGO_BUILD_JOBS";
+/// The variables that preci set itself, and to what: `NAME=value;NAME=value`. A preci inside a
+/// check may lower one of them while it still has that value.
+const SET: &str = "PRECI_SET";
 const CARGO: &[&str] = &[".cargo/config.toml", ".cargo/config"];
 const VITEST: &[&str] = &[
     "vitest.config.ts",
@@ -107,7 +110,8 @@ pub struct Limits {
 impl Limits {
     /// For the report: `CARGO_BUILD_JOBS=4`.
     pub fn shown(&self) -> Vec<String> {
-        let env = self.env.iter().map(|(k, v)| format!("{k}={v}"));
+        let env = self.env.iter().filter(|(k, _)| *k != SET);
+        let env = env.map(|(k, v)| format!("{k}={v}"));
         env.chain(self.args.iter().cloned()).collect()
     }
 }
@@ -122,7 +126,12 @@ pub fn limits(
     get: impl Fn(&str) -> Option<String>,
 ) -> Limits {
     let mut limits = Limits::default();
-    let set = |name: &str| def.env.contains_key(name) || get(name).is_some();
+    let note = get(SET).unwrap_or_default();
+    let mut outer = outer_set(&note, &get);
+    let outer_workers =
+        |name: &str| -> Option<usize> { outer.get(name).and_then(|v| v.parse().ok()) };
+    let theirs = theirs(&get);
+    let set = |name: &str| in_env(def, name) || theirs(name).is_some();
     let cwd = def
         .cwd
         .as_ref()
@@ -132,10 +141,12 @@ pub fn limits(
             // A name in the command itself, such as `CARGO_BUILD_JOBS=2 cargo test`.
             let in_command = def.run.iter().any(|a| a.contains(knob.name));
             let own = match knob.name {
-                CARGO_JOBS => own_cargo_jobs(def, root, cores, &get).is_some(),
+                CARGO_JOBS => own_cargo_jobs(def, root, cores, &theirs).is_some(),
                 _ => set(knob.name) || in_command || chosen(&cwd, root, knob.files, knob.words),
             };
-            if !own {
+            // Never more than an outer preci gave.
+            let raises = outer_workers(knob.name).is_some_and(|most| workers >= most);
+            if !own && !raises {
                 limits.env.insert(knob.name.into(), workers.to_string());
             }
         }
@@ -158,7 +169,62 @@ pub fn limits(
                 .insert("NODE_OPTIONS".into(), options.trim().to_string());
         }
     }
+    // Say what is preci's, the outer one's as well. What the check's `env` sets is the person's.
+    outer.retain(|name, _| !in_env(def, name));
+    let new: BTreeMap<&str, &str> = KNOBS
+        .iter()
+        .filter_map(|k| Some((k.name, limits.env.get(k.name)?.as_str())))
+        .collect();
+    outer.extend(new);
+    let entries: Vec<String> = outer.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    let entries = entries.join(";");
+    // Also when nothing is left: an old entry must not count for a later value.
+    if entries != note {
+        limits.env.insert(SET.into(), entries);
+    }
     limits
+}
+
+/// What the note of an outer preci names and nobody changed since.
+fn outer_set<'a>(
+    note: &'a str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> BTreeMap<&'a str, &'a str> {
+    note.split(';')
+        .filter_map(|entry| entry.split_once('='))
+        .filter(|(name, value)| get(name).as_deref() == Some(*value))
+        .collect()
+}
+
+/// `get` for the person's variables: all but those of an outer preci.
+pub(crate) fn theirs(get: &impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option<String> {
+    let note = get(SET).unwrap_or_default();
+    move |name: &str| {
+        let outer = outer_set(&note, get);
+        let number = outer.get(name).and_then(|v| v.parse::<usize>().ok());
+        get(name).filter(|_| number.is_none())
+    }
+}
+
+/// The fewest workers that an outer preci gave this check.
+pub(crate) fn outer_workers(
+    def: &CheckDef,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Option<usize> {
+    let note = get(SET).unwrap_or_default();
+    outer_set(&note, get)
+        .into_iter()
+        .filter(|(name, _)| KNOBS.iter().any(|k| k.name == *name) && !in_env(def, name))
+        .filter_map(|(_, value)| value.parse().ok().filter(|n| *n > 0))
+        .min()
+}
+
+/// Whether the check's `env` sets `name`. Windows takes a variable in any case.
+fn in_env(def: &CheckDef, name: &str) -> bool {
+    def.env.keys().any(|key| match cfg!(windows) {
+        true => key.eq_ignore_ascii_case(name),
+        false => key == name,
+    })
 }
 
 /// The number of compilers that the user or the repo chose for cargo: in the command, in a variable,
