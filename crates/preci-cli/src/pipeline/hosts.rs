@@ -102,7 +102,7 @@ impl Ctx<'_> {
                     Err(why) => self.no_result(name, why),
                 };
                 self.emit(RunEvent::Finished(ran.exec.clone()));
-                if ran.clean_pass {
+                if ran.clean_pass && !super::retried(ran.resources.as_ref()) {
                     passes.add(name);
                 }
                 out.ran.push(ran);
