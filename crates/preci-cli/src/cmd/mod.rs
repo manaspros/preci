@@ -23,6 +23,8 @@ pub mod log;
 pub mod login;
 pub mod mcp;
 pub mod optional;
+mod pattern;
+mod policies;
 pub mod policy;
 pub mod policy_workflows;
 pub mod propose;

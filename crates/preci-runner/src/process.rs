@@ -294,6 +294,19 @@ fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
     }
 }
 
+/// Git Bash reports a program that signal 11 ended as 139 * 256 or 11 * 256. A shell keeps only the last
+/// 8 bits of a code, and there these are 0, as after a pass. So nothing hands such a code on.
+fn whole_code(code: i32) -> i32 {
+    if !cfg!(windows) || code == 0 || code & 0xff != 0 {
+        return code;
+    }
+    match code >> 8 {
+        signal @ 1..=64 => 128 + signal,
+        code @ 129..=192 => code,
+        _ => 1,
+    }
+}
+
 impl Tree {
     /// What measures the memory of the whole tree.
     pub fn meter(&self) -> Meter {
@@ -316,7 +329,7 @@ impl Tree {
     pub async fn wait(&mut self, limit: Duration) -> Outcome {
         match tokio::time::timeout(limit, self.child.inner_mut().wait()).await {
             Ok(Ok(status)) => Outcome::Exited {
-                code: status.code(),
+                code: status.code().map(whole_code),
                 success: status.success(),
                 signal: signal_of(status),
             },

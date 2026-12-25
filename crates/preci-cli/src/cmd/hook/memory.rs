@@ -54,7 +54,6 @@ fn answer(stdin: &str) -> Option<HookResponse> {
     let rules = Rules::here(&found.cwd).ok()?;
     if rules.sandbox
         || rules.against(&found.words, &found.cwd).is_some()
-        || rules.stand_against(&old)
         || rules.stand_against(&new)
         || rules::told_by_flags()
         || refused::was(&found.words)

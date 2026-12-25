@@ -215,7 +215,8 @@ preci -- cargo test --workspace
 
 - It shares the budget and the line with all checks, gets the same limits for its workers and the same
   lower priority. preci remembers how much memory it needed.
-- Input, output and exit code are those of the command. preci writes only to stderr, and only when the
+- Input, output and exit code are those of the command. In Git Bash a program that a signal ended gives 128 plus the
+  number of the signal, as it does there without preci. preci writes only to stderr, and only when the
   command has to wait, gets fewer workers or is stopped.
 - When memory runs out, preci stops the command and ends with exit code 3. It says that this is no
   failure of the code, what used most of the memory, and what to run next. That is never a pass.

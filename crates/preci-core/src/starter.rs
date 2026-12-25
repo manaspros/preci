@@ -216,13 +216,36 @@ impl Process {
                 && script.iter().any(|s| line.replace('\\', "/").contains(s)))
     }
 
-    /// The folder it is in, and those of the variables `names` that its own environment has. `None`
-    /// when the system doesn't say both.
+    /// Its command line, word by word. macOS doesn't say where one ends that has spaces in it.
+    pub fn words(&self) -> Option<Vec<String>> {
+        #[cfg(target_os = "linux")]
+        if let Ok(line) = std::fs::read(format!("/proc/{}/cmdline", self.id)) {
+            let line = String::from_utf8_lossy(&line);
+            return Some(line.split('\0').map(String::from).collect());
+        }
+        let line = self.command_line.as_ref()?;
+        let (mut words, mut quoted, mut before) = (vec![String::new()], false, ' ');
+        for c in line.chars() {
+            match c {
+                '"' if before != '\\' => quoted = !quoted,
+                ' ' | '\t' if !quoted => words.push(String::new()),
+                c => words.last_mut()?.push(c),
+            }
+            before = c;
+        }
+        Some(words)
+    }
+
+    /// The folder it is in, and those of the variables `names` that its own environment has, as far
+    /// as the system shows it. `None` when it doesn't say the folder.
     pub fn folder_and<'a>(
         &self,
         names: &[&'a str],
     ) -> Option<(std::path::PathBuf, Vec<(&'a str, String)>)> {
-        let (folder, all) = folder_and_variables(self.id)?;
+        let (folder, mut all) = folder_and_variables(self.id)?;
+        if cfg!(debug_assertions) && std::env::var_os("PRECI_TEST_HIDDEN_ENVIRONMENT").is_some() {
+            all.clear();
+        }
         let value = |line: &String| {
             let (name, value) = line.split_once('=')?;
             let same = |n: &&str| match cfg!(windows) {
@@ -242,7 +265,7 @@ use crate::proc::windows::folder_and_variables;
 #[cfg(target_os = "linux")]
 fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
     let folder = std::fs::read_link(format!("/proc/{id}/cwd")).ok()?;
-    let all = std::fs::read(format!("/proc/{id}/environ")).ok()?;
+    let all = std::fs::read(format!("/proc/{id}/environ")).unwrap_or_default();
     let all = String::from_utf8_lossy(&all);
     Some((folder, all.split('\0').map(String::from).collect()))
 }
@@ -255,11 +278,8 @@ fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
     let said = crate::proc::told_by(lsof.args(["-a", "-d", "cwd", "-F", "n", "-p", &id]))?;
     let folder = said.lines().find_map(|l| l.strip_prefix('n'))?.into();
     let mut ps = crate::proc::system("ps");
-    let said = crate::proc::told_by(ps.args(["-E", "-ww", "-o", "command=", "-p", &id]))?;
-    // Without the right to see it, `ps` only prints the command line.
-    if !said.contains(" PATH=") && !said.contains(" HOME=") {
-        return None;
-    }
+    let said = crate::proc::told_by(ps.args(["-E", "-ww", "-o", "command=", "-p", &id]));
+    let said = said.unwrap_or_default();
     let mut all: Vec<String> = Vec::new();
     for word in said.trim_end().split(' ') {
         let is_new = word.split_once('=').is_some_and(|(name, _)| {

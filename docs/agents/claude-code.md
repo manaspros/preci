@@ -107,8 +107,8 @@ whoever starts it: Claude, a script, a command in the background or you in your 
 | Your settings | What `preci -- npm test` does |
 |---|---|
 | A `deny` or `ask` rule could be about `npm test` | starts nothing |
-| Any `deny` or `ask` rule about commands, and preci can't be certain what the command starts, as in `preci -- bash -c 'a; b'` | starts nothing |
-| A `deny` or `ask` rule about `Read`, `Edit` or `Write`, and a word of the command names such a file, or the command is no known build, test, lint or install | starts nothing |
+| Any `deny` or `ask` rule about commands, and preci can't be certain what the command starts, as in `preci -- bash -c '$X; b'` | starts nothing |
+| A `deny` or `ask` rule about `Read`, `Edit` or `Write`, and a word of the command could name such a file | starts nothing |
 | Settings that preci can't read, or Claude Code was started with `--settings` or `--disallowedTools` | starts nothing |
 | None of these, or no settings of Claude Code at all | starts it |
 
@@ -116,16 +116,24 @@ When it starts nothing, preci ends with exit code 2. It names the rule, the file
 without preci. When Claude runs that one, Claude Code decides by your rules, and asks you if they say so. Only the
 memory limit is missing then. No option turns this off.
 
-- preci never allows anything, and would rather stop too much: `Bash(npm test)` also counts for
-  `npm test -- --watch`, and `Bash(CI=1 npm test > *)` counts as `Bash(npm test)`.
+- preci never allows anything. It aims to stop what Claude Code would have stopped, and no more.
+- A rule without `*` is stricter here than in Claude Code: `Bash(npm test)` also stops `npm test -- --watch`.
+- What a shell replaces, such as `$HOME`, `~` or `{a,b}`, stands for anything in a rule, because preci only sees the
+  result. `Bash(rm -rf ~/*)` stops `rm -rf` for every whole path, and not `rm -rf build`.
+- A rule about a whole line, such as `Bash(* | sh)`, stays with Claude Code. preci only sees one command of the line.
+- In a rule for PowerShell, `Remove-Item` and its short names such as `rm` are the same.
+- Code as in `python -c` is stopped when it names a program from one of your rules.
+- The settings of your organization can be files, a value in the registry of Windows or a configuration profile of
+  macOS. preci reads all of them.
 - It reads the settings of your organization, of your user and of the folder it starts in, with all folders above. When
   it finds Claude Code among the programs that led to it, it also takes the settings of the folder where that one runs.
-- Rules about files: `make`, `npm ci`, `cargo run`, `docker build .` and the like run, because what they read is up to
-  the project, with and without preci. `eslint --config .env` doesn't run when a rule names `.env`.
+- Rules about files: `eslint --config .env` doesn't run when a rule names `.env`. `npm start` and `node x.js` do. What a
+  program opens by itself, Claude Code doesn't see either.
 - In WSL, the policies of Windows count when an administrator has set `wslInheritsWindowsSettings`, as for Claude Code.
 - What a script or a `package.json` starts, preci doesn't see. Claude Code doesn't see it either.
 - When preci can't find the process of Claude Code, it doesn't see rules that are only on its command line, in a config
-  folder that only it was told, or in a project outside of the folder where preci starts.
+  folder that only it was told, or in a project outside of the folder where preci starts. The config folder is also
+  missed when the system doesn't show the environment of Claude Code and preci's own doesn't name it.
 - After preci refused a command, the hook leaves that command alone for an hour.
 - Don't allow `Bash(preci -- *)` or `Bash(preci *)`: that allows every command, because any can stand behind it.
   `Bash(preci run *)` is fine. `preci run` runs the checks of the repo and takes no command.

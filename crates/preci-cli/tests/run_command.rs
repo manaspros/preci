@@ -320,6 +320,42 @@ fn a_command_that_asks_on_the_terminal_does_not_hang() {
 
 // ---- nobody can tell the difference ----
 
+/// Git Bash reports a signal in a number whose last 8 bits are 0, and the next shell keeps only these.
+#[cfg(windows)]
+#[test]
+fn a_program_of_git_bash_that_a_signal_ended_has_failed() {
+    let desk = Desk::new();
+    let bash = preci_core::git::program_of_git("usr/bin/bash.exe").unwrap();
+    let bash = bash.to_string_lossy().replace('\\', "/");
+    let preci = preci_exe().to_string_lossy().replace('\\', "/");
+    for (signal, code) in [("KILL", 137), ("SEGV", 139), ("TERM", 143), ("ABRT", 134)] {
+        std::fs::write(desk.path("a/t.sh"), format!("kill -{signal} $$\n")).unwrap();
+        let out = desk.run(&[&bash, "t.sh"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{signal}: {}", err(&out));
+        let line = format!("'{preci}' -- '{bash}' t.sh && echo PASSED; echo $?");
+        let mut shell = desk.with_env(sandboxed(&bash), &desk.path("a"));
+        let out = shell.args(["-c", &line]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(said.trim(), code.to_string(), "{signal}");
+    }
+    let out = desk.run(&["cmd", "/c", "exit 65536"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    // A check is judged by the same code.
+    let repo = fixture("empty");
+    repo.write("t.sh", "kill -SEGV $$\n");
+    repo.write(
+        ".preci.yml",
+        "version: 1\nchecks:\n  t: { run: [bash, t.sh] }\n",
+    );
+    let mut run = desk.with_env(preci_command(), repo.dir.path());
+    let out = run.args(["run", "--json"]).output().unwrap();
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let check = &said["checks"][0];
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(check["status"], "failed", "{said}");
+    assert_eq!(check["exit_code"], 139, "{said}");
+}
+
 #[test]
 fn output_and_exit_code_are_those_of_the_command() {
     let desk = Desk::new();
