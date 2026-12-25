@@ -94,7 +94,9 @@ pub(super) fn point(repo: &Repo, tip: &str) -> Result<String, String> {
 
 pub(crate) fn has_commit(repo: &Repo, id: &str) -> bool {
     let spec = format!("{id}^{{commit}}");
-    let mut ask = repo.command();
+    // Offline: in a clone without all files, git would otherwise fetch a missing commit by itself,
+    // for as long as it takes.
+    let mut ask = repo.offline().command();
     let out = ask.args(["cat-file", "-e", &spec]).output();
     out.is_ok_and(|o| o.status.success())
 }

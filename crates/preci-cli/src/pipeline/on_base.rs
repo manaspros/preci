@@ -17,7 +17,7 @@ use preci_flaky::History;
 use serde::{Deserialize, Serialize};
 
 use super::{Ctx, Ran, make_room, read_check, run_single};
-use crate::prep::{self, Prepared};
+use crate::prep::Prepared;
 use crate::probe::BaseWorktree;
 
 /// How long all checks together may take on the base.
@@ -234,8 +234,8 @@ impl Ctx<'_> {
         left: Duration,
     ) -> (Answer, bool) {
         let limit = p.def.timeout.map_or(left, |t| t.min(left));
-        let cwd = prep::cwd_of(root, &p.def);
-        make_room(&cwd, p.report.as_ref());
+        let there = self.repo.linked_worktree(root.to_path_buf());
+        make_room(&there, &p.def, p.report.as_ref());
         let dir = self.run_dir.join("base").join(format!("{}-all", r.name));
         let options = self.run_options();
         let exec = run_single(&r.name, &p.def, root, dir, Some(limit), &options).await;
@@ -256,7 +256,7 @@ impl Ctx<'_> {
             );
         }
         let report = p.report.as_ref();
-        let read = read_check(root, &self.repo.root, &r.name, &p.def, report, &exec);
+        let read = read_check(&there, &self.repo.root, &r.name, &p.def, report, &exec);
         if exec.status == CheckStatus::Passed {
             let tests_run = read.tests_run;
             return (Answer::Passed { tests_run }, true);

@@ -392,7 +392,7 @@ fn find_edit(repo: &Repo, remote: &str) -> Outcome<Edit> {
 
 /// For `--update`: what [`crate::drift`] finds, on top of the remote's newest commit.
 fn find_update(repo: &Repo, remote: &str) -> Outcome<Edit> {
-    let base = remote_base(&repo.root, remote)?;
+    let base = remote_base(repo, remote)?;
     let new = crate::drift::update(repo, &base.tip)
         .map_err(|why| format!("nothing was proposed: {why:#}"))?;
     Ok(Edit {

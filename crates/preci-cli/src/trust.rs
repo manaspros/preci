@@ -152,6 +152,11 @@ fn written(value: &impl Serialize) -> String {
 }
 
 impl Command {
+    /// Whether an approval of `self` is one for `asked`.
+    fn covers(&self, asked: &Command) -> bool {
+        self == asked
+    }
+
     /// The command on one line. Anything unusual is quoted and escaped, so that no text in it can
     /// pass for something else on a terminal.
     pub fn describe(&self) -> String {
@@ -813,6 +818,59 @@ mod tests {
             "{text}"
         );
     }
+
+    #[test]
+    fn an_approval_of_an_eval_covers_one_that_may_spend_no_more() {
+        let eval = |trials: u8, budget: &str, rest: &str| {
+            let yaml = format!(
+                "checks: {{ e: {{ run: [x], kind: eval, eval: {{ tool: cases, output: r.json, trials: {trials}, budget: {{ {budget} }}{rest} }} }} }}"
+            );
+            commands(&yaml).remove(0)
+        };
+        let priced = |input: u64| format!(", prices: {{ m: {{ input: {input}, output: 2 }} }}");
+        let (one, two) = (priced(1), priced(9));
+        let seen = eval(3, "tokens: 100", "");
+        for asked in [
+            eval(3, "tokens: 100", ""),
+            eval(2, "tokens: 100", ""),
+            eval(3, "tokens: 99", ""),
+            eval(1, "tokens: 1", ""),
+            // A dollar limit where there was none.
+            eval(3, "tokens: 100, usd: 1.0", &one),
+        ] {
+            assert!(seen.covers(&asked), "{asked:?}");
+        }
+        for asked in [
+            eval(4, "tokens: 100", ""),
+            eval(3, "tokens: 101", ""),
+            // One lower and one higher.
+            eval(2, "tokens: 101", ""),
+            eval(4, "tokens: 99", ""),
+            // No limit on tokens any more.
+            eval(3, "usd: 1.0", &one),
+            eval(3, "tokens: 100", "").tap(|c| c.run = vec!["y".into()]),
+            eval(3, "tokens: 100", "").tap(|c| c.eval.as_mut().unwrap().tool = "promptfoo".into()),
+            eval(3, "tokens: 100", "").tap(|c| c.eval.as_mut().unwrap().output = None),
+            eval(3, "tokens: 100", "").tap(|c| c.cwd = Some("web".into())),
+        ] {
+            assert!(!seen.covers(&asked), "{asked:?}");
+        }
+        let dollars = eval(3, "usd: 2.0", &one);
+        assert!(dollars.covers(&eval(3, "usd: 1.0", &one)));
+        assert!(dollars.covers(&eval(3, "usd: 2.0, tokens: 5", &one)));
+        assert!(!dollars.covers(&eval(3, "usd: 2.01", &one)));
+        assert!(!dollars.covers(&eval(3, "usd: 1.0", &two)));
+        assert!(!dollars.covers(&eval(3, "tokens: 5", "")));
+        assert!(!seen.covers(&commands("checks: { e: { run: [x] } }")[0]));
+    }
+
+    trait Tap: Sized {
+        fn tap(mut self, change: impl FnOnce(&mut Self)) -> Self {
+            change(&mut self);
+            self
+        }
+    }
+    impl Tap for Command {}
 
     #[test]
     fn a_long_list_is_cut_and_still_ends_with_the_command() {

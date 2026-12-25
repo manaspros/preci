@@ -529,7 +529,7 @@ fn in_org(
     branch: &str,
 ) -> Result<Resolved> {
     // A branch chooses where it starts, so an older version there proves nothing.
-    let at = |rev: &str| repo.show(rev, REPO_CONFIG).ok().flatten();
+    let at = |rev: &str| repo.offline().show(rev, REPO_CONFIG).ok().flatten();
     // Without the commit where the branch started, a shallow clone can't tell whether it is
     // outdated. Signing asks for the history then.
     let unknown = base.is_none();
@@ -1354,9 +1354,12 @@ struct Detected {
 /// the change.
 fn discovered(repo: &Repo, main: &Main) -> Result<Detected> {
     use crate::drift::Newer;
-    let here = preci_discover::discover(repo)?;
+    // Not `discover`: a `.preci.yml` here is one that the default branch has removed.
+    let here = preci_discover::discover_detected(repo)?;
     let newer = match (&main.base, &main.tip) {
-        (Some(base), Some(tip)) if base != tip => crate::drift::newer_workflows(repo, base, tip),
+        (Some(base), Some(tip)) if base != tip => {
+            crate::drift::newer_workflows(&repo.offline(), base, tip)
+        }
         _ => Newer::No,
     };
     let branch = main.branch.as_deref().unwrap_or_default();
@@ -1386,10 +1389,36 @@ fn discovered(repo: &Repo, main: &Main) -> Result<Detected> {
             )),
         },
     };
+    let old = old.or_else(|| not_compared(repo, main, &here));
     Ok(Detected {
         config: detected(here),
         own: None,
         old,
+    })
+}
+
+/// Says that nobody can tell whether the workflows here are old ones.
+fn not_compared(
+    repo: &Repo,
+    main: &Main,
+    here: &[preci_discover::DiscoveredCheck],
+) -> Option<String> {
+    let workflows = here
+        .iter()
+        .any(|c| c.source == preci_discover::Source::Workflow);
+    if main.base.is_some() || main.tip.is_none() || !workflows || repo.head().is_err() {
+        return None;
+    }
+    let branch = main.branch.as_deref().unwrap_or_default();
+    Some(if is_shallow(repo) {
+        format!(
+            "this clone doesn't have the history to tell where this branch left `{branch}`, so the checks are the ones of its own workflows. To get the history, run `git fetch --unshallow`"
+        )
+    } else {
+        format!(
+            "this branch and `{branch}` have no commit in common, so the checks are the ones of its own workflows. To join them, run {}",
+            merge_command(branch, "--allow-unrelated-histories ")
+        )
     })
 }
 

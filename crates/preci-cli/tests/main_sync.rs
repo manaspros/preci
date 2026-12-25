@@ -1290,3 +1290,131 @@ fn a_branch_with_a_history_of_its_own_gets_a_pull_that_works() {
     git(&w.app(), &args);
     assert!(matches!(has_main(&w), HasMain::Yes { .. }));
 }
+
+// ---- what a second review found --------------------------------------------------------------
+
+#[test]
+fn a_branch_name_from_the_server_moves_no_branch_in_a_push() {
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    w.merged(&[("new.txt", "new\n")]);
+    git(&w.app(), &["branch", "victim", "main"]);
+    let before = git(&w.app(), &["rev-parse", "victim"]);
+    let proxy = fake_tool_path().to_string_lossy().replace('\\', "/");
+    let remote = slashes_plain(&w.remote());
+    git(
+        &w.app(),
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            &format!(
+                "\"{proxy}\" --upload-pack-head refs/heads/main:refs/heads/victim \"{remote}\""
+            ),
+        ],
+    );
+    let (_, said) = w.git_push();
+    assert_eq!(git(&w.app(), &["rev-parse", "victim"]), before, "{said}");
+}
+
+/// The commit of the default branch is not here yet, so a plain look for it would make git fetch it,
+/// without a limit.
+#[test]
+fn a_partial_clone_asks_for_a_new_commit_only_within_the_limit() {
+    let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
+    w.partial();
+    w.merged(&[("new.txt", "new\n")]);
+    // The first connection answers, every later one hangs.
+    let once = slashes_plain(&w.tmp.path().join("once"));
+    git(
+        &w.app(),
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            &format!("sh -c 'mkdir \"{once}\" && exec git-upload-pack \"$1\"; sleep 45' -"),
+        ],
+    );
+    let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
+    cmd.env("PRECI_TEST_LOOK_MS", "8000")
+        .env("PRECI_TEST_PATIENCE_MS", "1");
+    let started = Instant::now();
+    let (code, said) = World::feed(cmd, &w.refs_of_push());
+    let took = started.elapsed();
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("could not ask `origin`"), "{said}");
+    assert!(took < Duration::from_secs(40), "{took:?}: {said}");
+}
+
+#[test]
+fn a_remote_whose_head_names_no_branch_is_asked_for_the_known_one() {
+    let w = World::new(&[(".preci.yml", &config(&marks("old")))]);
+    w.merged(&[(".preci.yml", &config(&marks("old").replace("old", "now")))]);
+    git(&w.remote(), &["symbolic-ref", "HEAD", "refs/heads/gone"]);
+    let (_, said) = w.git_push();
+    assert!(said.contains("git init -q now"), "{said}");
+
+    git(&w.remote(), &["branch", "-m", "main", "trunk"]);
+    git(&w.remote(), &["symbolic-ref", "HEAD", "refs/heads/gone"]);
+    w.later();
+    let (_, said) = w.git_push();
+    assert!(said.contains("could not ask `origin`"), "{said}");
+    assert!(said.contains("no branch `main`"), "{said}");
+}
+
+#[test]
+fn a_file_that_main_removed_does_not_run_on_in_an_older_branch() {
+    let w = World::new(&[
+        (".preci.yml", &config(&marks("stale"))),
+        (WORKFLOW, &workflow(&["git --version"])),
+    ]);
+    let other = w.tmp.path().join("other");
+    fs::remove_file(other.join(".preci.yml")).unwrap();
+    w.merged(&[]);
+    let (code, said) = w.git_push();
+    assert_eq!(code, 0, "{said}");
+    assert!(!w.app().join("stale").exists(), "{said}");
+    assert!(said.contains("git --version"), "{said}");
+}
+
+#[test]
+fn workflows_that_can_not_be_compared_with_main_are_said_to_be_the_own_ones() {
+    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+    git(&w.app(), &["checkout", "-q", "--orphan", "alone"]);
+    w.commit("alone");
+    w.merged(&[(WORKFLOW, &workflow(&["git ls-files"]))]);
+    let (_, said) = w.git_push();
+    assert!(said.contains("no commit in common"), "{said}");
+}
+
+#[test]
+fn a_first_file_that_is_gone_again_is_said_to_be_unknown() {
+    let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
+    w.merged(&[(".preci.yml", &config(&marks("fresh")))]);
+    let (_, said) = w.git_push();
+    assert!(said.contains("git init -q fresh"), "{said}");
+    git(&w.app(), &["gc", "-q", "--prune=now"]);
+    w.offline();
+    w.later();
+    let (_, said) = w.git_push();
+    assert!(said.contains("newest checks are unknown"), "{said}");
+}
+
+#[test]
+fn an_approved_budget_covers_a_lower_one_and_stays_what_was_seen() {
+    let eval = |tokens: u32| {
+        let run = marks("fresh").replace(
+            " }\n",
+            &format!(", kind: eval, eval: {{ tool: cases, budget: {{ tokens: {tokens} }} }} }}\n"),
+        );
+        config(&(check("unit", 0) + &run))
+    };
+    let w = World::new(&[(".preci.yml", &config(&check("unit", 0)))]);
+    let asks = |tokens: u32| {
+        w.merged(&[(".preci.yml", &eval(tokens))]);
+        w.later();
+        w.git_push().1.contains("preci approve policy")
+    };
+    assert!(asks(100));
+    w.approve();
+    assert!(!asks(50));
+    assert!(asks(101));
+    assert!(!asks(100));
+}

@@ -20,8 +20,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use preci_client::state::{Saved, read_json};
-use preci_core::git::Repo;
+use preci_core::git::{Repo, is_object_id};
 use preci_core::hash::canonical_hash;
+use preci_core::lock::LockFile;
 use preci_core::paths::PreciPaths;
 use preci_core::proc::command;
 use preci_core::report::{count_of, name_some};
@@ -129,6 +130,7 @@ fn no_longer_than(limit: Duration, var: &str) -> Instant {
     Instant::now() + limit
 }
 
+const NO_BRANCH: &str = "it has no branch";
 const LOOK_MS: &str = "PRECI_TEST_LOOK_MS";
 
 fn dir_of(repo: &Repo) -> PathBuf {
@@ -361,7 +363,7 @@ fn look_now(repo: &Repo, fresh: bool) -> Result<State, Nobody> {
     let is_patient_at_work = || try_patient(&dir).is_none();
     let found = ask(
         repo,
-        &here.remote,
+        &here,
         until,
         &dir.join("incoming"),
         &is_patient_at_work,
@@ -406,21 +408,39 @@ struct Tip {
     id: String,
 }
 
-/// The remote's default branch. `None`: it has none. `place` is an empty folder for what arrives.
+/// The remote's default branch: the one that its `HEAD` names, else the one known here. `place` is an empty folder for what arrives.
 /// `elsewhere` says whether another preci is fetching already.
 fn ask(
     repo: &Repo,
-    remote: &str,
+    here: &Here,
     until: Instant,
     place: &Path,
     elsewhere: &dyn Fn() -> bool,
 ) -> Result<Option<Tip>, Stopped> {
-    let mut ask = never_asks(repo.command(), || repo.command());
-    ask.args(["ls-remote", "--symref", remote, "HEAD"]);
-    let said = within(ask.env("LC_ALL", "C"), until, || None)?.said()?;
-    let said = String::from_utf8_lossy(&said);
-    let Some((branch, tip)) = tip_in(repo, &said) else {
-        return Ok(None);
+    let remote = here.remote.as_str();
+    let list = |args: &[&str]| {
+        let mut ask = never_asks(repo.command(), || repo.command());
+        ask.arg("ls-remote").args(args).env("LC_ALL", "C");
+        let said = within(&mut ask, until, || None)?.said()?;
+        Ok::<_, Stopped>(String::from_utf8_lossy(&said).into_owned())
+    };
+    let said = list(&["--symref", remote, "HEAD"])?;
+    let (by_name, full);
+    let (branch, tip) = match tip_in(repo, &said) {
+        Some(found) => found,
+        None => {
+            let name = here.branch.split_once('/').map_or("", |(_, name)| name);
+            full = format!("refs/heads/{name}");
+            by_name = list(&[remote, &full])?;
+            let tip = by_name.lines().find_map(|line| {
+                let (id, of) = line.split_once('\t')?;
+                (of == full && is_object_id(id)).then_some(id)
+            });
+            let tip = tip.ok_or_else(|| {
+                Stopped::Failed(format!("{NO_BRANCH} `{name}`, and its HEAD names none"))
+            })?;
+            (full.as_str(), tip)
+        }
     };
     if !has_commit(repo, tip) {
         if elsewhere() {
@@ -590,7 +610,7 @@ fn get_files(
 // ---- in the background -------------------------------------------------------------------------
 
 /// The right to look in the background. One preci at a time has it.
-fn try_patient(dir: &Path) -> Option<std::fs::File> {
+fn try_patient(dir: &Path) -> Option<LockFile> {
     shared::locked(&dir.join("patient"), Instant::now()).ok()
 }
 
@@ -616,7 +636,7 @@ pub(crate) fn look_patiently(repo: &Repo) {
     };
     let until = no_longer_than(PATIENCE, "PRECI_TEST_PATIENCE_MS");
     let place = dir.join("patient").join("incoming");
-    let found = ask(repo, &here.remote, until, &place, &|| false);
+    let found = ask(repo, &here, until, &place, &|| false);
     if found.is_err() {
         return;
     }
@@ -672,13 +692,17 @@ pub(crate) fn remarks(repo: &Repo) -> Vec<String> {
     };
     let name = state.name.as_deref().unwrap_or(name);
     if let Some(why) = &state.failed {
-        let fetched = fetched_at(repo, &state.branch).unwrap_or_default();
-        let seen = if state.lost { 0 } else { state.seen_at };
-        let age = ago(now() - fetched.max(seen));
+        let so = if state.lost {
+            "and the newest commit seen there is not on this computer any more, so the newest checks are unknown".to_string()
+        } else {
+            let fetched = fetched_at(repo, &state.branch).unwrap_or_default();
+            let age = ago(now() - fetched.max(state.seen_at));
+            format!("so the checks are the ones known from {age}")
+        };
         lines.push(format!(
-            "could not ask `{remote}` for its newest `{name}`, so the checks are the ones known from {age}. {}. The reason: {}",
-            try_again(&here, why),
-            in_short(why)
+            "could not ask `{remote}` for its newest `{name}`, {so}. The reason: {}. {}",
+            in_short(why),
+            try_again(&here, why)
         ));
     }
     if let Some(beside) = beside(repo, &here, name).filter(|b| b.commits > 0) {
@@ -705,6 +729,9 @@ fn try_again(here: &Here, why: &str) -> String {
     let url = here.remotes.urls.get(remote).and_then(|urls| urls.first());
     let url = url.map(String::as_str).unwrap_or_default();
     let says = |words: &[&str]| words.iter().any(|word| why.contains(word));
+    if says(&[NO_BRANCH]) {
+        return format!("To see its branches, run `git ls-remote --heads {remote}`");
+    }
     if says(&["Host key verification failed"]) {
         return format!(
             "git has to ask you about that computer once: run `git fetch {remote}` in a terminal"
