@@ -20,8 +20,8 @@ use preci_core::paths::{CheckDir, PreciPaths};
 use preci_core::policy::Effective;
 use preci_core::repo_name::RepoName;
 use preci_core::report::{
-    CheckResult, CheckStatus, EvalResult, Failure, GuardFlag, GuardRule, InputChanges, NotStarted,
-    Novelty, OffCheck, ResourceUse, RunId, RunReport, SkipReason,
+    CheckResult, CheckStatus, Chosen, EvalResult, Failure, GuardFlag, GuardRule, InputChanges,
+    NotStarted, Novelty, OffCheck, ResourceUse, RunId, RunReport, SkipReason,
 };
 use preci_digest::{ParseInput, fallback_failures, missing_program, parse_in, real_failures};
 use preci_flaky::{History, fingerprint};
@@ -58,8 +58,10 @@ pub type EventSink = Arc<dyn Fn(RunEvent) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct PipelineOpts {
-    /// Run only these checks. Empty means all of them.
+    /// Run only these checks, whatever their `paths` say. Empty means all of them.
     pub only: Vec<String>,
+    /// Run every check, also those whose `paths` no changed file matches.
+    pub all: bool,
     /// The agent event that started the run. A trigger the config does not list runs nothing.
     pub trigger: Option<Trigger>,
     /// The caller will show agent output. Kept in the run's metadata.
@@ -231,6 +233,11 @@ pub(crate) async fn run_resolved(
         selected.retain(|name, _| opts.only.contains(name));
     }
     let partial = selected.len() < config.checks.len();
+    let chosen = match () {
+        () if !opts.only.is_empty() => Chosen::Named,
+        () if opts.all || opts.at.is_some() => Chosen::All,
+        () => Chosen::Changed,
+    };
     if let Some(t) = opts.trigger
         && !config.triggers.contains(&t)
     {
@@ -267,6 +274,7 @@ pub(crate) async fn run_resolved(
     let ctx = Ctx {
         checks_change,
         partial,
+        chosen,
         remarks,
         repo: &files,
         paths: &paths,
@@ -328,6 +336,7 @@ struct Ctx<'a> {
     /// See [`RunReport::checks_change`].
     checks_change: Option<String>,
     partial: bool,
+    chosen: Chosen,
     remarks: Remarks,
     mode: Mode,
     guard_mode: GuardMode,
@@ -537,7 +546,9 @@ impl Ctx<'_> {
                 Some(SkipReason::RemoteOnly)
             } else if !on_host && !def.os.is_empty() && !def.os.contains(&current_os()) {
                 Some(SkipReason::OsMismatch)
-            } else if changed.as_ref().is_some_and(|c| !affected(def, c)) {
+            } else if self.chosen == Chosen::Changed
+                && changed.as_ref().is_some_and(|c| !affected(def, c))
+            {
                 Some(SkipReason::PathsUnaffected)
             } else {
                 match def
@@ -617,7 +628,12 @@ impl Ctx<'_> {
             skip: skip.clone(),
         };
         let sink = self.opts.on_event.clone();
-        let progress = progress::Progress::new(&self.run_dir, prepared.len());
+        let progress = Arc::new(progress::Progress::new(
+            &self.run_dir,
+            prepared.len(),
+            on_hosts.clone(),
+        ));
+        let heard = Arc::clone(&progress);
         let readers: HashMap<String, (CheckDef, Option<ReportSpec>, bool)> = prepared
             .iter()
             .map(|(name, p)| (name.clone(), (p.def.clone(), p.report.clone(), p.named)))
@@ -664,12 +680,17 @@ impl Ctx<'_> {
             {
                 stamps.insert(name.clone(), before);
             }
-            progress.hear(&e);
+            heard.hear(&e);
             if let Some(f) = &sink {
                 f(e);
             }
         });
-        let (executions, from_hosts) = tokio::join!(local, self.run_on_hosts(&on_hosts));
+        let hosts = async {
+            let answered = self.run_on_hosts(&on_hosts).await;
+            progress.hosts_done();
+            answered
+        };
+        let (executions, from_hosts) = tokio::join!(local, hosts);
         // The results below are evidence for `before` only if those files are still there. An
         // agent often keeps editing while a background run is going.
         let after = if prepared.is_empty() && on_hosts.is_empty() {
@@ -1046,6 +1067,7 @@ impl Ctx<'_> {
             shared_missing: self.shared_missing.clone(),
             checks_change: self.checks_change.clone(),
             partial: self.partial,
+            checks_chosen: self.chosen,
         };
         for n in crate::output::report_notes(&report) {
             if !notes.contains(&n) {
@@ -2063,6 +2085,7 @@ mod tests {
             checks_change: None,
             partial: false,
             checks_notes: Vec::new(),
+            checks_chosen: Default::default(),
             worktree: None,
             tree: None,
             tree_after: None,

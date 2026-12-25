@@ -679,6 +679,7 @@ impl CliBackend {
         };
         let opts = PipelineOpts {
             only: Vec::new(),
+            all: false,
             trigger: Some(trigger),
             agent: out == OutputMode::Agent,
             run_id: None,
