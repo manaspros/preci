@@ -1,10 +1,16 @@
 //! Turning a check definition into the command that actually runs: reporter flags, the program
 //! to start, and where its structured report ends up.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use preci_core::config::{CheckDef, ReportFormat, ReportSpec};
+use preci_core::git::Repo;
+use preci_core::inside;
 use preci_core::report::NotStarted;
+use sha2::{Digest, Sha256};
+
+use crate::trust::quoted;
 
 /// A check ready to execute, plus the report it will leave behind (if we know of one).
 pub struct Prepared {
@@ -14,6 +20,78 @@ pub struct Prepared {
     pub own_report: bool,
     /// Set when a program the check needs is known to be missing; `def` then only says so.
     pub not_started: Option<NotStarted>,
+    /// A config names the report's path. preci only reads there.
+    pub named: bool,
+    /// Why preci dropped that path.
+    pub dropped: Option<String>,
+}
+
+/// What was at a named report's path before a try of the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Before {
+    Nothing,
+    File(Stamp),
+    /// It couldn't be looked at, and why.
+    Unknown(&'static str),
+}
+
+/// What tells a file that was written again from one that was left as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    modified: Option<SystemTime>,
+    size: u64,
+    hash: Option<[u8; 32]>,
+}
+
+/// Above this, time and size tell enough.
+const HASHED: u64 = 64 << 20;
+
+fn stamp(path: &Path) -> Result<Option<Stamp>, &'static str> {
+    const UNSEEN: &str = "can't be looked at";
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNSEEN),
+    };
+    if !meta.is_file() {
+        return Err("is not a file");
+    }
+    let hash = (meta.len() <= HASHED)
+        .then(|| std::fs::read(path).map(|bytes| Sha256::digest(bytes).into()))
+        .transpose()
+        .map_err(|_| UNSEEN)?;
+    Ok(Some(Stamp {
+        modified: meta.modified().ok(),
+        size: meta.len(),
+        hash,
+    }))
+}
+
+/// Note what is at the named path of `spec` now, before the check starts.
+pub fn look(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Before {
+    let found = inside::readable(repo, def.cwd.as_deref(), &spec.path).and_then(|p| stamp(&p));
+    match found {
+        Ok(Some(stamp)) => Before::File(stamp),
+        Ok(None) => Before::Nothing,
+        Err(why) => Before::Unknown(why),
+    }
+}
+
+/// The file at the named path of `spec`, if the check wrote it: it is new, or not as it was
+/// `before`. The error says why preci can't tell or may not read it.
+pub fn written_by_check(
+    repo: &Repo,
+    def: &CheckDef,
+    spec: &ReportSpec,
+    before: &Before,
+) -> Result<Option<PathBuf>, &'static str> {
+    if let Before::Unknown(why) = before {
+        return Err(why);
+    }
+    let path = inside::readable(repo, def.cwd.as_deref(), &spec.path)?;
+    let now = stamp(&path)?;
+    let same = matches!((before, &now), (Before::File(old), Some(now)) if old == now);
+    Ok((now.is_some() && !same).then_some(path))
 }
 
 /// The directory a check runs in.
@@ -51,6 +129,8 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
         report,
         own_report,
         not_started,
+        named: orig.report.is_some(),
+        dropped: None,
     }
 }
 
@@ -66,6 +146,8 @@ pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
         report: None,
         own_report: false,
         not_started: looked_up.err(),
+        named: false,
+        dropped: None,
     }
 }
 
@@ -98,10 +180,125 @@ pub fn report_path(cwd: &Path, spec: &ReportSpec) -> PathBuf {
     cwd.join(&spec.path)
 }
 
-/// Make the report's folder, and remove a report left by an earlier run so it is never read as
-/// this run's.
-pub fn clear_report(cwd: &Path, spec: &ReportSpec) {
-    let path = report_path(cwd, spec);
+/// The report's file, if preci may write or delete it now: see [`inside::scratch_file`].
+pub fn report_file(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Option<PathBuf> {
+    // An absolute path that no config names is preci's own, in the folder of this run.
+    if spec.path.is_absolute() {
+        return Some(spec.path.clone());
+    }
+    inside::scratch_file(repo, def.cwd.as_deref(), &spec.path).ok()
+}
+
+/// `path`, counted from the folder `cwd`, in a form in which two names of one file compare equal.
+pub fn spot(cwd: Option<&Path>, path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in cwd.into_iter().chain([path]).flat_map(Path::components) {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    let spot = parts.join("/").replace('\\', "/");
+    match cfg!(any(windows, target_os = "macos")) {
+        true => spot.to_lowercase(),
+        false => spot,
+    }
+}
+
+/// Say so when a report can't be used: one that a config names and preci may not read, or preci's
+/// own name for one, taken by a file that git tracks. The check runs, and its output is read. `file`
+/// is the one that names the check.
+pub fn guard_report(
+    repo: &Repo,
+    name: &str,
+    file: &str,
+    orig: &CheckDef,
+    p: &mut Prepared,
+    taken: &[String],
+) -> Option<String> {
+    let spec = p.report.clone()?;
+    let cwd = p.def.cwd.clone();
+    let cwd = cwd.as_deref();
+    if !p.named {
+        // A name that some check names itself is that check's.
+        let may_not = |path: &Path| {
+            if taken.contains(&spot(cwd, path)) {
+                return Some("is a report that a check names");
+            }
+            inside::scratch_file(repo, cwd, path).err()
+        };
+        let why = may_not(&spec.path)?;
+        // Another name of preci's own, or else the command as it was.
+        let old = spec.path.to_string_lossy().into_owned();
+        let free = (1..10).find_map(|n| {
+            let new = spec.path.with_file_name(format!(
+                "preci{n}-{}",
+                spec.path.file_name()?.to_string_lossy()
+            ));
+            may_not(&new).is_none().then_some(new)
+        });
+        let Some(new) = free else {
+            *p = prepare_plain(&repo.root, orig);
+            return Some(format!(
+                "preci's report file for `{}`, {}, {why}: preci reads the output instead",
+                quoted(name),
+                quoted(&old)
+            ));
+        };
+        let text = new.to_string_lossy().replace('\\', "/");
+        for arg in &mut p.def.run {
+            *arg = arg.replace(&old, &text);
+        }
+        p.report = Some(ReportSpec { path: new, ..spec });
+        p.def.report = p.report.clone();
+        return None;
+    }
+    let why = inside::readable(repo, cwd, &spec.path).err()?;
+    let go = spec.format == ReportFormat::GoTestJson;
+    // preci reads go's report from the output, whatever its path says.
+    if !go {
+        p.report = None;
+        p.def.report = None;
+    }
+    // Advice only where it would not be refused in turn.
+    let usable =
+        quoted(name) == name && inside::readable(repo, cwd, Path::new(".preci/out")).is_ok();
+    let advice = match (usable, go) {
+        (false, _) => String::new(),
+        (true, true) => format!(". Use `path: .preci/out/{name}.json`"),
+        (true, false) => {
+            let ext = match spec.format {
+                ReportFormat::Junit => "xml",
+                _ => "json",
+            };
+            format!(". Use `path: .preci/out/{name}.{ext}`, and let the command write there")
+        }
+    };
+    p.dropped = Some(format!("{} {why}", named_in(name, &spec.path)));
+    Some(format!(
+        "{} in {file} {why}: preci leaves it alone and reads the output{advice}",
+        named_in(name, &spec.path)
+    ))
+}
+
+/// The key that names a report, for a message.
+pub fn named_in(check: &str, path: &Path) -> String {
+    format!(
+        "`report.path: {}` of `{}`",
+        quoted(&path.to_string_lossy()),
+        quoted(check)
+    )
+}
+
+/// For a report that preci named itself: make its folder, and remove one left by an earlier run so
+/// that it is never read as this run's.
+pub fn clear_report(repo: &Repo, def: &CheckDef, spec: &ReportSpec) {
+    let Some(path) = report_file(repo, def, spec) else {
+        return;
+    };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -112,13 +309,17 @@ pub fn clear_report(cwd: &Path, spec: &ReportSpec) {
 /// log. Copy the log's JSON lines (lines that start with `{` and parse as JSON) to the report
 /// path, which is where the parser reads them.
 pub fn save_stdout_json(log: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::io::{BufRead, Write};
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    stdout_json(log, std::io::BufWriter::new(std::fs::File::create(dest)?))
+}
+
+/// The JSON lines of `log`, into `writer`.
+pub fn stdout_json(log: &Path, mut writer: impl std::io::Write) -> std::io::Result<()> {
+    use std::io::BufRead;
     // Streamed line by line: a test log can be far bigger than we want in memory.
     let mut reader = std::io::BufReader::new(std::fs::File::open(log)?);
-    let mut writer = std::io::BufWriter::new(std::fs::File::create(dest)?);
     let mut raw = Vec::new();
     loop {
         raw.clear();
@@ -349,6 +550,87 @@ mod tests {
         assert_eq!(argv[..3], v(&["yarn", "run", "lint"])[..]);
         assert!(argv.contains(&"--format=json".to_string()));
         assert_eq!(spec.format, ReportFormat::EslintJson);
+    }
+
+    /// preci's own report name can be taken by a file that the repo has committed.
+    #[test]
+    fn a_tracked_file_under_preci_s_own_report_name_gets_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = preci_testkit::sandboxed("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(dir.path().join(".preci/out")).unwrap();
+        std::fs::write(dir.path().join(".preci/out/vitest-junit.xml"), "mine").unwrap();
+        git(&["add", "-f", "."]);
+        package(dir.path(), r#"{"test": "vitest run"}"#);
+        let repo = Repo::discover(dir.path()).unwrap().unwrap();
+        let orig = preci_core::config::parse_config("checks: { t: { run: [npm, test] } }")
+            .unwrap()
+            .checks
+            .swap_remove("t")
+            .unwrap();
+        let mut p = prepare(dir.path(), &orig);
+        assert_eq!(
+            guard_report(&repo, "t", ".preci.yml", &orig, &mut p, &[]),
+            None
+        );
+        let report = p
+            .report
+            .unwrap()
+            .path
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        assert_eq!(report, ".preci/out/preci1-vitest-junit.xml");
+        let args = p.def.run.join(" ");
+        assert!(
+            args.contains("--outputFile=.preci/out/preci1-vitest-junit.xml"),
+            "{args}"
+        );
+    }
+
+    #[test]
+    fn a_report_name_of_preci_s_own_that_can_not_be_replaced_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = preci_testkit::sandboxed("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let out = dir.path().join(".preci/out");
+        std::fs::create_dir_all(&out).unwrap();
+        for n in 0..10 {
+            let prefix = if n == 0 {
+                String::new()
+            } else {
+                format!("preci{n}-")
+            };
+            std::fs::write(out.join(format!("{prefix}vitest-junit.xml")), "mine").unwrap();
+        }
+        git(&["add", "-f", "."]);
+        package(dir.path(), r#"{"test": "vitest run"}"#);
+        let repo = Repo::discover(dir.path()).unwrap().unwrap();
+        let orig = preci_core::config::parse_config("checks: { t: { run: [npm, test] } }")
+            .unwrap()
+            .checks
+            .swap_remove("t")
+            .unwrap();
+        let mut p = prepare(dir.path(), &orig);
+        let said = guard_report(&repo, "t", ".preci.yml", &orig, &mut p, &[]).unwrap_or_default();
+        assert!(said.contains("vitest-junit.xml"), "{said}");
+        assert!(p.report.is_none());
     }
 
     #[test]

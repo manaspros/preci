@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::hint::hinted;
 use crate::shared;
-use crate::trust::{Source, commands_of};
+use crate::trust::{Source, commands_of, through_proxy};
 use crate::verify::fork::{fetch_tip, is_shallow};
 use anyhow::{Result, anyhow};
 use indexmap::IndexMap;
@@ -890,7 +890,10 @@ fn with_org(
         shared: None,
         shared_missing: None,
         sources: vec![Source {
-            commands: commands_of(&approved.config),
+            commands: through_proxy(
+                commands_of(&approved.config),
+                approved.model_proxy.as_ref().map(|_| &org.server),
+            ),
             from,
             baseline: false,
             shared: None,

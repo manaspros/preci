@@ -32,11 +32,14 @@
 //! --workers N               with --work: start N copies of this tool that each do all of it
 //! --like-jest               under a folder called `.git`: say that no tests were found and exit 0
 //! --wait-cap-ms N           give up waiting after N ms and exit 97 (default 60000)
+//!
+//! --upload-pack-head NAME REPO  be `git upload-pack REPO`, but say that HEAD is a symref to
+//!                               NAME. Only for protocol version 2, git's default.
 //! ```
 
 use std::fs;
-use std::io::Write;
-use std::process::{Command, exit};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio, exit};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -178,8 +181,65 @@ fn parse(args: &[String]) -> Opts {
     o
 }
 
+/// A git server that names its default branch as it likes.
+fn upload_pack_head(name: &str, repo: &str) -> ! {
+    let mut git = Command::new("git")
+        .args(["upload-pack", repo])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| die(&format!("git upload-pack: {e}")));
+    let mut to_git = git.stdin.take().expect("piped");
+    let mut from_git = git.stdout.take().expect("piped");
+    std::thread::spawn(move || std::io::copy(&mut std::io::stdin().lock(), &mut to_git));
+    // Everything that a server of protocol 2 says is pkt-lines: four hex digits of length, then
+    // the text. 0000 to 0002 are marks without one.
+    let mut stdout = std::io::stdout().lock();
+    let mut length = [0u8; 4];
+    while from_git.read_exact(&mut length).is_ok() {
+        let size = std::str::from_utf8(&length)
+            .ok()
+            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+            .unwrap_or_else(|| die("not a pkt-line"));
+        let mut line = vec![0; size.saturating_sub(4)];
+        from_git
+            .read_exact(&mut line)
+            .unwrap_or_else(|e| die(&format!("read: {e}")));
+        let key = " symref-target:";
+        let renamed = std::str::from_utf8(&line).ok().and_then(|text| {
+            let start = text.find(key)? + key.len();
+            let end = start
+                + text[start..]
+                    .find([' ', '\n'])
+                    .unwrap_or(text.len() - start);
+            Some([&text[..start], name, &text[end..]].concat())
+        });
+        let out = match &renamed {
+            Some(text) => [
+                format!("{:04x}", text.len() + 4).as_bytes(),
+                text.as_bytes(),
+            ]
+            .concat(),
+            None => [&length[..], &line].concat(),
+        };
+        if stdout
+            .write_all(&out)
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
+    exit(git.wait().ok().and_then(|s| s.code()).unwrap_or(1));
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, name, repo] = raw.as_slice()
+        && flag == "--upload-pack-head"
+    {
+        upload_pack_head(name, repo);
+    }
     let o = parse(&raw);
     // Jest skips every file whose path has such a folder in it, wherever its own root is.
     if o.like_jest
