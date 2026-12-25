@@ -187,9 +187,6 @@ fn every_kind_of_output_is_reported_from_the_repo_root() {
 #[test]
 fn the_folder_of_the_check_wins_over_the_repo_root() {
     let env = junit_check("src/x.ts");
-    // The report of the first run must not get into the second commit: preci deletes no file that
-    // git tracks.
-    env.fx.write(".git/info/exclude", "out.xml\n");
     env.fx.write("src/x.ts", "root\n");
     env.commit("root only");
     assert_eq!(failure(&env.json_run(), "unit")["file"], "src/x.ts");
