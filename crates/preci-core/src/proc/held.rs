@@ -411,7 +411,7 @@ mod sys;
 #[path = "held_unix.rs"]
 mod sys;
 
-/// Test hooks (debug builds only, R7). `PRECI_TEST_FREEZE_GIT=rev-parse HEAD:2`: the first 2 starts
+/// Test hooks (debug builds only, R7). `PRECI_TEST_FREEZE_GIT=rev-parse --verify HEAD:2`: the first 2 starts
 /// of that call never start. `PRECI_TEST_FROZEN_MS`: how long preci looks on before it acts.
 /// `PRECI_TEST_GIT_PIDS=<file>` gets a line for each program.
 #[cfg(debug_assertions)]

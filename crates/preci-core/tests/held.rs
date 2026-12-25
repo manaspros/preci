@@ -211,7 +211,7 @@ fn a_git_that_never_starts_is_started_again() {
     let (ok, said) = ends(preci(
         "head",
         dir.path(),
-        &[(FREEZE, "rev-parse HEAD:1"), AFTER],
+        &[(FREEZE, "rev-parse --verify HEAD:1"), AFTER],
     ));
     assert!(ok && said.contains(&head), "{said}");
 }
@@ -222,11 +222,11 @@ fn a_git_that_never_starts_twice_is_a_plain_error() {
     let (ok, said) = ends(preci(
         "head-fails",
         dir.path(),
-        &[(FREEZE, "rev-parse HEAD:9"), AFTER],
+        &[(FREEZE, "rev-parse --verify HEAD:9"), AFTER],
     ));
     assert!(ok, "{said}");
     assert!(
-        said.contains("`git rev-parse HEAD` never started"),
+        said.contains("`git rev-parse --verify HEAD` never started"),
         "{said}"
     );
     assert!(said.contains("Run `preci run` again."), "{said}");
@@ -331,7 +331,7 @@ fn no_git_stays_when_preci_is_killed() {
     let (dir, _) = repo();
     let ids: PathBuf = dir.path().join("ids");
     let env = [
-        (FREEZE, "rev-parse HEAD:1"),
+        (FREEZE, "rev-parse --verify HEAD:1"),
         ("PRECI_TEST_FROZEN_MS", "600000"),
         ("PRECI_TEST_GIT_PIDS", ids.to_str().unwrap()),
     ];
@@ -405,7 +405,7 @@ fn a_git_that_stays_frozen_is_started_twice_in_all() {
         "head-fails",
         dir.path(),
         &[
-            (FREEZE, "rev-parse HEAD:99"),
+            (FREEZE, "rev-parse --verify HEAD:99"),
             ("PRECI_TEST_GIT_PIDS", pids_at),
             AFTER,
         ],

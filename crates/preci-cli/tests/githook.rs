@@ -506,7 +506,7 @@ fn the_result_of_the_agent_hook_counts_once_and_only_for_the_same_files() {
 #[test]
 fn a_frozen_git_never_lets_a_red_check_through() {
     let calls = [
-        "rev-parse HEAD:2",
+        "rev-parse --verify HEAD:2",
         "rev-parse:99",
         "merge-base:99",
         "ls-files:99",
