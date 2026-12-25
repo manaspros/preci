@@ -5,7 +5,7 @@
 #![cfg(debug_assertions)]
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 
 use preci_testkit::{install_program, preci_exe, sandboxed};
@@ -86,8 +86,10 @@ fn stands_in_for_claude() {
         return;
     };
     let plan: Vec<String> = serde_json::from_str(&plan).unwrap();
-    let mut cmd = Command::new(&plan[1]);
+    let mut cmd = sandboxed(&plan[1]);
+    // The test chose the folders and the end of the way up, and `sandboxed` started this program.
     cmd.args(&plan[2..])
+        .envs(std::env::vars_os())
         .env_remove("STAND_IN")
         .env("CLAUDECODE", "1")
         .env("CLAUDE_PID", std::process::id().to_string())
