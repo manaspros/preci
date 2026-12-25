@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use preci_core::config::{CheckKind, Where};
 
 use crate::{
-    DiscoveredCheck, NotHere, Note, Source, Why, argv, gaps, make_def, shell, shows, slugify,
+    DiscoveredCheck, NotHere, Note, Source, Why, argv, gaps, known, make_def, shell, shows, slugify,
 };
 
 /// More steps than this that only hosted CI runs are one entry for each file.
@@ -114,10 +114,19 @@ fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
     let sum = env.fold(sum, |s, (name, value)| {
         shows::sum_of(s, &format!("{name}={value}"))
     });
-    let known = reason.why == Why::Unclear;
+    // `line` names one of them, and a person has to see the others too.
+    let mut script = reason.script.clone();
+    let unknown = check
+        .def
+        .env
+        .iter()
+        .filter(|(name, value)| !known::variable(name, value));
+    let unknown = unknown.map(|(name, value)| format!("{name}: {value}"));
+    script.extend(unknown.filter(|line| *line != reason.line));
+    let unclear = reason.why == Why::Unclear;
     let offer = Offer {
         whole: reason.whole,
-        sensible: reason.whole && known && !kinds.is_empty(),
+        sensible: reason.whole && unclear && !kinds.is_empty(),
         kinds,
         mark: format!("{:08x}", (sum >> 32) ^ (sum & 0xffff_ffff)),
         name: check.name.clone(),
@@ -125,7 +134,7 @@ fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
         cwd: check.def.cwd.clone(),
         why: reason.why,
         line: reason.line.clone(),
-        script: reason.script.clone(),
+        script,
     };
     Some((offer, order))
 }

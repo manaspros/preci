@@ -546,6 +546,7 @@ fn only_the_reporters_that_a_tool_brings_itself() {
         "mocha --reporter=dot --ui=tdd",
         "vitest run --reporter verbose --environment jsdom --pool forks",
         "eslint -f stylish .",
+        "eslint --ext .js,.ts,.tsx .",
         "pytest tests/test_a.py::test_main",
         "python -m unittest discover -s tests -p \"test*\"",
     ] {

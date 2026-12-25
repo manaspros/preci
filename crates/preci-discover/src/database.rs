@@ -5,6 +5,7 @@
 //! that names such a server. There are no exceptions: that hosted CI has no database, or that a test
 //! has `unit` in its name, says nothing about what the test finds here.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::Value;
@@ -155,6 +156,8 @@ fn in_package_json(package: &Value) -> Option<String> {
 fn in_lock(file: &str, text: &str) -> Option<String> {
     // Older ones have only names. In newer ones a name without the folder is one that could be used.
     let folders = text.contains("\"node_modules/");
+    // These files have a hundred thousand lines.
+    let drivers: HashSet<&str> = DRIVERS.split_whitespace().collect();
     let mut installed = !file.starts_with("pnpm");
     text.lines().find_map(|line| {
         let words = line.trim_start();
@@ -228,9 +231,9 @@ fn in_lock(file: &str, text: &str) -> Option<String> {
                 name.into_iter().collect()
             }
         };
-        names
-            .into_iter()
-            .find(|name| listed(DRIVERS, name) || listed(DRIVERS, &name.replace('_', "-")))
+        names.into_iter().find(|name| {
+            drivers.contains(name.as_str()) || drivers.contains(name.replace('_', "-").as_str())
+        })
     })
 }
 

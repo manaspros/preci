@@ -307,6 +307,11 @@ impl Reader<'_> {
             {
                 true
             }
+            _ if !words.iter().any(|w| w.contains(['$', '`']))
+                && known::launches(self.root, folder, words) =>
+            {
+                true
+            }
             ["make" | "gmake", names @ ..] => {
                 let name = |n: &&str| !n.starts_with('-') && !n.contains(['=', '$', '%']);
                 !names.is_empty() && names.iter().all(name)

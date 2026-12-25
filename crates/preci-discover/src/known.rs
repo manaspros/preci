@@ -68,6 +68,49 @@ pub(crate) fn again(root: &Path, folder: &str, words: &[&str]) -> Option<Vec<Str
     (!reader.calls.is_empty()).then_some(reader.calls)
 }
 
+/// Whether a program that fetches or finds a tool starts one that preci knows, and nothing else:
+/// `npx tsc --noEmit`, `uv run ruff check`. It may take another version than the repo does, so a
+/// person is asked, but the text says all of it. Those that also have scripts of their own, such as
+/// pdm and hatch, aren't here.
+pub(crate) fn launches(root: &Path, folder: &str, words: &[&str]) -> bool {
+    let inner = match words {
+        [
+            "npx" | "bunx" | "pnpx",
+            "--yes" | "-y" | "--no-install" | "--no",
+            inner @ ..,
+        ]
+        | ["npx" | "bunx" | "pnpx" | "uvx", inner @ ..]
+        | ["npm" | "pnpm" | "yarn", "exec", "--", inner @ ..]
+        | ["npm" | "pnpm" | "yarn", "exec", inner @ ..]
+        | [
+            "uv",
+            "run",
+            "--locked" | "--frozen" | "--no-sync",
+            inner @ ..,
+        ]
+        | ["uv" | "poetry", "run", inner @ ..] => inner,
+        _ => return false,
+    };
+    let Some(name) = inner.first() else {
+        return false;
+    };
+    // A package called `tsc` exists, and it is not TypeScript.
+    let listed = match package_of(name) {
+        Some((tool, package)) if tool != package => {
+            let has = |(_, json): &(String, Value)| {
+                let lists = ["dependencies", "devDependencies"];
+                let mut lists = lists.iter().filter_map(|l| json.get(l));
+                lists.any(|l| l.get(package).is_some())
+            };
+            walked(root).packages.iter().any(has)
+        }
+        _ => true,
+    };
+    // `npx npm test` starts something that is not a tool.
+    let starts = ["npm", "pnpm", "yarn", "bun", "npx", "cargo"].contains(name);
+    listed && !starts && again(root, folder, inner).is_some()
+}
+
 /// Whether a variable that the workflow sets is known to change nothing but how a tool prints, how
 /// fast it is, or that it runs in CI.
 pub(crate) fn variable(name: &str, value: &str) -> bool {
@@ -1056,7 +1099,10 @@ impl Tool {
             // A file with code is only known as the settings of the tool.
             let file = value.rsplit('/').next().unwrap_or(value);
             let settings = has(file, "config") || file.contains("rc.");
-            let good = listed(valued, option) && is_value(value) && (settings || !is_code(value));
+            // `--ext .js,.ts` names no file.
+            let endings = option == "--ext" && !value.contains('/');
+            let good = listed(valued, option) && is_value(value);
+            let good = good && (settings || endings || !is_code(value));
             let good = good && (!listed(WRITES, option) || is_output(option, value));
             let good = good && (!listed(tools::NAMED, option) || self.has_own(option, value));
             let good = good && (self.call != "unittest discover" || is_for_tests(option, value));

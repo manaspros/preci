@@ -116,8 +116,36 @@ fn what_is_shown_to_its_end_is_ticked() {
         let offer = offer(files);
         assert!(offer.whole && offer.sensible, "{offer:#?}");
     }
+    // The tool stands there, only not which version of it.
+    for run in [
+        "uv run ruff check",
+        "npx eslint .",
+        "pnpm exec eslint .",
+        "set -eo pipefail && ruff check",
+    ] {
+        let offer = offer(&[(CI, &job("", &[&format!("run: {run}")]))]);
+        assert!(offer.whole && offer.sensible, "{offer:#?}");
+    }
+    // Without TypeScript in the repo it is another package.
+    let tsc = [(CI, &*job("", &["run: npx tsc --noEmit"]))];
+    is_cut("npx tsc", &tsc);
     let nested = offers(&found(&[("package.json", &nested)]));
     assert!(nested.iter().all(|o| o.whole), "{nested:#?}");
+}
+
+/// One of them is the reason, and the others are on the screen as well.
+#[test]
+fn each_unknown_value_of_a_step_is_shown() {
+    let step = "{ run: npm test, env: { AAA: '1', CI: 'true', ZED: wipe } }";
+    let ci = job("", &[step]);
+    let files = [(CI, &*ci), ("package.json", &package(&[("test", "jest")]))];
+    let offer = offer(&files);
+    let all = format!("{} {}", offer.line, offer.script.join(" "));
+    assert!(
+        all.contains("AAA: 1") && all.contains("ZED: wipe"),
+        "{offer:#?}"
+    );
+    assert!(!all.contains("CI: true"), "{offer:#?}");
 }
 
 /// The number stands for the values of the step, too.

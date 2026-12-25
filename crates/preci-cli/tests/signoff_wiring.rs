@@ -328,8 +328,7 @@ fn hosted_legs_hold_the_mark_back(legs: &str) {
     assert_eq!(code, 0, "{err}");
     let said = out + &err;
     assert!(
-        said.contains("only runs in hosted CI")
-            && said.contains("so hosted CI is still needed for"),
+        said.contains("only runs in hosted CI, so hosted CI is still needed for it"),
         "{said}"
     );
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);

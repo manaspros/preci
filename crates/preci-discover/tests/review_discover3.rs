@@ -482,6 +482,7 @@ fn ordinary_checks_stay() {
         "pytest --cov=src --cov-report=xml --cov-report=term-missing",
         "flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics",
         "ruff format --check --diff .",
+        "eslint . --max-warnings 0 --ext .ts,.tsx",
         "next lint",
         "vendor/bin/phpstan analyse --memory-limit=1G",
         "vendor/bin/pint --test",
