@@ -8,8 +8,7 @@
 //! from the base branch, so any further edit gives a different hash and the approval no longer
 //! applies. Committing the same content does not change it.
 //!
-//! What this is and is not: the barrier is a person at a terminal typing back a code that only
-//! they can see (see `cmd/approve.rs`). The approval file itself is plain JSON and is not
+//! What this is and is not: the barrier is the question to a person (see `cmd/approve.rs`). The approval file itself is plain JSON and is not
 //! tamper-proof: anyone who can write under `<git-common-dir>/preci/` can forge one, exactly as
 //! they could edit the hook or the config. That matches design spec §7.3 ("isn't tamper-proof
 //! against a determined local user, and doesn't need to be"); org setups rely on a server-side
@@ -23,6 +22,7 @@ use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::paths::PreciPaths;
 use preci_core::report::{GuardFlag, GuardRule};
+use crate::given::Via;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -77,6 +77,9 @@ pub struct Approval {
     pub run: String,
     pub approved_at: String,
     pub flags: Vec<GuardFlag>,
+    /// How the person said yes. Older approvals don't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
 }
 
 fn dir(paths: &PreciPaths) -> PathBuf {
@@ -91,6 +94,14 @@ fn file(paths: &PreciPaths, input_hash: &str) -> PathBuf {
 pub fn load(paths: &PreciPaths, input_hash: &str) -> Option<Approval> {
     let bytes = std::fs::read(file(paths, input_hash)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Every approval in this repo that can be read.
+pub(crate) fn all(paths: &PreciPaths) -> Vec<Approval> {
+    let files = std::fs::read_dir(dir(paths)).into_iter().flatten().flatten();
+    files
+        .filter_map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok())
+        .collect()
 }
 
 /// Changes with every approval in this repo.
@@ -117,11 +128,13 @@ pub fn save(
     input_hash: &str,
     run: &str,
     flags: &[GuardFlag],
+    via: Via,
 ) -> Result<PathBuf> {
     let mut approval = load(paths, input_hash).unwrap_or_default();
     approval.input_hash = input_hash.to_string();
     approval.run = run.to_string();
     approval.approved_at = now();
+    approval.via = Some(via);
     for f in flags {
         if !approval.flags.iter().any(|a| same_flag(a, f)) {
             approval.flags.push(f.clone());
@@ -171,7 +184,7 @@ pub fn parse_rule(name: &str) -> Option<GuardRule> {
     serde_json::from_value(serde_json::Value::String(name.replace('-', "_"))).ok()
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     use time::format_description::well_known::Rfc3339;
     time::OffsetDateTime::now_utc()
         .replace_nanosecond(0)
@@ -226,7 +239,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
         let a = flag(GuardRule::SkipMarkerAdded, "a.test.ts");
-        let target = save(&paths, "h1", "r_1", std::slice::from_ref(&a)).unwrap();
+        let target = save(&paths, "h1", "r_1", std::slice::from_ref(&a), Via::default()).unwrap();
         // FILE_SHARE_READ | FILE_SHARE_WRITE, deliberately without FILE_SHARE_DELETE.
         let holder = std::fs::OpenOptions::new()
             .read(true)
@@ -237,7 +250,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(300));
             drop(holder);
         });
-        let saved = save(&paths, "h1", "r_2", &[a]);
+        let saved = save(&paths, "h1", "r_2", &[a], Via::default());
         release.join().unwrap();
         saved.unwrap();
         assert_eq!(load(&paths, "h1").unwrap().run, "r_2");
@@ -249,7 +262,7 @@ mod tests {
         let paths = paths_in(dir.path());
         let a = flag(GuardRule::SkipMarkerAdded, "a.test.ts");
         let b = flag(GuardRule::ProtectedFileEdited, ".preci.yml");
-        save(&paths, "h1", "r_1", std::slice::from_ref(&a)).unwrap();
+        save(&paths, "h1", "r_1", std::slice::from_ref(&a), Via::default()).unwrap();
 
         let (blocking, approved) = split(&paths, "h1", vec![a.clone(), b.clone()]);
         assert_eq!(approved, vec![a.clone()]);
@@ -261,7 +274,7 @@ mod tests {
         assert!(approved.is_empty());
 
         // A second approval for the same hash adds to the first.
-        save(&paths, "h1", "r_2", std::slice::from_ref(&b)).unwrap();
+        save(&paths, "h1", "r_2", std::slice::from_ref(&b), Via::default()).unwrap();
         let (blocking, approved) = split(&paths, "h1", vec![a, b]);
         assert!(blocking.is_empty());
         assert_eq!(approved.len(), 2);

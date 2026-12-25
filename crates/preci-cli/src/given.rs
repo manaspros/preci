@@ -1,0 +1,124 @@
+//! How a person gave each approval, and the news about it.
+//!
+//! An approval that nobody expected has to be seen: `preci status` lists them, and the next run in a
+//! repo names each new one once.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use preci_core::git::Repo;
+use preci_core::paths::PreciPaths;
+use preci_core::report::count_of;
+use preci_core::repo_name::RepoName;
+use serde::{Deserialize, Serialize};
+
+/// Where the person said yes. It says what preci was told, and is as good as that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Via {
+    /// `None` is a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Files with hooks that could have given the second answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<String>,
+}
+
+impl std::fmt::Display for Via {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(harness) = &self.harness else {
+            return write!(f, "at a terminal");
+        };
+        write!(f, "in {}", harness.escape_debug())?;
+        if let Some(version) = &self.version {
+            write!(f, " {}", version.escape_debug())?;
+        }
+        if !self.hooks.is_empty() {
+            let files = self.hooks.join(", ");
+            write!(
+                f,
+                ", with a hook that could have given the second answer ({})",
+                files.escape_debug()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// One approval that counts here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Given {
+    pub at: String,
+    pub what: String,
+    pub how: String,
+}
+
+impl std::fmt::Display for Given {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 2026-12-25T10:36:16Z
+        let at = self.at.get(..16).unwrap_or(&self.at).replace('T', " ");
+        write!(f, "{} approved {}, {at} UTC", self.what, self.how)
+    }
+}
+
+/// The approvals that count in `repo`, the newest first. Those from before preci wrote down how they
+/// were given are left out.
+pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
+    let mut found = Vec::new();
+    for (at, commands, via) in crate::trust::given(repo, shared) {
+        found.push(Given {
+            at,
+            what: count_of(commands, "command"),
+            how: via.to_string(),
+        });
+    }
+    if let Some((at, commit, via)) = shared.and_then(crate::shared::accepted) {
+        found.push(Given {
+            at,
+            what: format!(
+                "the new history of {} ({})",
+                shared.map(crate::shared::shown).unwrap_or_default(),
+                commit.get(..7).unwrap_or(&commit)
+            ),
+            how: via.to_string(),
+        });
+    }
+    for approval in crate::approvals::all(&PreciPaths::for_repo(repo)) {
+        if let Some(via) = approval.via {
+            found.push(Given {
+                at: approval.approved_at,
+                what: format!(
+                    "{} of run {}",
+                    count_of(approval.flags.len(), "guard finding"),
+                    approval.run
+                ),
+                how: via.to_string(),
+            });
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    found
+}
+
+fn told_file(paths: &PreciPaths) -> PathBuf {
+    // Not in `approvals`: a change in there starts a run anew.
+    paths.state.join("approvals-told")
+}
+
+/// The approvals that no run in `repo` has named yet. After this they count as named.
+pub fn news(repo: &Repo, shared: Option<&RepoName>) -> Vec<String> {
+    let file = told_file(&PreciPaths::for_repo(repo));
+    let told = std::fs::read_to_string(&file).unwrap_or_default();
+    let told: BTreeSet<&str> = told.lines().collect();
+    let now: Vec<String> = all(repo, shared).iter().map(Given::to_string).collect();
+    let new: Vec<&String> = now.iter().filter(|g| !told.contains(g.as_str())).collect();
+    if new.is_empty() {
+        return Vec::new();
+    }
+    // When this can't be written, the next run says it again.
+    let _ = preci_core::atomic::write(&file, now.join("\n") + "\n");
+    new.iter()
+        .map(|given| format!("new since the last run: {given}. If that wasn't you, run `preci status`"))
+        .collect()
+}
