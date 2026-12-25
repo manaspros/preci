@@ -74,19 +74,24 @@ fn quoted(p: &Path) -> String {
 
 /// A stub `gh` that appends its arguments to `gh-calls.txt` next to itself.
 fn stub_gh(dir: &Path) {
+    stub(dir, "gh");
+}
+
+/// A program that does nothing but append its arguments to `<name>-calls.txt` next to itself.
+fn stub(dir: &Path, name: &str) {
     #[cfg(windows)]
     std::fs::write(
-        dir.join("gh.cmd"),
-        "@echo off\r\necho %* >> \"%~dp0gh-calls.txt\"\r\n",
+        dir.join(format!("{name}.cmd")),
+        format!("@echo off\r\necho %* >> \"%~dp0{name}-calls.txt\"\r\n"),
     )
     .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let path = dir.join("gh");
+        let path = dir.join(name);
         std::fs::write(
             &path,
-            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/gh-calls.txt\"\n",
+            format!("#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/{name}-calls.txt\"\n"),
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -304,14 +309,25 @@ fn green_agent_push_adds_the_trailer_and_posts_the_status_for_the_amended_commit
 /// preci understands. So a green run here is no reason to mark the commit.
 #[test]
 fn a_hosted_check_that_init_found_holds_the_mark_back() {
+    // Nobody here can say what the environments of the first one do. Of the second one a leg may
+    // be a check that runs here, and the other one still isn't.
+    for legs in ["py311, py312", "py312, lint"] {
+        hosted_legs_hold_the_mark_back(legs);
+    }
+}
+
+fn hosted_legs_hold_the_mark_back(legs: &str) {
     let w = World::new(0);
+    // Not every computer has it.
+    stub(w.bin.path(), "tox");
     w.fx.write(
         ".github/workflows/ci.yml",
-        "on: push\njobs:\n  a:\n    strategy: { matrix: { toxenv: [py311, py312] } }\n    steps:\n      - run: git config --global a.b c\n      - run: npm test\n      - run: tox -e ${{ matrix.toxenv }}\n",
+        &"on: push\njobs:\n  a:\n    strategy: { matrix: { toxenv: [LEGS] } }\n    steps:\n      - run: git config --global a.b c\n      - run: npm test\n      - run: tox -e ${{ matrix.toxenv }}\n".replace("LEGS", legs),
     );
     w.fx.write(
         "package.json",
-        r#"{"scripts":{"test":"node -e \"process.exit(0)\""}}"#,
+        // A script that preci knows, so that `npm test` runs here.
+        r#"{"scripts":{"test":"echo tested"}}"#,
     );
     let out = w.preci(&["init", "--yes", "--force"]);
     assert!(out.status.success(), "{out:?}");

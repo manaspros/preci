@@ -72,7 +72,16 @@ fn planned(root: &Path, steps: &[Step], known: &Known, outer: &Outer, deep: usiz
         };
         let mut step = step.clone();
         step.working_directory = step.working_directory.or_else(|| outer.dir.clone());
-        for step in filled(&step, &on, &outer.env) {
+        let others: Vec<&Facts> = known
+            .elsewhere
+            .iter()
+            .filter(|f| answer(f) != Runs::No)
+            .collect();
+        let mut here = filled(&step, &on, &outer.env);
+        if condition.is_none() && other_commands(&step, &here, &on, &others, &outer.env) {
+            here.push(step.clone());
+        }
+        for step in here {
             let Some((steps, inputs)) = action(root, &step).filter(|_| deep > 0) else {
                 out.push(Planned {
                     step,
@@ -224,6 +233,40 @@ fn filled(step: &Step, legs: &[&Facts], env: &BTreeMap<String, String>) -> Vec<S
     }
     commands.extend(others.then(|| step.clone()));
     commands
+}
+
+/// Whether a leg of the matrix runs another command than those that are `chosen`. Hosted CI checks
+/// more than this computer then, and signoff has to know. The number of a version in a leg for
+/// another one makes a command of its own, too: `cargo +1.80 test`.
+fn other_commands(
+    step: &Step,
+    chosen: &[Step],
+    here: &[&Facts],
+    elsewhere: &[&Facts],
+    env: &BTreeMap<String, String>,
+) -> bool {
+    // A step that still has the name of the value stands for all other legs already.
+    let open = |s: &Step| {
+        [&s.run, &s.working_directory]
+            .into_iter()
+            .flatten()
+            .any(|t| t.contains("matrix."))
+    };
+    if step.run.is_none() || chosen.iter().any(open) {
+        return false;
+    }
+    let mut env = env.clone();
+    env.extend(stringify_env(&step.env));
+    let of = |facts: &Facts| {
+        let fill = |text: &Option<String>| text.as_ref().map(|t| fill(t, facts, &env));
+        (fill(&step.run), fill(&step.working_directory))
+    };
+    here.iter().chain(elsewhere).any(|facts| {
+        let own = of(facts);
+        !chosen
+            .iter()
+            .any(|s| (&s.run, &s.working_directory) == (&own.0, &own.1))
+    })
 }
 
 /// `lint` and `test:unit`, but not `3.12`, `py312` or `node-20`.
