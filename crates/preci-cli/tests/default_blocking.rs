@@ -387,8 +387,7 @@ fn a_detected_check_whose_program_is_missing_says_so() {
     // The CI script exists, but what it calls is not installed: the shell exits 127. It has to be a
     // tool that preci knows, or preci would not run the script unasked.
     let env = env(Setup::NoFile);
-    env.fx
-        .write("bin/ci", "#!/bin/sh\ndetekt\n");
+    env.fx.write("bin/ci", "#!/bin/sh\ndetekt\n");
     env.commit("tool");
     for hook in HOOKS {
         let (code, stdout, stderr) = env.push(hook);
