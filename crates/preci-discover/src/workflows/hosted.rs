@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_norway::Value;
 
-use super::{Job, WRAPPERS, Workflow, is_setup, may_write, names_in, stringify_env};
+use super::{Job, WRAPPERS, Workflow, is_setup, may_write, stringify_env};
 use crate::{NotHere, Why, package, verdict};
 
 /// One workflow file.
@@ -32,6 +32,31 @@ pub struct CheckName {
     matrix: bool,
 }
 
+impl HostedWorkflow {
+    /// Whether it starts after the workflow `name` in the file `file`, such as `ci.yml`. For one
+    /// without a `name:` GitHub uses the path of its file.
+    pub fn starts_after(&self, name: &str, file: &str) -> bool {
+        let is = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        self.after.iter().any(|one| {
+            // GitHub doesn't say whether a pattern works here, so one may mean any workflow.
+            one.contains(['*', '?', '[', '+', '!'])
+                || is(one, name)
+                || is(one, file)
+                || is(one, &format!(".github/workflows/{file}"))
+        })
+    }
+}
+
+/// Text, a number, or yes and no.
+pub(super) fn plain(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
 impl CheckName {
     /// Whether the check that GitHub calls `context` can come from this job. A name that only
     /// GitHub can work out matches everything that starts the same.
@@ -50,8 +75,12 @@ impl CheckName {
 /// a step calls. `Err` says why the file can't be read.
 pub fn read(root: &Path, file: &str, text: &str) -> Result<HostedWorkflow, String> {
     let workflow: Workflow = serde_norway::from_str(text).map_err(|e| e.to_string())?;
-    let name = workflow.name.as_ref().and_then(Value::as_str);
-    let name = name.unwrap_or(file).to_string();
+    let name = workflow
+        .name
+        .as_ref()
+        .and_then(plain)
+        .filter(|n| !n.is_empty());
+    let name = name.unwrap_or_else(|| file.to_string());
     let checks = workflow
         .jobs
         .iter()
@@ -71,7 +100,11 @@ pub fn read(root: &Path, file: &str, text: &str) -> Result<HostedWorkflow, Strin
                     .then(|| "its name says that it publishes or deploys".to_string())
             })
             .or_else(|| keep_jobs(root, &workflow)),
-        after: names_in(after),
+        after: match after {
+            Some(Value::Sequence(all)) => all.iter().filter_map(plain).collect(),
+            Some(one) => plain(one).into_iter().collect(),
+            None => vec![],
+        },
         checks,
         name,
     })

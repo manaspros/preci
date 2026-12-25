@@ -3,6 +3,9 @@
 //! preci doesn't repeat the installs of a job, because the default branch has proved them. That is
 //! only true while the files that they read are the same.
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use crate::{shell, verdict};
 
 /// Programs, and the files that they install from. `*` stands for anything, at one end.
@@ -110,12 +113,134 @@ pub(super) fn of_text(text: &str) -> Vec<String> {
     out
 }
 
+/// The requirements files that the installs of `text` name, and every one that these name, as paths
+/// from the repo `root`. `dir`: where the commands run. `Err`: preci can't follow one of them.
+pub(super) fn requirements(root: &Path, dir: &str, text: &str) -> Result<Vec<String>, String> {
+    let cannot = |what: &str| {
+        format!("it installs from requirements files that preci can't follow: `{what}`")
+    };
+    let text = text.replace("\\\n", " ");
+    let about = |line: &str| {
+        let words = || line.split(|c: char| c.is_whitespace() || "\"'`()".contains(c));
+        let pip = words().any(|w| {
+            let name =
+                verdict::tool_name(w).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            ["pip", "pip-sync", "pipenv"].contains(&name)
+        });
+        pip && words().any(|w| w == "sync" || w.ends_with("pip-sync") || option(w).is_some())
+    };
+    let Some(line) = text.lines().find(|l| about(l)) else {
+        return Ok(vec![]);
+    };
+    let commands = shell::commands(&text).ok_or_else(|| cannot(line.trim()))?;
+    let moves = |c: &shell::Command| {
+        let first = c.words.first().map(String::as_str);
+        matches!(first, Some("cd" | "pushd" | "popd"))
+    };
+    let mut next = Vec::new();
+    let mut moved = false;
+    for command in &commands {
+        moved |= moves(command);
+        if !about(&command.words.join(" ")) {
+            continue;
+        }
+        let shown = command.words.join(" ");
+        // `bash -c "pip install -r x"`
+        if moved || command.words.iter().any(|w| w.contains(' ') && about(w)) {
+            return Err(cannot(&shown));
+        }
+        let sync = command
+            .words
+            .iter()
+            .any(|w| verdict::tool_name(w) == "pip-sync")
+            || command.words.windows(2).any(|w| w == ["pip", "sync"]);
+        let named = named_in(&command.words, sync).ok_or_else(|| cannot(&shown))?;
+        next.extend(named.into_iter().map(|file| (dir.to_string(), file)));
+    }
+    let mut seen = BTreeSet::new();
+    while let Some((from, file)) = next.pop() {
+        let path = joined(&from, &file).ok_or_else(|| cannot(&file))?;
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(root.join(&path)).map_err(|_| cannot(&path))?;
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        for line in text.replace("\r\n", "\n").replace("\\\n", " ").lines() {
+            let line = line.split(" #").next().unwrap_or(line).trim();
+            if !line.starts_with('-') {
+                continue;
+            }
+            let words: Vec<String> = line.split_whitespace().map(String::from).collect();
+            let named = named_in(&words, false).ok_or_else(|| cannot(line))?;
+            next.extend(named.into_iter().map(|file| (folder.to_string(), file)));
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+/// Whether `word` is the option of pip for a file with requirements or constraints, and what is glued
+/// to it.
+fn option(word: &str) -> Option<&str> {
+    const LONG: [&str; 4] = [
+        "--requirement",
+        "--requirements",
+        "--constraint",
+        "--constraints",
+    ];
+    if let Some((name, value)) = word.split_once('=')
+        && LONG.contains(&name)
+    {
+        return Some(value);
+    }
+    if LONG.contains(&word) {
+        return Some("");
+    }
+    word.strip_prefix("-r").or_else(|| word.strip_prefix("-c"))
+}
+
+/// The files that `words` name. `None`: one has no name that preci can read. `all`: a word that is no
+/// option is one, too.
+fn named_in(words: &[String], all: bool) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let file = match option(word) {
+            Some("") => words.next()?,
+            Some(glued) => glued,
+            None if all && word.contains('.') && !word.starts_with('-') => word,
+            None => continue,
+        };
+        let plain = |c: char| c.is_alphanumeric() || "._-/@+".contains(c);
+        let file = file.trim_matches(['"', '\'']);
+        if file.is_empty() || !file.chars().all(plain) {
+            return None;
+        }
+        out.push(file.to_string());
+    }
+    Some(out)
+}
+
+/// `file`, as seen from the folder `from`, as a path from the repo. `None`: it isn't in the repo.
+fn joined(from: &str, file: &str) -> Option<String> {
+    if file.starts_with('/') || from.starts_with('/') {
+        return None;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for part in from.split('/').chain(file.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => drop(out.pop()?),
+            part => out.push(part),
+        }
+    }
+    Some(out.join("/"))
+}
+
 /// What an action reads that only prepares the runner.
 pub(super) fn of_action(name: &str, key: &str, value: &str) -> Vec<String> {
     match key {
         "bundler-cache" if value == "true" => of_program("bundle").collect(),
         "run_install" if value != "false" => of_program("npm").collect(),
-        _ if key.ends_with("-file") => vec![value.trim_start_matches("./").to_string()],
         _ if name.starts_with("pre-commit/") => of_program("pre-commit").collect(),
         _ => vec![],
     }

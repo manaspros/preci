@@ -186,11 +186,24 @@ impl Gh {
         self.change(&["variable", "delete", name])
     }
 
+    /// How much the variables of the organization take that the workflows of this repo see. Not every
+    /// login may ask.
+    pub fn size_of_organization_variables(&self) -> usize {
+        let all = self
+            .list_of("actions/organization-variables")
+            .unwrap_or_default();
+        all.iter().map(size_of_variable).sum()
+    }
+
     /// All variables of the repo. GitHub sends at most 30 at a time and keeps at most 500.
     pub fn variables(&self) -> Result<Vec<Value>, GhError> {
+        self.list_of("actions/variables")
+    }
+
+    fn list_of(&self, rest: &str) -> Result<Vec<Value>, GhError> {
         let mut all = Vec::new();
-        for page in 1..=17 {
-            let answer = self.json(&format!("actions/variables?per_page=30&page={page}"))?;
+        for page in 1..=34 {
+            let answer = self.json(&format!("{rest}?per_page=30&page={page}"))?;
             let got = answer["variables"].as_array().cloned().unwrap_or_default();
             let last = got.len() < 30;
             all.extend(got);
@@ -223,11 +236,12 @@ impl Gh {
             .stdin(Stdio::null())
             .stdout(File::create(out).map_err(failed)?)
             .stderr(File::create(&errors).map_err(failed)?);
+        // To start it can take long, too, on a busy computer.
+        let started = Instant::now();
         let mut child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => GhError::Missing,
             _ => failed(e),
         })?;
-        let started = Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait().map_err(failed)? {
                 break status;
@@ -297,6 +311,12 @@ impl Gh {
     }
 }
 
+/// What a variable counts for in the space that GitHub has for them.
+pub(crate) fn size_of_variable(variable: &Value) -> usize {
+    let len = |key: &str| variable[key].as_str().unwrap_or_default().len();
+    len("name") + len("value")
+}
+
 fn classify(said: &str) -> GhError {
     let low = said.to_ascii_lowercase();
     let has = |words: &str| low.contains(words);
@@ -311,7 +331,7 @@ fn classify(said: &str) -> GhError {
         GhError::Gone
     } else if has("http 404") || has("no commit found") {
         GhError::NotFound
-    } else if has("http 403") && has("not accessible") {
+    } else if has("http 403") && (has("not accessible") || has("must have")) {
         GhError::NoRight
     } else {
         GhError::Other(clean_name(said.lines().next().unwrap_or("it failed")))

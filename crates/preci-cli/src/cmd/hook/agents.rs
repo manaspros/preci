@@ -424,7 +424,9 @@ pub fn git_hook(args: GitHookArgs) -> i32 {
     let remote = args.rest.first().cloned();
     let response = guarded(HOOK_TIMEOUT, move || {
         force_panic_for_tests();
-        read_ref_list()
+        let refs = read_ref_list();
+        let mut response = refs
+            .clone()
             .map_err(BackendError::from)
             .and_then(|refs| pre_push(&refs, remote.as_deref()))
             .unwrap_or_else(|e| match e {
@@ -438,7 +440,15 @@ pub fn git_hook(args: GitHookArgs) -> i32 {
                     ..HookResponse::pass()
                 },
                 BackendError::Internal(cause) => HookResponse::fail_open(cause),
-            })
+            });
+        // It goes out without a good word about it, so an old one doesn't count any more.
+        if response.exit_code == 0
+            && !crate::hosted_mark::looked()
+            && let Some(line) = forget(&refs.unwrap_or_default(), remote.as_deref())
+        {
+            response.stderr.push_str(&format!("{line}\n"));
+        }
+        response
     });
     if let Some(cause) = &response.cause {
         log_error("git", None, "pre-push", cause);
@@ -676,6 +686,25 @@ fn check_head(
         stderr: summary.digest,
         cause: None,
     })
+}
+
+/// Take away what GitHub has about the commits that `refs` sends to branches.
+fn forget(refs: &str, remote: Option<&str>) -> Option<String> {
+    let commits: Vec<String> = refs
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, id, to, _] = fields[..] else {
+                return None;
+            };
+            let sent = to.starts_with("refs/heads/") && id.bytes().any(|b| b != b'0');
+            sent.then(|| id.to_string())
+        })
+        .collect();
+    if commits.is_empty() {
+        return None;
+    }
+    crate::hosted_mark::forget(&super::repo_at(None).ok()??, &commits, remote)
 }
 
 /// Tell GitHub which hosted jobs passed here, for the branches that get HEAD.

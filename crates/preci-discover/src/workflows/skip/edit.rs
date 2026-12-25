@@ -28,7 +28,14 @@ pub struct Changed {
 
 impl HostedFile {
     /// `text`, the file, with the conditions for what the checks of `config` stand in for.
-    pub fn change(&self, text: &str, config: &Config, here: Os, default: &str) -> Changed {
+    pub fn change(
+        &self,
+        text: &str,
+        config: &Config,
+        here: impl Into<Computer>,
+        default: &str,
+    ) -> Changed {
+        let here = here.into();
         let mut fixed = BTreeMap::new();
         let mut refused = Vec::new();
         loop {
@@ -101,7 +108,8 @@ impl HostedFile {
         let Ok(parsed) = serde_norway::from_str::<Value>(text) else {
             return text.to_string();
         };
-        if !self.only_checks || self.never.is_some() {
+        // What isn't understood stays as it is.
+        if self.about.keep.is_some() || self.never.is_some() || self.unknown.is_some() {
             return text.to_string();
         }
         let end = line_end(text);
@@ -109,7 +117,7 @@ impl HostedFile {
         if parsed.get("concurrency").is_none()
             && let Some(at) = start_of(&out, "jobs:")
         {
-            let block = concurrency(default).map(|line| line + end);
+            let block = concurrency(&self.file, default).map(|line| line + end);
             out.insert_str(at, &block.concat());
         }
         // Without filters both start for the same commit, and both report the same checks. But when
@@ -172,13 +180,14 @@ fn edit_job(text: &str, id: &str, condition: &str) -> Option<String> {
 }
 
 /// Only one run for a branch or a pull request goes on. On the default branch each run is alone in
-/// its group: GitHub also drops runs that still wait when a newer one comes.
-fn concurrency(default: &str) -> [String; 3] {
+/// its group: GitHub also drops runs that still wait when a newer one comes. The group has the name of
+/// the file, because two workflows can have the same `name:` and would cancel each other.
+fn concurrency(file: &str, default: &str) -> [String; 3] {
     let default = default.replace('\'', "''");
     [
         format!("concurrency:{ADDED}"),
         format!(
-            "  group: ${{{{ github.workflow }}}}-${{{{ github.ref == 'refs/heads/{default}' && github.run_id || github.event.pull_request.number || github.ref }}}}{ADDED}"
+            "  group: {file}-${{{{ github.ref == 'refs/heads/{default}' && github.run_id || github.event.pull_request.number || github.ref }}}}{ADDED}"
         ),
         format!("  cancel-in-progress: true{ADDED}"),
     ]
@@ -478,6 +487,11 @@ struct Undo {
     wrong: BTreeSet<usize>,
 }
 
+/// The file in the group that [`concurrency`] writes.
+fn file_of_group(line: &str) -> Option<&str> {
+    Some(line.strip_prefix("  group: ")?.split_once("-${{")?.0)
+}
+
 impl Undo {
     /// `lines` without what preci added. `first`: the number of the first one.
     fn without(&mut self, lines: &[&str], first: usize) -> String {
@@ -503,6 +517,10 @@ impl Undo {
             } else if let Some(old) = code.strip_prefix(BEFORE) {
                 let next: Vec<&str> = lines[at + 1..].iter().map(|l| bare(l)).collect();
                 if let Some(len) = self.replaced(old, &next).filter(|n| *n > 0) {
+                    // Only `on:` becomes a block that a line can be added to.
+                    if len > 1 {
+                        self.grown(&next, len, 0, first + at + 1);
+                    }
                     out.push_str(&line[..indent(line)]);
                     out.push_str(old);
                     // The new lines were put before the end of the old one.
@@ -517,6 +535,11 @@ impl Undo {
                 match self.added(&next, &out) {
                     Some(0) => {}
                     Some(len) => {
+                        if len > 1 {
+                            self.grown(&next, len, 0, first + at);
+                        } else if code.starts_with("branches:") {
+                            self.grown(&next, len, 2, first + at);
+                        }
                         at += len;
                         continue;
                     }
@@ -529,6 +552,18 @@ impl Undo {
             at += 1;
         }
         out
+    }
+
+    /// Without the `len` first lines of `next`, one that somebody added below them would belong to
+    /// something else, or to nothing. `depth`: how far the block that they are in is indented. `first`:
+    /// the number of the first line.
+    fn grown(&mut self, next: &[&str], len: usize, depth: usize, first: usize) {
+        let more = next.iter().enumerate().skip(len).find(|(_, l)| is_code(l));
+        if let Some((at, line)) = more
+            && indent(line) > depth
+        {
+            self.wrong.insert(first + at);
+        }
     }
 
     /// How many of `next` preci wrote in place of `old`.
@@ -544,7 +579,8 @@ impl Undo {
         }
         if old.starts_with("if:") {
             let ours = Ours::read(&ours::in_line(new)?)?;
-            return (ours.own == ours::in_line(old)).then_some(1);
+            let as_written = is_line(new, &ours.text());
+            return (as_written && ours.own == ours::in_line(old)).then_some(1);
         }
         let new = new.strip_suffix(ADDED)?.trim_start();
         if old.starts_with("replaces:") {
@@ -567,17 +603,23 @@ impl Undo {
         let line = next.first()?;
         let mark = line.strip_suffix(ADDED);
         if let Some(condition) = ours::in_line(line) {
+            let as_written = is_line(line, &condition);
             return match Ours::read(&condition) {
-                Some(ours) => ours.own.is_none().then_some(1),
+                Some(ours) => (as_written && ours.own.is_none()).then_some(1),
                 None if mark.is_some() => (condition == AFTER).then_some(1),
-                None => (!uses_marks(&condition)).then_some(0),
+                None => (!uses_marks(&condition) && !line.contains(ADDED)).then_some(0),
             };
         }
-        let Some(code) = mark else { return Some(0) };
+        let Some(code) = mark else {
+            // Somebody wrote something behind it.
+            return (!line.contains(ADDED)).then_some(0);
+        };
         let ours = match code.trim_start() {
             "concurrency:" => {
-                let same =
-                    |d: &String| next.starts_with(&concurrency(d).each_ref().map(|l| l.as_str()));
+                let file = file_of_group(next.get(1)?)?;
+                let same = |d: &String| {
+                    next.starts_with(&concurrency(file, d).each_ref().map(|l| l.as_str()))
+                };
                 return self.defaults.iter().any(same).then_some(3);
             }
             PULLS => true,
@@ -590,6 +632,13 @@ impl Undo {
         };
         ours.then_some(1)
     }
+}
+
+/// Whether `line` is the one that preci writes for `condition`, without any other words behind it.
+/// preci's own comment may be missing: some tools throw all comments away.
+fn is_line(line: &str, condition: &str) -> bool {
+    let line = line.trim();
+    line.strip_suffix(ADDED).unwrap_or(line) == ours::line(condition)
 }
 
 /// Whether `line` is a `replaces:` that has only claims of preci, and of a person only those in `old`.

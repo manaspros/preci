@@ -16,7 +16,8 @@ const LOGGED_OUT: &str = "You are not logged into any GitHub hosts. To log in, r
 /// the error. Calls are listed in `calls.log`, and a file `logged-out` refuses them all.
 ///
 /// `gh variable set` writes `<name>.var`, unless there is a `variable_set.err`. With a file `slow`,
-/// a change takes that many milliseconds, and so does a question for `git/ref`.
+/// a change takes that many milliseconds, and so does a question for `git/ref`. With a file `late`,
+/// `gh variable set` writes and then doesn't come back for that long.
 ///
 /// `gh workflow enable` and `disable` change the state of the workflow in the canned list, unless
 /// there is a file `workflow_<verb>_<id>.err`.
@@ -41,7 +42,7 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     if path.contains("/git/ref/") {
-        be_slow(dir);
+        be_slow(dir, "slow");
     }
     let log = dir.join("calls.log");
     let mut calls = std::fs::read_to_string(&log).unwrap_or_default();
@@ -55,13 +56,20 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
     if let Ok(why) = std::fs::read_to_string(dir.join(format!("{name}.err"))) {
         return Err(why);
     }
+    // What was set before, unless a test says something else.
+    let set = || {
+        let (_, variable) = path.split_once("/actions/variables/")?;
+        let value = std::fs::read_to_string(dir.join(format!("{variable}.var"))).ok()?;
+        Some(json!({"name": variable, "value": value}).to_string())
+    };
     std::fs::read_to_string(dir.join(format!("{name}.{nth}")))
         .or_else(|_| std::fs::read_to_string(dir.join(&name)))
+        .or_else(|e| set().ok_or(e))
         .map_err(|_| format!("gh: Not Found (HTTP 404) {path}"))
 }
 
-fn be_slow(dir: &Path) {
-    let ms = std::fs::read_to_string(dir.join("slow")).ok();
+fn be_slow(dir: &Path, how: &str) {
+    let ms = std::fs::read_to_string(dir.join(how)).ok();
     if let Some(ms) = ms.and_then(|ms| ms.trim().parse().ok()) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
@@ -71,7 +79,7 @@ fn variable(dir: &Path, verb: &str, name: &str, rest: &[&str]) -> Result<String,
     use std::io::Write;
     let failed = |e: std::io::Error| e.to_string();
     let read = |file: &str| std::fs::read_to_string(dir.join(file));
-    be_slow(dir);
+    be_slow(dir, "slow");
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -90,8 +98,11 @@ fn variable(dir: &Path, verb: &str, name: &str, rest: &[&str]) -> Result<String,
     }
     let file = dir.join(format!("{name}.var"));
     match verb {
-        "set" => std::fs::write(file, body).map_err(failed)?,
-        _ => drop(std::fs::remove_file(file)),
+        "set" => {
+            std::fs::write(file, body).map_err(failed)?;
+            be_slow(dir, "late");
+        }
+        _ => std::fs::remove_file(file).map_err(|_| "HTTP 404: Not Found".to_string())?,
     }
     Ok(String::new())
 }

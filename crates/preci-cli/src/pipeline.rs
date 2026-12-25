@@ -801,7 +801,11 @@ impl Ctx<'_> {
         ran.extend(self.run_evals(&evals, blocked, &hashes, &env).await);
         ran.sort_by_key(|r| self.selected.get_index_of(&r.name));
         for entry in &ran {
+            // Without enough memory the first try can have ended for a reason of its own, so a pass
+            // of the second one isn't proof for the next run.
+            let retried = entry.resources.as_ref().is_some_and(|r| r.retried);
             if entry.clean_pass
+                && !retried
                 && self.opts.at.is_none()
                 && let Some(hash) = hashes.get(&entry.name)
                 && let Some(now) = &after

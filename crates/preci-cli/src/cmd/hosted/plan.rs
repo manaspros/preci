@@ -10,7 +10,7 @@ use preci_core::config::{Config, Os, PullRequests};
 use preci_core::git::Repo;
 use preci_core::report::count_of;
 use preci_discover::hosted;
-use preci_discover::skip::{self, Claim, Planned};
+use preci_discover::skip::{self, Claim, Computer, Planned, Version};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -19,13 +19,15 @@ use super::{FOLDER, GitHub, HostedArgs, Outcome, ask, ask_pulls};
 use crate::cmd::ci::clean_name;
 use crate::hosted_mark::{default_branch, here};
 
+mod versions;
+
 const CHECKS: &str = ".preci.yml";
 
 /// One job, as it is shown.
 struct Line {
     file: String,
     job: String,
-    versions: Vec<String>,
+    versions: Vec<Version>,
     planned: Planned,
 }
 
@@ -82,7 +84,7 @@ pub(super) fn plan(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
     if args.agent {
         return for_agent(repo, args, &change, &default, pulls);
     }
-    print_plan(&change);
+    print_plan(&change, &versions_here(repo, &change));
     if let Some(line) = github.as_ref().and_then(|g| g.waste()) {
         println!("\n{line}");
     }
@@ -219,13 +221,14 @@ fn for_agent(
     default: &str,
     pulls: Pulls,
 ) -> Outcome<i32> {
+    let versions = versions_here(repo, change);
     let jobs: Vec<Value> = change.lines.iter().map(|line| {
         let (result, checks, why) = match &line.planned {
             Planned::Skipped { checks, .. } => ("skipped_after_a_pass_here", checks.iter().cloned().collect(), None),
-            Planned::OtherSystem { os, claims } => (
+            Planned::OtherSystem { on, claims } => (
                 "a_person_decides",
                 claims.iter().map(|c| c.check.clone()).collect(),
-                Some(format!("it runs on {}, and this computer has {}", name_of(*os), name_of(here()))),
+                Some(format!("it runs on {}, and this computer has {}", name_of(*on), name_of(here()))),
             ),
             Planned::Changed { claims } => (
                 "a_person_decides",
@@ -235,12 +238,12 @@ fn for_agent(
             Planned::RunsAfter => ("runs", vec![], Some("nothing here stands in for it".to_string())),
             Planned::Runs(why) => ("runs", vec![], Some(clean_name(why))),
         };
-        json!({"file": line.file, "job": line.job, "result": result, "checks": checks, "why": why, "versions": line.versions})
+        json!({"file": line.file, "job": line.job, "result": result, "checks": checks, "why": why, "versions": in_words(&line.versions, &versions)})
     }).collect();
     let mut person_must = Vec::new();
     if !claims_of(change).is_empty() {
         person_must.push(
-            "decide whether a pass on this computer counts for jobs on another system, or for a step that changed: run `preci hosted` in a terminal",
+            "decide whether a pass on this computer counts for jobs on another system or processor, or for a step that changed: run `preci hosted` in a terminal",
         );
     }
     if !change.files.is_empty() {
@@ -339,10 +342,8 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
                 .push(format!("{file}: preci can't read it as a workflow"));
             continue;
         };
-        let name = hosted::read(&repo.root, file, &own).map(|w| w.name);
-        let follower = judged
-            .iter()
-            .find(|w| name.as_ref().is_ok_and(|name| w.after.contains(name)));
+        let follower = judged.iter().find(|w| w.starts_after(&read.name, file));
+        let twin = skip::twin(texts, file);
         let stays = match (&why, follower) {
             (Some(why), _) => {
                 out.left.push(format!("{file}: {why}"));
@@ -352,7 +353,12 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
                 "`{}` starts after this workflow and looks at how it ended",
                 clean_name(&follower.name)
             )),
-            (None, None) => None,
+            (None, None) => twin.map(|other| {
+                format!(
+                    "only the case of its file name tells it from {}",
+                    clean_name(other)
+                )
+            }),
         };
         if let Some(why) = stays {
             out.lines.extend(read.jobs.iter().map(|job| Line {
@@ -365,7 +371,7 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
         }
         let mut done = read.change(&own, config, here(), default);
         // A split only pays when GitHub can skip the new job then.
-        let split = read.split(&own, here());
+        let split = read.split(&own, here().os);
         if split != own
             && let Ok(after) = skip::read(&repo.root, file, &split)
         {
@@ -471,12 +477,43 @@ fn names(change: &Change) -> Vec<&str> {
     change.files.keys().map(String::as_str).collect()
 }
 
-fn name_of(os: Os) -> &'static str {
-    match os {
+fn name_of(computer: Computer) -> String {
+    let usual = Computer::from(computer.os);
+    let processor = match (computer.arm, usual.arm) {
+        (true, false) => " with an ARM processor",
+        (false, true) => " with an Intel processor",
+        _ => "",
+    };
+    let system = match computer.os {
         Os::Windows => "Windows",
         Os::Macos => "macOS",
         Os::Linux => "Linux",
-    }
+    };
+    format!("{system}{processor}")
+}
+
+/// The versions here of what the jobs that can be skipped ask for.
+fn versions_here(repo: &Repo, change: &Change) -> BTreeMap<&'static str, String> {
+    let shown = change.lines.iter().filter(|l| {
+        matches!(
+            l.planned,
+            Planned::Skipped { .. } | Planned::OtherSystem { .. } | Planned::Changed { .. }
+        )
+    });
+    let programs = shown.flat_map(|l| l.versions.iter().map(|v| v.program));
+    versions::of(repo, programs.collect())
+}
+
+/// `node-version 20 (here 22.1.0)`
+fn in_words(versions: &[Version], here: &BTreeMap<&'static str, String>) -> Vec<String> {
+    let words = versions.iter().map(|v| {
+        let here = match here.get(v.program) {
+            Some(version) => format!("here {version}"),
+            None => format!("preci can't tell the version of `{}` here", v.program),
+        };
+        format!("{} ({here})", clean_name(&v.asked))
+    });
+    words.collect()
 }
 
 /// What there is to say before the question about the claims.
@@ -486,10 +523,10 @@ fn why_ask(change: &Change, default: &str) -> String {
     let mut steps = Vec::new();
     for line in &change.lines {
         match &line.planned {
-            Planned::OtherSystem { os, .. } => {
+            Planned::OtherSystem { on, .. } => {
                 jobs.push(format!("{}/{}", line.file, line.job));
-                if !systems.contains(&name_of(*os)) {
-                    systems.push(name_of(*os));
+                if !systems.contains(&name_of(*on)) {
+                    systems.push(name_of(*on));
                 }
             }
             Planned::Changed { claims } => {
@@ -511,7 +548,7 @@ fn why_ask(change: &Change, default: &str) -> String {
     if !steps.is_empty() {
         steps.dedup();
         out.push(format!(
-            "These steps changed after somebody said that a check here stands in for them. Look at what they do now:\n{}",
+            "These steps, or the computer or the tools that they run with, changed after somebody said that a check here stands in for them. Look at what they do now:\n{}",
             steps.join("\n")
         ));
     }
@@ -545,7 +582,7 @@ fn about_pulls(with: &Change, slug: Option<&str>, default: &str) {
     }
 }
 
-fn print_plan(change: &Change) {
+fn print_plan(change: &Change, here: &BTreeMap<&'static str, String>) {
     let skipped = |p: &Planned| matches!(p, Planned::Skipped { .. });
     let count = change.lines.iter().filter(|l| skipped(&l.planned)).count();
     println!("Jobs on GitHub, for a push that passed here:\n");
@@ -559,21 +596,24 @@ fn print_plan(change: &Change) {
                 let checks: Vec<&str> = checks.iter().map(String::as_str).collect();
                 let versions = match line.versions.is_empty() {
                     true => String::new(),
-                    false => format!("; it asks for {}", line.versions.join(", ")),
+                    false => format!(
+                        "; it asks for {}",
+                        in_words(&line.versions, here).join(", ")
+                    ),
                 };
                 println!(
                     "  skipped  {name} (checked here by {}{versions})",
                     checks.join(", ")
                 );
             }
-            Planned::OtherSystem { os, .. } => {
+            Planned::OtherSystem { on, .. } => {
                 println!(
                     "  runs     {name}: it is for {}, you decide below",
-                    name_of(*os)
+                    name_of(*on)
                 );
             }
             Planned::Changed { .. } => println!(
-                "  runs     {name}: a step changed after somebody said that a check here stands in for it, you decide below"
+                "  runs     {name}: a step, its computer or its tools changed after somebody said that a check here stands in for it, you decide below"
             ),
             Planned::RunsAfter => println!("  runs     {name}: nothing here stands in for it"),
             Planned::Runs(why) => println!("  runs     {name}: {}", clean_name(why)),
@@ -615,7 +655,7 @@ fn explain(change: &Change, default: &str, pulls: Pulls) {
         .any(|l| matches!(l.planned, Planned::Skipped { .. }))
     {
         println!(
-            "A job is skipped only for a commit that passed here. Pushes to `{default}`, tags, and pushes without preci run everything."
+            "A job is skipped only for a commit that passed here. Pushes to `{default}` and tags run everything. So does a commit that nobody checked, such as one that was pushed with `git push --no-verify`. If the same commit passed before, GitHub still knows that and skips."
         );
         if !change.pulls.is_empty() {
             println!(

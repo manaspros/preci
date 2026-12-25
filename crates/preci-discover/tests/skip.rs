@@ -497,3 +497,312 @@ fn the_new_line_is_valid_yaml_or_the_job_is_left_alone() {
         }
     }
 }
+
+/// `CI` with more in it: at the top, for the job `test`, for its first step and for `npm test`.
+fn ci(top: &str, job: &str, first: &str, step: &str) -> String {
+    CI.replace("jobs:\n", &format!("{top}jobs:\n"))
+        .replace("  test:\n", &format!("  test:\n{job}"))
+        .replace(
+            "      - uses: actions/checkout@v4\n",
+            &format!("      - uses: actions/checkout@v4\n{first}"),
+        )
+        .replace(
+            "      - run: npm test\n",
+            &format!("      - run: npm test\n{step}"),
+        )
+}
+
+/// GitHub gets new keys, and one that preci doesn't know can change what a job checks.
+#[test]
+fn a_key_that_preci_does_not_know_keeps_the_job_running() {
+    let on = |events: &str| CI.replace("on: [push, pull_request]\n", events);
+    let setup = |with: &str| {
+        CI.replace(
+            "      - run: npm ci\n",
+            &format!(
+                "      - uses: actions/setup-node@v4\n        with: {with}\n      - run: npm ci\n"
+            ),
+        )
+    };
+    for (level, text) in [
+        ("workflow", ci("invented: 1\n", "", "", "")),
+        ("event", on("on: [push, pull_request, invented]\n")),
+        (
+            "filter",
+            on("on:\n  push:\n    invented: [x]\n  pull_request:\n"),
+        ),
+        (
+            "permissions",
+            ci("permissions: {invented: read}\n", "", "", ""),
+        ),
+        ("defaults", ci("defaults: {invented: {}}\n", "", "", "")),
+        (
+            "defaults.run",
+            ci("defaults: {run: {invented: x}}\n", "", "", ""),
+        ),
+        (
+            "concurrency",
+            ci("concurrency: {group: a, invented: x}\n", "", "", ""),
+        ),
+        ("job", ci("", "    invented: 1\n", "", "")),
+        (
+            "job defaults",
+            ci("", "    defaults: {run: {invented: x}}\n", "", ""),
+        ),
+        (
+            "job permissions",
+            ci("", "    permissions: {invented: read}\n", "", ""),
+        ),
+        ("setup step", ci("", "", "        invented: 1\n", "")),
+        ("step", ci("", "", "", "        invented: 1\n")),
+        // A real one: the next step doesn't wait for it.
+        ("step", ci("", "", "", "        background: true\n")),
+        ("checkout", ci("", "", "        with: {invented: 1}\n", "")),
+        ("setup action", setup("{node-version: 20, invented: 1}")),
+        (
+            "action",
+            CI.replace("- run: npm ci", "- uses: actions/setup-invented@v1"),
+        ),
+        (
+            "action of another job",
+            CI.replace("- run: npm ci", "- uses: actions/download-artifact@v4"),
+        ),
+    ] {
+        let (yes, why) = plan(&text, &both(), Os::Linux);
+        assert!(!yes.contains("test"), "{level}: {text}");
+        let named = ["invented", "background", "download-artifact"];
+        assert!(named.iter().any(|n| why.contains(n)), "{level}: {why}");
+    }
+}
+
+/// Nobody here knows the value, so nobody can say that the check here has the same one.
+#[test]
+fn a_value_that_only_github_can_work_out_keeps_the_job_running() {
+    let flags = "env: {RUSTFLAGS: \"${{ runner.os == 'Linux' && '-D warnings' || '' }}\"}\n";
+    let mode = "env: {MODE: \"${{ vars['MODE'] }}\"}\n";
+    for text in [
+        ci(flags, "", "", ""),
+        ci("", &format!("    {flags}"), "", ""),
+        ci("", "", "", &format!("        {flags}")),
+        ci(mode, "", "", ""),
+        ci("", "", "", &format!("        {mode}")),
+        ci("", "", &format!("        {mode}"), ""),
+        CI.replace("run: npm ci", "run: npm ci --registry ${{ vars.R }}"),
+        CI.replace(
+            "- run: npm ci",
+            "- uses: actions/setup-node@v4\n        with: {node-version: \"${{ vars.NODE }}\"}",
+        ),
+    ] {
+        let (yes, why) = plan(&text, &both(), Os::Linux);
+        assert!(!yes.contains("test"), "{text}");
+        assert!(why.contains("GitHub"), "{why}");
+    }
+}
+
+#[test]
+fn a_checkout_of_anything_else_keeps_the_job_running() {
+    for with in [
+        "ref: develop",
+        "repository: acme/other",
+        "path: sub",
+        "submodules: true",
+        "lfs: true",
+        "sparse-checkout: src",
+        "ref: \"${{ github.event.pull_request.head.sha }}\"",
+    ] {
+        let text = ci("", "", &format!("        with: {{{with}}}\n"), "");
+        let (yes, why) = plan(&text, &both(), Os::Linux);
+        let key = with.split(':').next().unwrap();
+        assert!(!yes.contains("test") && why.contains(key), "{with}: {why}");
+    }
+}
+
+/// What is common and changes nothing doesn't stop the skipping.
+#[test]
+fn harmless_keys_are_known() {
+    let top = "run-name: by ${{ github.actor }}\npermissions: {contents: read}\ncache-mode: read\nenv: {NODE: 20, CI: true}\nconcurrency:\n  group: ${{ github.ref }}\n  cancel-in-progress: true\n";
+    let job = "    name: The tests\n    timeout-minutes: 10\n    continue-on-error: false\n    permissions: read-all\n";
+    let first = "        id: code\n        name: Get ${{ github.sha }}\n        with: {fetch-depth: 0, persist-credentials: false}\n      - uses: actions/setup-node@v4\n        with: {node-version: \"${{ env.NODE }}\", cache: npm}\n      - uses: actions/cache@v4\n        with:\n          path: ~/.npm\n          key: npm-${{ hashFiles('package-lock.json') }}\n";
+    let step = "        name: Test\n        timeout-minutes: 5\n";
+    let text = ci(top, job, first, step);
+    let checks = config("  test:\n    run: [npm, test]\n    env: {NODE: '20'}\n");
+    let (yes, why) = plan(&text, &checks, Os::Linux);
+    assert!(yes.contains("test"), "{why}");
+}
+
+/// A yes is about the step on that computer, with those tools.
+#[test]
+fn a_claim_is_about_the_computer_and_its_tools_too() {
+    let node = |version: &str| {
+        CI.replace(
+            "      - run: npm ci\n",
+            &format!("      - uses: actions/setup-node@v4\n        with: {{node-version: {version}, cache: npm}}\n      - run: npm ci\n"),
+        )
+    };
+    let text = node("20");
+    let said = config(&format!(
+        "  test:\n    run: [npm, test]\n    replaces: [\"{}\"]\n",
+        claim_of(&text, "test")
+    ));
+    assert!(plan(&text, &said, Os::Windows).0.contains("test"));
+    for (what, other) in [
+        ("another version", node("12")),
+        (
+            "another system",
+            text.replacen("ubuntu-latest", "macos-latest", 1),
+        ),
+        (
+            "another processor",
+            text.replacen("ubuntu-latest", "ubuntu-24.04-arm", 1),
+        ),
+        (
+            "one more tool",
+            text.replace(
+                "      - run: npm ci\n",
+                "      - uses: actions/setup-go@v5\n        with: {go-version: 1.22}\n      - run: npm ci\n",
+            ),
+        ),
+    ] {
+        let (yes, why) = plan(&other, &said, Os::Windows);
+        assert!(
+            !yes.contains("test") && why.contains("Changed"),
+            "{what}: {why}"
+        );
+    }
+    // What changes nothing doesn't ask again.
+    let more = text.replacen("    runs-on:", "    timeout-minutes: 9\n    runs-on:", 1);
+    assert!(plan(&more, &said, Os::Windows).0.contains("test"));
+}
+
+/// The same system on another processor is another computer.
+#[test]
+fn another_processor_needs_a_yes_too() {
+    let text = CI.replace("ubuntu-latest", "windows-11-arm");
+    let (yes, why) = plan(&text, &both(), Os::Windows);
+    assert!(yes.is_empty() && why.contains("OtherSystem"), "{why}");
+}
+
+/// `toJSON(needs)` has no dot, and a gate job reads "skipped" there.
+#[test]
+fn a_job_that_reads_all_results_keeps_the_ones_before_it() {
+    for all in ["toJSON(needs)", "needs['test'].result", "toJson( needs )"] {
+        let gate = format!(
+            "{CI}  gate:\n    needs: test\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./gate.sh\n        env: {{N: \"${{{{ {all} }}}}\"}}\n"
+        );
+        let (yes, why) = plan(&gate, &both(), Os::Linux);
+        assert_eq!(yes, names(&["lint"]), "{all}: {why}");
+        assert!(why.contains("gate"), "{why}");
+    }
+}
+
+/// With the name of the workflow in it, two files called `CI` would cancel each other.
+#[test]
+fn the_group_of_runs_is_the_one_of_the_file() {
+    let group = |name: &str| {
+        let file = skip::read(Path::new("."), name, CI).unwrap();
+        let plan = file.plan(&both(), Os::Linux, "main");
+        let text = file.tidy(CI, "main", &both(), &plan);
+        assert_eq!(skip::take_out(&text, "main").unwrap(), CI);
+        let line = text.lines().find(|l| l.starts_with("  group:"));
+        line.unwrap().to_string()
+    };
+    assert!(group("ci.yml").contains("ci.yml"), "{}", group("ci.yml"));
+    assert_ne!(group("ci.yml"), group("b.yml"));
+}
+
+/// Undo keeps every word that a person wrote, or changes nothing.
+#[test]
+fn undo_keeps_what_a_person_wrote_beside_it() {
+    let skips = Config {
+        hosted_pull_requests: preci_core::config::PullRequests::Skip,
+        ..both()
+    };
+    let maps = CI.replace("on: [push, pull_request]", "on:\n  push:\n  pull_request:");
+    for start in [CI, &maps] {
+        let file = read(start);
+        let plan = file.plan(&skips, Os::Linux, "main");
+        let text = file.edit(start, &plan, "main").unwrap();
+        let text = file.tidy(&text, "main", &skips, &plan);
+        assert_eq!(skip::take_out(&text, "main").unwrap(), start);
+        let branches = "    branches: [main] # added by preci hosted\n";
+        assert!(text.contains(branches), "{text}");
+        for (what, edited) in [
+            (
+                "tags",
+                text.replace(branches, &format!("{branches}    tags: ['v*']\n")),
+            ),
+            (
+                "tags after a comment",
+                text.replace(
+                    branches,
+                    &format!("{branches}    # ours\n    tags: ['v*']\n"),
+                ),
+            ),
+            (
+                "a key of the group",
+                text.replace(
+                    "  cancel-in-progress: true # added by preci hosted\n",
+                    "  cancel-in-progress: true # added by preci hosted\n  queue: single\n",
+                ),
+            ),
+            (
+                "a comment behind a condition",
+                text.replacen(
+                    "}} # added by preci hosted",
+                    "}} # added by preci hosted. MINE: see issue 12",
+                    1,
+                ),
+            ),
+            (
+                "a comment in place of the mark",
+                text.replacen("}} # added by preci hosted", "}} # MINE", 1),
+            ),
+            (
+                "a comment behind the filter",
+                text.replace(
+                    branches,
+                    "    branches: [main] # added by preci hosted, MINE\n",
+                ),
+            ),
+        ] {
+            assert_ne!(edited, text, "{what}");
+            let undone = skip::take_out(&edited, "main");
+            let why = undone.expect_err(what);
+            assert!(why.contains("line "), "{what}: {why}");
+        }
+        // A comment in a line of its own stays where it is.
+        let own = text.replace("  lint:\n", "  # MINE\n  lint:\n");
+        assert_eq!(
+            skip::take_out(&own, "main").unwrap(),
+            start.replace("  lint:\n", "  # MINE\n  lint:\n")
+        );
+    }
+}
+
+/// GitHub compares an entry without regard to case, so these two share one.
+#[test]
+fn files_that_differ_only_in_case_get_no_mark() {
+    let marked = |names: [&str; 2]| {
+        let files: Vec<(String, String)> = names
+            .iter()
+            .map(|name| {
+                let file = skip::read(Path::new("."), name, CI).unwrap();
+                let plan = file.plan(&both(), Os::Linux, "main");
+                let text = file.edit(CI, &plan, "main").unwrap();
+                (name.to_string(), text)
+            })
+            .collect();
+        let now = skip::Now {
+            config: &both(),
+            here: Os::Linux.into(),
+            default: "main",
+            fails: &|_| None,
+            changed: &[],
+            there: &[],
+        };
+        let all = skip::judge(Path::new("."), &files, &now);
+        all.iter().filter(|v| v.runs.is_none()).count()
+    };
+    assert_eq!(marked(["ci.yml", "b.yml"]), 4);
+    assert_eq!(marked(["ci.yml", "CI.yml"]), 0);
+}

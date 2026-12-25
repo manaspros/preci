@@ -445,8 +445,21 @@ impl HookBackend for CliBackend {
         Ok((!said.is_empty()).then(|| said.join("\n")))
     }
 
-    fn before_pull_request(&self, cwd: Option<&Path>) -> Option<String> {
+    fn before_pull_request(&self, cwd: Option<&Path>) -> Option<LeftOut> {
         crate::hosted_mark::before_pull_request(&repo_at(cwd).ok()??)
+    }
+
+    fn before_push(&self, cwd: Option<&Path>, push: &Matched) -> Option<String> {
+        if crate::hosted_mark::looked() {
+            return None;
+        }
+        let repo = repo_at(cwd).ok()??;
+        // Else the git hook does it a moment later.
+        if !crate::hosted_mark::wanted(&repo) || git_hook_works(&repo) {
+            return None;
+        }
+        let head = repo.head().ok()?;
+        crate::hosted_mark::forget(&repo, &[head], push.remote.as_deref())
     }
 }
 
@@ -505,6 +518,18 @@ fn pushes_more(repo: &Repo) -> bool {
     !default.is_ok_and(|text| text != "matching") || !remotes.is_ok_and(|text| text.is_empty())
 }
 
+/// Whether git calls preci itself before a push from `repo`.
+fn git_hook_works(repo: &Repo) -> bool {
+    let ctx = super::add::install_ctx().map(|ctx| preci_agents::InstallCtx {
+        repo: Some(repo.clone()),
+        ..ctx
+    });
+    let state = ctx
+        .ok()
+        .and_then(|ctx| crate::install_state::look(&ctx).ok());
+    state.is_some_and(|now| now.part("git-hook").works)
+}
+
 /// True where the org server gets signed results. Signoff is off there: the signed
 /// result says more.
 fn signs_results(cwd: Option<&Path>) -> bool {
@@ -521,14 +546,7 @@ impl CliBackend {
         if !crate::hosted_mark::wanted(&repo) {
             return None;
         }
-        let ctx = super::add::install_ctx().map(|ctx| preci_agents::InstallCtx {
-            repo: Some(repo.clone()),
-            ..ctx
-        });
-        let state = ctx
-            .ok()
-            .and_then(|ctx| crate::install_state::look(&ctx).ok());
-        if state.is_some_and(|now| now.part("git-hook").works) {
+        if git_hook_works(&repo) {
             return None;
         }
         if !push.settled || !push.alone {

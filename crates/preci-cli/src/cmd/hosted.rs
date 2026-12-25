@@ -477,12 +477,11 @@ impl<'a> GitHub<'a> {
             read.push((workflow, texts));
         }
         let required = self.required(branch)?;
-        let waiting: Vec<(String, String)> = read
+        let waiting: Vec<(HostedWorkflow, String)> = read
             .iter()
             .flat_map(|(w, texts)| {
-                let texts = texts.iter().flatten();
-                let after = texts.flat_map(|t| &t.after);
-                after.map(|a| (a.clone(), w.name.clone()))
+                let texts = texts.iter().flatten().filter(|t| !t.after.is_empty());
+                texts.map(|t| (t.clone(), w.name.clone()))
             })
             .collect();
         Ok(read
@@ -754,12 +753,14 @@ fn keep_one(
     workflow: &Listed,
     texts: &[HostedWorkflow],
     required: &Required,
-    waiting: &[(String, String)],
+    waiting: &[(HostedWorkflow, String)],
 ) -> Option<String> {
     if let Some(why) = texts.iter().find_map(|t| t.keep.clone()) {
         return Some(clean_name(&why));
     }
-    if let Some((_, other)) = waiting.iter().find(|(name, _)| *name == workflow.name) {
+    let mut waiting = waiting.iter();
+    if let Some((_, other)) = waiting.find(|(w, _)| w.starts_after(&workflow.name, workflow.file()))
+    {
         return Some(format!("`{other}` starts after it"));
     }
     let checks = texts.iter().flat_map(|t| &t.checks);

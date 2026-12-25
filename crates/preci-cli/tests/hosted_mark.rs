@@ -38,9 +38,12 @@ jobs:
 const VARIABLES: &str = "repos_acme_app_actions_variables_per_page_30_page_1";
 
 fn runner() -> &'static str {
-    match std::env::consts::OS {
-        "windows" => "windows-latest",
-        "macos" => "macos-latest",
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => "windows-11-arm",
+        ("windows", _) => "windows-latest",
+        ("macos", "x86_64") => "macos-15-intel",
+        ("macos", _) => "macos-latest",
+        (_, "aarch64") => "ubuntu-24.04-arm",
         _ => "ubuntu-latest",
     }
 }
@@ -184,6 +187,10 @@ impl World {
         self.git(&["checkout", "-q", "-B", "feat", "main"]);
     }
 
+    fn read_or_empty(&self, file: &str) -> String {
+        fs::read_to_string(self.fx.dir.path().join(file)).unwrap_or_default()
+    }
+
     fn read(&self, file: &str) -> String {
         fs::read_to_string(self.fx.dir.path().join(file)).unwrap()
     }
@@ -202,8 +209,14 @@ impl World {
         fs::write(self.gh.path().join(file), body.to_string()).unwrap();
     }
 
-    /// What the hook of an agent says before `command`.
+    /// What the hook of an agent says before `command`, which it lets go on.
     fn agent(&self, command: &str) -> String {
+        let (code, said) = self.agent_exits(command);
+        assert_eq!(code, Some(0), "{said}");
+        said
+    }
+
+    fn agent_exits(&self, command: &str) -> (Option<i32>, String) {
         use std::io::Write;
         let payload = json!({"tool_name": "Bash", "cwd": self.fx.dir.path(),
             "tool_input": {"command": command}});
@@ -220,8 +233,28 @@ impl World {
         stdin.write_all(payload.to_string().as_bytes()).unwrap();
         drop(stdin);
         let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(0), "{}", all(&out));
-        all(&out)
+        (out.status.code(), all(&out))
+    }
+
+    /// The remote takes no push, or takes them again.
+    fn remote_refuses(&self, yes: bool) {
+        let hook = self.bare.path().join("hooks/pre-receive");
+        if yes {
+            fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            preci_testkit::write_program(&hook, "#!/bin/sh\nexit 1\n".to_string());
+        } else {
+            fs::remove_file(hook).unwrap();
+        }
+    }
+
+    /// A commit of `feat` that has its mark and that the remote didn't take.
+    fn marked_but_not_there(&self) -> String {
+        self.remote_refuses(true);
+        let head = self.commit("a.txt", "a");
+        let (ok, said) = self.push(&["origin", "feat"]);
+        assert!(!ok && self.mark(&head).is_some(), "{said}");
+        self.remote_refuses(false);
+        head
     }
 
     fn marks(&self) -> usize {
@@ -241,14 +274,21 @@ fn only_warns() -> String {
 fn prepared(workflow: &str, checks: &str) -> String {
     use preci_discover::skip;
     let config = preci_core::config::parse_config(checks).unwrap();
-    let here = match std::env::consts::OS {
-        "windows" => preci_core::config::Os::Windows,
-        "macos" => preci_core::config::Os::Macos,
-        _ => preci_core::config::Os::Linux,
+    let here = skip::Computer {
+        os: match std::env::consts::OS {
+            "windows" => preci_core::config::Os::Windows,
+            "macos" => preci_core::config::Os::Macos,
+            _ => preci_core::config::Os::Linux,
+        },
+        arm: std::env::consts::ARCH == "aarch64",
     };
     let file = skip::read(Path::new("."), "ci.yml", workflow).unwrap();
     file.edit(workflow, &file.plan(&config, here, "main"), "main")
         .unwrap()
+}
+
+fn said_by(out: &Output) -> String {
+    all(out)
 }
 
 fn all(out: &Output) -> String {
@@ -879,10 +919,6 @@ fn before_a_pull_request_the_mark_is_looked_at_again() {
         let head = w.commit("a.txt", "a");
         w.push(&["origin", "feat"]);
         assert!(!w.skipped(&head, "pull_request").is_empty());
-        let value =
-            fs::read_to_string(w.gh.path().join(format!("PRECI_PASSED_{head}.var"))).unwrap();
-        let file = format!("repos_acme_app_actions_variables_PRECI_PASSED_{head}");
-        fs::write(w.gh.path().join(file), json!({"value": value}).to_string()).unwrap();
         (w, head)
     };
     let create = "gh pr create --fill";
@@ -903,13 +939,273 @@ fn before_a_pull_request_the_mark_is_looked_at_again() {
         );
         assert!(said.contains("pull request"), "{said}");
     }
-    // It could not be taken out: that is said, with the command.
+    // It could not be taken out: the command is held once, with the reason and what to do.
     let (w, head) = start();
     w.main_on_github(&"1".repeat(40));
     fs::write(w.gh.path().join("variable_set.err"), "HTTP 500: no").unwrap();
-    let said = w.agent(create);
+    let delete = format!("gh variable delete PRECI_PASSED_{head}");
+    let (code, said) = w.agent_exits(create);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains(&delete) && said.contains("again"), "{said}");
+    let (code, said) = w.agent_exits(create);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(&delete), "{said}");
+}
+
+/// A pull request is about what was pushed, and there may be a newer commit here.
+#[test]
+fn a_pull_request_is_about_the_commit_that_was_pushed() {
+    let checks = CHECKS.replace("version: 1\n", "version: 1\nhosted_pull_requests: skip\n");
+    let w = World::with(&checks, &CI.replace("RUNNER", runner()));
+    let pushed = w.commit("a.txt", "a");
+    w.push(&["origin", "feat"]);
+    assert!(!w.skipped(&pushed, "pull_request").is_empty());
+    w.commit("b.txt", "b");
+    w.main_on_github(&"1".repeat(40));
+    let said = w.agent("gh pr create --fill");
+    assert!(w.skipped(&pushed, "pull_request").is_empty(), "{said}");
+    assert!(said.contains("pull request"), "{said}");
+}
+
+/// The first look said yes, and the commit never arrived. The second one says no.
+#[test]
+fn an_old_mark_goes_when_github_has_to_run_everything() {
+    let checks = CHECKS.replace(
+        "version: 1\n",
+        "version: 1\nmode: warn\nhosted_pull_requests: skip\n",
+    );
+    let start = || World::with(&checks, &CI.replace("RUNNER", runner()));
+    // `main` moved.
+    let w = start();
+    let head = w.marked_but_not_there();
+    w.main_on_github(&"1".repeat(40));
+    let (ok, said) = w.push(&["origin", "feat"]);
+    assert!(ok && said.contains("GitHub runs all jobs"), "{said}");
+    assert_eq!(w.mark(&head), None, "{said}");
+
+    // Something isn't committed.
+    let w = start();
+    let head = w.marked_but_not_there();
+    w.fx.write("new.txt", "x");
+    let (ok, said) = w.push(&["origin", "feat"]);
+    assert!(ok, "{said}");
+    assert_eq!(w.mark(&head), None, "{said}");
+
+    // An agent, without the git hook: the command does more than push.
+    let w = start();
+    let head = w.marked_but_not_there();
+    w.preci(&["remove", "git-hook"]);
+    let said = w.agent("git add -A && git push origin feat");
+    assert!(said.contains("GitHub runs all jobs"), "{said}");
+    assert_eq!(w.mark(&head), None, "{said}");
+
+    // The checks fail now, and `mode: warn` lets the push go on.
+    let flaky = checks.replace("[git, --version]", "[bash, -c, \"test ! -e .git/broken\"]");
+    let w = World::with(&flaky, &CI.replace("RUNNER", runner()));
+    let head = w.marked_but_not_there();
+    w.fx.write(".git/broken", "");
+    let runs = w.fx.repo.common_dir.join("preci");
+    assert!(runs.exists());
+    w.preci(&["run", "--fresh"]);
+    let (ok, said) = w.push(&["origin", "feat"]);
+    assert!(ok, "{said}");
+    assert_eq!(w.mark(&head), None, "{said}");
+}
+
+#[test]
+fn an_old_mark_that_stays_is_named() {
+    let w = World::new();
+    let head = w.marked_but_not_there();
+    w.main_on_github(&"1".repeat(40));
+    fs::write(w.gh.path().join("variable_delete.err"), "HTTP 502: no").unwrap();
+    let (ok, said) = w.push(&["origin", "feat"]);
+    assert!(ok, "{said}");
     assert!(
-        said.contains(&format!("gh variable delete PRECI_PASSED_{head}")),
+        said.contains(&format!(
+            "gh variable delete PRECI_PASSED_{head} -R acme/app"
+        )),
         "{said}"
     );
+}
+
+/// `gh` had sent the mark when the time was up.
+#[test]
+fn a_mark_that_arrives_late_is_looked_at_again() {
+    let w = World::new();
+    w.remote_refuses(true);
+    let head = w.commit("a.txt", "a");
+    fs::write(w.gh.path().join("late"), "120000").unwrap();
+    let mut push = preci_testkit::sandboxed("git");
+    let out = w
+        .env(push.args(["push", "origin", "feat"]))
+        .env("PRECI_TEST_MARK_MS", "20000")
+        .output()
+        .unwrap();
+    let said = all(&out);
+    assert!(w.mark(&head).is_some(), "{said}");
+    assert!(said.contains("may still arrive"), "{said}");
+    fs::remove_file(w.gh.path().join("late")).unwrap();
+    w.remote_refuses(false);
+    w.main_on_github(&"1".repeat(40));
+    let (ok, said) = w.push(&["origin", "feat"]);
+    assert!(ok && said.contains("GitHub runs all jobs"), "{said}");
+    assert_eq!(w.mark(&head), None, "{said}");
+}
+
+/// The two that the second review got a mark for.
+#[test]
+fn a_job_that_does_something_else_on_github_gets_no_mark() {
+    for (step, word) in [
+        (
+            "      - uses: actions/checkout@v4\n        with: {ref: develop, repository: acme/other}\n      - run: git --version\n",
+            "`ref`",
+        ),
+        (
+            "      - run: git --version\n        env: {MODE: \"${{ runner.os == 'Windows' && 'x' || '' }}\"}\n",
+            "MODE",
+        ),
+    ] {
+        let w = World::new();
+        let text = w
+            .read(WORKFLOW)
+            .replace("      - run: git --version\n", step);
+        w.on_main(&[(WORKFLOW, &text)]);
+        let (skipped, said) = w.pushed();
+        assert_eq!(skipped, ["ci.yml/test"], "{said}");
+        assert!(said.contains(word), "{said}");
+    }
+}
+
+/// `requirements/dev.txt` names another file, and that one changed.
+#[test]
+fn a_changed_file_that_another_requirements_file_names_needs_the_install() {
+    let with = |install: &str| {
+        CI.replace("RUNNER", runner()).replace(
+            "      - run: git --version\n",
+            &format!("      - run: {install}\n      - run: git --version\n"),
+        )
+    };
+    let w = World::new();
+    let text = prepared(&CI.replace("RUNNER", runner()), CHECKS).replace(
+        "      - run: git --version\n",
+        "      - run: pip install -r requirements/dev.txt\n      - run: git --version\n",
+    );
+    w.on_main(&[
+        (WORKFLOW, &text),
+        (
+            "requirements/dev.txt",
+            "-r base.txt\n-c ../limits.txt\npytest\n",
+        ),
+        (
+            "requirements/base.txt",
+            "--requirement=more/deep.txt\nflask\n",
+        ),
+        ("requirements/more/deep.txt", "x\n"),
+        ("limits.txt", "flask<9\n"),
+        ("requirements/other.txt", "y\n"),
+    ]);
+    for (file, runs) in [
+        ("requirements/base.txt", true),
+        ("requirements/more/deep.txt", true),
+        ("limits.txt", true),
+        ("notes.md", false),
+    ] {
+        w.git(&["checkout", "-q", "-B", "feat", "main"]);
+        let before = w.read_or_empty(file);
+        let head = w.commit(file, &format!("{before}no-such-package\n"));
+        let (ok, said) = w.push(&["-f", "origin", "feat"]);
+        assert!(ok, "{said}");
+        let lint = w.skipped(&head, "push").contains(&"ci.yml/lint".into());
+        assert_eq!(lint, !runs, "{file}: {said}");
+        assert!(!runs || said.contains(file), "{file}: {said}");
+    }
+    // Nobody can follow these.
+    for install in [
+        "pip install -r not-there.txt",
+        "pip install -r https://example.com/r.txt",
+        "cd x && pip install -r dev.txt",
+    ] {
+        let w = World::with(CHECKS, &with(install));
+        let (skipped, said) = w.pushed();
+        assert_eq!(skipped, ["ci.yml/test"], "{install}: {said}");
+    }
+}
+
+/// GitHub calls a workflow without a name by its path.
+#[test]
+fn a_follower_can_name_the_path_of_a_workflow() {
+    let w = World::with(
+        CHECKS,
+        &CI.replace("RUNNER", runner()).replace("name: CI\n", ""),
+    );
+    let after = "name: Preview\non:\n  workflow_run:\n    workflows: ['.github/workflows/ci.yml']\njobs: {}\n";
+    w.on_main(&[(".github/workflows/preview.yml", after)]);
+    let (skipped, said) = w.pushed();
+    assert!(
+        skipped.is_empty() && said.contains("Preview"),
+        "{skipped:?} {said}"
+    );
+}
+
+/// Above 256 KB in all, GitHub leaves out the variables that come last in the alphabet, whoever
+/// they belong to.
+#[test]
+fn the_marks_never_fill_the_space_for_variables() {
+    let w = World::new();
+    let head = w.commit("a.txt", "a");
+    w.push(&["origin", "feat"]);
+    let run = |own: usize, marks: usize, size: usize| {
+        let mut all = vec![
+            json!({"name": format!("PRECI_PASSED_{head}"), "value": w.mark(&head).unwrap(), "updated_at": "2999-01-02T00:00:00Z"}),
+            json!({"name": "ZEBRA", "value": "z".repeat(own), "updated_at": "2020-01-01T00:00:00Z"}),
+        ];
+        for i in 0..marks {
+            let start = "push:refs/heads/x:ci.yml/test;";
+            all.push(json!({"name": format!("PRECI_PASSED_{i:040x}"), "value": start.repeat(size / start.len()),
+                "updated_at": format!("2999-01-01T00:{:02}:{:02}Z", i / 60, i % 60)}));
+        }
+        for (page, part) in all.chunks(30).enumerate() {
+            let file = format!(
+                "repos_acme_app_actions_variables_per_page_30_page_{}",
+                page + 1
+            );
+            let list = json!({"total_count": all.len(), "variables": part});
+            fs::write(w.gh.path().join(file), list.to_string()).unwrap();
+        }
+        // One page more, if the last one is full.
+        let next = format!(
+            "repos_acme_app_actions_variables_per_page_30_page_{}",
+            all.len().div_ceil(30) + 1
+        );
+        fs::write(w.gh.path().join(next), json!({"variables": []}).to_string()).unwrap();
+        fs::write(w.gh.path().join("calls.log"), "").unwrap();
+        let out = w.preci(&["hosted", "clean", "origin"]);
+        assert_eq!(out.status.code(), Some(0), "{}", said_by(&out));
+        let log = fs::read_to_string(w.gh.path().join("calls.log")).unwrap();
+        let gone: Vec<String> = log
+            .lines()
+            .filter_map(|l| l.strip_prefix("variable delete PRECI_PASSED_"))
+            .map(|l| l.split(' ').next().unwrap().to_string())
+            .collect();
+        let left = all.iter().filter(|v| {
+            !gone
+                .iter()
+                .any(|g| v["name"].as_str().unwrap().ends_with(g.as_str()))
+        });
+        let sum: usize = left
+            .map(|v| v["name"].as_str().unwrap().len() + v["value"].as_str().unwrap().len())
+            .sum();
+        (gone, sum)
+    };
+    // 60 marks of 6 KB would be 360 KB. The oldest go.
+    let (gone, sum) = run(1000, 60, 6000);
+    assert!(sum < 128 * 1024, "{sum}");
+    assert!(gone.contains(&format!("{:040x}", 0)), "{gone:?}");
+    assert!(!gone.contains(&format!("{:040x}", 59)), "{gone:?}");
+    // The variables of the repo come first.
+    let (_, sum) = run(180 * 1024, 20, 3000);
+    assert!(sum < 200 * 1024, "{sum}");
+    // Few and small ones stay.
+    let (gone, _) = run(1000, 20, 300);
+    assert!(gone.is_empty(), "{gone:?}");
 }

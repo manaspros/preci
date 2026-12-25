@@ -283,6 +283,40 @@ fn a_workflow_that_another_one_waits_for_stays_on() {
     assert!(text.contains("`Preview` starts after it"), "{text}");
 }
 
+/// The plan shows what a job asks for next to what this computer has.
+#[test]
+fn the_plan_shows_the_versions_of_both_sides() {
+    let w = world_to_skip();
+    let text = CHECKS.replace("ubuntu-latest", runner()).replace(
+        "      - run: npm test\n",
+        "      - uses: dtolnay/rust-toolchain@1.2.3\n      - uses: hashicorp/setup-terraform@v3\n        with: {terraform_version: 0.0.1}\n      - run: npm test\n",
+    );
+    w.workflows(&[("CI", "ci.yml", &text)]);
+    let said = all(&w.person(&["hosted"], "no"));
+    let line = said.lines().find(|l| l.contains("ci.yml/test")).unwrap();
+    assert!(line.contains("skipped") && line.contains("1.2.3"), "{said}");
+    // The one that builds this test is here.
+    let rustc = Command::new("rustc").arg("--version").output().unwrap();
+    let rustc = String::from_utf8_lossy(&rustc.stdout).into_owned();
+    let version = rustc.split(' ').nth(1).unwrap();
+    assert!(
+        line.contains(&format!("here {version}")),
+        "{version}: {said}"
+    );
+}
+
+/// A mark of this commit can be there from before, so the text doesn't promise too much.
+#[test]
+fn the_plan_promises_nothing_about_a_push_without_preci() {
+    let w = world_to_skip();
+    let said = all(&w.person(&["hosted"], "no"));
+    assert!(
+        !said.contains("pushes without preci run everything"),
+        "{said}"
+    );
+    assert!(said.contains("--no-verify"), "{said}");
+}
+
 #[test]
 fn a_check_that_only_runs_on_github_is_named_before_the_question() {
     let w = World::new();
@@ -534,9 +568,12 @@ fn written(w: &World) -> String {
 }
 
 fn runner() -> &'static str {
-    match std::env::consts::OS {
-        "windows" => "windows-latest",
-        "macos" => "macos-latest",
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => "windows-11-arm",
+        ("windows", _) => "windows-latest",
+        ("macos", "x86_64") => "macos-15-intel",
+        ("macos", _) => "macos-latest",
+        (_, "aarch64") => "ubuntu-24.04-arm",
         _ => "ubuntu-latest",
     }
 }
@@ -947,6 +984,6 @@ fn a_check_that_any_branch_requires_keeps_its_workflow_on() {
 #[test]
 fn no_run_on_the_default_branch_is_ever_dropped() {
     let text = written(&world_to_skip());
-    let line = "  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }} # added by preci hosted\n  cancel-in-progress: true # added by preci hosted\n";
+    let line = "  group: ci.yml-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }} # added by preci hosted\n  cancel-in-progress: true # added by preci hosted\n";
     assert!(text.contains(line), "{text}");
 }

@@ -209,8 +209,14 @@ pub trait HookBackend {
     }
     /// Called right before `gh pr create` goes ahead, whatever came of the checks. This is where
     /// GitHub is told that it can't skip jobs any more, when the default branch moved since the push.
-    /// Returns what to tell the agent.
-    fn before_pull_request(&self, _cwd: Option<&Path>) -> Option<String> {
+    /// Returns what to tell the agent, and whether that holds the command.
+    fn before_pull_request(&self, _cwd: Option<&Path>) -> Option<LeftOut> {
+        None
+    }
+    /// Called right before a `git push` goes ahead, whatever came of the checks. When they said
+    /// nothing good about the commit, this is where a mark that GitHub has of it from an earlier try is
+    /// taken away. Returns what to tell the agent.
+    fn before_push(&self, _cwd: Option<&Path>, _push: &Matched) -> Option<String> {
         None
     }
     /// What to tell the agent about the refs a `git push` names (`sources`) that are not at
@@ -382,6 +388,17 @@ fn check_push(stdin: &str, backend: &dyn HookBackend, wakes: bool) -> HookRespon
     if m.trigger == Trigger::Pr
         && response.exit_code == 0
         && let Some(why) = backend.before_pull_request(m.cwd.as_deref())
+    {
+        if why.holds {
+            response = HookResponse::block(why.text);
+        } else {
+            response.say_first(&why.text);
+        }
+    }
+    if m.trigger == Trigger::Push
+        && response.exit_code == 0
+        && !m.elsewhere
+        && let Some(why) = backend.before_push(m.cwd.as_deref(), &m)
     {
         response.say_first(&format!("{why}\n"));
     }
