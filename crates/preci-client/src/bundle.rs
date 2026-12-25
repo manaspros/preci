@@ -51,8 +51,8 @@ pub struct Current {
     /// With [`BundleState::None`]: nothing on this computer is wrong. It never had a policy, and
     /// there is no login, no answer from the server, or no policy there.
     pub never_had: bool,
-    /// With [`BundleState::None`]: a policy is saved on this computer, but it can't be used, and there
-    /// is no other one.
+    /// With [`BundleState::None`]: a policy is saved on this computer, but its file can't be read, and
+    /// there is no other one.
     pub unreadable: bool,
 }
 
@@ -281,7 +281,7 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
             BundleState::None(why)
         }
     };
-    let unreadable = saved_before && matches!(state, BundleState::None(_));
+    let unreadable = damaged && matches!(state, BundleState::None(_));
     Current {
         state,
         notes,

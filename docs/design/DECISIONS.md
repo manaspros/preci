@@ -1102,7 +1102,7 @@
   - the checks that count ran and passed, or are proven not needed for the changed files;
   - the repo doesn't use preci, and that is sure: no `.preci.yml` on the default branch or in the working copy, no organization and no approved set. Checks that preci finds there still hold a push when they fail, an error doesn't;
   - an exception in this file applies: the repo never had a policy and the server is out of reach, only CI files change, `HEAD` is not pushed, the computer lacked memory, and so on.
-- Decision: everything else holds it, also a panic, the limit of 25 minutes and a mark that can't be read. The message has one reason and the next command. For a person it also has git's `--no-verify`. An agent isn't told.
+- Decision: everything else holds it, also a panic, the limit of 25 minutes and a mark that can't be read. The message has one reason and the next command. After an error that a person may not be able to repair, it also has git's `--no-verify`, but only for a person. An agent isn't told.
 - Decision: `mode: warn` or `async` lets a push go after an error, and the first thing said is that nothing was checked. That counts only when the mode comes from the approved config, read whole in this push. The working copy, a saved older policy or an old copy of shared checks is not enough. It is no pass and leaves no mark, and `preci verify` ends with 1.
 - Decision: a remote that preci has no name for, such as one with a port of its own, holds no push: the server can't have a policy for it. The hook says that nothing was checked, and `preci verify` ends with 1.
 - Decision: files that preci only searches for checks (a Makefile, workflows) hold no push. Text that is not UTF-8 is read loosely, and a folder with such a name is no file.

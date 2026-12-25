@@ -537,6 +537,17 @@ fn an_object_of_another_kind_is_no_commit() {
 
 #[test]
 fn an_error_says_a_thing_once() {
+    let id = "69d6b56e173d650c2f2970f71cac3e1793bf778f";
+    let linux = format!("error: unable to open {id}: denied\nfatal: loose object {id} is corrupt");
+    let e = preci_core::git::GitError::Failed {
+        args: "ls-tree".into(),
+        code: 128,
+        stderr: linux,
+    };
+    assert_eq!(
+        e.in_short(),
+        format!("`git ls-tree` failed (exit 128): error: unable to open {id}: denied")
+    );
     let twice = "error: unable to open x\nerror: unable to open x\nfatal: bad object";
     let e = preci_core::git::GitError::Failed {
         args: "log".into(),

@@ -183,8 +183,9 @@ pub struct Verdict {
     pub goes: Option<Goes>,
     /// What to say, with a new line at the end, or nothing.
     pub text: String,
-    /// It is held because the checks have no result, not because of the result.
-    pub no_result: bool,
+    /// It is held by an error that the person may not be able to repair. A mistake in the config or
+    /// commands that wait for approval are none.
+    pub stuck: bool,
     /// What went wrong inside preci, for `hook-errors.log`.
     pub cause: Option<String>,
 }
@@ -194,7 +195,7 @@ impl Verdict {
         Verdict {
             goes: Some(why),
             text: text.into(),
-            no_result: false,
+            stuck: false,
             cause: None,
         }
     }
@@ -203,7 +204,7 @@ impl Verdict {
         Verdict {
             goes: None,
             text: text.into(),
-            no_result: false,
+            stuck: false,
             cause: None,
         }
     }
@@ -211,6 +212,7 @@ impl Verdict {
     /// The answer after an error. It holds the push, unless a failing check would not hold it either
     /// (`errors_pass`, see [`Applies`]).
     pub fn after(e: BackendError, errors_pass: bool) -> Verdict {
+        let stuck = !matches!(e, BackendError::Config(_));
         let (problem, cause) = match e {
             BackendError::Unchecked(problem) => {
                 return Verdict::goes(Goes::Decided, unchecked_message(&problem));
@@ -223,7 +225,7 @@ impl Verdict {
             false => Verdict::held(config_block_message(&problem)),
         };
         Verdict {
-            no_result: true,
+            stuck,
             cause,
             ..answer
         }

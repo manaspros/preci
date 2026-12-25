@@ -399,14 +399,14 @@ fn a_push_goes_ahead_only_for_a_reason() {
     );
     for unknown in [BackendError::Unknown("git".into()), "boom".into()] {
         let held = may_push(Err(unknown), || panic!("not asked"), asked);
-        assert_eq!((held.goes, held.no_result), (None, true));
+        assert_eq!((held.goes, held.stuck), (None, true));
     }
     assert_eq!(
         may_push(applies(false), || Err("boom".into()), asked).goes,
         None
     );
     let held = may_push(applies(false), no_exception, broken);
-    assert_eq!((held.goes, held.no_result), (None, true));
+    assert_eq!((held.goes, held.stuck), (None, true));
     let let_through = may_push(applies(true), no_exception, broken);
     assert_eq!(let_through.goes, Some(Goes::Decided));
     assert!(let_through.text.starts_with("preci: nothing was checked."));

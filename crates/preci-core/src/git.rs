@@ -88,14 +88,21 @@ pub enum GitError {
 }
 
 impl GitError {
-    /// What went wrong in one line, without the advice. git often says the same thing several times.
+    /// What went wrong in one line, without the advice. git often says the same thing several times,
+    /// and what it says about an object a second time is no news.
     pub fn in_short(&self) -> String {
         let GitError::Failed { args, code, stderr } = self else {
             return self.to_string().replace('\n', " ");
         };
         let mut said: Vec<&str> = Vec::new();
         for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if !said.contains(&line) {
+            let id = line
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .find(|word| word.len() >= 40);
+            if !said
+                .iter()
+                .any(|before| before.contains(id.unwrap_or(line)))
+            {
                 said.push(line);
             }
         }

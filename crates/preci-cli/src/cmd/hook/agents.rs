@@ -442,7 +442,7 @@ pub fn git_hook(args: GitHookArgs) -> i32 {
     let held = verdict.goes.is_none();
     let mut stderr = verdict.text;
     // An agent has no say in this.
-    if held && verdict.no_result && crate::background::patience_now().is_none() {
+    if held && verdict.stuck && crate::background::patience_now().is_none() {
         stderr.push_str("To push without the checks, run `git push --no-verify`.\n");
     }
     emit(&HookResponse {
