@@ -83,8 +83,8 @@ the repo gets the shared checks:
   most every five minutes.
 - The first time, preci shows which repo it is and which commands it would run. A person agrees once
   per computer, in a terminal, with `preci approve policy`. That holds for all repos that share these checks. New
-  commands are asked about again. Until then the
-  [new checks don't run and the others do](../concepts.md#new-commands).
+  commands are asked about again. Until then
+  [nothing runs](../concepts.md#new-commands).
 - Without a network, or without access, the last copy is used, and the run says how old it is. If
   there is no copy yet, the repo's own checks run, and the result says that the shared ones did not.
 

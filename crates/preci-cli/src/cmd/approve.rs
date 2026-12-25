@@ -147,6 +147,8 @@ fn approve_policy() -> i32 {
         }
         Err(e) => return fail(format!("{e:#}")),
     };
+    // Of what is shown now, also when the default branch moves while the person reads.
+    let commit = crate::resolve::main_commits(&repo).0;
     let prompt = |code: &str| {
         let mut text = String::new();
         for set in &waiting.sets {
@@ -175,7 +177,9 @@ fn approve_policy() -> i32 {
     let n = waiting.count();
     for set in waiting.sets {
         let how = crate::trust::How::Person;
-        if let Err(e) = crate::trust::record(&repo, set.shared.as_ref(), set.commands, how) {
+        let commit = commit.clone().filter(|_| set.shared.is_none());
+        let shared = set.shared.as_ref();
+        if let Err(e) = crate::trust::record(&repo, shared, set.commands, how, commit) {
             return fail(format!("{e:#}."));
         }
     }

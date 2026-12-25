@@ -55,8 +55,9 @@ An agent gets `needs a human at a terminal` and has to ask you. If you get it yo
 coding agents set, such as `AGENT`, is set in your terminal. The message names it. Open a terminal that no
 agent started, or unset the variable there.
 
-If only some of the checks are new, the others run. `The push is held: the shared rules require lint.`
-means that one of the new ones is required by the shared checks, so the push waits for the approval.
+While newer checks in your own `.preci.yml` wait, the ones approved earlier run instead, and the run says
+`newer checks from origin/main wait for a person`. After seven days, and for shared checks or an org's
+policy, nothing runs until the approval. [Which checks run](concepts.md#new-commands) has the rules.
 
 ### `the checks take longer than your tool may wait`
 

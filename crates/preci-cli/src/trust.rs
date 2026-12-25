@@ -31,7 +31,6 @@ use preci_core::config::{CheckDef, Config, EvalSpec, Where};
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::repo_name::RepoName;
-use preci_core::report::{Compliance, NotStarted};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -417,12 +416,6 @@ pub struct PendingSet {
     pub shared: Option<RepoName>,
     /// For each command, whether an earlier approval already had it.
     known: Vec<bool>,
-    /// For each command, whether it may run now: the one approval that covers most of them has it,
-    /// or the checkout itself, where that counts (see [`Own`]).
-    /// Commands from two approvals don't add up, because a person saw each set as a whole.
-    allowed: Vec<bool>,
-    /// What that approval and the checkout cover, for a command that isn't asked about here.
-    may: Vec<Command>,
 }
 
 impl PendingSet {
@@ -497,6 +490,9 @@ struct TrustFile {
     lost_entries: bool,
     /// What [`key_of`] gives, then the hash of a set, then an [`Entry`].
     repos: BTreeMap<String, BTreeMap<String, Value>>,
+    /// By repo, when this computer first saw its checks wait for a person, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting_since: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -504,6 +500,10 @@ struct Entry {
     commands: Vec<Command>,
     how: How,
     at: String,
+    /// The commit of the default branch whose checks these are. Without one the set can't be run
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,23 +615,11 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         add_missing(&mut seen, &set.commands);
     }
     let known = with(&seen);
-    let covered = |set: &&Entry| {
-        let has = with(&set.commands).into_iter().filter(|has| *has);
-        (has.count(), set.at.clone())
-    };
-    let best = valid.iter().max_by_key(covered);
-    let allowed = best.map_or_else(|| own_has.clone(), |set| with(&set.commands));
-    let mut may = best.map_or_else(Vec::new, |set| set.commands.clone());
-    if always || first {
-        add_missing(&mut may, own);
-    }
     let set = PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
         shared: source.shared.clone(),
         known,
-        allowed,
-        may,
     };
     Ok(Standing::Pending(set, first.then(|| own.to_vec())))
 }
@@ -653,12 +641,14 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
             Standing::Pending(set, baseline) => {
                 waiting.sets.push(set);
                 if let Some(own) = baseline.filter(|_| about_to_run) {
-                    let _ = record(repo, None, own, How::Baseline);
+                    let commit = crate::resolve::main_commits(repo).1;
+                    let _ = record(repo, None, own, How::Baseline, commit);
                 }
             }
             Standing::FirstSight if about_to_run => {
                 // Without a place to write, the next run sees this repo for the first time again.
-                let _ = record(repo, None, source.commands.clone(), How::Baseline);
+                let commit = crate::resolve::main_commits(repo).0;
+                let _ = record(repo, None, source.commands.clone(), How::Baseline, commit);
             }
             Standing::Approved | Standing::FirstSight => {}
         }
@@ -670,232 +660,142 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
 pub enum Admission {
     /// Nothing waits.
     All,
-    /// These checks don't run, the others do.
-    Without(Waiting),
+    /// The checks that were approved earlier run instead, all of them as they were: this.
+    Earlier(Box<Resolved>),
     /// Nothing can run.
     Nothing(Pending),
-}
-
-/// The checks that wait.
-#[derive(Debug, Clone, Default)]
-pub struct Waiting {
-    /// By name, each with the command that a person has to approve.
-    pub checks: BTreeMap<String, NotStarted>,
-    /// The checks whose `fix` waits. They run themselves, unless they are in `checks` too.
-    pub fixes: Vec<String>,
-    /// Checks whose newest command waits, and which run as the checkout has them meanwhile.
-    pub instead: BTreeMap<String, CheckDef>,
-}
-
-impl Waiting {
-    /// Whether `preci fix` may repair what `check` finds. It runs the check as well.
-    pub fn allows_fix(&self, check: &str) -> bool {
-        !self.checks.contains_key(check) && !self.fixes.iter().any(|name| name == check)
-    }
-
-    /// Put the checks of [`Waiting::instead`] in place. Such a run is not one of the approved
-    /// checks.
-    pub fn apply(&self, r: &mut Resolved) {
-        for (name, def) in &self.instead {
-            if let Some(check) = r.config.checks.get_mut(name) {
-                *check = def.clone();
-                r.compliance = Compliance::Modified;
-            }
-        }
-    }
-
-    /// What to say about [`Waiting::instead`].
-    pub fn ran_instead(&self) -> Option<String> {
-        let names: Vec<String> = self.instead.keys().map(|n| format!("`{n}`")).collect();
-        let what = match names.len() {
-            0 => return None,
-            1 => "ran as this checkout has it, because its new version",
-            _ => "ran as this checkout has them, because their new versions",
-        };
-        Some(format!(
-            "{} {what} on the default branch waits for a person. To approve, run `{APPROVE}`",
-            names.join(", ")
-        ))
-    }
-
-    /// For the result of a run, which names the waiting checks itself.
-    pub fn note(&self) -> Option<String> {
-        let only_fix = |name: &&String| !self.checks.contains_key(*name);
-        let names: Vec<&str> = self
-            .fixes
-            .iter()
-            .filter(only_fix)
-            .map(String::as_str)
-            .collect();
-        let names = names.join(", ");
-        (!names.is_empty()).then(|| {
-            format!("the `fix` of {names} waits for a person, who runs in a terminal: {APPROVE}")
-        })
-    }
 }
 
 /// The command that approves what waits.
 pub const APPROVE: &str = "preci approve policy";
 
-/// [`gate`] for a caller that can leave checks out. A check runs only if its command was approved,
-/// together with all the others that run. As long as something waits, that also goes for a command
-/// that only the working copy has.
+/// How long the earlier checks stand in for the newer ones.
+const EARLIER_FOR: i64 = 7 * 24 * 60 * 60;
+
+/// [`gate`] for a caller that can run the checks approved earlier.
 pub fn admit(repo: &Repo, r: &Resolved) -> Result<Admission> {
-    match gate(repo, r)? {
-        Some(pending) => Ok(sort_out(r, pending, &crate::resolve::earlier(repo, r))),
-        None => Ok(Admission::All),
-    }
+    decide(repo, r, gate(repo, r)?, true)
 }
 
 /// [`admit`] for a caller that only tells. Reads only.
 pub fn admission(repo: &Repo, r: &Resolved) -> Result<Admission> {
-    match pending(repo, r)? {
-        Some(pending) => Ok(sort_out(r, pending, &crate::resolve::earlier(repo, r))),
-        None => Ok(Admission::All),
-    }
+    decide(repo, r, pending(repo, r)?, false)
 }
 
-/// What doesn't run before the approval: these checks, or everything (`None`).
-pub fn until_then(checks: Option<&[String]>) -> String {
-    match checks {
-        None => "Until then nothing runs.".to_string(),
-        Some([]) => "The checks run without it.".to_string(),
-        Some([one]) => format!("Until then `{one}` does not run. The other checks do."),
-        Some(some) => {
-            let names: Vec<String> = some.iter().map(|n| format!("`{n}`")).collect();
-            format!(
-                "Until then these do not run: {}. The other checks do.",
-                names.join(", ")
-            )
-        }
+fn decide(
+    repo: &Repo,
+    r: &Resolved,
+    waiting: Option<Pending>,
+    about_to_run: bool,
+) -> Result<Admission> {
+    let Some(waiting) = waiting else {
+        return Ok(Admission::All);
+    };
+    Ok(match earlier(repo, r, &waiting, about_to_run)? {
+        Some(earlier) => Admission::Earlier(Box::new(earlier)),
+        None => Admission::Nothing(waiting),
+    })
+}
+
+/// The last set that may run while `waiting` waits, resolved as a whole. `None` holds everything:
+/// for an org's or shared checks, after [`EARLIER_FOR`], and when there is no such set.
+fn earlier(
+    repo: &Repo,
+    r: &Resolved,
+    waiting: &Pending,
+    about_to_run: bool,
+) -> Result<Option<Resolved>> {
+    if r.org.is_some() || waiting.sets.iter().any(|set| set.shared.is_some()) {
+        return Ok(None);
     }
+    let path = trust_file()?;
+    let Saved::Found(file) = read_json::<TrustFile>(&path) else {
+        return Ok(None);
+    };
+    let key = repo_key(repo);
+    let Some(commit) = file.repos.get(&key).and_then(|sets| newest(repo, sets)) else {
+        return Ok(None);
+    };
+    let now = crate::shared::now();
+    match file.waiting_since.get(&key) {
+        Some(since) if now - since >= EARLIER_FOR => return Ok(None),
+        Some(_) => {}
+        // Without a place to write, the seven days start again the next time.
+        None if about_to_run => {
+            let _ = note_waiting(&path, key, now);
+        }
+        None => {}
+    }
+    let Some(mut earlier) = crate::resolve::resolve_at(repo, &commit)? else {
+        return Ok(None);
+    };
+    // Shared checks count as they are now, and they may wait themselves.
+    if pending(repo, &earlier)?.is_some() {
+        return Ok(None);
+    }
+    earlier.held_back(repo, &r.config);
+    Ok(Some(earlier))
+}
+
+/// The commit of the set whose commit comes last on the default branch. `None` when a set can't be
+/// read, or when their commits don't all lie on one line of its history.
+fn newest(repo: &Repo, sets: &BTreeMap<String, Value>) -> Option<String> {
+    let entries = sets.iter().map(|(hash, value)| {
+        let entry: Entry = serde_json::from_value(value.clone()).ok()?;
+        (canonical_hash(&entry.commands) == *hash).then_some(entry)
+    });
+    let entries: Vec<Entry> = entries.collect::<Option<_>>()?;
+    // A set from before commits were noted: it holds, until a person has approved since.
+    let approved = |e: &&Entry| e.how == How::Person && e.commit.is_some();
+    let since = entries.iter().filter(approved).map(|e| &e.at).max();
+    let lost = |e: &Entry| e.commit.is_none() && since.is_none_or(|since| e.at >= *since);
+    if entries.iter().any(lost) {
+        return None;
+    }
+    let mut newest: Option<&String> = None;
+    for commit in entries.iter().filter_map(|e| e.commit.as_ref()) {
+        if !crate::resolve::is_on_main(repo, commit) {
+            return None;
+        }
+        newest = match newest {
+            Some(last) if crate::resolve::contains(repo, commit, last) => Some(commit),
+            Some(last) if !crate::resolve::contains(repo, last, commit) => return None,
+            Some(last) => Some(last),
+            None => Some(commit),
+        };
+    }
+    // Comparable in pairs, in any order.
+    let newest = newest?;
+    let mut all = entries.iter().filter_map(|e| e.commit.as_ref());
+    all.all(|c| crate::resolve::contains(repo, newest, c))
+        .then(|| newest.clone())
+}
+
+fn note_waiting(path: &Path, key: String, now: i64) -> Result<()> {
+    let _lock = lock(path)?;
+    let Saved::Found(mut file) = read_json::<TrustFile>(path) else {
+        return Ok(());
+    };
+    file.waiting_since.entry(key).or_insert(now);
+    Ok(preci_core::atomic::write(
+        path,
+        serde_json::to_vec_pretty(&file)?,
+    )?)
 }
 
 impl Admission {
-    /// See [`until_then`].
+    /// What runs before the approval.
     pub fn until_then(&self) -> String {
-        match self {
-            Admission::All => until_then(Some(&[])),
-            Admission::Nothing(_) => until_then(None),
-            Admission::Without(w) => {
-                let names: Vec<String> = w.checks.keys().cloned().collect();
-                until_then(Some(&names))
-            }
-        }
+        until_then(matches!(self, Admission::Nothing(_)))
     }
 }
 
-/// `earlier` are the configs of the checkout, the one to prefer first.
-fn sort_out(r: &Resolved, pending: Pending, earlier: &[Config]) -> Admission {
-    let refused: Vec<&Command> = pending
-        .sets
-        .iter()
-        .flat_map(|set| set.commands.iter().zip(&set.allowed))
-        .filter_map(|(c, allowed)| (!allowed).then_some(c))
-        .collect();
-    let new = |command: &Command| {
-        pending.sets.iter().any(|set| {
-            let mut all = set.commands.iter().zip(&set.known);
-            all.any(|(c, known)| c == command && !known)
-        })
-    };
-    let from_sources = |command: &Command| r.sources.iter().any(|s| s.commands.contains(command));
-    let approved = |command: &Command| from_sources(command) && !refused.contains(&command);
-    let org = r.org.as_ref();
-    let org = org.filter(|org| org.approved.model_proxy.is_some());
-    let proxy = org.map(|org| &org.server);
-    let command_of = |def: &CheckDef, run: &[String], fix: bool| {
-        through_proxy(vec![check_command(def, run, fix)], proxy).remove(0)
-    };
-    // How many of equal evals may run: one approval never covers two.
-    let free = |command: &Command| {
-        let sets = pending.sets.iter();
-        let all = sets.flat_map(|set| set.commands.iter().zip(&set.allowed));
-        all.filter(|(c, allowed)| *c == command && **allowed)
-            .count()
-    };
-    let mut taken: Vec<Command> = Vec::new();
-    // The checks may need what it does, so without it their results say nothing.
-    if !r
-        .config
-        .setup
-        .iter()
-        .map(|run| setup_command(run))
-        .all(|c| approved(&c))
-    {
-        return Admission::Nothing(pending);
+/// See [`Admission::until_then`].
+pub fn until_then(nothing_runs: bool) -> String {
+    match nothing_runs {
+        true => "Until then nothing runs.".to_string(),
+        false => "Until then the checks that were approved earlier run.".to_string(),
     }
-    let here = || {
-        let checks = r.config.checks.iter();
-        checks.filter(|(_, def)| def.r#where != Where::Remote)
-    };
-    let mut checks: BTreeMap<String, NotStarted> = BTreeMap::new();
-    let mut instead: BTreeMap<String, CheckDef> = BTreeMap::new();
-    let may = |command: &Command| {
-        let mut sets = pending.sets.iter();
-        sets.any(|set| set.may.iter().any(|seen| seen.covers(command)))
-    };
-    for (name, def) in here() {
-        let command = command_of(def, &def.run, false);
-        let one_left = !approved(&command) && command.eval.is_some() && from_sources(&command) && {
-            let before = taken.iter().filter(|c| **c == command).count();
-            taken.push(command.clone());
-            before < free(&command)
-        };
-        if !approved(&command) && !one_left {
-            let own_file = r.origins.get(name).is_none_or(|file| file == ".preci.yml");
-            let older = earlier.iter().filter_map(|c| c.checks.get(name));
-            let older = older
-                .filter(|_| own_file)
-                .filter(|def| def.r#where != Where::Remote)
-                .find(|def| {
-                    let command = command_of(def, &def.run, false);
-                    let fresh = command.eval.is_none() || !taken.contains(&command);
-                    fresh && may(&command)
-                });
-            if let Some(older) = older {
-                taken.push(command_of(older, &older.run, false));
-                instead.insert(name.clone(), older.clone());
-                continue;
-            }
-            let mark = if new(&command) { "(new) " } else { "" };
-            checks.insert(
-                name.clone(),
-                NotStarted {
-                    program: format!("{mark}{}", command.describe()),
-                    reason: "a person has not approved its command on this computer yet".into(),
-                    fix: format!("Ask the user to run in a terminal: {APPROVE}"),
-                },
-            );
-        }
-    }
-    // One that needs a check that doesn't run would fail for no reason of the change.
-    loop {
-        let more = here().find_map(|(name, def)| {
-            let needs = def.depends_on.iter().find(|n| checks.contains_key(*n))?;
-            (!checks.contains_key(name)).then(|| (name.clone(), needs.clone()))
-        });
-        let Some((name, needs)) = more else { break };
-        let why = NotStarted {
-            program: format!("needs {needs}"),
-            ..checks[&needs].clone()
-        };
-        checks.insert(name, why);
-    }
-    if here().all(|(name, _)| checks.contains_key(name)) {
-        return Admission::Nothing(pending);
-    }
-    let fix_waits = |def: &CheckDef| {
-        let fix = def.fix.as_ref();
-        fix.is_some_and(|run| !approved(&command_of(def, run, true)))
-    };
-    let fixes = here().filter(|(name, def)| fix_waits(instead.get(*name).unwrap_or(def)));
-    let fixes = fixes.map(|(name, _)| name.clone()).collect();
-    Admission::Without(Waiting {
-        checks,
-        fixes,
-        instead,
-    })
 }
 
 /// Commands of the checks and of `setup` that nobody has approved in this repo yet, all of them
@@ -918,6 +818,7 @@ pub(crate) fn record(
     shared: Option<&RepoName>,
     commands: Vec<Command>,
     how: How,
+    commit: Option<String>,
 ) -> Result<()> {
     let path = trust_file()?;
     let failed = |e: std::io::Error| {
@@ -947,8 +848,24 @@ pub(crate) fn record(
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
     let hash = canonical_hash(&commands);
-    let entry = Entry { commands, how, at };
+    // Approving the same commands while an older commit is what is known doesn't move the set back.
+    let before = sets.get(&hash).and_then(|v| v["commit"].as_str());
+    let commit = match (before, commit) {
+        (Some(before), Some(new)) if crate::resolve::contains(repo, &new, before) => {
+            Some(before.to_string())
+        }
+        (_, new) => new,
+    };
+    let entry = Entry {
+        commands,
+        how,
+        at,
+        commit,
+    };
     sets.insert(hash, serde_json::to_value(entry)?);
+    if how == How::Person && shared.is_none() {
+        file.waiting_since.remove(&repo_key(repo));
+    }
     preci_core::atomic::write(&path, serde_json::to_vec_pretty(&file)?).map_err(failed)
 }
 
@@ -1205,8 +1122,6 @@ mod tests {
             commands: vec![long],
             from: "x".into(),
             shared: None,
-            allowed: vec![false],
-            may: Vec::new(),
             known: vec![false],
         };
         let text = Pending { sets: vec![set] }.message();
@@ -1236,8 +1151,6 @@ mod tests {
                 commands,
                 from: "x".into(),
                 shared: None,
-                allowed: known.clone(),
-                may: Vec::new(),
                 known,
             }],
         };

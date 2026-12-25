@@ -24,7 +24,7 @@ use crate::pipeline::{
     guard_config, run_pipeline_full,
 };
 use crate::resolve::resolve;
-use crate::trust::{Admission, Waiting};
+use crate::trust::Admission;
 use state::{Phase, Refused, Store};
 
 /// What a fix did, and what the check said afterwards.
@@ -139,28 +139,15 @@ pub(crate) async fn run(
         ))
         .into());
     }
-    let mut resolved = resolve(repo)?;
-    let waiting = match crate::trust::admit(repo, &resolved)? {
-        Admission::All => Waiting::default(),
-        Admission::Without(waiting) => waiting,
+    let resolved = resolve(repo)?;
+    let resolved = match crate::trust::admit(repo, &resolved)? {
+        Admission::All => resolved,
+        Admission::Earlier(earlier) => *earlier,
         Admission::Nothing(all) => {
             return Err(PipelineError::NotApproved(all.message()).into());
         }
     };
-    waiting.apply(&mut resolved);
     let fixes = choose(repo, &resolved.config, only)?;
-    if let Some(name) = fixes.keys().find(|name| !waiting.allows_fix(name)) {
-        let all = crate::trust::pending(repo, &resolved)?.unwrap_or_default();
-        let other = fixes.keys().find(|name| waiting.allows_fix(name));
-        let other = other.map_or_else(String::new, |other| {
-            format!("\nTo repair only what is approved, run `preci fix {other}`.")
-        });
-        return Err(PipelineError::NotApproved(format!(
-            "`{name}` was not repaired: {}{other}",
-            all.message()
-        ))
-        .into());
-    }
     let cfg = guard_config(resolved.approved());
 
     // So that preci's own scratch files are no part of the work.

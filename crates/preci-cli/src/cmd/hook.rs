@@ -556,7 +556,8 @@ fn resolve_as(
 ) -> Result<Resolved, BackendError> {
     let resolved = how(repo).and_then(|r| match crate::trust::admit(repo, &r)? {
         Admission::Nothing(waiting) => Err(Blocked(waiting.message()).into()),
-        Admission::All | Admission::Without(_) => Ok(r),
+        Admission::Earlier(earlier) => Ok(*earlier),
+        Admission::All => Ok(r),
     });
     resolved.map_err(|e| {
         let unreadable = std::fs::read_to_string(repo.root.join(".preci.yml"))
@@ -570,13 +571,13 @@ fn resolve_as(
     })
 }
 
-/// Whether a push runs its checks for a signed result. That one speaks for all approved checks, so
-/// while one of them waits for a person, the others run without it, and hosted CI does the rest.
+/// Whether a push runs its checks for a signed result. That one speaks for the checks of the default
+/// branch as they are, so while the earlier ones stand in for them there is none.
 fn signs(repo: &Repo) -> Result<bool, String> {
     let wanted = crate::verify::wanted(repo).map_err(|e| format!("{e:#}"))?;
     let waits = || {
         let admission = resolve_for_push(repo).and_then(|r| crate::trust::admission(repo, &r));
-        matches!(admission, Ok(Admission::Without(_)))
+        matches!(admission, Ok(Admission::Earlier(_)))
     };
     Ok(wanted && !waits())
 }

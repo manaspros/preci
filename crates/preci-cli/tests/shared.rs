@@ -1085,3 +1085,22 @@ fn a_central_repo_that_only_the_default_branch_names_is_asked_after_a_person_sai
     assert!(text(&out).contains("acme/ci"), "{}", text(&out));
     assert!(contacted(), "{}", text(&out));
 }
+
+/// The default branch drops `shared:` and defines the same name itself. The check that was approved
+/// runs on, and what a branch breaks of it holds the push.
+#[test]
+fn a_shared_check_redefined_by_the_repo_itself_still_holds_until_approved() {
+    let lint = checks(&[("lint", 0)]);
+    let own = format!("shared: acme/ci\n{lint}");
+    let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("unit", 1)])))]);
+    w.approved();
+    w.run();
+    let unit = check("unit", 0).replace("\"--exit\"", "\"--say\", \"mine\", \"--exit\"");
+    w.write(".preci.yml", &format!("{lint}{unit}"));
+    w.commit_on_main();
+    w.commit_on_a_branch();
+    for out in [w.agent_push(), w.git_push()] {
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("newer checks"), "{}", text(&out));
+    }
+}

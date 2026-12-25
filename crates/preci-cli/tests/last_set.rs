@@ -1,0 +1,385 @@
+//! While newer checks on the default branch wait for a person, the last set that a person approved
+//! here, or the baseline, runs as a whole and decides about the push.
+//!
+//! `PRECI_TEST_APPROVE_CODE` stands in for the person. Only debug builds know it.
+#![cfg(debug_assertions)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use preci_testkit::{fake_tool_path, preci_command, sandboxed};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const AGENT_ENV: [&str; 5] = [
+    "CLAUDECODE",
+    "CODEX_SANDBOX",
+    "CURSOR_AGENT",
+    "COPILOT_AGENT",
+    "PRECI_HUMAN",
+];
+
+/// Ends the message, so that nobody has to look for it.
+const APPROVE: &str = "preci approve policy";
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// `  <name>: { run: [fake-tool, --exit, <code>]<more> }`
+fn check(name: &str, exit: i32, more: &str) -> String {
+    let tool = fake_tool_path().to_string_lossy().replace('\\', "/");
+    let tool = serde_json::to_string(&tool).unwrap();
+    format!("  {name}: {{ run: [{tool}, \"--exit\", \"{exit}\"]{more} }}\n")
+}
+
+/// The same command from everybody's `.preci.yml` on `origin/main`, and work on a branch of it.
+struct World {
+    dir: TempDir,
+    _config: TempDir,
+}
+
+impl World {
+    /// `lint` is what a run has already seen here, so its command counts as approved.
+    fn new() -> World {
+        let w = World {
+            dir: tempfile::tempdir().unwrap(),
+            _config: tempfile::tempdir().unwrap(),
+        };
+        w.git(&["init", "-q", "-b", "main"]);
+        w.git(&["config", "core.autocrlf", "false"]);
+        w.git(&["remote", "add", "origin", "https://github.com/acme/app"]);
+        w.merged(&check("lint", 0, ""));
+        let out = w.agent(&["run", "--agent"]);
+        assert!(out.status.success(), "{}", text(&out));
+        w
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = sandboxed("git")
+            .arg("-C")
+            .arg(self.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out));
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.path().join(name), text).unwrap();
+    }
+
+    /// `.preci.yml` with these checks came to the default branch, and this branch started from it.
+    fn merged(&self, checks: &str) {
+        self.merged_file(&format!("version: 1\nchecks:\n{checks}"));
+    }
+
+    fn merged_file(&self, yml: &str) {
+        self.git(&["checkout", "-q", "-B", "main"]);
+        self.write(".preci.yml", yml);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "checks"]);
+        self.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        self.git(&["checkout", "-q", "-B", "work"]);
+        self.write("work.txt", yml);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "work"]);
+    }
+
+    fn preci(&self) -> Command {
+        let mut cmd = preci_command();
+        cmd.current_dir(self.path())
+            .env("PRECI_CONFIG_DIR", self._config.path());
+        for name in AGENT_ENV {
+            cmd.env_remove(name);
+        }
+        cmd.env_remove("PRECI_TEST_APPROVE_CODE");
+        cmd
+    }
+
+    fn agent(&self, args: &[&str]) -> Output {
+        self.preci().args(args).output().unwrap()
+    }
+
+    fn hook(&self, sub: &str) -> Output {
+        let payload = json!({
+            "tool_name": "Bash", "tool_input": {"command": "git push"},
+            "cwd": self.path().to_string_lossy(),
+        });
+        let mut child = self
+            .preci()
+            .args(["hook", "claude", sub])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(payload.to_string().as_bytes()).unwrap();
+        drop(pipe);
+        child.wait_with_output().unwrap()
+    }
+
+    fn approve(&self) {
+        let mut cmd = self.preci();
+        cmd.args(["approve", "policy"])
+            .env("PRECI_TEST_APPROVE_CODE", "amber-fern");
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+
+    /// Name and status of each check in the last run.
+    fn last(&self) -> Vec<(String, Value)> {
+        let out = self.agent(&["digest", "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap().iter();
+        checks
+            .map(|c| (c["name"].as_str().unwrap().to_string(), c["status"].clone()))
+            .collect()
+    }
+
+    fn logs_of(&self, check: &str) -> Vec<PathBuf> {
+        let runs = std::fs::read_dir(self.path().join(".git/preci/runs")).unwrap();
+        runs.flatten()
+            .map(|run| run.path().join(format!("{check}.log")))
+            .filter(|log| log.exists())
+            .collect()
+    }
+}
+
+/// A check that passes, with a command of its own: nobody has approved it yet.
+fn unseen(name: &str) -> String {
+    check(name, 0, "").replace("\"--exit\"", &format!("\"--say\", \"{name}\", \"--exit\""))
+}
+
+/// The one line about what waits.
+const NEWER: &str = "newer checks from origin/main wait";
+
+impl World {
+    /// The names of the checks of the last run.
+    fn ran(&self) -> Vec<String> {
+        self.last().into_iter().map(|(name, _)| name).collect()
+    }
+
+    fn tip(&self) -> String {
+        let out = sandboxed("git")
+            .arg("-C")
+            .arg(self.path())
+            .args(["rev-parse", "refs/remotes/origin/main"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn trust(&self) -> (PathBuf, Value) {
+        let path = self._config.path().join("preci/trusted-commands.json");
+        let text = std::fs::read(&path).unwrap();
+        (path, serde_json::from_slice(&text).unwrap())
+    }
+
+    /// Change each recorded approval.
+    fn edit_approvals(&self, edit: impl Fn(&mut Value)) {
+        let (path, mut file) = self.trust();
+        for sets in file["repos"].as_object_mut().unwrap().values_mut() {
+            sets.as_object_mut().unwrap().values_mut().for_each(&edit);
+        }
+        std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+
+    #[track_caller]
+    fn holds(&self) -> String {
+        let out = self.hook("pre-tool-use");
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(said.contains(APPROVE), "{said}");
+        said
+    }
+
+    #[track_caller]
+    fn goes(&self) -> String {
+        let out = self.hook("pre-tool-use");
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        said
+    }
+}
+
+#[test]
+fn the_last_approved_set_runs_as_a_whole_and_the_new_one_waits() {
+    let w = World::new();
+    // It would fail, so a push that goes ahead proves that it did not run.
+    w.merged(&(check("lint", 0, "") + &check("new", 7, "")));
+    let said = w.goes();
+    let line = said
+        .split("\\n")
+        .find(|line| line.contains(NEWER))
+        .unwrap_or_else(|| panic!("{said}"));
+    assert!(line.contains("`new`") && line.contains(APPROVE), "{line}");
+    assert_eq!(w.ran(), ["lint"]);
+    assert!(w.logs_of("new").is_empty());
+
+    let out = w.agent(&["run", "--agent"]);
+    assert!(text(&out).contains(NEWER), "{}", text(&out));
+    assert!(w.logs_of("new").is_empty());
+
+    w.approve();
+    let out = w.hook("pre-tool-use");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(!text(&out).contains(NEWER), "{}", text(&out));
+    assert_eq!(w.ran(), ["lint", "new"]);
+}
+
+#[test]
+fn nothing_of_the_new_file_is_mixed_into_the_approved_set() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, "")));
+    w.approve();
+    // Main takes `unit` away and brings a new one. Until a person approves, `unit` still counts.
+    w.merged(&(check("lint", 0, ", paths: [\"nothing/**\"]") + &unseen("new")));
+    w.holds();
+    assert_eq!(w.ran(), ["lint", "unit"]);
+    let status = &w.last()[0].1;
+    assert!(status == "passed" || status == "cached", "{status}");
+}
+
+#[test]
+fn an_old_check_that_is_switched_off_or_renamed_still_holds() {
+    for newer in [
+        // Switched off, and a copy under a new name.
+        "disabled:\n  - { check: unit, reason: moved }\n".to_string()
+            + "checks:\n"
+            + &check("lint", 0, "")
+            + &unseen("tests"),
+        // Renamed and reworded, while another check has the same command as the old one.
+        "checks:\n".to_string()
+            + &check("lint", 0, "")
+            + &unseen("tests")
+            + &check("other", 1, ", paths: [\"x/**\"]"),
+    ] {
+        let w = World::new();
+        w.merged(&(check("lint", 0, "") + &check("unit", 1, "")));
+        w.approve();
+        w.merged_file(&format!("version: 1\n{newer}"));
+        w.holds();
+        assert!(w.ran().contains(&"unit".to_string()), "{newer}");
+    }
+}
+
+#[test]
+fn an_approval_that_this_preci_cannot_read_holds_the_push() {
+    for edit in [
+        |entry: &mut Value| entry["how"] = json!("a_newer_way"),
+        |entry: &mut Value| entry["commands"] = json!([]),
+    ] {
+        let w = World::new();
+        w.merged(&(check("lint", 0, "") + &check("new", 7, "")));
+        w.goes();
+        w.edit_approvals(edit);
+        w.holds();
+    }
+}
+
+#[test]
+fn without_an_approved_set_nothing_runs() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &check("new", 7, "")));
+    // As after a damaged file was replaced.
+    std::fs::write(w.trust().0, r#"{"lost_entries":true,"repos":{}}"#).unwrap();
+    w.holds();
+    assert!(w.logs_of("new").is_empty());
+}
+
+#[test]
+fn a_set_that_the_default_branch_no_longer_has_holds_the_push() {
+    let w = World::new();
+    // The default branch is rewritten: what was approved here was never part of it.
+    w.git(&["checkout", "-q", "--orphan", "other"]);
+    w.write(
+        ".preci.yml",
+        &format!("version: 1\nchecks:\n{}", unseen("new")),
+    );
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-q", "-m", "rewritten"]);
+    w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    w.git(&["checkout", "-q", "-B", "work"]);
+    w.write("work.txt", "again");
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-q", "-m", "work"]);
+    w.holds();
+}
+
+#[test]
+fn after_seven_days_the_push_holds_until_a_person_approved() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &unseen("new")));
+    w.goes();
+    let (path, mut file) = w.trust();
+    for since in file["waiting_since"].as_object_mut().unwrap().values_mut() {
+        *since = json!(since.as_i64().unwrap() - 7 * 24 * 60 * 60);
+    }
+    std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+    w.holds();
+    w.approve();
+    w.goes();
+}
+
+#[test]
+fn an_approval_given_on_an_older_commit_does_not_replace_a_newer_one() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &unseen("build")));
+    let older = w.tip();
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, "")));
+    let newer = w.tip();
+    w.approve();
+    // A person approves while the older commit is what this computer knows of the default branch.
+    w.git(&["update-ref", "refs/remotes/origin/main", &older]);
+    w.approve();
+    w.git(&["update-ref", "refs/remotes/origin/main", &newer]);
+    w.merged(&(check("lint", 0, "") + &unseen("build") + &unseen("tests")));
+    w.holds();
+    assert_eq!(w.ran(), ["lint", "unit"]);
+}
+
+#[test]
+fn sets_from_two_lines_of_history_hold_the_push() {
+    let w = World::new();
+    let first = w.tip();
+    w.merged(&(check("lint", 0, "") + &unseen("one")));
+    let one = w.tip();
+    w.approve();
+    w.git(&["checkout", "-q", "-B", "side", &first]);
+    w.write(
+        ".preci.yml",
+        &format!("version: 1\nchecks:\n{}", unseen("two")),
+    );
+    w.git(&["commit", "-q", "-am", "two"]);
+    w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    w.approve();
+    w.git(&["merge", "-q", "-s", "ours", "-m", "both", &one]);
+    w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    w.merged(&(check("lint", 0, "") + &unseen("three")));
+    w.holds();
+}
+
+#[test]
+fn a_run_of_the_approved_set_earns_no_mark() {
+    let w = World::new();
+    assert_eq!(w.agent(&["add", "signoff"]).status.code(), Some(0));
+    w.merged(&(check("lint", 0, "") + &check("new", 7, "")));
+    w.goes();
+    for args in [&["signoff", "--post"][..], &["verify"]] {
+        let out = w.agent(args);
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(text(&out).contains("approv"), "{args:?}: {}", text(&out));
+    }
+}

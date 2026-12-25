@@ -11,12 +11,16 @@ use crate::contacts::{self, Held};
 use crate::hint::hinted;
 use crate::main_branch;
 use crate::shared;
-use crate::trust::{Command, Own, Source, add_missing, commands_of, through_proxy};
+use crate::trust::{
+    APPROVE, Command, Own, Source, add_missing, check_command, commands_of, through_proxy,
+};
 use crate::verify::fork::{fetch_tip, is_shallow};
 use anyhow::{Result, anyhow};
 use indexmap::IndexMap;
 use preci_client::bundle::{BundleState, Current, bundle_with_notes};
-use preci_core::config::{Config, ConfigError, GuardMode, Mode, OrgRef, Trigger, parse_config};
+use preci_core::config::{
+    CheckDef, Config, ConfigError, GuardMode, Mode, OrgRef, Trigger, Where, parse_config,
+};
 use preci_core::git::{Object, Repo};
 use preci_core::hash::canonical_hash;
 use preci_core::policy::{
@@ -58,9 +62,37 @@ pub struct Resolved {
     pub hash: String,
     /// The approved commands that a person has to agree to. See [`crate::trust`].
     pub sources: Vec<Source>,
+    /// Set when these are checks that were approved earlier, because newer ones wait: what to say.
+    pub waits: Option<String>,
 }
 
 impl Resolved {
+    /// Say that these stand in for `newer`, which wait for a person. The result is no pass of the
+    /// checks of the default branch as they are now.
+    pub(crate) fn held_back(&mut self, repo: &Repo, newer: &Config) {
+        let changed = |(name, def): (&String, &CheckDef)| {
+            let before = self.config.checks.get(name);
+            let same = before.is_some_and(|b| {
+                check_command(b, &b.run, false) == check_command(def, &def.run, false)
+            });
+            (!same && def.r#where != Where::Remote).then(|| format!("`{name}`"))
+        };
+        let names: Vec<String> = newer.checks.iter().filter_map(changed).collect();
+        let names = match names.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", names.join(", ")),
+        };
+        let branch = repo.default_branch().ok().flatten();
+        let branch = branch.as_deref().unwrap_or("the default branch");
+        let line = format!(
+            "newer checks from {branch} wait for a person{names}, so the ones approved earlier ran. Ask the user to run in a terminal: {APPROVE}"
+        );
+        // The human view shows the notes, an agent's the remarks.
+        self.notes.insert(0, line.clone());
+        self.waits = Some(line);
+        self.compliance = Compliance::Stale;
+    }
+
     /// What the org policy or the shared checks say for this repo, without edits made here.
     pub fn approved(&self) -> Option<&Effective> {
         let org = self.org.as_ref().map(|org| &org.approved);
@@ -90,6 +122,7 @@ impl Resolved {
                 "shared"
             },
             edited: self.compliance == Compliance::Modified,
+            waits: self.waits.clone(),
         }
     }
 
@@ -461,7 +494,40 @@ fn resolve_with(
     working: impl Fn(Option<&String>) -> Option<String>,
 ) -> Result<Resolved> {
     preci_core::proc::tripwire("config");
+    resolve_from(repo, Main::of(repo), working)
+}
+
+/// The checks as the default branch had them at `commit`, the whole `.preci.yml` and nothing of
+/// the one now or of the one here. `None` when it can't be read.
+pub(crate) fn resolve_at(repo: &Repo, commit: &str) -> Result<Option<Resolved>> {
+    let Ok(Some(text)) = read_at(&repo.offline(), commit) else {
+        return Ok(None);
+    };
+    if parse_config(&text).is_err() {
+        return Ok(None);
+    }
+    let mut main = Main::of(repo);
+    main.now = Ok(Some(text.clone()));
+    main.before = OnceCell::from(Ok(Some(text.clone())));
+    resolve_from(repo, main, move |_| Some(text.clone())).map(Some)
+}
+
+/// The commit of the default branch as known here, and the one where this branch started from it.
+pub(crate) fn main_commits(repo: &Repo) -> (Option<String>, Option<String>) {
     let main = Main::of(repo);
+    (main.tip, main.base)
+}
+
+/// Whether the history of `newer` has `older`.
+pub(crate) fn contains(repo: &Repo, newer: &str, older: &str) -> bool {
+    is_ancestor(&repo.offline(), older, newer)
+}
+
+fn resolve_from(
+    repo: &Repo,
+    main: Main,
+    working: impl Fn(Option<&String>) -> Option<String>,
+) -> Result<Resolved> {
     let Approved {
         text: approved,
         note: broken,
@@ -751,6 +817,7 @@ fn without_org(
     let (config, off) = switch_off(&config);
     notes.extend(same_commands(&off));
     Ok(Resolved {
+        waits: None,
         addresses: Vec::new(),
         hash,
         config,
@@ -775,27 +842,6 @@ fn own_source(repo: &Repo, commands: Vec<Command>, own: Own) -> Option<Source> {
         own,
         shared: None,
     })
-}
-
-/// The checks as the checkout has them, the file here first: without a `.preci.yml` in it, the ones
-/// its own workflows and scripts give. For a check whose newest version waits for a person.
-pub(crate) fn earlier(repo: &Repo, r: &Resolved) -> Vec<Config> {
-    // An org's checks are its server's to say.
-    if r.org.is_some() {
-        return Vec::new();
-    }
-    let main = Main::of(repo);
-    let here = read_working_copy(repo).ok().flatten();
-    let before = main.at_base(repo).as_ref().ok().cloned().flatten();
-    let texts = here.into_iter().chain(before);
-    let mut all: Vec<Config> = texts
-        .filter_map(|text| parse_config(&text).ok())
-        .map(|config| switch_off(&config).0)
-        .collect();
-    if all.is_empty() {
-        all.extend(preci_discover::discover_detected(repo).ok().map(detected));
-    }
-    all
 }
 
 /// The commands that the person has in the own checkout, as `commands` finds them in a `.preci.yml`:
@@ -871,6 +917,8 @@ pub struct Remarks {
     whose: &'static str,
     /// Something else than the approved checks may have run.
     edited: bool,
+    /// See [`Resolved::waits`].
+    waits: Option<String>,
 }
 
 impl Remarks {
@@ -906,7 +954,12 @@ impl Remarks {
                 count_of(more, "more setting")
             ));
         }
-        let first = self.broken.iter().chain(&self.old).cloned();
+        let first = self
+            .waits
+            .iter()
+            .chain(&self.broken)
+            .chain(&self.old)
+            .cloned();
         first.chain(tried).collect()
     }
 
@@ -1050,6 +1103,7 @@ fn with_shared(
         config.guard = GuardMode::Warn;
     }
     Ok(Resolved {
+        waits: None,
         addresses: Vec::new(),
         config,
         compliance,
@@ -1091,6 +1145,7 @@ fn without_shared(
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
     Ok(Resolved {
+        waits: None,
         addresses: Vec::new(),
         hash,
         config,
@@ -1205,6 +1260,7 @@ fn with_org(
         ),
     };
     Ok(Resolved {
+        waits: None,
         addresses: Vec::new(),
         config,
         compliance,
@@ -1253,6 +1309,7 @@ fn without_policy(
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
     Ok(Resolved {
+        waits: None,
         addresses: Vec::new(),
         hash,
         config,

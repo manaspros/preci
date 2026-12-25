@@ -304,7 +304,7 @@ pub fn status(args: StatusArgs) -> i32 {
                 held = match crate::trust::admission(repo, &r) {
                     Ok(Admission::Nothing(_)) | Err(_) => None,
                     Ok(Admission::All) => Some(Vec::new()),
-                    Ok(Admission::Without(w)) => Some(w.checks.into_keys().collect()),
+                    Ok(Admission::Earlier(e)) => Some(e.config.checks.keys().cloned().collect()),
                 };
                 let (config, compliance) = (r.config, r.compliance);
                 guard = Some(match config.guard {
@@ -438,7 +438,7 @@ pub fn status(args: StatusArgs) -> i32 {
     }
     checks.print();
     if waiting > 0 {
-        let until = crate::trust::until_then(held.as_deref());
+        let until = crate::trust::until_then(held.is_none());
         println!(
             "  approval: a person has to approve {} from the policy or .preci.yml. {until}",
             count_of(waiting, "command")

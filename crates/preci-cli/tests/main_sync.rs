@@ -283,6 +283,12 @@ fn slashes(path: &Path) -> String {
     }
 }
 
+/// The line of a run that says that `name` on the default branch waits, so the newest commit of it was
+/// read, and the checks approved earlier ran.
+fn waits_for(name: &str) -> String {
+    format!("wait for a person (`{name}`)")
+}
+
 /// A check that leaves the folder `<name>` behind, so that nobody can doubt whether it ran.
 fn marks(name: &str) -> String {
     format!("  {name}: {{ run: [git, init, -q, \"{name}\"] }}\n")
@@ -325,8 +331,10 @@ fn a_push_and_a_run_use_the_checks_that_are_on_main_now() {
     let before = refs();
     // Also the first time that preci sees this repo: nobody here has seen the command.
     for (code, said) in [w.git_push(), w.agent(), w.run(&["run"])] {
-        assert_ne!(code, 0, "{said}");
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains(&waits_for("now")), "{said}");
         assert!(said.contains("preci approve policy"), "{said}");
+        assert_eq!(w.checks(), ["old"], "{said}");
     }
     w.approve();
     for (code, said) in [w.git_push(), w.agent(), w.run(&["run"])] {
@@ -400,7 +408,7 @@ fn only_the_new_command_on_main_waits_and_the_first_use_is_no_exception() {
     let w = World::new(&[(".preci.yml", &config(&marks("known")))]);
     w.merged(&[(".preci.yml", &config(&(marks("known") + &marks("fresh"))))]);
     for (_, said) in [w.git_push(), w.agent(), w.run(&["run"])] {
-        assert!(said.contains("git init -q fresh"), "{said}");
+        assert!(said.contains(&waits_for("fresh")), "{said}");
         assert!(said.contains("preci approve policy"), "{said}");
         assert!(!w.app().join("fresh").exists(), "{said}");
         assert_eq!(w.passed(), ["known"], "{said}");
@@ -427,10 +435,11 @@ fn the_first_file_on_main_waits_as_well() {
 fn checks_that_are_detected_come_from_the_workflows_on_main() {
     let w = World::new(&[(WORKFLOW, &workflow(&["git --version"]))]);
     w.merged(&[(WORKFLOW, &workflow(&["git --version", "git ls-files"]))]);
-    for (_, said) in [w.git_push(), w.run(&["run"])] {
+    // There is no `.preci.yml` that could run as it was approved, so nothing runs.
+    for (code, said) in [w.git_push(), w.run(&["run"])] {
+        assert_ne!(code, 0, "{said}");
         assert!(said.contains("git ls-files"), "{said}");
         assert!(said.contains("preci approve policy"), "{said}");
-        assert_eq!(w.passed(), ["test/git-version"], "{said}");
     }
     w.approve();
     let (code, said) = w.git_push();
@@ -546,7 +555,7 @@ fn a_newest_commit_that_was_deleted_here_is_fetched_again_or_said_to_be_gone() {
             assert_eq!(code, 0, "{said}");
             assert!(said.contains("could not ask `origin`"), "{said}");
         } else {
-            assert_eq!(w.checks(), ["known", "now"], "{said}");
+            assert!(said.contains(&waits_for("now")), "{said}");
         }
     }
 }
@@ -564,7 +573,7 @@ fn a_partial_clone_gets_the_checks_and_never_waits_for_a_file() {
         (WORKFLOW, &workflow(&["git --exec-path"])),
     ]);
     let (_, said) = w.git_push();
-    assert_eq!(w.checks(), ["known", "fresh"], "{said}");
+    assert!(said.contains(&waits_for("fresh")), "{said}");
 
     // Now the commit is here, and its files are not.
     w.merged(&[
@@ -631,7 +640,7 @@ fn another_address_or_default_branch_is_asked_at_once() {
     git(&other, &["push", "-q", &url, "main"]);
     git(&w.app(), &["remote", "set-url", "origin", &url]);
     let (_, said) = w.git_push();
-    assert_eq!(w.checks(), ["known", "second"], "{said}");
+    assert!(said.contains(&waits_for("second")), "{said}");
 
     // Its answer doesn't hold for a third one, which can't be asked.
     git(&w.app(), &["remote", "set-url", "origin", &(url + ".gone")]);
@@ -655,7 +664,7 @@ fn another_address_or_default_branch_is_asked_at_once() {
     git(&w.app(), &["fetch", "-q", "origin"]);
     git(&w.app(), &["remote", "set-head", "origin", "trunk"]);
     let (_, said) = w.git_push();
-    assert_eq!(w.checks(), ["known", "trunk"], "{said}");
+    assert!(said.contains(&waits_for("trunk")), "{said}");
 }
 
 fn slashes_plain(path: &Path) -> String {
@@ -744,7 +753,7 @@ fn in_a_fork_the_parent_is_asked_as_propose_does() {
     w.later();
     for _ in 0..2 {
         let (_, said) = push();
-        assert_eq!(w.checks(), ["known", "theirs"], "{said}");
+        assert!(said.contains(&waits_for("theirs")), "{said}");
         assert!(
             said.contains("git pull --no-rebase upstream main"),
             "{said}"
@@ -760,7 +769,7 @@ fn in_a_fork_the_parent_is_asked_as_propose_does() {
     // Once it was fetched, too.
     git(&app, &["fetch", "-q", "upstream"]);
     let (_, said) = push();
-    assert_eq!(w.checks(), ["known", "theirs"], "{said}");
+    assert!(said.contains(&waits_for("theirs")), "{said}");
     let base = w.report()["base"].as_str().unwrap().to_string();
     assert!(base.starts_with("upstream/main@"), "{base}");
 }
@@ -849,7 +858,7 @@ fn a_long_fetch_ends_in_the_background_and_leaves_nothing_half_done() {
     let mut cmd = w.preci(&["hook", "git", "pre-push", "origin", "x"]);
     cmd.env("GIT_TRACE2_EVENT", logs.path());
     let (_, said) = World::feed(cmd, &w.refs_of_push());
-    assert_eq!(w.checks(), ["known", "fresh"], "{said}");
+    assert!(said.contains(&waits_for("fresh")), "{said}");
     assert_eq!(asked(logs.path()), 0);
     let mut dirs = vec![
         w.app().join(".git/objects"),
@@ -1353,7 +1362,7 @@ fn a_remote_whose_head_names_no_branch_is_asked_for_the_known_one() {
     w.merged(&[(".preci.yml", &config(&marks("old").replace("old", "now")))]);
     git(&w.remote(), &["symbolic-ref", "HEAD", "refs/heads/gone"]);
     let (_, said) = w.git_push();
-    assert!(said.contains("git init -q now"), "{said}");
+    assert!(said.contains(&waits_for("now")), "{said}");
     w.approve();
 
     git(&w.remote(), &["branch", "-m", "main", "trunk"]);
@@ -1437,7 +1446,7 @@ fn a_changed_command_on_main_waits_while_the_one_from_here_runs() {
         assert!(!w.app().join("fresh").exists(), "{said}");
         assert_eq!(w.passed(), ["unit"], "{said}");
     }
-    assert_eq!(w.report()["compliance"], "modified");
+    assert_eq!(w.report()["compliance"], "stale");
     w.approve();
     let (code, said) = w.git_push();
     assert_eq!(code, 0, "{said}");

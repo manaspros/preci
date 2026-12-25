@@ -200,21 +200,22 @@ The commands that your checkout already has when preci first sees the repo need 
 the `.preci.yml` in your folder and the one your branch began with. What only the newest commit of the
 default branch has waits also the first time. Workflows in your checkout never ask.
 
-One new check doesn't stop the others:
+While newer checks in your own `.preci.yml` on the default branch wait, the checks that were approved
+earlier run as a whole and decide about the push:
 
-- The checks that a person approved before run as always, and a failure holds the push.
-- The new check doesn't run, and neither does one that needs it. One line names the command, and the
-  command that approves it: `preci approve policy`. A person runs that in a terminal. An agent can't.
-- If all others pass, the push goes ahead. The new check counts as not run, never as passed. The commit
-  isn't marked as checked, so hosted CI runs. `preci run` exits with 2.
-- A new check that shared checks or an org's policy require holds the push until a person approved it.
-  With `required: false` it doesn't.
+- It is the `.preci.yml` as it was then, with its commands, paths, variables, reports and what needs
+  what. Nothing of the newer file is mixed in. A check that the newer file removes still runs.
+- The set is the one that a person approved, or the first one preci saw, whose commit is the newest
+  on the default branch. A run says that newer checks wait, and how to approve them:
+  `preci approve policy`. A person runs that in a terminal. An agent can't.
+- Such a run never counts as verified. The commit isn't marked as checked, so hosted CI runs.
 
-This stays strict: nothing runs that nobody approved. If a command in `setup` is new, or if no check is
-left that may run, preci runs nothing. While something waits, a check that you changed only in your copy
-waits too. `preci verify` and an org's signed results need all of the checks, so they wait for the
-approval.
+Nothing runs and the push is held when there is no such set: nothing was approved yet, the file of
+approvals can't be read, the commit of the set isn't part of the default branch, or two sets lie on
+different lines of its history. The same after seven days of waiting, and when shared checks or an
+org's policy wait. A set approved with an older preci says nothing about its commit, so approve once.
 
+`preci verify` and an org's signed results need the newest checks, so they wait for the approval.
 `preci status` shows what waits, and `preci propose` says so when a change will ask for it.
 
 ## Checks that are off

@@ -1130,7 +1130,7 @@
 - Date: 2026-12-24
 - Decision: a check that an org policy or a central repo defines and requires holds the push while it waits for a person's approval. The same goes for one that was skipped because a check it needs failed, whatever that failure was.
 - Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off on every computer where nobody has approved it yet.
-- Not changed: a new check from the repo's own `.preci.yml`, or a central one with `required: false`, waits and the push goes ahead. A central check that is limited to other files or another system is not needed for this push, so it holds nothing.
+- Replaced on 2026-12-25 for what goes ahead: see "While newer checks wait, the last approved set runs as a whole". A central check with `required: false` waits and holds like any other, and A central check that is limited to other files or another system is not needed for this push, so it holds nothing.
 - The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
 - Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.
 
@@ -1160,3 +1160,14 @@
 - Decision: what a person approves also holds a check's report format and path, `where`, and for an eval its tool, output, trials, budget, prices and the server its model calls go through. Each eval needs an approval of its own. An approved eval also covers the same one with equal or lower trials, tokens and dollars; each limit is compared by itself, no limit counts as unlimited, and changed prices ask again.
 - Changelog: preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other approvals stay. preci no longer deletes or writes a file at a path that a config names.
 - Decision: a name from a server becomes part of a git command only if it is a branch by git's own rules, and a fetch of it writes no ref. Every git call of preci ignores replacement refs and the `GIT_*_PATHSPECS` variables.
+
+## While newer checks wait, the last approved set runs as a whole
+
+- Date: 2026-12-25
+- Problem: running the approved checks of the newest `.preci.yml` and leaving out the new ones let a changed, broken check pass for a new one in five ways.
+- Decision: nothing is mixed and no check is compared by name or command. While the repo's own checks on the default branch wait, the `.preci.yml` of an approved set runs as a whole. An approval and the first sight note the commit of the default branch.
+- Decision: of the sets that a person approved and the first one, the one whose commit is newest in that history counts, not the last approval in time. It holds when a set can't be read, when a commit isn't part of the default branch, when two sets don't lie on one line, after seven days of waiting, and for an org or shared checks.
+- Limit: a main version whose commands an earlier approval already covered is noted nowhere, so the set before it can be older than the last file that ran.
+- Limit: the seven days count from when this computer first saw something wait.
+- Exit test: `tests/e2e/local.rs`, the renamed check: `preci run` exits 1 and not 2, because the approved set runs and its shared `lint` fails. Part 3: the push after the merge of `add-audit` goes ahead instead of being held, `audit` does not run, the answer says that newer checks wait, and the commit gets no mark.
+- Affects: `trust.rs`, `resolve.rs`, `signoff/mod.rs`, `docs/concepts.md`.
