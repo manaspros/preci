@@ -167,7 +167,12 @@ checks:
     timeout: 20m
   test-runner:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-runner"]
+    # preci tells a check how many workers to start. These tests look at what preci sets itself, so
+    # they start without it.
+    shell: true
+    run: |
+      unset CARGO_BUILD_JOBS RUST_TEST_THREADS NEXTEST_TEST_THREADS GOMAXPROCS PYTEST_XDIST_AUTO_NUM_WORKERS VITEST_MAX_WORKERS
+      cargo test --locked --no-fail-fast -p preci-runner
     depends_on: [clippy]
     paths: ["crates/preci-runner/**"]
     timeout: 20m
