@@ -19,7 +19,32 @@ concurrency:
   group: site
 
 jobs:
+  # The install commands on the website are what people run. Nothing is published while their
+  # tests fail. All three systems: install.ps1 is only tested on Windows.
+  installers:
+    name: installers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Disable git autocrlf
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Installer tests
+        run: node --test packaging/test/installers.test.mjs
+
   deploy:
+    needs: installers
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
