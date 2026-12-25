@@ -21,7 +21,7 @@ use serde_norway::Value;
 use super::hosted::{events_of, not_a_check};
 use super::{Job, Outer, Step, WRAPPERS, Workflow, is_posix, is_setup, may_write, names_in};
 use super::{first_line, needs_github, runs, stringify_env, with_shell};
-use crate::condition::Runs;
+use crate::condition::{Facts, Runs};
 use crate::{Why, shell, verdict};
 
 mod edit;
@@ -284,14 +284,9 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
     let title = job.name.as_ref().and_then(Value::as_str).unwrap_or(id);
     let some = |value: &Option<Value>| value.as_ref().is_some_and(|v| !v.is_null());
     let writes = may_write(job.permissions.as_ref().or(workflow.permissions.as_ref()));
-    let outer = Outer {
-        writes,
-        env: BTreeMap::new(),
-        shell: None,
-        dir: None,
-    }
-    .with(&workflow.env, workflow.defaults.as_ref())
-    .with(&job.env, job.defaults.as_ref());
+    let outer = Outer::default()
+        .with(&workflow.env, workflow.defaults.as_ref())
+        .with(&job.env, job.defaults.as_ref());
 
     let on = raw["runs-on"].as_str().and_then(Computer::of_runner);
     let mut not_known = known::job(raw);
@@ -390,7 +385,7 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         match read_step(root, step, &raw["with"], &outer, &around) {
             Ok(check) => {
                 // What runs only after a failure is missed by nobody when the checks passed.
-                steps.extend(check.filter(|_| runs(step.condition.as_ref()) != Runs::No));
+                steps.extend(check.filter(|_| !only_after_a_failure(step)));
             }
             Err((acts, why)) => {
                 let named = step.run.as_deref().or(step.uses.as_deref());
@@ -484,6 +479,14 @@ fn reads_needs(job: &Value) -> bool {
     }
 }
 
+/// Whether a step runs only when something failed. What the condition says about the event or the
+/// branch doesn't count: a mark holds for every one of them.
+fn only_after_a_failure(step: &Step) -> bool {
+    let text = step.condition.as_ref().and_then(Value::as_str);
+    runs(step.condition.as_ref(), &Facts::default()) == Runs::No
+        && !text.is_some_and(|t| t.contains('.'))
+}
+
 /// The check in a step, if it has one. `Err`: whether the step does something for others, and why
 /// nothing here can stand in for it.
 fn read_step(
@@ -536,6 +539,8 @@ fn read_step(
             Why::Rewrites,
             Why::OnlyOnGitHub,
             Why::Services,
+            Why::Database,
+            Why::EndToEnd,
         ];
         if !known.contains(&reason.why) {
             return Err((true, format!("`{}`: {}", reason.line, reason.why.text())));

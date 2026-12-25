@@ -49,6 +49,8 @@
 
 ## `preci approve` is a terminal barrier, not tamper-proof
 
+Since 2026-12-25 there is a second way: see "A person says yes inside Claude Code".
+
 - Date: 2026-12-21
 - Decision: `preci approve` requires stdin and stdout to be terminals, shows a random five-word code on the controlling terminal (`/dev/tty`, `CONOUT$`) and reads the answer from it (`CONIN$`). The approval file `<state>/approvals/<input_hash>.json` is plain JSON, keyed by a hash of the check inputs plus the content of every changed file, and is not tamper-proof against a local user. Approved flags stay in the stored report as `approved` (audit trail) and do not count toward the exit code.
 - Reason: design spec §7.3 says the override "isn't tamper-proof against a determined local user, and doesn't need to be". The goal is to stop an agent working through a tool channel. Org setups rely on a server-side approval instead.
@@ -1125,7 +1127,7 @@
 - Date: 2026-12-24
 - Problem: builds and tests that an agent starts by itself were outside of the shared budget, and could still run the computer out of memory.
 - Decision: `preci -- <command>` puts one command under the protection of a check. Its streams are preci's own, so preci doesn't read the output. Only what preci measured makes a shortage, never the words of the command.
-- Decision: a shortage ends with exit code 3 and is no pass. Only a command that the rule for workflow steps knows as a check or a build runs a second time.
+- Decision: a shortage ends with exit code 3 and is no pass. Only a command that preci would run unasked itself, or a plain build that writes only its output, runs a second time. A deploy must never start twice, so whatever nobody has read gets no second try.
 - Decision: it stops the command when a shell or agent above it has ended. A killed agent leaves its shells behind, so looking at the parent alone isn't enough.
 - Decision: the part `memory` is a hook of its own and off by default, because it changes what the agent runs.
 - Decision: the hook never returns a permission decision. Claude Code checks its rules for the changed command only (tried with 2.1.358: a deny rule for the old command no longer worked). So the hook changes a command only after it has read all settings files and found no rule that could be about it. In doubt it does nothing.
@@ -1233,6 +1235,38 @@
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
 
+## Checks come from the workflows first, and from the project's own scripts for what is missing
+
+- Date: 2026-12-24
+- Problem: in 13 of 26 popular repos `preci init` found no check that runs on the laptop, and in 16 no test. The first source that gave anything won, also when all that it gave was hosted. Somebody who installed preci there pushed unchecked, and preci didn't say so.
+- Decision: a workflow that gives no lint, no type check or no unit test that runs here leaves a gap, and the scripts of the repo fill it, then the usual command of its language. This replaces "the first source that has checks wins". `.preci.yml` is still never mixed with anything.
+- Decision: reusable workflows and composite actions of the same repo are read as part of the job that calls them, up to four levels deep.
+- Decision: a value counts as real or not by its name and by itself. A phrase that denies production (`not-for-production`) is dropped before the words are judged. A known form of a key, or a random value in a variable for a secret, is held back whatever else it says.
+- Decision: end-to-end tests are never run unasked. They need a browser or the running app, and are slow. This changes what an explicit `npx playwright test` in a workflow gave before. The same holds for tests that hosted CI gives a database.
+- Decision: conditions that hold for an ordinary push don't hold a step back. Of a matrix, the leg for Linux and the stable version is taken. A step becomes several checks only for values that are names, such as packages, at most 8, and never when one of them names a release.
+- Decision: steps that only print, and installs that no check needs, are no checks. The same command in two jobs runs once.
+- Decision: more than five hosted steps are one entry for each workflow, or one for all of them with more than five workflows. The entries stay `required` with `where: remote`, because signoff must know that hosted CI checks more than this computer.
+- Decision: what looks like a check and isn't run is offered, with the text that preci could read. `--pick` takes a name, and `preci setup --agent` lists the offers, so that an agent can propose checks and the person decides.
+- Decision: a push for which nothing ran says so, for a person and for an agent. The push goes ahead.
+- Decision (2026-12-26): a file or a folder of the repo that can't be read ends the search with an error, also deep in a script or a lock file. It never turns a check that runs here into one that is only offered. Without a `.preci.yml` the push then goes ahead, says that nothing was checked and names the file. What git ignores, or knows nothing of, doesn't count: the data folder of a database is often closed to everybody else.
+- Decision: a step that only looks at files (`test -f dist/app.js`) and comes after a hosted step in its job stays hosted, and so do a part of split tests (`TEST_SHARD`), merged reports and `cargo test -- --ignored`. Here they would fail before each push, or pass and say nothing.
+- Decision: a secret that a whole workflow gets holds only the steps back that name it, and the check runs without it. A secret of a job or a step holds back what gets it, except linters.
+- Decision: a linter that would change files is run in the form that only looks, such as `npx eslint .` for `eslint . --fix`, when nothing else gives the lint.
+- Decision (2026-12-25, after two reviews): only what matches one small grammar completely runs unasked. It is a direct call of a known check tool with options from that tool's own list, a script of one `package.json` whose text is such calls joined with `&&`, or a plain install when no package acts on an install. The grammar stands in one place, `known.rs`, and every check goes through it at the end, wherever it was found.
+- Reason: before, readers for Makefiles, justfiles, Taskfiles, turbo, lefthook, pre-commit and others each judged their own format, and each skipped what it didn't understand. `$(shell ...)`, a filter with `...` or an `entry:` could then hide a deploy. Those formats are now always asked about, and their readers only collect the text to show.
+- Decision (2026-12-25): what visibly does harm is neither run nor offered, and `--pick` refuses it, also for an agent. preci looks for it at every word of the text. This is a help for the person and can miss something. The protection is the grammar.
+- Decision (2026-12-25): a test that loses a secret or a setting is an offer, and the same test from the scripts of the repo is held back too. This replaces "a secret that a whole workflow gets holds only the steps back that name it" for everything but linters, type checks and tokens of caches. A value with unusual characters is passed on exactly.
+- Decision (2026-12-25): of a matrix, a hosted entry stays whenever another leg runs another command, so that signoff asks for it.
+- Decision (2026-12-25): a driver for a database server among the dependencies, or a compose file, Prisma schema or `.env.example` that names one, turns every test into an offer. There are no exceptions. Tests that empty the database of the person who works here would be the worst thing that preci could do unasked. Linters and type checks still run.
+- Decision (2026-12-26, after four reviews): preci never says that it has shown all that an offer starts, and nothing but the grammar is ticked or saved by itself. Before, an offer counted as shown whole when preci could follow each command in it. Three reviews in a row found new ways to hide a script from that: a variable in front, a second package with the same text, a rule of a Makefile. No reader of other formats is ever complete, so the claim is gone and so is the code that worked it out. The question with ticks in `preci init` went with it.
+- Decision (2026-12-26): so that ordinary repos lose little by that, the grammar also has ordinary variables in front of a call, `cross-env`, `c8` and `nyc` from the lock file, `go build -v ./...`, and a report without a folder, such as `coverage.out`. That file must not be tracked by git, and it is either new or the report of an earlier run.
+- Decision (2026-12-25): cloud databases and the packages in the lock file count as drivers, too. A lock file is read by its own form, so that a package that another one could use, but that isn't installed, doesn't count.
+- Decision (2026-12-25): a pick needs the number of the text, also from a person. A pick is for the text that was shown. If it is another one at that moment, preci shows it again. It keeps no hash after that, because the tests of a branch are code of that branch anyway.
+- Consequence: fewer repos get a test that runs unasked, and more get one after a single yes.
+- Limit: a script in another language than shell is offered with its text, and preci doesn't understand what it does.
+- Limit: preci doesn't follow a command into the program that it starts. A unit test that opens a database with nothing in the repo that says so still runs.
+- Affects: `preci_discover`, `preci init`, `preci setup --agent`, `preci doctor`, the hooks, `docs/concepts.md`. A `.preci.yml` that exists stays as it is.
+
 ## A command that waits for approval stops every check
 
 - Date: 2026-12-25
@@ -1301,6 +1335,32 @@
 - Decision: one second try for one check. A check that ran again for memory is not run again for this, and `rerun_failed` adds none after this.
 - Limit: a file missing outside the repo, or in a folder that is missing too, stays a failure.
 - Affects: `preci_runner::RunOptions::vanished`, `preci-cli/src/gone.rs`, `Repo::knows`.
+
+## A person says yes inside Claude Code
+
+- Date: 2026-12-25
+- Problem: `preci approve` sent people from their agent to a terminal, to type a command that the agent could have started.
+- Decision: the agent starts the question and never answers it. The MCP server has two tools. `preci_waiting` returns the whole text. `preci_approve` takes that text as an argument, so the permission window of Claude Code shows it, and preci compares it with its own. Then preci asks with an MCP elicitation where no is selected. Both answers have to be yes.
+- Why two windows: the window of an elicitation shows only 3 lines of its message, whatever the size of the terminal (Claude Code 2.1.358). The permission window shows the arguments whole, but yes is selected there and its answer never reaches preci. So the first is the one to read, and the second is a yes that nobody gives by pressing Enter once too often.
+- The mark `anthropic/requiresUserInteraction` makes Claude Code ask for every call. Tried on Windows with 2.1.358 and the real preci in the modes `default`, `acceptEdits`, `plan` and `bypassPermissions`: both windows came, also with hooks that watch every event. `dontAsk` and `claude -p` refused the call. In `bypassPermissions` it also asked with hooks that allow and answer everything. Not tried: `auto`, which needs a check on Anthropic's server. The changelog first names the mark in 2.1.246, so older versions use the terminal.
+- What fits: what doesn't fit into the terminal is only seen by scrolling up. A part therefore has at most 12 lines of 72 columns, for a terminal of 24 by 80. More comes in up to 5 parts, each with both windows. A single command that is longer goes to the terminal way. A smaller terminal is not covered. Tried at 24 by 80: 15 commands came in 3 parts and each was whole on the screen.
+- Decision: a yes counts only from a program in the table `HARNESSES`, which started the server itself, with no other agent above it. Another client is one more entry, after somebody tried it. Not the variable `AI_AGENT`: anybody can set it.
+- Decision: a hook for `Elicitation` or `ElicitationResult` can answer for the person, and an agent can add one in the middle of a session. Its matcher says nothing, because preci's server can have another name. preci reads the settings and plugins before it asks and after the answer. A hook that was there is named in the first window and in the record. One that appears later makes the answer void. Many people have such hooks only to watch, so refusing always would shut them out.
+- Decision: a yes in under 2 seconds is asked about once more. A no counts for the session: asked again only with `again`, and never after three. A no in the first window doesn't reach preci, so it can't be counted.
+- Decision: what waits is read again after the yes and has to have the same hash. The text ends with a short code of that hash, because hidden secrets don't show a change. The second window has the code too, with the number of commands and as many of them as fit.
+- Decision: the person reads what the agent sends, so preci takes only its own text, character for character. Only `\r\n` for `\n` and one more line end are the same. It takes no argument but `what`, `text` and `again`, each of its own type. A review found that 40 blank lines, or one more argument with a forged end, pushed the commands off the screen (Claude Code 2.1.358).
+- Decision: what a person agrees to is shown as it is, in both windows and at a terminal. preci hides only a word that has the whole shape of a known key (its start, length and letters), of which it shows the first four characters and the length, the password in `user:password@host` of a URL, and the full lines of a private key. It never guesses from names. Two reviews found commands hidden behind `X_TOKEN=`, `--token`, `--password-command=` and `detect-secrets==`, and longer lists of names only moved the hole. A config is in the repo, where everyone can read it, so hiding protects little there. Logs and digests hide as before.
+- Decision: what a person agreed to so far counts for the whole text as it was cut. Another cut starts at the first part. Before anything is approved, preci checks that each command was in a part with a yes.
+- Decision: a no counts for each command or finding in the question, whatever it is asked about with next, also in a new run.
+- Decision: a slow `PermissionRequest` hook can change the first window while it is open (tried with 2.1.358). When the person says yes it shows what preci gets, but they may have read something else before. Such a hook is named in the second window and in the record, and one that appears while the person is asked makes the answer void. A `PreToolUse` hook changes the text before the window opens, so it is only in the record. A matcher that is a plain list of other tools doesn't count.
+- Limit: the second window has 3 rows, so with a longer list it can't show every command. Making the parts so small that it could was tried: two commands for each, and 11 commands went to a terminal. Many people have hooks for every event, so that was no help to them.
+- Decision: a word like a key is shown whole when a file in the repo or a program on the `PATH` has that name.
+- Limit: a package of a registry can have a name with the whole shape of a key. The person then sees only its start and length.
+- Decision: the record says where the yes was given, with the version and the hooks. `preci status` lists it and the next run names it once, to the agent and to the person apart. An agent isn't told of one from a terminal, so that a good push stays silent.
+- Threat model: this stops an agent that uses its tools as they are, not one that sets out to deceive. A copy of a program named `claude`, started so that nobody is above it, can answer itself. At a terminal the same agent can make a pseudo-terminal and type the code. Neither is tamper-proof, and the approval file never was.
+- Not here: `preci host trust`. It allows whatever an org's policy will say in future, on a machine that others use, and the person compares keys. That is worth a terminal.
+- Limit: a mod or a hook in the frontmatter of a skill or an agent isn't looked at. A wrapper that starts Claude Code's server for it is refused.
+- Affects: `cmd/in_harness.rs`, `cmd/question.rs`, `cmd/secrets.rs`, `cmd/answering_hooks.rs`, `given.rs`, `preci_mcp::Person`.
 
 ## A push goes ahead only for a reason that is known
 

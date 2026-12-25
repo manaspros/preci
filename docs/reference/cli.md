@@ -69,7 +69,7 @@ Local CI for coding agents: run your checks before you push.
 * `history` — Show how one test has done across runs
 * `status` — Show what is wired where and how the last run went
 * `explain` — Explain a run, a check or a guard rule in plain language
-* `approve` — Let a person approve a run's guard flags (needs a terminal)
+* `approve` — Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting
 * `init` — Detect this repo's checks and save them as `.preci.yml`
 * `setup` — Choose what preci sets up (the same as running `preci` with no command)
 * `doctor` — Check the install and fix what is wrong
@@ -274,7 +274,7 @@ Explain a run, a check or a guard rule in plain language
 
 ## `preci approve`
 
-Let a person approve a run's guard flags (needs a terminal)
+Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting
 
 **Usage:** `preci approve <RUN>`
 
@@ -292,6 +292,7 @@ Detect this repo's checks and save them as `.preci.yml`
 
 * `-y`, `--yes` — Save the detected checks as `.preci.yml` without asking
 * `--force` — Replace an existing `.preci.yml` with the detected checks
+* `--pick <NAME@NUMBER>` — Also run this check on this computer. preci lists those that it found but does not run by itself, each with the number of its text. The pick only counts for the text that was shown. Can be given several times
 * `--shared <REPO>` — Also use the shared checks of this repo, given as `owner/name` or `host/owner/name`
 
 ## `preci setup`

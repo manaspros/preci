@@ -22,7 +22,7 @@ const TEST_SKIPPED: &str = "it.skip('adds', () => { expect(1 + 1).toBe(2); });\n
 
 #[derive(Clone, Copy, Debug)]
 enum Setup {
-    /// No `.preci.yml`: preci finds `bin/ci` by itself.
+    /// No `.preci.yml`: preci finds the step of the workflow by itself.
     NoFile,
     /// The file `preci init --yes` writes.
     InitFile,
@@ -81,9 +81,30 @@ impl Env {
     }
 
     fn write_ci(&self, exit: i32) {
+        self.write_tool(&["boom"], exit);
+    }
+
+    /// The tool of the step, for `sh` and for `cmd`. It says these lines and ends.
+    fn write_tool(&self, says: &[&str], exit: i32) {
+        let lines = |end: &str, quote: &str| -> String {
+            let lines = says.iter().map(|l| format!("echo {quote}{l}{quote}{end}"));
+            lines.collect()
+        };
         write_program(
-            self.dir().join("bin/ci"),
-            format!("#!/bin/sh\necho boom\nexit {exit}\n"),
+            self.dir().join("bin/actionlint"),
+            format!("#!/bin/sh\n{}exit {exit}\n", lines("\n", "'")),
+        );
+        self.fx.write(
+            "bin/actionlint.cmd",
+            &format!("@echo off\r\n{}exit /b {exit}\r\n", lines("\r\n", "")),
+        );
+    }
+
+    /// The workflow, with one step.
+    fn write_step(&self, run: &str) {
+        self.fx.write(
+            ".github/workflows/ci.yml",
+            &format!("on: push\njobs:\n  ci:\n    steps:\n      - run: {run}\n"),
         );
     }
 
@@ -94,6 +115,11 @@ impl Env {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = preci_testkit::preci_command();
+        // A tool that preci knows, with an exit code that the test chooses.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let bin = [self.dir().join("bin")].into_iter();
+        let path = std::env::join_paths(bin.chain(std::env::split_paths(&path))).unwrap();
+        cmd.env("PATH", path);
         cmd.args(args)
             .current_dir(self.dir())
             .env("PRECI_CONFIG_DIR", self.config.path())
@@ -152,6 +178,7 @@ fn env(setup: Setup) -> Env {
         _remote: tempfile::tempdir().unwrap(),
     };
     env.write_ci(0);
+    env.write_step("actionlint");
     env.fx.write("src/sum.test.js", TEST_ON);
     if !matches!(setup, Setup::NoFile) {
         let out = env.preci(&["init", "--yes"]);
@@ -369,7 +396,7 @@ fn the_note_about_detected_checks_says_what_blocks() {
 }
 
 /// The digest must name `program`, not blame the code, and end with a command to run.
-fn assert_could_not_start(digest: &str, program: &str) {
+fn assert_could_not_start(digest: &str, program: &str, check: &str) {
     assert!(
         digest.starts_with("preci ✗ 1 of 1 check could not start"),
         "{digest}"
@@ -379,34 +406,35 @@ fn assert_could_not_start(digest: &str, program: &str) {
     assert!(!digest.contains("NEW"), "{digest}");
     assert!(!digest.contains("failed"), "{digest}");
     let last = digest.trim_end().lines().last().unwrap();
-    assert!(last.ends_with("preci run --only ci"), "{digest}");
+    let next = format!("preci run --only {check}");
+    assert!(last.ends_with(&next), "{digest}");
 }
 
 #[test]
 fn a_detected_check_whose_program_is_missing_says_so() {
-    // The CI script exists, but what it calls is not installed: the shell exits 127.
+    // What the step calls is not installed: the shell exits 127. It has to be a tool that preci
+    // knows, or preci would not run the step unasked.
     let env = env(Setup::NoFile);
-    env.fx
-        .write("bin/ci", "#!/bin/sh\npreci-no-such-tool --all\n");
+    env.write_step("zizmor .");
     env.commit("tool");
     for hook in HOOKS {
         let (code, stdout, stderr) = env.push(hook);
         // A check that did not run has not passed, so the push still waits for it.
         assert_eq!(code, blocked(hook), "{hook:?}: {stdout}{stderr}");
         if !matches!(hook, Hook::Git) {
-            assert_could_not_start(&stderr, "preci-no-such-tool");
+            assert_could_not_start(&stderr, "zizmor", "ci/zizmor");
         }
-        assert!(stderr.contains("preci-no-such-tool"), "{hook:?}: {stderr}");
+        assert!(stderr.contains("zizmor"), "{hook:?}: {stderr}");
         assert!(stderr.contains("could not start"), "{hook:?}: {stderr}");
     }
     let report: Value = serde_json::from_slice(&env.preci(&["run", "--json"]).stdout).unwrap();
     assert_eq!(
-        report["checks"][0]["not_started"]["program"], "preci-no-such-tool",
+        report["checks"][0]["not_started"]["program"], "zizmor",
         "{report}"
     );
-    let explain = text(&env.preci(&["explain", "ci"]));
+    let explain = text(&env.preci(&["explain", "ci/zizmor"]));
     assert!(
-        explain.contains("could not start") && explain.contains("Next: preci run --only ci"),
+        explain.contains("could not start") && explain.contains("Next: preci run --only ci/zizmor"),
         "{explain}"
     );
 }
@@ -424,7 +452,7 @@ fn a_check_command_that_does_not_exist_says_so() {
         );
         let out = env.preci(&["run", "--agent"]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
-        assert_could_not_start(&text(&out), "preci-no-such-tool");
+        assert_could_not_start(&text(&out), "preci-no-such-tool", "ci");
         let mut human = env.command(&["run"]);
         let human = text(&human.env("PRECI_HUMAN", "1").output().unwrap());
         assert!(human.contains("ci  could not start"), "{human}");
@@ -449,9 +477,9 @@ fn a_missing_working_folder_is_not_called_a_missing_program() {
 #[test]
 fn a_real_failure_that_mentions_a_missing_command_is_still_a_failure() {
     let env = env(Setup::NoFile);
-    env.fx.write(
-        "bin/ci",
-        "#!/bin/sh\necho 'sh: 1: vitest: not found'\necho 'AssertionError: expected 1'\nexit 1\n",
+    env.write_tool(
+        &["sh: 1: vitest: not found", "AssertionError: expected 1"],
+        1,
     );
     env.commit("red");
     let digest = text(&env.preci(&["run", "--agent"]));

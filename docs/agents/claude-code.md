@@ -21,7 +21,8 @@ preci add claude --dry-run
 - To `settings.json` in `~/.claude` (or `$CLAUDE_CONFIG_DIR`): two `PreToolUse` hooks for the
   `Bash` and `PowerShell` tools, and a `Stop` hook.
 - A skill at `skills/preci/SKILL.md`.
-- The [MCP server](../reference/mcp.md), registered with `claude mcp add`. If the `claude` command
+- The [MCP server](../reference/mcp.md), registered with `claude mcp add`. It also lets you [say yes](saying-yes.md) in
+  the session. If the `claude` command
   is not on your `PATH`, this step is skipped. `preci doctor` and `preci status` say so until you
   install it and run `preci add claude` again.
 

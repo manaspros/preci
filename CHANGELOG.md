@@ -2,10 +2,16 @@
 
 ## Unreleased
 
+- In Claude Code 2.1.246 or newer, you approve new commands and guard findings in the session. The agent asks for it, and only
+  your answer counts. Everywhere else it is `preci approve` in a terminal, as before.
+- `preci status` shows how and when each approval was given, and the next run names a new one.
 - A git that the system never let run no longer makes preci wait forever: preci ends it and starts it once more. No git
   that preci started stays behind when preci is stopped.
 - Lint, formatting and type errors that the base branch already has only warn: they don't hold a push. preci compares
   each finding with the base, and one that it can't prove old holds the push. A new column on an old line counts as new.
+- Without a `.preci.yml`, preci runs only direct calls of check tools that it knows, and package scripts that are just
+  that. Every other check is only offered, with the text that preci could read. You pick it with `--pick NAME@NUMBER`.
+  Tests of a repo with a driver for a database are only offered, too. What visibly deploys or deletes is never offered.
 - A push waits at most 25 minutes. What is not finished by then is named as not checked, and what failed holds the push.
 - `preci ci-only <check>` leaves a slow check to hosted CI. A workflow's plain `paths` filter decides which checks run.
 - A check that failed only because another check had a file there for a moment, such as a linter beside a test tool, runs

@@ -8,6 +8,7 @@
 
 use preci_agents::claude_like;
 use preci_agents::githook::{Advice, GitHookPart};
+use preci_discover::DiscoveredCheck;
 use serde_json::{Value, json};
 
 use super::setup::{self, Detection, SCREEN_PARTS};
@@ -180,7 +181,7 @@ fn person_must() -> Vec<String> {
         && let Ok(Some(pending)) = crate::trust::pending(&repo, &resolved)
     {
         steps.push(format!(
-            "Approve the shared commands of this repo ({} wait): run `preci approve policy` in a terminal. preci runs nothing before that.",
+            "Approve the shared commands of this repo ({} wait): in Claude Code, the agent calls the MCP tool preci_waiting and the person is asked there. Everywhere else they run `preci approve policy` in a terminal. preci runs nothing before that.",
             pending.count()
         ));
     }
@@ -188,6 +189,40 @@ fn person_must() -> Vec<String> {
         steps.push("Decide where CI should run. Now it runs on this laptop, then everything again on GitHub. Recommended: on this laptop, and GitHub runs only what didn't pass here. `preci hosted` shows that change and asks first. `preci hosted off` turns the workflows that only check off, for everyone on the repo.".into());
     }
     steps
+}
+
+/// Said to an agent in a repo of which nothing is checked. It may know the project better than any
+/// rule, but what runs on each push is for the person to decide.
+const CHOOSE: &str = "Nothing checks a push from this computer yet. Propose checks to the person: commands from `can_pick`, with the text in `runs`, or others that you know from this repo and that change, send and delete nothing. `runs` is what preci could read, and a command can start more than that. So read the files that it starts, show the person what each one runs, and ask. Only when they agree, save them with the command in `pick`, or write them into .preci.yml.";
+
+/// Most steps that are listed for an agent.
+const MOST_STEPS: usize = 20;
+
+/// The checks that a person can pick, and the other steps that don't run here, with the reasons.
+fn not_run_here(found: &[DiscoveredCheck]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let shown = |text: &str| preci_discover::without_keys(text);
+    let offers = preci_discover::offers(found);
+    let others = found.iter().filter_map(|c| match &c.note {
+        Some(preci_discover::Note::NotHere(n)) if !offers.iter().any(|o| o.name == c.name) => {
+            Some(json!({"name": c.name, "command": shown(&n.line), "reason": n.why.text()}))
+        }
+        _ => None,
+    });
+    let not_taken = others.take(MOST_STEPS).collect();
+    let can_pick = offers.iter().take(MOST_STEPS).map(|o| {
+        json!({
+            "name": o.name,
+            "pick": super::init::pick_command(o),
+            "command": shown(&o.command),
+            "folder": o.cwd,
+            "reason": o.why.text(),
+            "because_of": shown(&o.line),
+            "runs": o.script,
+            "note": super::init::CAN_START_MORE,
+            "kinds": o.kinds,
+        })
+    });
+    (can_pick.collect(), not_taken)
 }
 
 /// The command that comes after a finished setup.
@@ -311,6 +346,10 @@ fn overview(now: &Installed, d: &Detection) -> i32 {
     .filter_map(|(there, name)| there.then_some(name))
     .chain(d.others.iter().map(|(name, _)| *name))
     .collect();
+    let (can_pick, not_taken) = not_run_here(&d.found);
+    if d.in_repo && d.checks.is_empty() {
+        person.push(CHOOSE.to_string());
+    }
     print_json(&json!({
         "format": FORMAT,
         "ok": true,
@@ -319,6 +358,8 @@ fn overview(now: &Installed, d: &Detection) -> i32 {
             "project": d.project,
             "checks": d.checks,
             "only_in_hosted_ci": d.hosted_only,
+            "can_pick": can_pick,
+            "not_taken": not_taken,
             "agents": agents,
         },
         "parts": parts,

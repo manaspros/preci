@@ -88,7 +88,7 @@ fn refuses_without_tty() {
     assert_eq!(
         err.trim_end(),
         format!(
-            "preci approve needs a human at a terminal — ask the user to run: preci approve {id}"
+            "preci approve needs a person's yes. In Claude Code, call the MCP tool preci_waiting with what=\"{id}\", then preci_approve: the person is asked there. If those tools are missing, `preci add claude` connects them, after the person agreed to that. Everywhere else, a person runs this in a terminal of their own: preci approve {id}"
         )
     );
     // Nothing was approved: the same inputs still block.
@@ -162,7 +162,7 @@ fn approve_err(fx: &FixtureRepo, spec: &str) -> String {
     let out = preci(fx).args(["approve", spec]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = text(&out.stderr);
-    assert!(!err.contains("needs a human at a terminal"), "{err}");
+    assert!(!err.contains("needs a person's yes"), "{err}");
     err
 }
 

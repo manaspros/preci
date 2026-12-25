@@ -2552,6 +2552,7 @@ dependencies = [
  "serde_norway",
  "tempfile",
  "thiserror 2.0.21",
+ "toml_edit",
 ]
 
 [[package]]

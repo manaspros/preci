@@ -73,18 +73,22 @@ fn quoted(p: &Path) -> String {
 
 /// A stub `gh` that appends its arguments to `gh-calls.txt` next to itself.
 fn stub_gh(dir: &Path) {
+    stub(dir, "gh");
+}
+
+/// A program that does nothing but append its arguments to `<name>-calls.txt` next to itself.
+fn stub(dir: &Path, name: &str) {
     #[cfg(windows)]
     std::fs::write(
-        dir.join("gh.cmd"),
-        "@echo off\r\necho %* >> \"%~dp0gh-calls.txt\"\r\n",
+        dir.join(format!("{name}.cmd")),
+        format!("@echo off\r\necho %* >> \"%~dp0{name}-calls.txt\"\r\n"),
     )
     .unwrap();
     #[cfg(unix)]
     {
-        let path = dir.join("gh");
         preci_testkit::write_program(
-            &path,
-            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/gh-calls.txt\"\n",
+            dir.join(name),
+            format!("#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/{name}-calls.txt\"\n"),
         );
     }
 }
@@ -290,14 +294,26 @@ fn green_agent_push_leaves_the_commit_alone_and_posts_the_status() {
 /// preci understands. So a green run here is no reason to mark the commit.
 #[test]
 fn a_hosted_check_that_init_found_holds_the_mark_back() {
+    // Nobody here can say what the environments of the first one do. Of the second one a leg may
+    // be a check that runs here, and the other one still isn't.
+    for (legs, them) in [("py311, py312", "it"), ("py312, lint", "them")] {
+        hosted_legs_hold_the_mark_back(legs, them);
+    }
+}
+
+fn hosted_legs_hold_the_mark_back(legs: &str, them: &str) {
     let w = World::new(0);
+    // Not every computer has it.
+    stub(w.bin.path(), "tox");
+    stub(w.bin.path(), "actionlint");
     w.fx.write(
         ".github/workflows/ci.yml",
-        "on: push\njobs:\n  a:\n    strategy: { matrix: { toxenv: [py312, lint] } }\n    steps:\n      - run: git config --global a.b c\n      - run: npm test\n      - run: tox -e ${{ matrix.toxenv }}\n",
+        &"on: push\njobs:\n  a:\n    strategy: { matrix: { toxenv: [LEGS] } }\n    steps:\n      - run: git config --global a.b c\n      - run: npm test\n      - run: tox -e ${{ matrix.toxenv }}\n".replace("LEGS", legs),
     );
     w.fx.write(
         "package.json",
-        r#"{"scripts":{"test":"node -e \"process.exit(0)\""}}"#,
+        // A script that preci knows, so that `npm test` runs here.
+        r#"{"scripts":{"test":"actionlint"}}"#,
     );
     let out = w.preci(&["init", "--yes", "--force"]);
     assert!(out.status.success(), "{out:?}");
@@ -311,10 +327,8 @@ fn a_hosted_check_that_init_found_holds_the_mark_back() {
     let (code, out, err) = w.agent_push("claude", "git push origin main");
     assert_eq!(code, 0, "{err}");
     let said = out + &err;
-    assert!(
-        said.contains("only runs in hosted CI, so hosted CI is still needed for it"),
-        "{said}"
-    );
+    let whole = format!("only runs in hosted CI, so hosted CI is still needed for {them}. Give");
+    assert!(said.contains(&whole), "{said}");
     assert_eq!(git_out(w.dir(), &["rev-parse", "HEAD"]), before);
     w.real_push();
     w.assert_no_status_call();

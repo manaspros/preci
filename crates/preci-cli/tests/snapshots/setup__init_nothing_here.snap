@@ -2,8 +2,8 @@
 source: crates/preci-cli/tests/setup.rs
 expression: "text(&out.stdout).replace(\"\\r\\n\", \"\\n\")"
 ---
-preci found no check that it can run on this computer. Next: save the file and add your test
-command to it.
+preci found no check that it can run on this computer, so a push is not checked yet.
+Next: save the file and add your test command to it.
 
 Only hosted CI runs these:
 
@@ -16,4 +16,4 @@ The other steps are no checks, so they are not saved:
 
   1 step publishes, deploys or sends something
 
-✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: open it and add your test command, or delete the `where: remote` line of a check that can run here. Then try it: `preci run`.
+✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: open it and add your test command. Until then no push is checked. Then try it: `preci run`.

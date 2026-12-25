@@ -8,19 +8,67 @@ modes mean, and what a pass is worth. For a task, take a [guide](README.md#guide
 A check is a command. preci runs the checks that have no dependency on each other in parallel, and
 runs all of them even after one fails.
 
-preci takes the first of these that gives it checks:
+If there is a `.preci.yml`, it alone says what runs. See the [reference](reference/config.md).
+Without one, preci looks in this order:
 
-1. `.preci.yml`. See the [reference](reference/config.md).
-2. A CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci` or `mise run ci`.
-3. The `run:` steps of `.github/workflows/` that are checks. See
-   [below](#steps-of-a-workflow). It does not emulate `uses:` actions.
-4. Common scripts and conventions, such as `npm test`, a Makefile target, `cargo test`,
-   `go test ./...` or `pytest`.
+1. A CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci` or `mise run ci`. preci takes it only
+   if all that it runs can run on your computer.
+2. The `run:` steps of `.github/workflows/` that are checks, also those in reusable workflows and
+   composite actions of the same repo (`uses: ./...`). See [below](#steps-of-a-workflow). Actions of
+   others are not emulated.
+3. For each of lint, types and unit tests that is still missing: the scripts of the repo (package.json,
+   Makefile, justfile, Taskfile, mise, composer) and then the usual command of the language, such as
+   `cargo test`, `go test ./...`, `pytest` or `./gradlew test`.
+
+Wherever a command comes from, there are three answers.
+
+**What runs without asking.** Direct calls of known check tools with options that are on preci's list for that tool,
+such as `eslint .`, `tsc --noEmit`, `cargo test` or `ruff check`. Scripts of a `package.json` whose text is such a
+call, or several joined with `&&`; the same holds for their `pre` and `post` scripts and for scripts that they start.
+Plain installs from the lock file, such as `npm ci`, when no `package.json` in the repo runs a script on install.
+Ordinary variables may stand in front (`CI=1 jest`, `cross-env NODE_ENV=test jest`), and so may `c8` or `nyc`. Nothing
+else of the shell, no option that preci doesn't know, and no tool in a mode that writes files, such as `prettier
+--write`. A linter whose settings turn on `fix`, or take more settings from another file, isn't in this group either.
+Neither is a reporter that the tool doesn't bring itself, nor a report that goes anywhere but `coverage`, `reports`,
+`test-results`, `target`, `dist` or `.preci`. A report without a folder, such as `coverage.out` or `junit.xml`, is
+fine if git doesn't track that file and it is new or the report of an earlier run.
+
+**What preci asks about.** Everything else that looks like a check: a Makefile, just, Task, turbo, nx, tox, gradle,
+pre-commit, `bin/ci`, scripts in any language, and tests that need a browser or the running app. Also all tests of a
+repo that has a driver for a database server or a cloud database among its dependencies or in its lock file, such as
+`pg`, `psycopg` or `firebase-admin`: they could empty a database that you use. See [below](#checks-that-you-pick).
+
+**What it never runs and doesn't offer.** What visibly publishes, deploys, deletes or resets data, writes outside of
+the repo, installs software, uses real settings or writes over your `.env`. `preci init` names it under "These
+stay out". This search is a help for you and can miss something. What protects you is the first rule:
+nothing else runs before you say yes.
+
+### Checks that you pick
+
+`preci init` shows these checks with the text that it could read: the scripts, recipes and files that a command names.
+A command can start more than that, for example a program that starts another one. preci can't tell, so it never says
+that you have seen all of it. Look into the files before you pick one.
+
+None of them runs, is saved or is ticked by itself. preci prints a command for each:
+`preci init --yes --pick <name>@<number>`. The number stands for the text that was shown, and for nothing more.
+
+`preci setup --agent` lists the same for an agent under `can_pick`, and the steps that were not taken under
+`not_taken`. The agent can propose checks. You decide.
+
+A pick is for the text that was shown. Without the number, or if the text is another one by then, preci picks nothing
+and shows it again. Later changes don't ask again, because the tests of a branch are code of that branch anyway.
+
+A command that visibly does harm can't be picked: `--pick` says which part it is. If you want it all the same, write
+it into `.preci.yml` by hand. A pick changes where a check runs. What you wrote into its entry, such as
+`paths` or `timeout`, stays.
+
+If nothing can run here, preci says that pushes are not checked: in the setup, in `preci init`, in
+`preci doctor` and at each push.
 
 ### Steps of a workflow
 
-Workflow steps are written for a machine that is thrown away. preci runs a step on your computer only if it knows every
-command in it, and each one is a check or does no harm. All others get `where: remote`: only hosted CI runs them.
+Workflow steps are written for a machine that is thrown away. The rule above
+holds for each step. A step that doesn't run here gets `where: remote`: only hosted CI runs it.
 [Which steps run here, and why](guides/github-actions.md#why-a-step-stays-on-github)
 
 A workflow that only starts for some files (`on.push.paths`) gives that list to its checks here, as
@@ -149,7 +197,7 @@ repo and writes none of its files to a working folder.
 The shared checks run on your computer as you. preci shows them and asks a person once, before the
 first run and when a command is new. If the history of the central repo no longer contains the version
 you use, someone rewrote it or another repo took its name. preci then keeps the old version until a
-person agrees with `preci approve policy`.
+person [agrees](agents/saying-yes.md).
 
 An [org server](getting-started/org-self-host.md) is optional. If a repo names one, its signed policy
 counts instead of `shared`, and preci says so.
@@ -412,11 +460,10 @@ out of the commit. `preci explain
 
 ## Approving a guard finding
 
-An approval is only needed when the guard blocks. A person runs `preci approve <run>` in a terminal and types back a code that preci shows there.
-The approval covers only that exact state of the repo.
+An approval is only needed when the guard blocks. In Claude Code a person says yes in the session. Everywhere else they run
+`preci approve <run>` in a terminal and type back a code. The approval covers only that exact state of the repo.
 
-This stops an agent that runs commands without a terminal. The approval file is not tamper-proof
-against a local user who writes it by hand.
+[Saying yes](agents/saying-yes.md) shows both ways, and what they don't stop.
 
 ## Flaky history
 

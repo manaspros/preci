@@ -63,18 +63,18 @@ fn has_flag(words: Option<&[String]>, flags: &[&str]) -> bool {
 }
 
 /// Where settings can be.
-struct Places {
+pub(super) struct Places {
     /// The settings in these folders and in all above them count.
     folders: Vec<PathBuf>,
     /// `~/.claude`, or what stands for it.
-    settings: Vec<PathBuf>,
+    pub settings: Vec<PathBuf>,
 }
 
 impl Places {
     /// What the system says and what this process says. When Claude Code is above it, also what that
     /// one says: nothing typed in a command can change its folder and its environment. A system that
     /// doesn't show the environment leaves that of this process, which comes from there.
-    fn here(dir: &Path) -> Result<Places, String> {
+    pub fn here(dir: &Path) -> Result<Places, String> {
         let project = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
         let settings = [
             config_dir_var().map(PathBuf::from),
@@ -125,6 +125,28 @@ impl Places {
     }
 }
 
+/// All settings that count in `dir`, each with its name, and where they were looked for. The reason when
+/// there are some that can't be read.
+pub(super) fn settings_in(dir: &Path) -> Result<(Places, Vec<(String, Value)>), String> {
+    let places = Places::here(dir)?;
+    let mut found = Vec::new();
+    let mut files = settings_files(&places);
+    files.sort();
+    files.dedup();
+    let files = files.iter().map(|file| policies::file(file));
+    for (name, text) in files.chain(policies::places()) {
+        let broken = || format!("the settings in {name} can't be read");
+        if let Some(text) = text.map_err(|()| broken())? {
+            let settings: Value = serde_json::from_str(&text).map_err(|_| broken())?;
+            found.push((name, settings));
+        }
+    }
+    if places.has_claude() {
+        found.extend(wsl::policies()?);
+    }
+    Ok((places, found))
+}
+
 /// A deny or ask rule about commands.
 struct Rule {
     commands: Vec<Pattern>,
@@ -148,23 +170,8 @@ pub(super) struct Rules {
 impl Rules {
     /// All rules that count in `dir`. The reason when there are settings that can't be read.
     pub fn here(dir: &Path) -> Result<Rules, String> {
-        let places = Places::here(dir)?;
+        let (_, found) = settings_in(dir)?;
         let mut rules = Rules::default();
-        let mut found = Vec::new();
-        let mut files = settings_files(&places);
-        files.sort();
-        files.dedup();
-        let files = files.iter().map(|file| policies::file(file));
-        for (name, text) in files.chain(policies::places()) {
-            let broken = || format!("the settings in {name} can't be read");
-            if let Some(text) = text.map_err(|()| broken())? {
-                let settings: Value = serde_json::from_str(&text).map_err(|_| broken())?;
-                found.push((name, settings));
-            }
-        }
-        if places.has_claude() {
-            found.extend(wsl::policies()?);
-        }
         for (name, settings) in found {
             rules
                 .add(&settings, &name)

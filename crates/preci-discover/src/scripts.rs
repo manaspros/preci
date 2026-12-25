@@ -34,25 +34,30 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
                 } else {
                     argv(&[pm, "run", name])
                 };
-                let reason = crate::package::held_back(root, None, &run.join(" "));
-                let mut def = make_def(run, false, kind);
-                if reason.is_some() {
-                    def.r#where = Where::Remote;
-                }
                 out.push(DiscoveredCheck {
                     name: name.to_string(),
-                    def,
+                    def: make_def(run, false, kind),
                     source: Source::Scripts,
-                    note: reason.map(Note::NotHere),
+                    note: None,
                     origin: format!("package.json#scripts.{name}"),
                 });
             }
         }
     }
+    // What each of these runs is read, through every level.
+    let judged = |mut out: Vec<DiscoveredCheck>| {
+        for check in &mut out {
+            let command = check.def.run.join(" ");
+            if let Some(reason) = crate::shows::held_back(root, None, &command) {
+                check.def.r#where = Where::Remote;
+                check.note = Some(Note::NotHere(reason));
+            }
+        }
+        Ok(out)
+    };
     if !out.is_empty() {
-        return Ok(out);
+        return judged(out);
     }
-
     for makefile in ["Makefile", "makefile", "GNUmakefile"] {
         let Some(text) = read_optional(root, makefile)? else {
             continue;
@@ -71,16 +76,16 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
         break;
     }
     if !out.is_empty() {
-        return Ok(out);
+        return judged(out);
     }
 
     taskfile(root, &mut out)?;
     if !out.is_empty() {
-        return Ok(out);
+        return judged(out);
     }
     lefthook(root, &mut out)?;
     if !out.is_empty() {
-        return Ok(out);
+        return judged(out);
     }
     if is_file(root, ".pre-commit-config.yaml") {
         out.push(DiscoveredCheck {
@@ -95,11 +100,11 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
             origin: ".pre-commit-config.yaml".to_string(),
         });
     }
-    Ok(out)
+    judged(out)
 }
 
 /// The script `npm init` writes, which only prints an error. It is not a test suite.
-fn is_placeholder(command: &str) -> bool {
+pub(crate) fn is_placeholder(command: &str) -> bool {
     command.contains("no test specified")
 }
 
@@ -164,10 +169,11 @@ fn lefthook(root: &Path, out: &mut Vec<DiscoveredCheck>) -> Result<(), DiscoverE
         return Ok(());
     };
     let has_commands = |hook: &str| {
-        doc.get(hook)
-            .and_then(|h| h.get("commands").or_else(|| h.get("scripts")))
-            .and_then(|c| c.as_mapping())
-            .is_some_and(|c| !c.is_empty())
+        let own = doc.get(hook);
+        ["commands", "scripts", "jobs"].iter().any(|key| {
+            let all = own.and_then(|h| h.get(*key));
+            all.is_some_and(|c| c.as_mapping().is_some() || c.as_sequence().is_some())
+        })
     };
     for hook in ["pre-push", "pre-commit"] {
         if has_commands(hook) {

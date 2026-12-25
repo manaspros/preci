@@ -1,8 +1,10 @@
 //! `preci init` leaves steps out of `.preci.yml` that are no checks. A check that only hosted CI runs
 //! has to stay in it: without it, signoff takes the commit for fully checked.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::discover;
 use preci_testkit::fixture;
 
 #[test]
@@ -101,14 +103,14 @@ fn a_check_that_looks_like_something_else_is_not_left_out() {
         "echo \"$(pytest)\"",
         "cat <(pytest)",
         "echo x | sh",
-        "npm ci && $CMD",
-        "npm ci || exit 1",
-        "npm ci; ./x",
+        "cargo fetch && $CMD",
+        "cargo fetch || exit 1",
+        "cargo fetch; ./x",
         "git fetch\ntest -z \"$(git log --oneline origin/main..HEAD --grep fixup)\"",
         "git diff --exit-code",
         "git diff --quiet || exit 1",
         "git submodule foreach pytest",
-        "git submodule foreach 'npm test'",
+        "git submodule foreach 'cargo test'",
         "echo ok\npython - <<PY\nassert 1\nPY",
         "docker compose up --exit-code-from tests",
         "docker run x pytest",
@@ -139,7 +141,8 @@ fn a_check_that_looks_like_something_else_is_not_left_out() {
     let fx = fixture("empty");
     fx.write(".github/workflows/checks.yml", &text);
     let checks = discover(&fx.repo).unwrap();
-    assert_eq!(checks.len(), steps.len());
+    let names: Vec<_> = checks.iter().map(|c| &c.name).collect();
+    assert_eq!(checks.len(), steps.len(), "{names:?}");
     let lost: Vec<_> = checks
         .iter()
         .zip(&steps)

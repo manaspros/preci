@@ -348,6 +348,11 @@ pub fn status(args: StatusArgs) -> i32 {
         }),
     };
 
+    let approvals = repo.as_ref().map_or_else(Vec::new, |repo| {
+        let shared = crate::resolve::shared_of(repo).ok().flatten();
+        crate::given::all(repo, shared.as_ref())
+    });
+
     if args.json {
         let parts_json: Vec<_> = parts
             .iter()
@@ -382,6 +387,10 @@ pub fn status(args: StatusArgs) -> i32 {
                 "on_default_branch": s.waits_for.is_none(), "last": s.last})),
             "hosted_off": hosted_off.as_ref().map(super::hosted::Off::names).unwrap_or_default(),
             "waiting_for_approval": waiting,
+            "approvals": approvals
+                .iter()
+                .map(|g| json!({"at": g.at, "what": g.what, "how": g.how}))
+                .collect::<Vec<_>>(),
             "last_run": last_json,
             "running_now": here_now()
                 .iter()
@@ -452,6 +461,16 @@ pub fn status(args: StatusArgs) -> i32 {
         println!(
             "  approval: {} from the policy or .preci.yml must be approved by a person before anything runs.",
             count_of(waiting, "command")
+        );
+    }
+    const SHOWN: usize = 3;
+    for given in approvals.iter().take(SHOWN) {
+        println!("  {given}");
+    }
+    if approvals.len() > SHOWN {
+        println!(
+            "  {} more. Run `preci status --json` to see all.",
+            count_of(approvals.len() - SHOWN, "older approval")
         );
     }
     if let Some(p) = &settings_problem {

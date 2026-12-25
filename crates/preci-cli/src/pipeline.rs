@@ -1170,6 +1170,13 @@ impl Ctx<'_> {
                 ));
             }
         }
+        let news = match self.opts.at {
+            None => {
+                let shared = crate::resolve::shared_of(self.repo).ok().flatten();
+                crate::given::news(self.repo, shared.as_ref(), self.opts.agent)
+            }
+            Some(_) => Vec::new(),
+        };
         let checks: Vec<CheckResult> = ran
             .into_iter()
             .map(|r| CheckResult {
@@ -1215,6 +1222,7 @@ impl Ctx<'_> {
                     lines.insert(0, NO_FILES_ID.to_string());
                 }
                 lines.extend(left_alone.iter().cloned());
+                lines.extend(news.iter().cloned());
                 lines
             },
             worktree: (self.opts.at.is_none()).then(|| crate::fix::state::key(&self.repo.root)),
@@ -1243,6 +1251,7 @@ impl Ctx<'_> {
         notes.extend(self.remarks.ran_anyway(&report.checks));
         // The human view shows `notes`, the agent's shows `checks_notes`.
         notes.extend(left_alone);
+        notes.extend(news);
         let exit_code = report.exit_code();
         save_report(
             &self.run_dir,

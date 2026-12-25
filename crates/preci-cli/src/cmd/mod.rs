@@ -8,6 +8,7 @@ use preci_core::git::Repo;
 
 pub mod add;
 mod agent_setup;
+mod answering_hooks;
 pub mod approve;
 pub mod ci;
 pub mod ci_only;
@@ -20,6 +21,7 @@ pub mod history;
 pub mod hook;
 pub mod host;
 pub mod hosted;
+mod in_harness;
 pub mod init;
 pub mod log;
 pub mod login;
@@ -31,11 +33,13 @@ pub mod policy;
 pub mod policy_workflows;
 pub mod propose;
 pub mod quarantine;
+mod question;
 mod refused;
 mod rules;
 pub mod run;
 mod run_command;
 pub mod search;
+mod secrets;
 pub mod setup;
 pub mod signoff;
 pub mod stats;
@@ -93,7 +97,7 @@ pub enum Commands {
     Status(status::StatusArgs),
     /// Explain a run, a check or a guard rule in plain language.
     Explain(explain::ExplainArgs),
-    /// Let a person approve a run's guard flags (needs a terminal).
+    /// Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting.
     Approve(approve::ApproveArgs),
     /// Detect this repo's checks and save them as `.preci.yml`.
     Init(init::InitArgs),

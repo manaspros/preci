@@ -60,6 +60,9 @@ struct State {
     broken: Option<Broken>,
     /// A version whose history doesn't continue the one in use. It waits for a person.
     replaced: Option<String>,
+    /// The last version of another history that a person agreed to: when, which, how.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted: Option<(String, String, crate::given::Via)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,7 +136,7 @@ pub(crate) fn replaced(name: &RepoName) -> Option<Replaced> {
 }
 
 /// Use the version that [`replaced`] named. Only for a person who said so.
-pub(crate) fn accept(name: &RepoName, to: &str) -> Result<()> {
+pub(crate) fn accept(name: &RepoName, to: &str, via: crate::given::Via) -> Result<()> {
     let dir = dir_of(name)?;
     let _lock = locked(&dir, Instant::now() + LIMIT)?;
     let mut state = load(&dir);
@@ -142,7 +145,39 @@ pub(crate) fn accept(name: &RepoName, to: &str) -> Result<()> {
     }
     take(&dir, &mut state, to)?;
     state.replaced = None;
+    state.accepted = Some((crate::approvals::now(), to.to_string(), via));
     save(&dir, &state)
+}
+
+/// When a person agreed to another history of `name`, to which version and how.
+pub(crate) fn accepted(name: &RepoName) -> Option<(String, String, crate::given::Via)> {
+    load(&dir_of(name).ok()?).accepted
+}
+
+/// The version of `name` in use.
+pub(crate) fn in_use(name: &RepoName) -> Option<String> {
+    Some(load(&dir_of(name).ok()?).copy?.commit)
+}
+
+/// Who made this version of `name`, and when: `"Ana" on 2026-12-20`.
+pub(crate) fn author(name: &RepoName, commit: &str) -> Option<String> {
+    author_of(git(&dir_of(name).ok()?.join("repo.git")), commit, None)
+}
+
+/// The same for the last change of `path` up to `commit`, with a git that knows the repo.
+pub(crate) fn author_of(mut git: Command, commit: &str, path: Option<&str>) -> Option<String> {
+    git.args([
+        "log",
+        "-1",
+        "--format=%cs %an",
+        "--end-of-options",
+        commit,
+        "--",
+    ]);
+    let said = said(git.args(path)).ok()?;
+    let (day, name) = said.trim().split_once(' ')?;
+    let name: String = name.chars().take(40).collect();
+    Some(format!("{name:?} on {day}"))
 }
 
 /// Delete the copy. One that waits for a person because of another history stays: without it,
@@ -766,7 +801,7 @@ fn describe(name: &RepoName, state: State) -> Current {
     }
     let why = match (&state.replaced, &state.broken, &state.unreachable) {
         (Some(_), ..) => Some(format!(
-            "{name} has another history now, which a person has to agree to. Run `preci approve policy`"
+            "{name} has another history now, which a person has to agree to. In Claude Code, call the MCP tool preci_waiting. Everywhere else, they run `preci approve policy`"
         )),
         (_, Some(_), _) => Some(format!(
             "the newest version of {name} can't be used. Run `preci doctor`"

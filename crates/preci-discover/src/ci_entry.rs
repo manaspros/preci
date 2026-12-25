@@ -1,18 +1,30 @@
 //! The repo's own CI entry point: `bin/ci`, `make ci`, `npm run ci`, `just ci`, `mise run ci`.
 //!
-//! The first one that exists wins and becomes a single check named `ci`.
+//! The first one that exists wins and becomes a single check named `ci`, if all that it runs can run
+//! here. Otherwise it is only offered, and the other places are looked at.
 
 use std::path::Path;
 
-use preci_core::config::CheckKind;
+use preci_core::config::{CheckKind, Where};
 
 use crate::{
-    DiscoverError, DiscoveredCheck, Source, argv, defines_target, is_file, make_def,
-    package_manager, read_optional,
+    DiscoverError, DiscoveredCheck, NotHere, Note, Source, argv, defines_target, is_file, make_def,
+    package_manager, read_optional, shows,
 };
 
 pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
-    Ok(find(root)?.into_iter().collect())
+    let Some(mut check) = find(root)? else {
+        return Ok(vec![]);
+    };
+    if let Some(reason) = shows::held_back(root, None, &check.def.run.join(" ")) {
+        check.def.r#where = Where::Remote;
+        // Hosted CI may not run it either, so nobody has to wait for it.
+        check.note = Some(Note::NotHere(NotHere {
+            is_check: false,
+            ..reason
+        }));
+    }
+    Ok(vec![check])
 }
 
 fn find(root: &Path) -> Result<Option<DiscoveredCheck>, DiscoverError> {
@@ -38,9 +50,6 @@ fn find(root: &Path) -> Result<Option<DiscoveredCheck>, DiscoverError> {
         && crate::scripts::package_scripts(&text, "package.json")?
             .iter()
             .any(|(name, _)| name == "ci")
-        // One that changes files is no entry point. The steps and scripts behind it are looked at
-        // one by one.
-        && crate::package::held_back(root, None, "npm run ci").is_none()
     {
         let pm = package_manager(root);
         return Ok(Some(found(&[pm, "run", "ci"], "package.json#scripts.ci")));

@@ -36,8 +36,8 @@ stranger's pull request: if you check it out and run `preci run`, its commands r
 | `.preci.yml` on the base branch, when a command is new | yes, in a repo with a remote |
 | [shared checks](concepts.md#shared-checks) or an org's policy | yes, before the first run and for each new command |
 
-While something waits for an answer, nothing runs. A person agrees with `preci approve policy` in a terminal and types
-back a code. An agent can't.
+While something waits for an answer, nothing runs. A person [says yes](agents/saying-yes.md), in Claude Code or in a
+terminal. An agent can't.
 
 ## What it writes
 
