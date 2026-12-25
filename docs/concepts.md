@@ -425,10 +425,23 @@ turns it off and deletes the history of this repo.
 
 | Level | How a local pass reaches the PR | What it proves |
 |---|---|---|
-| `signoff` | A `Preci-Verified:` commit trailer and a `preci` commit status posted with your `gh` login | Only that the person who pushed says the checks passed. It is an honor system. |
+| `signoff` | A `preci` commit status posted with your `gh` login | Only that the person who pushed says the checks passed. It is an honor system. |
 | `verified` | `preci verify` checks a clean copy of the commit and signs the result. Your [org server](getting-started/org-self-host.md) checks the signature and posts `preci/verified`. | Who claimed which result, for which commit, with which approved checks. Not that the run was honest: the developer controls the computer. |
 
-How to use the first is in [Stop paying twice](guides/ci-cost.md#stop-paying-twice).
+How to use them is in [Stop paying twice](guides/ci-cost.md#stop-paying-twice).
+
+With signoff on (`preci add signoff`), a push gets the status if every required check passed or wasn't
+needed, and the checks ran with exactly the files of the commit. Files that are new and not ignored
+count as uncommitted. It needs the `gh` CLI and a GitHub remote.
+
+`preci hosted` is on the same level. It lets GitHub skip the jobs whose checks passed here, for one
+commit at a time. The mark is a repo variable `PRECI_PASSED_<commit>`, which each job looks up in its
+`if:`. Everyone who can write to the repo can set it. preci deletes marks after 3 days and keeps at
+most 300. A mark that is gone means that GitHub runs the job.
+
+One case is not covered: you run a skipped job again by hand on GitHub and it fails, and then a new
+event starts the workflow for the same commit, such as a pull request that is opened later. GitHub
+then skips the job again. Push a fix, and the new commit is checked as always.
 
 ## Other limits
 

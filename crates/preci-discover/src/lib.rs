@@ -25,6 +25,8 @@ pub mod typed;
 mod verdict;
 mod workflows;
 
+pub use workflows::{hosted, skip};
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

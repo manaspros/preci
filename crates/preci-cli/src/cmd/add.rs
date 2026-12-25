@@ -200,7 +200,13 @@ pub fn remove_cmd(args: RemoveArgs) -> i32 {
         return super::agent_setup::remove(&args.parts, args.yes);
     };
     match find_part("remove", &name) {
-        Ok(part) => show(&part.remove(args.dry_run)),
+        Ok(part) => {
+            let code = show(&part.remove(args.dry_run));
+            if part.name == "git-hook" && !args.dry_run {
+                super::hosted::warn_without_hook();
+            }
+            code
+        }
         Err(code) => code,
     }
 }
@@ -212,7 +218,6 @@ fn dry_run_note(add_cmd: &str) -> String {
 /// About a project install, whose files call preci by its name.
 pub(crate) const NOT_ON_PATH: &str = "`preci` is not on your PATH, so the hooks of this project do nothing here. Add the folder of the preci program to PATH, then start Claude Code again.";
 pub(crate) const CODEX_STEP: &str = "Codex: open Codex and run /hooks to review and trust preci's hooks. It runs them only after that.";
-pub(crate) const SIGNOFF_STEP: &str = "Signoff: your CI workflow needs a small snippet to skip commits preci verified. Print it with `preci signoff`.";
 
 // ---------------------------------------------------------------------------------------------
 // claude, codex, git-hook
@@ -574,10 +579,9 @@ pub(crate) fn add_signoff(opts: AddOpts) -> PartOutcome {
             let tail = if opts.dry_run {
                 dry_run_note("preci add signoff")
             } else {
-                out.next_steps.push(SIGNOFF_STEP.into());
                 "\npreci: signoff is on. Undo it any time with `preci remove signoff`.".into()
             };
-            // The workflow snippet, then the closing line, printed as one block.
+            // What it does, then the closing line, printed as one block.
             out.message = format!("{}{tail}", add_text());
             out
         }

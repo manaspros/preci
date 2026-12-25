@@ -26,6 +26,9 @@ This document contains the help content for the `preci` command-line program.
 * [`preci doctor`↴](#preci-doctor)
 * [`preci add`↴](#preci-add)
 * [`preci remove`↴](#preci-remove)
+* [`preci hosted`↴](#preci-hosted)
+* [`preci hosted off`↴](#preci-hosted-off)
+* [`preci hosted on`↴](#preci-hosted-on)
 * [`preci signoff`↴](#preci-signoff)
 * [`preci login`↴](#preci-login)
 * [`preci logout`↴](#preci-logout)
@@ -72,7 +75,8 @@ Local CI for coding agents: run your checks before you push.
 * `doctor` — Check the install and fix what is wrong
 * `add` — Add a part of preci: a coding agent, a git hook, shared checks and more
 * `remove` — Undo `preci add`
-* `signoff` — Print the workflow snippet that skips CI for commits preci verified
+* `hosted` — Show what GitHub Actions does for this repo, and turn the workflows that only check off or on
+* `signoff` — Say what the commit status `preci` is, or post it for HEAD
 * `login` — Connect this computer to your org's preci server
 * `logout` — Disconnect this computer from your org's preci server
 * `verify` — Run the approved checks on a clean copy of a commit and send the signed result
@@ -347,16 +351,44 @@ Undo `preci add`
 * `--parts <PARTS>` — With `--agent`: the parts to remove, comma-separated. Without `--yes` nothing changes
 * `--yes` — With `--agent --parts`: remove them
 
+## `preci hosted`
+
+Show what GitHub Actions does for this repo, and turn the workflows that only check off or on
+
+**Usage:** `preci hosted [OPTIONS] [COMMAND]`
+
+###### **Subcommands:**
+
+* `off` — Turn the workflows that only check off on GitHub, for everyone. Asks first
+* `on` — Turn the workflows on again that preci turned off
+
+###### **Options:**
+
+* `--undo` — Take back what preci changed in the workflow files
+* `--agent` — Print the plan and the change as JSON, and ask nothing
+* `-y`, `--yes` — Write the change of the files without asking. An agent can do that only on a branch
+
+## `preci hosted off`
+
+Turn the workflows that only check off on GitHub, for everyone. Asks first
+
+**Usage:** `preci hosted off`
+
+## `preci hosted on`
+
+Turn the workflows on again that preci turned off
+
+**Usage:** `preci hosted on`
+
 ## `preci signoff`
 
-Print the workflow snippet that skips CI for commits preci verified
+Say what the commit status `preci` is, or post it for HEAD
 
 **Usage:** `preci signoff [OPTIONS]`
 
 ###### **Options:**
 
-* `--post` — Post the `preci` commit status for HEAD from the latest run of its files instead of printing the snippet
-* `--clear` — Take the `Preci-Verified` line off the last commit, so that hosted CI checks it
+* `--post` — Post the `preci` commit status for HEAD from the latest run of its files instead of saying what signoff is
 * `--remote <REMOTE>` — The remote whose GitHub repo gets the status. Default: where `git push` goes from the current branch, else `origin`
 * `--wait-remote <SHA>` — Post the status for this commit instead of HEAD, after waiting (up to 2 minutes) for the remote to have it. Started by the push hooks
 

@@ -19,6 +19,7 @@ pub mod fix;
 pub mod history;
 pub mod hook;
 pub mod host;
+pub mod hosted;
 pub mod init;
 pub mod log;
 pub mod login;
@@ -107,7 +108,9 @@ pub enum Commands {
     /// Entry points that coding agents call.
     #[command(hide = true)]
     Hook(hook::HookArgs),
-    /// Print the workflow snippet that skips CI for commits preci verified.
+    /// Show what GitHub Actions does for this repo, and turn the workflows that only check off or on.
+    Hosted(hosted::HostedArgs),
+    /// Say what the commit status `preci` is, or post it for HEAD.
     Signoff(signoff::SignoffArgs),
     /// Connect this computer to your org's preci server.
     Login(login::LoginArgs),
@@ -167,6 +170,7 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Add(args) => add::add(args),
         Commands::Remove(args) => add::remove_cmd(args),
         Commands::Hook(args) => hook::hook(args),
+        Commands::Hosted(args) => hosted::hosted(args),
         Commands::Signoff(args) => signoff::signoff(args),
         Commands::Login(args) => login::login(args),
         Commands::Logout => login::logout(),

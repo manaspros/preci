@@ -381,6 +381,7 @@ pub fn effective(
                 Vec::new()
             },
             hosted: merge.hosted,
+            hosted_pull_requests: base.hosted_pull_requests,
             shared: base.shared.clone(),
             disabled: disabled_by(&off),
             mode_set: Some(mode),
@@ -862,7 +863,7 @@ impl<'a> Merge<'a> {
             }
             // A policy file may name a job that only some repos list.
             for job in check.def.replaces.iter().filter(|_| is_repo) {
-                if !self.job_owners.contains_key(job) {
+                if !self.job_owners.contains_key(job) && !crate::config::names_a_step(job) {
                     self.broken.push(format!(
                         "{file}: check `{name}` replaces `{job}`, which neither this file nor the policy above it lists under `hosted`. Add the job there or remove it from `replaces`, then run `{command}`."
                     ));

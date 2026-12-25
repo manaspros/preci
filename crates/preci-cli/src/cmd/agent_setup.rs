@@ -28,9 +28,7 @@ fn changes(part: &str) -> &'static str {
         "guard" => "a setting of preci itself; no file of yours",
         "codex" => "hooks.json and the MCP server in config.toml, both in ~/.codex",
         "git-hook" => "the pre-push hook of this repo",
-        "signoff" => {
-            "a setting of preci itself; passing commits then get a trailer and a GitHub status"
-        }
+        "signoff" => "a setting of preci itself; passing commits then get a GitHub status",
         "flaky" => "a setting of preci itself; no file of yours",
         "copilot" => "hooks for the Copilot CLI in ~/.copilot",
         "cursor" => "hooks for Cursor in ~/.cursor",
@@ -84,7 +82,7 @@ fn why(part: &str, d: &Detection, recommended: bool) -> String {
             yes("another tool has the pre-push hook here, so a person adds preci's line to it")
         }
         "git-hook" => yes("only inside a git repo"),
-        "signoff" => yes("only when the person wants hosted CI to skip commits that passed here"),
+        "signoff" => yes("only when the person wants a commit status on GitHub after a pass here"),
         "copilot" if d.copilot => yes("the Copilot CLI is installed; this part is a beta"),
         "copilot" => yes("the Copilot CLI was not found"),
         "cursor" if d.cursor => yes("Cursor is installed; this part is a beta"),
@@ -185,6 +183,9 @@ fn person_must() -> Vec<String> {
             "Approve the shared commands of this repo ({} wait): run `preci approve policy` in a terminal. preci runs nothing before that.",
             pending.count()
         ));
+    }
+    if super::hosted::undecided(&repo) {
+        steps.push("Decide where CI should run. Now it runs on this laptop, then everything again on GitHub. Recommended: on this laptop, and GitHub runs only what didn't pass here. `preci hosted` shows that change and asks first. `preci hosted off` turns the workflows that only check off, for everyone on the repo.".into());
     }
     steps
 }

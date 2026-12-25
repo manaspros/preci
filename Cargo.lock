@@ -2438,6 +2438,7 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "axum",
+ "base64 0.23.1",
  "clap",
  "console",
  "dialoguer",

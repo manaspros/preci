@@ -1,9 +1,7 @@
-//! `preci signoff`: print the signoff workflow snippet and the trust note, or with `--post`
-//! post the `preci` commit status for HEAD, or with `--clear` take the trailer off.
+//! `preci signoff`: say what signoff is, or with `--post` post the `preci` commit status for HEAD.
 //!
-//! The trailer and the status normally run from the push hooks, through
-//! `preci_agents::signoff::{maybe_add_trailer, post_status}`. A status can only be posted for a
-//! commit GitHub has, which is after the push, so the hooks start a detached
+//! The status normally comes from the push hooks. It can only be posted for a commit GitHub has,
+//! which is after the push, so the hooks start a detached
 //! `preci signoff --post --wait-remote <sha> --remote <remote>` that waits for the commit to
 //! reach the remote and then posts. It never blocks the push; failures go to `hook-errors.log`.
 
@@ -11,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use preci_agents::signoff::{
-    Mark, OffOutcome, StatusOutcome, WhyNot, add_text, default_push_remote, mark_of, post_status,
-    short_sha, take_mark_off, why_not,
+    StatusOutcome, WhyNot, add_text, default_push_remote, post_status, short_sha, why_not,
 };
 use preci_core::git::Repo;
 use preci_core::proc::command;
@@ -25,12 +22,9 @@ pub(crate) const POLL_FOR: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Args, Debug)]
 pub struct SignoffArgs {
-    /// Post the `preci` commit status for HEAD from the latest run of its files instead of printing the snippet.
+    /// Post the `preci` commit status for HEAD from the latest run of its files instead of saying what signoff is.
     #[arg(long)]
     pub post: bool,
-    /// Take the `Preci-Verified` line off the last commit, so that hosted CI checks it.
-    #[arg(long, conflicts_with = "post")]
-    pub clear: bool,
     /// The remote whose GitHub repo gets the status. Default: where `git push` goes from the
     /// current branch, else `origin`.
     #[arg(long)]
@@ -42,7 +36,7 @@ pub struct SignoffArgs {
 }
 
 pub fn signoff(args: SignoffArgs) -> i32 {
-    if !args.post && !args.clear {
+    if !args.post {
         print!("{}", add_text());
         return 0;
     }
@@ -51,9 +45,6 @@ pub fn signoff(args: SignoffArgs) -> i32 {
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
         Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
     };
-    if args.clear {
-        return clear(&repo);
-    }
     let waiting = args.wait_remote.is_some();
     // A waiting run has no terminal: its failures are written to the hook error log.
     let problem = |message: String| {
@@ -104,31 +95,6 @@ pub fn signoff(args: SignoffArgs) -> i32 {
             0
         }
         Err(e) => problem(e.to_string()),
-    }
-}
-
-/// `preci signoff --clear`.
-fn clear(repo: &Repo) -> i32 {
-    match mark_of(repo, "HEAD") {
-        Ok(Mark::None) => {
-            println!("preci: the last commit has no `Preci-Verified:` line. Nothing was changed.");
-            return 0;
-        }
-        Ok(Mark::Current | Mark::Old) => {}
-        Err(e) => return fail(e.to_string()),
-    }
-    match take_mark_off(repo, &[], true) {
-        Ok(OffOutcome::Off) => {
-            println!(
-                "preci: took the `Preci-Verified:` line off the last commit. To send it, run `git push`."
-            );
-            0
-        }
-        Ok(OffOutcome::Pushed) => fail(
-            "the last commit is already on a remote, so preci leaves it alone. To have hosted CI check it, put an empty commit on top: `git commit --allow-empty -m \"Run CI\"`.",
-        ),
-        Ok(OffOutcome::Stuck(how)) => fail(format!("{how}.")),
-        Err(e) => fail(e.to_string()),
     }
 }
 
