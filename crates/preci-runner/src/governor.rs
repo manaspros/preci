@@ -492,7 +492,7 @@ mod tests {
             "PRECI_SET" => Some("CARGO_BUILD_JOBS=1".to_string()),
             _ => None,
         };
-        let turn = Turn::join(&by, "t", &def, dir.path(), get);
+        let turn = Turn::join(&by, "t", &def, dir.path(), None, get);
         assert!(turn.guess.per_worker > 0, "{}", turn.guess.per_worker);
     }
 
@@ -524,7 +524,7 @@ mod tests {
                 "PRECI_SET" => Some(format!("GOMAXPROCS={outer}")),
                 _ => None,
             };
-            let mut turn = Turn::join(&by, "t", &def, dir.path(), get);
+            let mut turn = Turn::join(&by, "t", &def, dir.path(), None, get);
             let first = turn.wait(&def, dir.path(), get, |_| {}).await.ok().unwrap();
             assert_eq!(first.workers, outer, "it had what the outer preci gave");
             assert_eq!(first.limits.env.get("GOMAXPROCS"), None, "never raised");
