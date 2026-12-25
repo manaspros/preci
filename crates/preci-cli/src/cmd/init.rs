@@ -23,10 +23,10 @@ pub struct InitArgs {
     /// Replace an existing `.preci.yml` with the detected checks.
     #[arg(long)]
     pub force: bool,
-    /// Also run this check on this computer. preci lists the names of those that it found but does
-    /// not run by itself. Can be given several times. With `NAME@MARK`, as `preci setup --agent`
-    /// writes it, the pick only counts for the text that was shown.
-    #[arg(long, value_name = "NAME")]
+    /// Also run this check on this computer. preci lists those that it found but does not run by
+    /// itself, each with the number of its text. The pick only counts for the text that was shown.
+    /// Can be given several times.
+    #[arg(long, value_name = "NAME@NUMBER")]
     pub pick: Vec<String>,
     /// Also use the shared checks of this repo, given as `owner/name` or `host/owner/name`.
     #[arg(long, value_name = "REPO")]
@@ -80,16 +80,6 @@ pub fn init(args: InitArgs) -> i32 {
             Some((name, mark)) => (name, Some(mark)),
             None => (wanted.as_str(), None),
         };
-        let now = offers(&found).into_iter().find(|o| o.name == name);
-        if let (Some(mark), Some(now)) = (mark, now)
-            && now.mark != mark
-        {
-            return fail(format!(
-                "`{name}` runs something else now than what was shown, so preci did not pick it. This is the text now:\n\n{}\nRead it. If it should run before each push: `preci init --yes --pick {name}@{}`.",
-                text_of_offer(&now, terminal_width()),
-                now.mark
-            ));
-        }
         let runs = |c: &DiscoveredCheck| c.name == name && runs_here(c);
         let there = in_file.as_ref().and_then(|c| c.checks.get(name));
         let already = match adds {
@@ -99,6 +89,19 @@ pub fn init(args: InitArgs) -> i32 {
         if already {
             println!("`{name}` runs here already, so there is nothing to pick.");
             continue;
+        }
+        // A yes is for a text. Without its number nobody knows which one was read.
+        let now = offers(&found).into_iter().find(|o| o.name == name);
+        if let Some(now) = now.filter(|now| mark != Some(now.mark.as_str())) {
+            let why = match mark {
+                Some(_) => "runs something else now than what was shown, so preci did not pick it",
+                None => "needs the number of its text behind the name, so preci did not pick it",
+            };
+            return fail(format!(
+                "`{name}` {why}. This is the text now:\n\n{}\nRead it. If it should run before each push: `{}`.",
+                text_of_offer(&now, terminal_width()),
+                pick_command(&now)
+            ));
         }
         if !found.iter().any(runs) && !pick(&mut found, name) {
             return fail(preci_discover::without_keys(&cannot_pick(name, &found)));
@@ -375,9 +378,9 @@ fn cannot_pick(name: &str, found: &[DiscoveredCheck]) -> String {
     };
     let names: Vec<&str> = offers.iter().map(|o| o.name.as_str()).collect();
     format!(
-        "`{name}` is no check that preci could run here. Those to pick from are: {}. Run `preci init --yes --pick {}`.",
+        "`{name}` is no check that preci could run here. Those to pick from are: {}. Run `{}`.",
         names.join(", "),
-        first.name
+        pick_command(first)
     )
 }
 
@@ -410,8 +413,8 @@ fn saved_line(found: &[DiscoveredCheck]) -> String {
     if here == 0 && !found.is_empty() {
         if let Some(offer) = offers(found).first() {
             return format!(
-                "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: pick a check, and pushes are checked: `preci init --yes --pick {}`.",
-                offer.name
+                "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: pick a check, and pushes are checked: `{}`.",
+                pick_command(offer)
             );
         }
         return "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: open it and add your test command. Until then no push is checked. Then try it: `preci run`.".to_string();
@@ -566,6 +569,14 @@ fn text_of_offer(offer: &Offer, width: usize) -> String {
     out + &scripts_of(offer, width)
 }
 
+/// Said about an offer that starts something which isn't on the screen.
+pub(super) const CANT_SEE: &str = "preci can't see what this starts";
+
+/// The command that saves an offer with exactly this text.
+pub(super) fn pick_command(offer: &Offer) -> String {
+    format!("preci init --yes --pick {}@{}", offer.name, offer.mark)
+}
+
 /// The scripts that an offer runs, in whole.
 fn scripts_of(offer: &Offer, width: usize) -> String {
     let width = width.saturating_sub(6).max(20);
@@ -590,8 +601,8 @@ fn scripts_of(offer: &Offer, width: usize) -> String {
     }
     if !offer.whole {
         out.push_str(&format!(
-            "    This is not all that it runs. Look into the files first, then: `preci init --yes --pick {}`\n",
-            offer.name
+            "    {CANT_SEE}. Look into the files first. Then: `{}`\n",
+            pick_command(offer)
         ));
     }
     out
@@ -613,7 +624,7 @@ fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
     }
     let shown = offers.iter().take(shown_of(offers.len(), MOST_CHOICES));
     let shown: Vec<&Offer> = shown
-        .filter(|o| !o.script.is_empty() || o.command.contains('\n'))
+        .filter(|o| !o.script.is_empty() || o.command.contains('\n') || !o.whole)
         .collect();
     if !shown.is_empty() {
         out.push_str("\nWhat they run:\n\n");
@@ -628,8 +639,8 @@ fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
         }
     }
     out.push_str(&format!(
-        "\nTo run one on each push: `preci init --yes --pick {}`.\n",
-        first.name
+        "\nTo run one on each push: `{}`.\n",
+        pick_command(first)
     ));
     out
 }

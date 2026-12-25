@@ -97,7 +97,7 @@ pub struct NotHere {
     pub is_check: bool,
     /// The scripts of the repo that it runs, each as `name: text`.
     pub script: Vec<String>,
-    /// Whether `script` has all of it.
+    /// Whether nothing is started that isn't in `script` or in the command itself.
     pub whole: bool,
     /// Stands for all of the text, also for the part that is too long to show.
     pub sum: u64,
@@ -114,7 +114,7 @@ impl NotHere {
             check: None,
             is_check: false,
             script: vec![],
-            whole: true,
+            whole: false,
             sum: 0,
             setting: None,
         }

@@ -28,8 +28,8 @@ pub struct Offer {
     pub line: String,
     /// All that it runs from the scripts of the repo, each as `name: text`.
     pub script: Vec<String>,
-    /// Whether `script` and `command` are all of it. A person who picks another one has to look into
-    /// the files first.
+    /// Whether `script` and `command` are all that is started. For another one a person has to look
+    /// into the files first.
     pub whole: bool,
     /// Tests, linters and type checks of which a person has seen the whole text: a sensible answer to
     /// the question.
@@ -109,6 +109,11 @@ fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
     let sum = shows::sum_of(reason.sum, &command);
     let folder = check.def.cwd.iter();
     let sum = folder.fold(sum, |s, dir| shows::sum_of(s, &dir.to_string_lossy()));
+    // The values that the step sets belong to what is shown.
+    let env = check.def.env.iter();
+    let sum = env.fold(sum, |s, (name, value)| {
+        shows::sum_of(s, &format!("{name}={value}"))
+    });
     let known = reason.why == Why::Unclear;
     let offer = Offer {
         whole: reason.whole,

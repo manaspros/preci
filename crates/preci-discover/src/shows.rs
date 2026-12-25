@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::known::{self, enter, file_in};
 use crate::needs::names_the_app;
+use crate::shell;
 use crate::verdict::{self, listed, tool_name};
 use crate::{NotHere, Why, needs, text_of};
 
@@ -30,7 +31,8 @@ pub(crate) struct Read {
     pub held: Option<NotHere>,
     /// The scripts that it runs, each as `name: text`.
     pub script: Vec<String>,
-    /// Whether `script` has all of it.
+    /// Whether nothing is started that isn't in `script` or in the step itself. False until each
+    /// command turned out to be one that preci can follow to its end.
     pub whole: bool,
     /// Changes with every change of the texts, also of what is too long to show.
     pub sum: u64,
@@ -137,10 +139,9 @@ fn reader_of<'r>(
         lines: 0,
         worst: None,
         fine,
-        read: Read {
-            whole: true,
-            ..Read::default()
-        },
+        blind: false,
+        followed: 0,
+        read: Read::default(),
     };
     let start = enter("", dir.unwrap_or("."));
     reader.text(start.as_deref().unwrap_or(""), step, "npm");
@@ -151,6 +152,7 @@ fn reader_of<'r>(
 pub(crate) fn look_through(root: &Path, dir: Option<&str>, step: &str) -> Read {
     let (reader, start) = reader_of(root, dir, step, &[]);
     let mut read = reader.read;
+    read.whole = !reader.blind && reader.followed > 0;
     let reason = reader.worst.map(|(mut reason, folder)| {
         // The command would run in another folder than the step.
         reason.check = reason.check.filter(|_| Some(&folder) == start.as_ref());
@@ -200,6 +202,10 @@ struct Reader<'r> {
     worst: Option<(NotHere, String)>,
     /// What is no harm in the step itself. In the scripts that it starts it still is.
     fine: &'static [Why],
+    /// Something is started or read that is not shown.
+    blind: bool,
+    /// The commands that preci could follow.
+    followed: usize,
     read: Read,
 }
 
@@ -214,6 +220,7 @@ impl Reader<'_> {
     /// A step or a script. `manager` is the one that started it.
     fn text(&mut self, folder: &str, text: &str, manager: &str) {
         self.judge(folder, text, manager);
+        self.follow(folder, text);
         let mut folder = folder.to_string();
         // The folders to go back to where a `(` ends.
         let mut folders: Vec<String> = vec![];
@@ -228,7 +235,7 @@ impl Reader<'_> {
             before = part.chars().last();
             let piece = part.trim_end_matches(ends).trim();
             if self.read.commands.len() >= MOST_COMMANDS {
-                self.read.whole = false;
+                self.blind = true;
                 return;
             }
             let words = words_in(piece);
@@ -250,6 +257,124 @@ impl Reader<'_> {
                 );
             }
         }
+    }
+
+    /// Looks whether preci can follow each command of a text to its end. The scripts that it starts
+    /// are shown, and go through this on their own.
+    fn follow(&mut self, folder: &str, text: &str) {
+        let Some(commands) = shell::commands(text) else {
+            self.blind = true;
+            return;
+        };
+        let mut folder = folder.to_string();
+        let mut folders = vec![];
+        for command in &commands {
+            // One that isn't followed is enough.
+            if self.blind {
+                return;
+            }
+            match command.scope {
+                1 => folders.push(folder.clone()),
+                -1 => folder = folders.pop().unwrap_or(folder),
+                _ => {}
+            }
+            let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+            let words = harmless_start(&words);
+            let quiet = ["/dev/null", "/dev/stdout", "/dev/stderr"];
+            let writes = command.writes.iter().any(|w| !quiet.contains(&w.as_str()));
+            if let ["cd", to] = words
+                && let Some(to) = enter(&folder, to)
+            {
+                folder = to;
+                continue;
+            }
+            self.blind |= writes || !self.follows(&folder, words);
+            self.followed += usize::from(!words.is_empty());
+        }
+    }
+
+    fn follows(&self, folder: &str, words: &[&str]) -> bool {
+        // An option that names a file is one more thing to read.
+        let plain = |args: &[&str]| {
+            let plain = |a: &&str| a.starts_with('-') && !a.contains(['/', '\\', '.', '$']);
+            args.iter().all(plain)
+        };
+        match words {
+            [] => true,
+            [name, ..] if verdict::is_glue(&[name]) && !listed("cd pushd popd", name) => true,
+            _ if !words.iter().any(|w| w.contains(['$', '`']))
+                && known::again(self.root, folder, words).is_some() =>
+            {
+                true
+            }
+            ["make" | "gmake", names @ ..] => {
+                let name = |n: &&str| !n.starts_with('-') && !n.contains(['=', '$', '%']);
+                !names.is_empty() && names.iter().all(name)
+            }
+            ["run-s" | "run-p" | "npm-run-all", names @ ..] => {
+                let there = |n: &&str| self.has_script(folder, n, false);
+                !names.is_empty() && names.iter().all(there)
+            }
+            ["composer", "run" | "run-script", name] | ["composer", name] => {
+                let text = text_of(self.root, &file_in(folder, "composer.json"));
+                let doc = text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                doc.is_some_and(|d| d.get("scripts").and_then(|s| s.get(name)).is_some())
+            }
+            [manager, args @ ..] if listed(MANAGERS, manager) => {
+                self.follows_script(folder, manager, args)
+            }
+            [shell, file, args @ ..] if listed(SHELLS, shell) || listed(INTERPRETERS, shell) => {
+                file.contains(['/', '.']) && !file.starts_with('-') && plain(args)
+            }
+            [file, args @ ..] => file.contains('/') && !file.starts_with('@') && plain(args),
+        }
+    }
+
+    /// `npm test`, `pnpm -r run lint`, and nothing behind the name of the script.
+    fn follows_script(&self, folder: &str, manager: &str, args: &[&str]) -> bool {
+        let mut folder = folder.to_string();
+        let mut everywhere = false;
+        let mut run = false;
+        let mut args = args.iter().copied();
+        while let Some(arg) = args.next() {
+            let (option, value) = match arg.split_once('=') {
+                Some((option, value)) => (option, Some(value)),
+                None => (arg, None),
+            };
+            match option {
+                "--prefix" | "-C" | "--dir" | "--cwd" => {
+                    let to = value.or_else(|| args.next());
+                    let Some(to) = to.and_then(|to| enter(&folder, to)) else {
+                        return false;
+                    };
+                    folder = to;
+                }
+                "--filter" | "-F" | "--workspace" | "-w" => {
+                    everywhere = true;
+                    // For pnpm and yarn `-w` is the root and has no value.
+                    if value.is_none() && (option != "-w" || manager == "npm") {
+                        args.next();
+                    }
+                }
+                "-r" | "--recursive" | "--workspaces" | "-ws" => everywhere = true,
+                "-s" | "--silent" | "--if-present" => {}
+                "run" | "run-script" if !run => run = true,
+                _ => {
+                    let known = run || *option == *"test" || manager != "npm";
+                    let own = !run && option != "test" && verdict::is_own_command(option);
+                    let there = known && !own && self.has_script(&folder, arg, everywhere);
+                    return there && args.next().is_none();
+                }
+            }
+        }
+        false
+    }
+
+    fn has_script(&self, folder: &str, name: &str, everywhere: bool) -> bool {
+        everywhere && a_package_has(self.root, name)
+            || self
+                .package_json(folder)
+                .is_some_and(|package| script_of(&package, name).is_some())
     }
 
     fn judge(&mut self, folder: &str, text: &str, manager: &str) {
@@ -341,7 +466,7 @@ impl Reader<'_> {
         self.read.sum = sum_of(self.read.sum, name);
         self.read.sum = sum_of(self.read.sum, text);
         if self.read.script.len() >= MOST_TEXTS || self.lines + lines.len() > MOST_LINES {
-            self.read.whole = false;
+            self.blind = true;
             // It is still looked through for what does harm.
             if self.read.script.len() < MOST_TEXTS {
                 self.read
@@ -363,7 +488,7 @@ impl Reader<'_> {
     }
 
     fn missing(&mut self, name: &str) {
-        self.read.whole = false;
+        self.blind = true;
         let text = format!("{name}: not found, so preci can't show what it does");
         if self.seen.insert(text.clone()) && self.read.script.len() < MOST_TEXTS {
             self.read.script.push(text);
@@ -406,7 +531,7 @@ impl Reader<'_> {
         }
         let own = self.package_json(&folder);
         let all = everywhere.then(|| known::walked(self.root));
-        self.read.whole &= all.is_none() || known::packages(self.root).is_some();
+        self.blind |= all.is_some() && known::packages(self.root).is_none();
         let own = own.map(|p| (folder.clone(), p));
         let places = all.iter().flat_map(|a| &a.packages).chain(&own);
         let mut found = false;
@@ -447,8 +572,6 @@ impl Reader<'_> {
             }
             self.missing(script);
         }
-        // What nx runs stands in files of its own.
-        self.read.whole &= name != "nx" || found;
     }
 
     fn script(&mut self, folder: &str, package: &Value, name: &str, manager: &str) {
@@ -479,7 +602,7 @@ impl Reader<'_> {
             .and_then(|d| d.get("tasks").or_else(|| d.get("pipeline")));
         let Some(tasks) = tasks.and_then(Value::as_object) else {
             // Also with a comment in it: then nobody here knows what comes first.
-            self.read.whole = false;
+            self.blind = true;
             return;
         };
         let mut at = 0;
@@ -538,6 +661,16 @@ impl Reader<'_> {
             .filter(loads)
             .collect();
         let recipes = Recipes::new(&text);
+        if files.contains(&"Makefile") {
+            // Another file that make takes first, a rule for a pattern, and what is put in later.
+            let entries = std::fs::read_dir(self.root.join(folder))
+                .into_iter()
+                .flatten();
+            let files = entries.filter_map(|e| e.ok()?.file_name().into_string().ok());
+            let own = |f: &String| listed("makefile gnumakefile", &f.to_ascii_lowercase());
+            let pattern = recipes.heads.iter().any(|(_, head)| head.contains('%'));
+            self.blind |= files.filter(own).count() != 1 || pattern || !loaded.is_empty();
+        }
         let mut at = 0;
         while at < names.len() && names.len() < MOST_COMMANDS {
             let name = names[at].clone();
@@ -548,6 +681,8 @@ impl Reader<'_> {
                 }
                 continue;
             };
+            let twice = recipes.rules_for(&name) != 1;
+            self.blind |= twice || block.contains("$(") || block.contains("${");
             // Other recipes that it names run before it or in it.
             for word in words_in(&block) {
                 let word = word.trim_matches(['@', '&', ':', '-']).to_string();
@@ -668,7 +803,7 @@ fn reasons_in(folder: &str, text: &str, manager: &str) -> Vec<NotHere> {
     }
     found.extend(verdict::production(text, &BTreeMap::new()));
     // A `|` in quotes doesn't end a command.
-    for command in crate::shell::commands(text).unwrap_or_default() {
+    for command in shell::commands(text).unwrap_or_default() {
         let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
         if let Some(why) = needs::of(verdict::without_keywords(&words)) {
             found.push(NotHere::new(why, words.join(" ")));
@@ -694,6 +829,23 @@ pub(crate) fn sum_of(before: u64, text: &str) -> u64 {
 pub(crate) fn words_in(text: &str) -> Vec<&str> {
     let apart = |c: char| c.is_whitespace() || "\"'`()[]{},;".contains(c);
     text.split(apart).filter(|w| !w.is_empty()).collect()
+}
+
+/// Without what may stand in front of a command and starts nothing itself: `if`, `CI=1`,
+/// `cross-env NODE_ENV=test`, `c8`.
+fn harmless_start<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str] {
+    while let [first, rest @ ..] = words {
+        let setting = first
+            .split_once('=')
+            .is_some_and(|(name, value)| known::variable(name, value));
+        let wraps =
+            listed("cross-env c8 nyc", first) && rest.first().is_some_and(|w| !w.starts_with('-'));
+        if !setting && !wraps && !listed("if then else elif fi do done ! time { }", first) {
+            break;
+        }
+        words = rest;
+    }
+    words
 }
 
 fn is_comment(line: &str) -> bool {
@@ -730,6 +882,15 @@ impl<'t> Recipes<'t> {
             heads: heads.collect(),
             lines,
         }
+    }
+
+    /// How many rules have `name` among their targets.
+    fn rules_for(&self, name: &str) -> usize {
+        let targets = |head: &str| {
+            let targets = head.split(':').next().unwrap_or("");
+            !head.contains(":=") && targets.split_whitespace().any(|t| t == name)
+        };
+        self.heads.iter().filter(|(_, head)| targets(head)).count()
     }
 
     fn block(&self, name: &str) -> Option<String> {

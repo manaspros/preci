@@ -502,6 +502,14 @@ fn init_outside_a_repo_says_what_to_do() {
     assert!(text(&out.stderr).contains("`git init`"), "{out:?}");
 }
 
+/// `NAME@MARK` of the offer, as `preci init` shows it for this text.
+fn as_shown(said: &str, name: &str) -> String {
+    let start = format!("{name}@");
+    let word = said.split([' ', '`', '\n']).find(|w| w.starts_with(&start));
+    word.unwrap_or_else(|| panic!("{name} is not offered: {said}"))
+        .to_string()
+}
+
 /// A test that needs a database on hosted CI is offered, and runs only when somebody picks it.
 #[test]
 fn a_check_runs_here_when_a_person_picks_it() {
@@ -523,6 +531,17 @@ fn a_check_runs_here_when_a_person_picks_it() {
         "{shown}"
     );
     assert!(!here("j/npm-test"), "{}", file());
+    let shown = as_shown(&shown, "j/npm-test");
+
+    // A name alone doesn't say which text the person read.
+    let bare = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+    let said = text_of(&bare);
+    assert_eq!(bare.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains(&format!("preci init --yes --pick {shown}")),
+        "{said}"
+    );
+    assert!(!here("j/npm-test"), "{}", file());
 
     let wrong = env.preci(dir, &["init", "--yes", "--pick", "nope"]);
     assert_eq!(wrong.status.code(), Some(1));
@@ -535,13 +554,13 @@ fn a_check_runs_here_when_a_person_picks_it() {
     // What somebody wrote into the file stays.
     let own = format!("# Ours\n{}", file());
     fx.write(".preci.yml", &own);
-    let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+    let out = env.preci(dir, &["init", "--yes", "--pick", &shown]);
     assert_eq!(out.status.code(), Some(0), "{}", text_of(&out));
     assert!(here("j/npm-test"), "{}", file());
     assert!(file().starts_with("# Ours\n"), "{}", file());
 
     fs::remove_file(dir.join(".preci.yml")).unwrap();
-    let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+    let out = env.preci(dir, &["init", "--yes", "--pick", &shown]);
     assert_eq!(out.status.code(), Some(0), "{}", text_of(&out));
     assert!(here("j/npm-test"), "{}", file());
 }
