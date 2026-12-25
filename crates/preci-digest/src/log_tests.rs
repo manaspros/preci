@@ -78,11 +78,19 @@ pub fn log_tests(check: &str, log: &str) -> Vec<Failure> {
             .find_map(|(i, l)| Some((i, PLACE.captures(l)?)));
         // A test of go has its own line, with or without a place under it. One with subtests that
         // failed says nothing of its own.
+        // The subtests follow at once. The first other result ends the search, so that a log with
+        // many failures is read once.
         let parent = || {
             let child = format!("--- FAIL: {name}/");
             lines[at + 1..]
                 .iter()
-                .any(|l| l.trim_start().starts_with(&child))
+                .map(|l| l.trim_start())
+                .find(|l| {
+                    l.starts_with("--- ")
+                        && !l.starts_with("--- PASS")
+                        && !l.starts_with("--- SKIP")
+                })
+                .is_some_and(|l| l.starts_with(&child))
         };
         if at_place.is_none() && (kind != "go" || parent()) {
             continue;
