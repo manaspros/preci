@@ -17,7 +17,9 @@ use super::words_of;
 pub(super) struct Known {
     /// It puts a tool there, so people see it in the plan.
     pub shown: bool,
-    /// It installs a package of Node.js in the folder of the step, and that runs scripts of this repo.
+    /// It installs the packages of the `package.json` in the folder of the step.
+    pub packages: bool,
+    /// And that runs the scripts in it.
     pub scripts: bool,
     /// The paths that it needs.
     pub paths: Vec<String>,
@@ -45,6 +47,7 @@ pub(super) fn known(line: &str) -> Option<Known> {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let one = command_of(&words)?;
         all.shown |= one.shown;
+        all.packages |= one.packages;
         all.scripts |= one.scripts;
         all.paths.extend(one.paths);
     }
@@ -58,6 +61,7 @@ fn command_of(words: &[&str]) -> Option<Known> {
     };
     let project = |quiet: bool| Known {
         shown: true,
+        packages: true,
         scripts: !quiet,
         ..Known::default()
     };
@@ -291,13 +295,74 @@ pub(super) fn is_requirement(text: &str) -> bool {
         && versions.chars().all(|c| word(c) || "=<>!~,*+".contains(c))
 }
 
-/// Why an install of Node.js packages in `dir` runs code of this repo: a script that it starts by
-/// itself, there or in another package of the repo.
-pub(super) fn own_scripts(root: &Path, dir: &str) -> Option<String> {
+/// A range of versions, a tag, or `npm:<name>@<range>`. Anything else can be a folder of this repo.
+fn from_registry(value: &str) -> bool {
+    let range = |text: &str| {
+        let text = text.replace("||", " ");
+        text.split_whitespace().all(|word| {
+            let version = word.trim_start_matches(['^', '~', '<', '>', '=']);
+            version.is_empty()
+                || matches!(version, "-" | "*")
+                || (version.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && version.chars().all(|c| is_part(c) || c == '*')
+                    && !is_file(version))
+        })
+    };
+    match value.strip_prefix("npm:") {
+        Some(rest) => rest.rsplit_once('@').is_some_and(|(name, versions)| {
+            is_package(name) && !versions.is_empty() && range(versions)
+        }),
+        None => range(value),
+    }
+}
+
+/// What `said` (the content of a `package.json`, or the settings of pnpm or yarn) takes from
+/// somewhere else than a registry.
+fn from_elsewhere(said: &Value) -> Option<String> {
+    fn texts<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => out.push(text),
+            Value::Object(map) => map.values().for_each(|v| texts(v, out)),
+            Value::Array(list) => list.iter().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    const PACKAGES: [&str; 7] = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "overrides",
+        "resolutions",
+        "packageExtensions",
+    ];
+    [said, &said["pnpm"]].into_iter().find_map(|said| {
+        let mut all = Vec::new();
+        PACKAGES.iter().for_each(|key| texts(&said[*key], &mut all));
+        let mut patches = Vec::new();
+        texts(&said["patchedDependencies"], &mut patches);
+        // `reads.rs` looks at each folder with that name.
+        let known = |path: &&str| path.split('/').rev().skip(1).any(|part| part == "patches");
+        let package = all.into_iter().find(|value| !from_registry(value));
+        let found = package.or_else(|| patches.into_iter().find(|path| !known(path)));
+        found.map(str::to_string)
+    })
+}
+
+/// Why an install of Node.js packages in `dir` can use code of this repo: a package or a patch that
+/// isn't from a registry or, with `scripts`, a script that it starts by itself. There or in another
+/// package of the repo.
+pub(super) fn own_code(root: &Path, dir: &str, scripts: bool) -> Option<String> {
+    let elsewhere = |path: &str, said: &Value| {
+        let what = from_elsewhere(said)?;
+        Some(format!(
+            "`{path}` names `{what}`, and preci can't tell that it is from a registry"
+        ))
+    };
     let found = |path: &str| {
         let text = std::fs::read_to_string(root.join(path)).ok()?;
         let folder = path.strip_suffix("package.json").unwrap_or_default();
-        if root.join(folder).join("binding.gyp").exists() {
+        if scripts && root.join(folder).join("binding.gyp").exists() {
             return Some(format!("the install compiles `{folder}binding.gyp`"));
         }
         let Ok(package) = serde_json::from_str::<Value>(&text) else {
@@ -305,6 +370,12 @@ pub(super) fn own_scripts(root: &Path, dir: &str) -> Option<String> {
                 "preci can't read `{path}`, which the install reads"
             ));
         };
+        if let Some(why) = elsewhere(path, &package) {
+            return Some(why);
+        }
+        if !scripts {
+            return None;
+        }
         const BY_ITSELF: [&str; 9] = [
             "preinstall",
             "install",
@@ -326,32 +397,48 @@ pub(super) fn own_scripts(root: &Path, dir: &str) -> Option<String> {
         })
     };
     let dir = dir.trim_start_matches("./").trim_matches('/');
-    let first = match dir {
-        "" | "." => "package.json".to_string(),
-        dir => format!("{dir}/package.json"),
+    let dir = match dir {
+        "" | "." => String::new(),
+        dir => format!("{dir}/"),
     };
-    // Most repos have one package only, and then there is nothing to look for.
-    found(&first).or_else(|| {
-        let more = has_more(root, &first);
-        more.then(|| packages(root).iter().find_map(|path| found(path)))?
-    })
+    let settings = |path: String| {
+        let text = std::fs::read_to_string(root.join(&path)).ok()?;
+        match serde_norway::from_str::<Value>(&text) {
+            Ok(said) => elsewhere(&path, &said),
+            Err(_) => Some(format!(
+                "preci can't read `{path}`, which the install reads"
+            )),
+        }
+    };
+    let first = format!("{dir}package.json");
+    found(&first)
+        .or_else(|| {
+            // An install inside a workspace is one of the whole workspace.
+            let mut folders = vec![String::new(), dir];
+            folders.dedup();
+            folders.into_iter().find_map(|dir| {
+                settings(format!("{dir}pnpm-workspace.yaml"))
+                    .or_else(|| settings(format!("{dir}.yarnrc.yml")))
+            })
+        })
+        .or_else(|| {
+            // Most repos have one package only, and then there is nothing to look for.
+            let more = has_more(root, &first);
+            more.then(|| packages(root).iter().find_map(|path| found(path)))?
+        })
 }
 
-/// Whether the package at `path` can have others of this repo in it.
+/// Whether the package at `path`, or the one at the top, is a workspace with others of this repo.
 fn has_more(root: &Path, path: &str) -> bool {
-    let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
-    // An install inside a workspace is one of the whole workspace.
-    let of_root = std::fs::read_to_string(root.join("package.json")).unwrap_or_default();
-    let names = [
-        "\"workspaces\"",
-        "\"workspace:",
-        "\"file:",
-        "\"link:",
-        "\"portal:",
-    ];
-    names
-        .iter()
-        .any(|n| text.contains(n) || of_root.contains(n))
+    let workspace = |path: &str| {
+        let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
+        serde_json::from_str::<Value>(&text)
+            .map_or(!text.is_empty(), |p| !p["workspaces"].is_null())
+    };
+    let of_pnpm = path.replace("package.json", "pnpm-workspace.yaml");
+    workspace(path)
+        || workspace("package.json")
+        || root.join(of_pnpm).exists()
         || root.join("pnpm-workspace.yaml").exists()
 }
 

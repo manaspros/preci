@@ -1053,12 +1053,111 @@ fn an_install_that_runs_code_of_this_repo_is_no_install_from_a_registry() {
     assert!(yes.contains("test"), "{why}");
 }
 
+/// Only a range, a tag and another name in the registry are surely no code of this repo.
+#[test]
+fn a_package_that_may_not_be_from_a_registry_needs_github() {
+    let install = ["npm ci", "pnpm install", "yarn install --immutable"];
+    let ask = |run: &str, files: &[(&str, &str)]| {
+        let (yes, why) = plan_in(files, &with_run(run), &both());
+        (yes.contains("test"), why)
+    };
+    // What `npm ci` of the fourth review failed on.
+    let script = r#"{"scripts": {"postinstall": "node build.js"}}"#;
+    let own = r#"{"dependencies": {"x": "./packages/x"}}"#;
+    for run in install {
+        let files = [("package.json", own), ("packages/x/package.json", script)];
+        let (skips, why) = ask(run, &files);
+        assert!(!skips && why.contains("./packages/x"), "{run}: {why}");
+    }
+    for (value, good) in [
+        ("1.2.3", true),
+        ("^1.2.0-beta.1", true),
+        (">= 1.2 <3 || ~4.x", true),
+        ("1.0 - 2.0", true),
+        ("*", true),
+        ("", true),
+        ("latest", true),
+        ("npm:react@^18", true),
+        ("npm:@a/b@1.x || 2", true),
+        ("./packages/x", false),
+        ("../x", false),
+        (".", false),
+        ("/x", false),
+        ("~/x", false),
+        ("C:/x", false),
+        ("packages/x", false),
+        ("x.tgz", false),
+        ("file:x", false),
+        ("link:x", false),
+        ("portal:x", false),
+        ("workspace:*", false),
+        ("catalog:", false),
+        ("npm:react", false),
+        ("npm:./x@1", false),
+        ("acme/x", false),
+        ("git+ssh://git@example.com/x.git", false),
+        ("https://example.com/x.tgz", false),
+        ("patch:x@1#./x.patch", false),
+        ("$x", false),
+    ] {
+        let text = format!("{{\"devDependencies\": {{\"x\": \"{value}\"}}}}");
+        let (skips, why) = ask("npm ci", &[("package.json", &text)]);
+        assert_eq!(skips, good, "{value:?}: {why}");
+    }
+    for text in [
+        r#"{"dependencies": {"x": "\u002e/x"}}"#,
+        r#"{"optionalDependencies": {"x": "./x"}}"#,
+        r#"{"peerDependencies": {"x": "./x"}}"#,
+        r#"{"overrides": {"a": {"b": {".": "1", "x": "./x"}}}}"#,
+        r#"{"resolutions": {"a/x": "./x"}}"#,
+        r#"{"pnpm": {"overrides": {"x": "./x"}}}"#,
+        r#"{"pnpm": {"packageExtensions": {"a": {"dependencies": {"x": "./x"}}}}}"#,
+        r#"{"pnpm": {"patchedDependencies": {"x@1": "tools/x.patch"}}}"#,
+        r#"{"patchedDependencies": {"x@1": "tools/x.patch"}}"#,
+    ] {
+        for run in install.into_iter().chain(["npm ci --ignore-scripts"]) {
+            let (skips, why) = ask(run, &[("package.json", text)]);
+            assert!(
+                !skips && why.contains("package.json"),
+                "{run} {text}: {why}"
+            );
+        }
+    }
+    // Such a patch is one of the files that keep the job when they change.
+    let patched = r#"{"pnpm": {"patchedDependencies": {"x@1": "patches/x.patch"}}}"#;
+    let (skips, why) = ask("pnpm install", &[("package.json", patched)]);
+    assert!(skips, "{why}");
+    for (file, text) in [
+        ("pnpm-workspace.yaml", "overrides:\n  x: ./x\n"),
+        (
+            "pnpm-workspace.yaml",
+            "patchedDependencies:\n  x@1: tools/x.patch\n",
+        ),
+        (
+            ".yarnrc.yml",
+            "packageExtensions:\n  a@*:\n    dependencies:\n      x: ./x\n",
+        ),
+    ] {
+        let (skips, why) = ask("pnpm install", &[("package.json", "{}"), (file, text)]);
+        assert!(!skips && why.contains(file), "{file}: {why}");
+    }
+    // A package of the workspace takes it.
+    let files = [
+        ("package.json", r#"{"workspaces": ["web"]}"#),
+        ("web/package.json", r#"{"dependencies": {"x": "../x"}}"#),
+    ];
+    let (skips, why) = ask("npm ci", &files);
+    assert!(!skips && why.contains("web/package.json"), "{why}");
+}
+
 /// The hash of a yes also has what puts the tools there, and the content of version files.
 #[test]
 fn a_claim_is_about_what_prepares_the_job() {
     let node = "      - uses: actions/setup-node@v4\n        with: {node-version-file: .nvmrc}\n      - run: npm ci\n";
     let python = "      - uses: actions/setup-python@v5\n      - run: npm ci\n";
     let pnpm = "      - uses: pnpm/action-setup@v4\n      - run: npm ci\n";
+    let php = "      - uses: shivammathur/setup-php@v2\n      - run: npm ci\n";
+    let poetry = "      - uses: actions/setup-python@v5\n        with: {python-version-file: pyproject.toml}\n      - run: npm ci\n";
     let rust = |version: &str| with_run(&format!("rustup default {version}"));
     let own = |env: &str| with_step(&format!("      - run: npm ci\n        env: {{{env}}}\n"));
     type Files<'a> = &'a [(&'a str, &'a str)];
@@ -1124,6 +1223,48 @@ fn a_claim_is_about_what_prepares_the_job() {
             &f9more,
             true,
         ),
+        (
+            "the platform of Composer",
+            with_step(php),
+            &[(
+                "composer.json",
+                r#"{"config": {"platform": {"php": "8.3"}}}"#,
+            )],
+            with_step(php),
+            &[(
+                "composer.json",
+                r#"{"config": {"platform": {"php": "7.4"}}}"#,
+            )],
+            false,
+        ),
+        (
+            "the Python of Poetry",
+            with_step(poetry),
+            &[(
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\npython = \"3.12\"\n",
+            )],
+            with_step(poetry),
+            &[(
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\npython = \"3.7\"\n",
+            )],
+            false,
+        ),
+        (
+            "another package of Poetry",
+            with_step(poetry),
+            &[(
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\npython = \"3.12\"\n",
+            )],
+            with_step(poetry),
+            &[(
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\npython = \"3.12\"\nflask = \"^3\"\n",
+            )],
+            true,
+        ),
     ];
     for (what, before, files, after, new, counts) in cases {
         let ask = |text: &str, files: Files, checks: &Config| {
@@ -1165,6 +1306,8 @@ fn a_version_file_that_an_action_reads_by_itself_needs_github() {
         ("astral-sh/setup-uv@v6", "pyproject.toml"),
         ("astral-sh/setup-uv@v6", ".python-version"),
         ("shivammathur/setup-php@v2", ".php-version"),
+        ("shivammathur/setup-php@v2", "composer.json"),
+        ("shivammathur/setup-php@v2", "composer.lock"),
         ("bazel-contrib/setup-bazel@0.15.0", ".bazelversion"),
     ] {
         let text = prepared(&with_step(&format!("      - uses: {uses}\n")));

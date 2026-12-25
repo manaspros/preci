@@ -339,7 +339,7 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
                 Ok(one) => {
                     leaves |= one.stores;
                     if one.scripts {
-                        not_known = not_known.or_else(|| prepares::own_scripts(root, ""));
+                        not_known = not_known.or_else(|| prepares::own_code(root, "", true));
                     }
                     if !one.tools.is_empty() {
                         around.extend(one.tools);
@@ -368,10 +368,10 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
                 let Some(one) = prepares::known(line) else {
                     return false;
                 };
-                if one.scripts {
+                if one.packages {
                     not_known = not_known
                         .take()
-                        .or_else(|| prepares::own_scripts(root, dir));
+                        .or_else(|| prepares::own_code(root, dir, one.scripts));
                 }
                 reads.extend(one.paths);
                 if one.shown {

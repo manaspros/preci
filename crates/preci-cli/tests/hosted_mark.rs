@@ -1252,7 +1252,7 @@ fn a_commit_with_a_submodule_or_large_files_gets_no_mark() {
 /// newest of the two runs, the skipped one could hide that the full one failed.
 #[test]
 fn the_run_of_a_push_is_skipped_only_without_an_open_pull_request() {
-    const PULLS: &str = "repos_acme_app_pulls_state_open_head_acme_feat_per_page_1";
+    const PULLS: &str = "repos_acme_app_pulls_state_open_head_acme_feat_per_page_100";
     let checks = CHECKS.replace("version: 1\n", "version: 1\nhosted_pull_requests: skip\n");
     for (answer, checks, skips) in [
         (Some("[]"), CHECKS, true),
@@ -1261,7 +1261,11 @@ fn the_run_of_a_push_is_skipped_only_without_an_open_pull_request() {
         (None, CHECKS, false),
         (Some("{}"), CHECKS, false),
         // Then the pull request is skipped, too, and nothing hides anything.
-        (Some("[{\"number\": 7}]"), checks.as_str(), true),
+        (
+            Some("[{\"number\": 7, \"base\": {\"ref\": \"main\"}}]"),
+            checks.as_str(),
+            true,
+        ),
     ] {
         let w = World::with(checks, &CI.replace("RUNNER", runner()));
         match answer {
@@ -1271,6 +1275,52 @@ fn the_run_of_a_push_is_skipped_only_without_an_open_pull_request() {
         let (skipped, said) = w.pushed();
         assert_eq!(!skipped.is_empty(), skips, "{answer:?}: {said}");
         assert!(skips || said.contains("pull request"), "{said}");
+    }
+}
+
+/// A pull request to another branch than the default one always runs in full.
+#[test]
+fn a_pull_request_to_another_branch_keeps_the_run_of_the_push() {
+    const PULLS: &str = "repos_acme_app_pulls_state_open_head_acme_feat_per_page_100";
+    let pulls = |bases: &[&str]| {
+        let all: Vec<_> = bases.iter().map(|b| json!({"base": {"ref": b}})).collect();
+        Some(json!(all).to_string())
+    };
+    let skip = CHECKS.replace("version: 1\n", "version: 1\nhosted_pull_requests: skip\n");
+    let every = CI.replace(
+        "on: [push, pull_request]",
+        "on:\n  push:\n    branches: ['**']\n  pull_request:",
+    );
+    for (checks, workflow, rule) in [(skip.as_str(), every.as_str(), false), (CHECKS, CI, true)] {
+        let w = World::with(checks, &workflow.replace("RUNNER", runner()));
+        // It was turned on after the file was written.
+        w.rules(strict(rule));
+        for (nth, (answer, skips)) in [
+            (pulls(&["main"]), true),
+            (pulls(&["release"]), false),
+            (pulls(&["main", "release"]), false),
+            // There can be more than GitHub names at once.
+            (pulls(&["main"; 100]), false),
+            (Some("[{}]".into()), false),
+            (None, false),
+            (pulls(&[]), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let error = w.gh.path().join(format!("{PULLS}.err"));
+            let _ = fs::remove_file(&error);
+            match &answer {
+                Some(answer) => fs::write(w.gh.path().join(PULLS), answer).unwrap(),
+                None => fs::write(error, "HTTP 500").unwrap(),
+            }
+            let head = w.commit(&format!("{nth}.txt"), "a");
+            let (ok, said) = w.push(&["origin", "feat"]);
+            assert!(ok, "{said}");
+            let skipped = w.skipped(&head, "push");
+            assert_eq!(!skipped.is_empty(), skips, "{rule} {answer:?}: {said}");
+            assert!(skips || said.contains("pull request"), "{said}");
+        }
     }
 }
 

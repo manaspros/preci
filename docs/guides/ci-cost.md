@@ -95,14 +95,17 @@ If one command is neither, the job keeps running and preci names it. That includ
 harmless, such as `ls dist/index.js`, `sha256sum -c sums.txt` or `git --version`: they can fail on GitHub,
 and nothing here would notice. To cover such a step, add a check with the same command. An install that
 runs code of the repo itself isn't on the list either: `pip install ./lib`, or `npm ci` when a
-`package.json` of the repo has a `postinstall` or `prepare` script (`husky` is fine). The full list is in
+`package.json` of the repo has a `postinstall` or `prepare` script (`husky` is fine), or names a package
+with anything but a version, a tag or `npm:name@version`. These common installs keep a job on GitHub, too:
+`npm install`, `pip install -e .`, `uv sync`, `poetry install`, `bundle install`, `composer install`,
+`dotnet restore`, a `preinstall` such as `only-allow`, and `workspace:` or `catalog:` in a `package.json`. The full list is in
 [`prepares.rs`](../../crates/preci-discover/src/workflows/skip/prepares.rs).
 
 What preci doesn't compare are the versions of the tools. `preci hosted` shows the version that a
 job asks for next to the one on your computer, such as `node-version 20 (here 22.1.0)`, and the
 commands that install more tools, such as `rustup default 1.80`. You decide whether that is close
 enough. A version can also come from a file, such as `.nvmrc`, `.python-version`, `.ruby-version`,
-`global.json` or the `packageManager` in `package.json`, also when the workflow doesn't name it. A push
+`global.json`, `composer.json` or the `packageManager` in `package.json`, also when the workflow doesn't name it. A push
 that changes such a file runs the job.
 
 For a job on another system or processor than yours preci asks, because a failure that only that
@@ -216,7 +219,8 @@ that. So preci removes its marks after three days, and earlier when all of them 
 - when another job waits for it and it writes a cache or an artifact, which that job could read
 - when the repo has a submodule, or a `.gitattributes` with a filter such as the one of Git LFS. A plain
   checkout on GitHub doesn't get those files, and your computer has them
-- when the branch has an open pull request that GitHub runs in full, or GitHub doesn't say whether it has
+- when the branch has an open pull request that GitHub runs in full, such as each one to another branch than
+  the default one, or GitHub doesn't say which ones it has
 - when the `if:` of one job has the mark of another one in it. preci names the line
 - when a check passed only on a second try, or was skipped by a `when` that asks for more than the
   changed files

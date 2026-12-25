@@ -520,20 +520,23 @@ fn look(
     let any_pull = skipped.iter().any(|v| v.pull_request);
     let said_so = config.hosted_pull_requests == PullRequests::Skip;
     // A push and a pull request can start the same workflow for the same commit.
-    let twice = !said_so && skipped.iter().any(|v| v.push && v.pull_request);
-    let (main, pulls, open) = std::thread::scope(|scope| {
+    let twice = skipped.iter().any(|v| v.push && v.pull_request);
+    let (main, pulls, bases) = std::thread::scope(|scope| {
         let open: Vec<_> = branches
             .iter()
             .filter(|_| twice)
-            .map(|branch| scope.spawn(move || in_a_pull_request(gh, name.slug(), branch)))
+            .map(|branch| (branch, scope.spawn(move || bases(gh, name.slug(), branch))))
             .collect();
         let strict = (any_pull && !said_so).then(|| scope.spawn(|| wants_newest(gh, default)));
         let main = has_main(repo, gh, default, head);
         let strict = strict.is_some_and(|s| s.join().unwrap_or(false));
-        let open = open.into_iter().find_map(|o| {
-            o.join()
-                .unwrap_or_else(|_| Some("GitHub gave no answer.".into()))
-        });
+        let open: Vec<_> = open
+            .into_iter()
+            .map(|(branch, asked)| {
+                let gave_none = |_| Err("GitHub gave no answer.".into());
+                (branch, asked.join().unwrap_or_else(gave_none))
+            })
+            .collect();
         (main, any_pull && (said_so || strict), open)
     });
     if let Err(why) = main {
@@ -542,18 +545,26 @@ fn look(
             false => why,
         });
     }
-    let open = open.filter(|_| !pulls);
+    // One to another branch than the default one runs in full, whatever was chosen.
+    let open = bases.into_iter().find_map(|(branch, bases)| match bases {
+        Ok(bases) => bases
+            .iter()
+            .find(|base| !pulls || *base != default)
+            .map(|base| format!("`{branch}` has an open pull request to `{base}`.")),
+        Err(why) => Some(why),
+    });
     // GitHub looks at the newest run of a workflow for a commit. If that is the one of the push, with
     // its skipped jobs, it could hide that the full one of the pull request failed.
     let hides = |v: &Verdict| open.is_some() && v.pull_request;
     let marked: Vec<&Verdict> = skipped
         .iter()
         .copied()
-        .filter(|v| (v.push && !hides(v)) || (v.pull_request && pulls))
+        // Also no mark for a pull request to the default branch: skipped, it could hide the other one.
+        .filter(|v| !hides(v) && (v.push || (v.pull_request && pulls)))
         .collect();
     if let (true, Some(why)) = (marked.is_empty(), &open) {
         return all(format!(
-            "{why} While a pull request is open, preci lets the runs of its pushes be, because a skipped one could hide that the run of the pull request failed. To change that, run `preci hosted`."
+            "{why} While a pull request is open, preci lets the runs of its pushes be, because a skipped one could hide that the run of the pull request failed. To see the plan, run `preci hosted`."
         ));
     }
     if marked.is_empty() {
@@ -598,6 +609,9 @@ fn look(
     if let Some(why) = why {
         said.push_str(&format!(" {why}"));
     }
+    if let Some(why) = open.filter(|_| pulls) {
+        said.push_str(&format!(" {why}"));
+    }
     if any_pull && !pulls {
         said.push_str(&format!(" {PULLS_RUN}"));
     }
@@ -610,26 +624,24 @@ fn look(
     })
 }
 
-/// Why the push of `branch` is, or may be, one of an open pull request. `None`: there is none.
-fn in_a_pull_request(gh: &Gh, slug: &str, branch: &str) -> Option<String> {
+/// The branches that the open pull requests of `branch` go to. `Err`: preci can't tell all of them.
+fn bases(gh: &Gh, slug: &str, branch: &str) -> Result<Vec<String>, String> {
+    const MOST: usize = 100;
     let owner = slug.split('/').next().unwrap_or(slug);
     let asked = gh.json(&format!(
-        "pulls?state=open&head={owner}:{}&per_page=1",
+        "pulls?state=open&head={owner}:{}&per_page={MOST}",
         in_url(branch)
     ));
-    match asked {
-        Ok(answer) => match answer.as_array() {
-            Some(pulls) if pulls.is_empty() => None,
-            Some(_) => Some(format!("`{branch}` has an open pull request.")),
-            None => Some(format!(
-                "GitHub did not say whether `{branch}` has an open pull request."
-            )),
-        },
-        Err(e) => Some(format!(
+    let answer = asked.map_err(|e| {
+        format!(
             "preci can't tell whether `{branch}` has an open pull request: {}",
             gh.explain(&e)
-        )),
-    }
+        )
+    })?;
+    let all = answer.as_array().filter(|all| all.len() < MOST);
+    let base = |pull: &serde_json::Value| Some(pull["base"]["ref"].as_str()?.to_string());
+    all.and_then(|all| all.iter().map(base).collect())
+        .ok_or_else(|| format!("GitHub did not say which open pull requests `{branch}` has."))
 }
 
 /// Why a plain checkout of `rev` on GitHub has other files than one here. `None`: it has the same.

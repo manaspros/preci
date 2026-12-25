@@ -435,7 +435,7 @@ const BY_ITSELF: &[(&str, &str, &str, &str)] = &[
     (
         "shivammathur/setup-php",
         "php",
-        ".php-version",
+        ".php-version composer.lock composer.json",
         "php-version php-version-file",
     ),
 ];
@@ -500,9 +500,26 @@ fn content(root: &Path, path: &str) -> Result<String, String> {
             });
             said.collect::<Vec<_>>().join("\n")
         }
+        "composer.json" | "composer.lock" => {
+            let all: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|_| format!("preci can't read the version file `{path}`"))?;
+            let said = [
+                &all["config"]["platform"]["php"],
+                &all["platform-overrides"]["php"],
+            ];
+            let said = said.iter().filter(|v| !v.is_null());
+            said.map(|v| format!("php {v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
         "go.mod" => only(&|l| l.starts_with("go ") || l.starts_with("toolchain ")),
         "pyproject.toml" | "uv.toml" => {
-            only(&|l| l.starts_with("required-version") || l.starts_with("requires-python"))
+            // The last one is how Poetry writes it.
+            only(&|l| {
+                let name = l.split('=').next().unwrap_or_default();
+                let name = name.trim().trim_matches(['"', '\'']);
+                ["required-version", "requires-python", "python"].contains(&name)
+            })
         }
         _ => text.trim().to_string(),
     })
