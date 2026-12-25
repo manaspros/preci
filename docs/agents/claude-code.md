@@ -26,9 +26,15 @@ preci add claude --dry-run
   is not on your `PATH`, this step is skipped. `preci doctor` and `preci status` say so until you
   install it and run `preci add claude` again.
 
-It does not edit `CLAUDE.md`. `preci add claude --project` installs into the repo's `.claude/`
-instead. `preci remove claude` undoes what was added for you and in this repo, and names other repos
-that still have it.
+It does not edit `CLAUDE.md`. `preci remove claude` undoes what was added for you and in this repo,
+and names other repos that still have it.
+
+## For everyone who clones the repo
+
+`preci add claude --project` installs into the repo's `.claude/` and `.mcp.json` instead, so you can
+commit it. These files call `preci` by its name, not by the path on your computer. Whoever has `preci`
+on their `PATH` gets the checks. For everyone else nothing is blocked: Claude Code says that the
+hook and the MCP server could not start, and goes on.
 
 ## Your own changes
 

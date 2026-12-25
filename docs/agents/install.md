@@ -65,7 +65,8 @@ preci remove --agent --parts git-hook --yes
 - Trust preci's hooks in Codex, with `/hooks`.
 - Approve shared commands, or a guard finding. In Claude Code the agent has them asked in the session. Everywhere else they
   type a code in a terminal. See [saying yes](saying-yes.md).
-- Add the signoff snippet to the CI workflow, unless they ask the agent to.
+- Decide where CI runs. `preci hosted --agent` shows which jobs GitHub can skip after a pass here, and
+  with `--yes` it writes that change on a branch. `preci hosted off` works only for a person.
 
 ## Next
 

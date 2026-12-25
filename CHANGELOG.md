@@ -5,6 +5,10 @@
 - In Claude Code 2.1.246 or newer, you approve new commands and guard findings in the session. The agent asks for it, and only
   your answer counts. Everywhere else it is `preci approve` in a terminal, as before.
 - `preci status` shows how and when each approval was given, and the next run names a new one.
+- Lint, formatting and type errors that the base branch already has only warn: they don't hold a push. preci compares
+  each finding with the base, and one that it can't prove old holds the push. A new column on an old line counts as new.
+- A push waits at most 25 minutes. What is not finished by then is named as not checked, and what failed holds the push.
+- `preci ci-only <check>` leaves a slow check to hosted CI. A workflow's plain `paths` filter decides which checks run.
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
   approvals stay. Each eval now needs an approval of its own.
 - preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;

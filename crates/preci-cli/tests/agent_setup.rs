@@ -75,8 +75,7 @@ fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     assert_eq!(part(&v, "git-hook")["result"], "installed");
     assert_eq!(v["parts"].as_array().unwrap().len(), 2);
     assert!(hook.exists());
-    let steps = v["person_must"].to_string();
-    assert!(steps.contains("Signoff"), "what is left to do: {steps}");
+    assert_eq!(part(&v, "signoff")["result"], "installed");
 
     // Once more changes nothing.
     let (code, v) = preci(dir, &words);
@@ -181,4 +180,32 @@ fn doctor_for_an_agent_names_the_next_command() {
     assert_eq!(code == 0, v["ok"] == true, "{v}");
     assert!(v["findings"].is_array());
     assert!(v["next"].is_string() || v["ok"] == true, "{v}");
+}
+
+/// cmd starts it when a person types `preci` in the repo, and so does a `PATH` with that folder.
+#[test]
+fn doctor_names_a_preci_in_the_repo_folder() {
+    let fx = fixture("empty");
+    let dir = std::fs::canonicalize(fx.dir.path()).unwrap();
+    let name = if cfg!(windows) { "preci.exe" } else { "preci" };
+    let said = || {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let folders = [dir.clone()]
+            .into_iter()
+            .chain(std::env::split_paths(&path));
+        let mut doctor = preci_testkit::preci_command();
+        let out = doctor
+            .args(["doctor", "--agent"])
+            .current_dir(&dir)
+            .env("PATH", std::env::join_paths(folders).unwrap())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(!said().contains("is a program in this repo"), "{}", said());
+    fx.write(name, "planted");
+    let said = said();
+    assert!(said.contains("is a program in this repo"), "{said}");
+    assert!(said.contains("find out who added it"), "{said}");
 }

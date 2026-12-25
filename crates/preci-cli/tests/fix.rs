@@ -164,10 +164,36 @@ fn never_added_there_is_no_trace_of_it() {
     assert_eq!(w.read("a.txt").unwrap(), BAD);
 }
 
+/// Whoever reads both streams in the order in which they come sees the answer last.
+#[test]
+fn nothing_is_said_after_the_answer() {
+    let w = World::new(&write_good());
+    let file = w.cfg.path().join("both");
+    for args in [&["run", "--agent", "--fresh"][..], &["run", "--fresh"]] {
+        let both = fs::File::create(&file).unwrap();
+        let status = w
+            .command(args)
+            // Ten times in a second instead of once in half a minute.
+            .env("PRECI_TEST_QUIET_MS", "100")
+            .stdout(both.try_clone().unwrap())
+            .stderr(both)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+        let said = fs::read_to_string(&file).unwrap();
+        let note = said.rfind("is still going after").expect(&said);
+        let answer = said.find("1 of 2 checks failed").expect(&said);
+        assert!(note < answer, "{said}");
+    }
+}
+
 #[test]
 fn the_digest_names_the_fix_and_the_fix_repairs() {
     let w = World::new(&write_good());
-    let said = w.exits(1, &["run", "--agent"]);
+    // The answer is on stdout. That the run is still going is said on stderr.
+    let out = w.command(&["run", "--agent"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
     let last = said.trim_end().lines().last().unwrap();
     assert!(last.starts_with("next: preci fix fmt"), "{said}");
     assert!(last.contains("preci log "), "{said}");

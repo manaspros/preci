@@ -32,6 +32,9 @@ use crate::{
     package, slugify, verdict,
 };
 
+pub mod hosted;
+pub mod skip;
+
 /// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
 /// Matched case-insensitively against the part of `uses:` before `@`.
 const WRAPPERS: &[(&str, &[&str], CheckKind)] = &[
@@ -136,6 +139,8 @@ struct Job {
     #[serde(default)]
     container: Option<Value>,
     #[serde(default)]
+    strategy: Option<Value>,
+    #[serde(default)]
     needs: Option<Value>,
     #[serde(default, rename = "if")]
     condition: Option<Value>,
@@ -155,7 +160,7 @@ struct Defaults {
     run: Option<RunDefaults>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct RunDefaults {
     #[serde(default)]
     shell: Option<String>,
@@ -238,6 +243,8 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
                 .as_ref()
                 .and_then(Value::as_str)
                 .is_some_and(verdict::names_a_release);
+        let when = crate::path_filter::of(workflow.on.as_ref());
+        let start = out.len();
         let mut infos: IndexMap<String, JobInfo> = IndexMap::new();
         for (job_id, job) in workflow.jobs {
             let needs = names_in(job.needs.as_ref());
@@ -254,6 +261,9 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
             infos.insert(job_id, JobInfo { needs, first, last });
         }
         link_needs(&infos, &mut out);
+        for check in &mut out[start..] {
+            check.def.when.clone_from(&when);
+        }
     }
     Ok(out)
 }

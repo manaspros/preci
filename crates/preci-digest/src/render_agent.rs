@@ -35,6 +35,7 @@ const MAX_LINES_LISTED: usize = 6;
 const MAX_NOT_STARTED_CHARS: usize = 200;
 const MAX_EVAL_CHARS: usize = 240;
 const MAX_SHORTAGE_CHARS: usize = 320;
+const MAX_UNFINISHED_CHARS: usize = 400;
 const MAX_CASE_CHARS: usize = 60;
 const MAX_HOST_CHARS: usize = 40;
 /// Lines about checks that passed with a reservation, and how long each may be.
@@ -46,6 +47,8 @@ const MAX_CHANGE_CHARS: usize = 420;
 const MAX_OFF_CHARS: usize = 240;
 /// Longest line of [`RunReport::checks_notes`].
 const MAX_NOTE_CHARS: usize = 200;
+/// Longest line about a check that the base was asked about.
+const MAX_OLD_CHARS: usize = 420;
 
 /// Where a failure sits in the digest: NEW first, then failures preci knows nothing about
 /// (`Unknown`, rendered untagged), which may well be new, then base failures, then flakes.
@@ -160,6 +163,11 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         )
     } else if failed == 0 && changed.is_some() {
         format!("preci ✗ {CHANGED_HEADLINE}, {checks} (run {id}, {secs}s)")
+    } else if report.only_old() {
+        format!(
+            "preci ⚠ {}: {checks} (run {id}, {secs}s)",
+            crate::old::headline(report)
+        )
     } else if report.lets_push_through() {
         format!(
             "preci ⚠ {}: {checks} (run {id}, {secs}s)",
@@ -182,6 +190,11 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         format!("{header}\n{HOSTED_NOTE}")
     } else {
         header
+    };
+
+    let header = match crate::old::push_line(report) {
+        Some(line) => format!("{header}\n{}", clip(&line, MAX_OLD_CHARS)),
+        None => header,
     };
 
     // The advice is the same for all of them.
@@ -338,7 +351,13 @@ fn with_room(text: String, line: Option<String>, max: usize) -> String {
 /// a change to the checks has no effect, checks that are off, and the same command under a new
 /// name.
 fn not_run_lines(report: &RunReport) -> Vec<String> {
-    let mut lines = Vec::new();
+    let old = crate::old::lines(report);
+    let mut lines: Vec<String> = old.iter().map(|l| clip(l, MAX_OLD_CHARS)).collect();
+    if let Some(line) = crate::shortage::unfinished_line(report, MAX_UNFINISHED_CHARS) {
+        lines.push(format!("⚠ {line}"));
+        let cut = report.checks.iter().find(|c| c.unfinished());
+        lines.extend(cut.and_then(|c| crate::shortage::advice(c, report)));
+    }
     if let Some(why) = &report.shared_missing {
         lines.push(clip(&format!("⚠ {why}"), MAX_MISSING_CHARS));
     }
@@ -615,16 +634,21 @@ pub(crate) fn open_failures(c: &CheckResult) -> impl Iterator<Item = &Failure> {
     })
 }
 
-/// The command that repairs what failed, when there is one.
+/// The command that repairs what failed, when there is one. Never for what is old: the digest says to
+/// leave that.
 pub(crate) fn fix_command(report: &RunReport) -> Option<String> {
-    let mut fixable = report.checks.iter().filter(|c| c.fixable);
-    let first = fixable.next()?;
+    let fixable = report.checks.iter().filter(|c| c.fixable);
+    let (old, new): (Vec<_>, Vec<_>) =
+        fixable.partition(|c| c.on_base == Some(preci_core::report::OnBase::Same));
+    let first = new.first()?;
+    let short = first.name.chars().count() <= MAX_HINT_CHECK_CHARS;
     // Without a name it repairs all that failed.
-    let one = fixable.next().is_none() && first.name.chars().count() <= MAX_HINT_CHECK_CHARS;
-    Some(match one {
-        true => command::fix(&first.name),
-        false => "preci fix".to_string(),
-    })
+    match (short, old.is_empty()) {
+        (true, false) => Some(command::fix(&first.name)),
+        (true, true) if new.len() == 1 => Some(command::fix(&first.name)),
+        (_, true) => Some("preci fix".to_string()),
+        (false, false) => None,
+    }
 }
 
 fn footer_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) -> String {
@@ -651,6 +675,7 @@ fn more_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) ->
                 command::after_changes(&report.changed_during_run)
             )
         }
+        None if report.checks.iter().any(CheckResult::unfinished) => "next: preci run".to_string(),
         None => format!("more: {}", command::explain(id)),
         Some(u) if u.not_started => format!("next: {}", unit_command(u, id)),
         Some(u) => {
@@ -763,13 +788,7 @@ fn tag(n: Novelty) -> &'static str {
 }
 
 fn base_name(report: &RunReport) -> String {
-    clip(
-        report
-            .base
-            .as_deref()
-            .map_or("base", |b| b.split('@').next().unwrap_or(b)),
-        MAX_BASE_CHARS,
-    )
+    clip(crate::old::base_name(report), MAX_BASE_CHARS)
 }
 
 /// Of a compiler error, its `file:line:column` and the line of source it points at.
@@ -878,6 +897,10 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
             not_started: false,
             short: false,
         });
+    }
+    if c.unfinished() {
+        // `not_run_lines` names all of them in one line.
+        return units;
     }
     if let Some(short) = c.not_checked() {
         let mut extra = Vec::new();

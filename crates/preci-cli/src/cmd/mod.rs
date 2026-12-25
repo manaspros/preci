@@ -11,6 +11,7 @@ mod agent_setup;
 mod answering_hooks;
 pub mod approve;
 pub mod ci;
+pub mod ci_only;
 pub mod clean;
 pub mod digest;
 pub mod doctor;
@@ -19,6 +20,7 @@ pub mod fix;
 pub mod history;
 pub mod hook;
 pub mod host;
+pub mod hosted;
 mod in_harness;
 pub mod init;
 pub mod log;
@@ -77,6 +79,8 @@ pub enum Commands {
     Mcp,
     /// Show why a hosted GitHub Actions run failed (the part `ci`).
     Ci(ci::CiArgs),
+    /// Leave a check that takes too long to hosted CI.
+    CiOnly(ci_only::CiOnlyArgs),
     /// Show what preci stopped and skipped (the part `stats`).
     Stats(stats::StatsArgs),
     /// Repair what a formatter or linter found, and run the check again (the part `fix`).
@@ -108,7 +112,9 @@ pub enum Commands {
     /// Entry points that coding agents call.
     #[command(hide = true)]
     Hook(hook::HookArgs),
-    /// Print the workflow snippet that skips CI for commits preci verified.
+    /// Show what GitHub Actions does for this repo, and turn the workflows that only check off or on.
+    Hosted(hosted::HostedArgs),
+    /// Say what the commit status `preci` is, or post it for HEAD.
     Signoff(signoff::SignoffArgs),
     /// Connect this computer to your org's preci server.
     Login(login::LoginArgs),
@@ -152,6 +158,7 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Wait(args) => wait::wait(args),
         Commands::Mcp => mcp::run(),
         Commands::Ci(args) => ci::ci(args),
+        Commands::CiOnly(args) => ci_only::ci_only(args),
         Commands::Stats(args) => stats::stats(args),
         Commands::Fix(args) => fix::fix(args),
         Commands::Digest(args) => digest::digest(args),
@@ -167,6 +174,7 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Add(args) => add::add(args),
         Commands::Remove(args) => add::remove_cmd(args),
         Commands::Hook(args) => hook::hook(args),
+        Commands::Hosted(args) => hosted::hosted(args),
         Commands::Signoff(args) => signoff::signoff(args),
         Commands::Login(args) => login::login(args),
         Commands::Logout => login::logout(),

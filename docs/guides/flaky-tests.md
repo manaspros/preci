@@ -60,9 +60,9 @@ script, such as `npm test`, the whole check runs again.
 
 ## Failures that are older than your change
 
-`BASE-FAILING` is something else: the test also fails on your default branch. To find that out, preci runs up to
-five failed tests on a clean copy of the base, for at most two minutes. With more failures, or if that copy can't run
-them, there is no label. [The labels](../concepts.md#the-digest)
+`BASE-FAILING` is something else: the test also fails on your default branch. That is only information, and the push is
+held. Repair the test, or turn the check off with a reason. Only old lint, formatting and type errors let a push go ahead:
+[Old failures](../concepts.md#old-failures).
 
 ## Excuse one test for a while
 

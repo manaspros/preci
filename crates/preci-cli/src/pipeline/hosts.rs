@@ -10,10 +10,11 @@ use preci_client::Client;
 use preci_client::host::unchecked;
 use preci_core::config::{CheckKind, HostReq, Os, Where};
 use preci_core::report::CheckStatus;
-use preci_runner::RunEvent;
+use preci_runner::{Deadline, RunEvent};
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
 
+use super::passes::Passes;
 use super::{Ctx, Ran, quarantine};
 use crate::host::{HostAsk, HostDone, HostFailure, run_on_host};
 
@@ -25,7 +26,7 @@ struct Group {
     names: Vec<String>,
 }
 
-type Answers = Vec<(Vec<String>, Result<HostDone, HostFailure>)>;
+type Answer = (Vec<String>, Result<HostDone, HostFailure>);
 
 /// What the build hosts said. The statements go to the org server with the laptop's own.
 #[derive(Default)]
@@ -41,7 +42,7 @@ impl Ctx<'_> {
     }
 
     /// Have build hosts run `names`, one job after the other.
-    pub(super) async fn run_on_hosts(&self, names: &[String]) -> FromHosts {
+    pub(super) async fn run_on_hosts(&self, names: &[String], passes: &Passes) -> FromHosts {
         let mut out = FromHosts::default();
         if names.is_empty() {
             return out;
@@ -65,7 +66,8 @@ impl Ctx<'_> {
 
         // A task of its own, because asking the server blocks its thread. The set stops it when a
         // run is cut short, and that cancels the job.
-        let mut task: JoinSet<Answers> = JoinSet::new();
+        let mut task: JoinSet<()> = JoinSet::new();
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel::<Answer>();
         let (repo, commit, repo_name) = (self.repo.clone(), self.head.clone(), org.repo.clone());
         let jobs: Vec<(Group, Vec<String>)> = self
             .groups(names)
@@ -76,7 +78,6 @@ impl Ctx<'_> {
             })
             .collect();
         task.spawn(async move {
-            let mut answers = Vec::new();
             for (group, checks) in jobs {
                 let ask = HostAsk {
                     repo: &repo,
@@ -86,31 +87,41 @@ impl Ctx<'_> {
                     req: group.req,
                     os: group.os,
                 };
-                answers.push((group.names, run_on_host(&client, &ask).await));
+                let _ = tell.send((group.names, run_on_host(&client, &ask).await));
             }
-            answers
         });
-        let answers = match task.join_next().await {
-            Some(Ok(answers)) => answers,
-            _ => {
-                return all_fail(&HostFailure::Lost(
-                    "preci stopped waiting for the build host, so there is no result. Run `preci doctor`".into(),
-                ));
-            }
-        };
-
-        for (names, answer) in answers {
+        let mut open = names.to_vec();
+        // `None` when the time is over, `Some(None)` when no more answers come.
+        while let Some(Some((names, answer))) =
+            Deadline::bound(self.opts.deadline, told.recv()).await
+        {
+            open.retain(|name| !names.contains(name));
             for name in &names {
                 let ran = match &answer {
                     Ok(done) => self.read_answer(name, done),
                     Err(why) => self.no_result(name, why),
                 };
                 self.emit(RunEvent::Finished(ran.exec.clone()));
+                if ran.clean_pass {
+                    passes.add(name);
+                }
                 out.ran.push(ran);
             }
             if let Ok(done) = answer {
                 out.statements.push(done.envelope);
             }
+        }
+        let lost = HostFailure::Lost(
+            "preci stopped waiting for the build host, so there is no result. Run `preci doctor`"
+                .into(),
+        );
+        for name in &open {
+            let ran = match self.opts.deadline.filter(Deadline::is_over) {
+                Some(deadline) => self.unfinished(name, deadline),
+                None => self.no_result(name, &lost),
+            };
+            self.emit(RunEvent::Finished(ran.exec.clone()));
+            out.ran.push(ran);
         }
         out
     }

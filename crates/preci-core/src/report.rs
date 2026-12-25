@@ -139,6 +139,25 @@ pub struct CheckResult {
     /// What the check used of this computer, and what it lacked. `None` when nothing was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceUse>,
+    /// What the base says about a failed check. `None` when the check found something new, when the
+    /// base wasn't asked, and for all other checks. It never changes `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_base: Option<OnBase>,
+    /// The rules of an org or a central repo require the check. A push needs its result then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub central: bool,
+}
+
+/// Whether a failed check fails in the same way on the base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnBase {
+    /// All that it found is there too, so none of it is from this change. It doesn't hold a push.
+    Same,
+    /// preci can't tell, for this reason. The failure counts like a new one.
+    Unclear { why: String },
+    /// The rules of an org or a central repo require the check, so it counts whatever the base does.
+    Required,
 }
 
 /// What a check used of the computer it ran on.
@@ -177,9 +196,11 @@ fn is_zero_u64(n: &u64) -> bool {
 pub enum Resource {
     Memory,
     Disk,
+    /// The push waits only so long, and the check wasn't finished by then.
+    Time,
 }
 
-/// Why a check has no result: the memory or the disk space ran out.
+/// Why a check has no result: the memory, the disk space or the time ran out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shortage {
     pub of: Resource,
@@ -202,6 +223,7 @@ impl Shortage {
             (Resource::Disk, _) => "not enough disk space",
             (Resource::Memory, true) => "not enough memory",
             (Resource::Memory, false) => "was killed, perhaps for memory",
+            (Resource::Time, _) => "not finished in time",
         }
     }
 }
@@ -319,7 +341,12 @@ impl CheckResult {
         self.not_started.is_some() && self.failures.is_empty()
     }
 
-    /// Why the check has no result, when the memory or the disk ran out. `None` when it found real
+    /// Whether the time of a push was over before the check was done.
+    pub fn unfinished(&self) -> bool {
+        self.not_checked().is_some_and(|s| s.of == Resource::Time)
+    }
+
+    /// Why the check has no result, when the memory, the disk or the time ran out. `None` when it found real
     /// problems before that: they count.
     pub fn not_checked(&self) -> Option<&Shortage> {
         let shortage = self.resources.as_ref()?.shortage.as_ref()?;
@@ -541,8 +568,8 @@ impl RunReport {
         self.guard_mode == GuardMode::Block && !self.guard.is_empty()
     }
 
-    /// True when the only thing wrong is that this computer lacked the memory or disk space for a
-    /// check: nothing failed, the guard holds nothing, and the code did not change. Checks that
+    /// True when the only thing wrong is that this computer lacked the memory, disk space or time
+    /// for a check: nothing failed, the guard holds nothing, and the code did not change. Checks that
     /// depend on such a check did not run either.
     pub fn only_short(&self) -> bool {
         let bad =
@@ -554,9 +581,69 @@ impl RunReport {
             && !self.changed_during_run.invalidates()
     }
 
-    /// True when a push goes ahead although not everything was checked. The run is no pass.
+    /// True when a push goes ahead although not everything was checked. The run is no pass. Never
+    /// while a check that central rules require has no result.
+    ///
+    /// `on_no_resources` is about memory and disk space.
+    ///
+    /// So does one that only fails like the base: see [`OnBase::Same`].
     pub fn lets_push_through(&self) -> bool {
-        self.only_short() && self.on_no_resources.is_push()
+        let goes = |c: &CheckResult| match (&c.on_base, c.not_checked()) {
+            (Some(OnBase::Same), _) => c.status == CheckStatus::Failed,
+            (_, Some(short)) => {
+                short.computer && (self.on_no_resources.is_push() || c.unfinished())
+            }
+            _ => false,
+        };
+        let bad =
+            |c: &&CheckResult| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut);
+        let mut bad = self.checks.iter().filter(bad).peekable();
+        // In the other modes nothing holds a push, so this doesn't either.
+        let holds = matches!(self.mode, None | Some(Mode::Block));
+        let old = self.checks.iter().any(|c| c.on_base == Some(OnBase::Same));
+        let not_run = CheckStatus::Skipped(SkipReason::DependencyFailed);
+        // "Nothing new" can't be said while something didn't run.
+        if old && self.checks.iter().any(|c| c.status == not_run) {
+            return false;
+        }
+        bad.peek().is_some()
+            && bad.all(goes)
+            && (self.missing_central().next().is_none() || !holds)
+            && !self.guard_blocked()
+            && !self.changed_during_run.invalidates()
+    }
+
+    /// True when a push goes ahead although checks failed, because the base fails in the same way.
+    pub fn only_old(&self) -> bool {
+        let old = |c: &CheckResult| c.on_base == Some(OnBase::Same);
+        self.checks.iter().any(old) && self.lets_push_through()
+    }
+
+    /// The checks that central rules require and that have no result: a check they need failed, or
+    /// they were not finished when the push stopped waiting.
+    pub fn missing_central(&self) -> impl Iterator<Item = &CheckResult> {
+        let missing = |c: &&CheckResult| {
+            let held_back = CheckStatus::Skipped(SkipReason::DependencyFailed);
+            c.central && (c.status == held_back || c.unfinished())
+        };
+        self.checks.iter().filter(missing)
+    }
+
+    /// True when somebody has to repair something that this change broke: it isn't old, and it isn't
+    /// only that a check has no result.
+    pub fn has_new_problems(&self) -> bool {
+        let new = |c: &CheckResult| {
+            matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut)
+                && c.not_checked().is_none()
+                && c.on_base != Some(OnBase::Same)
+        };
+        self.checks.iter().any(new) || self.guard_blocked() || self.changed_during_run.invalidates()
+    }
+
+    /// True when every check without a result was cut off by the limit of the push.
+    pub fn only_unfinished(&self) -> bool {
+        let mut short = self.checks.iter().filter(|c| c.not_checked().is_some());
+        short.clone().next().is_some() && short.all(CheckResult::unfinished)
     }
 
     /// Process exit code: 0 pass, 1 checks failed, 2 guard block, 3 timeout.

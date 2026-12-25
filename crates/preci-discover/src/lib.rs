@@ -18,11 +18,14 @@ mod ci_entry;
 mod condition;
 mod conventions;
 mod package;
+mod path_filter;
 mod scripts;
 mod shell;
 pub mod typed;
 mod verdict;
 mod workflows;
+
+pub use workflows::{hosted, skip};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

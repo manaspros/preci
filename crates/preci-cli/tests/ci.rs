@@ -1095,14 +1095,9 @@ fn a_wait_ends_when_no_run_seems_to_come() {
     assert!(asked > 2, "{asked}");
 }
 
-/// HEAD, pushed, with a mark for run `id` and the files `tree`. Hosted CI skipped it.
-fn skipped_with_mark(w: &World, id: &str, tree: &str) {
-    let message = format!("work\n\nPreci-Verified: {id} {tree}");
-    git(
-        &w.fx,
-        &["commit", "-q", "--amend", "--allow-empty", "-m", &message],
-    );
-    w.pushed();
+/// HEAD, pushed, with a mark on GitHub that names run `id`. Hosted CI skipped it.
+fn skipped_with_mark(w: &World, id: &str) {
+    marked(w, id);
     let skipped = run_json(42, "completed", Some("skipped"));
     w.runs_of(&w.head(), &[vec![skipped]], 1);
 }
@@ -1123,6 +1118,8 @@ fn checked_world() -> World {
         "version: 1\nmode: block\nchecks:\n  unit:\n    run: [git, hash-object, needed.txt]\n",
     );
     w.fx.write("needed.txt", "x\n");
+    // Only a workflow that asks for a mark is worth a question.
+    w.fx.write(".github/workflows/ci.yml", "# PRECI_PASSED_\n");
     git(&w.fx, &["add", "-A"]);
     git(&w.fx, &["commit", "-q", "-m", "checks"]);
     // Otherwise the guard stops the run, because the branch changes its own checks.
@@ -1131,21 +1128,12 @@ fn checked_world() -> World {
     w
 }
 
-fn tree(w: &World) -> String {
-    let out = preci_testkit::sandboxed("git")
-        .current_dir(w.fx.dir.path())
-        .args(["rev-parse", "HEAD^{tree}"])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 #[test]
-fn a_commit_that_signoff_made_skip_was_checked_here() {
+fn a_commit_that_github_skipped_for_its_mark_was_checked_here() {
     let w = checked_world();
     let (id, code) = local_run(&w);
     assert_eq!(code, Some(0), "control");
-    skipped_with_mark(&w, &id, &tree(&w));
+    skipped_with_mark(&w, &id);
     for args in [vec!["ci"], vec!["ci", "--wait"], vec!["ci", "--json"]] {
         let out = w.preci(&args);
         let text = all(&out);
@@ -1161,7 +1149,7 @@ fn a_commit_that_signoff_made_skip_was_checked_here() {
 fn a_mark_without_its_green_run_here_is_no_pass() {
     let w = checked_world();
     assert_eq!(local_run(&w).1, Some(0));
-    skipped_with_mark(&w, "r_0123abcd", &tree(&w));
+    skipped_with_mark(&w, "r_0123abcd");
     for args in [vec!["ci"], vec!["ci", "--wait"]] {
         let text = no_result(&w.preci(&args));
         assert!(text.contains("can't confirm"), "{text}");
@@ -1172,26 +1160,26 @@ fn a_mark_without_its_green_run_here_is_no_pass() {
     git(&w.fx, &["commit", "-q", "-a", "-m", "without it"]);
     let (id, code) = local_run(&w);
     assert_eq!(code, Some(1), "control");
-    skipped_with_mark(&w, &id, &tree(&w));
+    skipped_with_mark(&w, &id);
     no_result(&w.preci(&["ci"]));
 }
 
 /// The run was green for other files, so the skip is no reason to trust the commit.
 #[test]
-fn a_mark_for_other_files_or_none_says_that_nothing_was_checked() {
+fn a_mark_for_other_files_or_none_is_no_pass() {
     let w = checked_world();
     let (id, _) = local_run(&w);
-    let old = tree(&w);
     w.fx.write("more.txt", "y\n");
     git(&w.fx, &["add", "-A"]);
     git(&w.fx, &["commit", "-q", "-m", "more"]);
-    skipped_with_mark(&w, &id, &old);
+    w.pushed();
+    let skipped = run_json(42, "completed", Some("skipped"));
+    w.runs_of(&w.head(), &[vec![skipped]], 1);
     let out = w.preci(&["ci"]);
     assert_eq!(out.status.code(), Some(1), "{}", all(&out));
     assert!(all(&out).contains("nothing was checked"), "{}", all(&out));
 
-    // The id of an old run beside the right files.
-    skipped_with_mark(&w, &id, &tree(&w));
+    skipped_with_mark(&w, &id);
     no_result(&w.preci(&["ci"]));
 }
 
@@ -1215,17 +1203,16 @@ fn a_failed_suite_without_a_listed_run_is_a_failure() {
     }
 }
 
-/// HEAD, pushed, with a mark for run `id` and its own files. The runs are still to come.
+/// HEAD, pushed, with a mark on GitHub that names run `id`. The runs are still to come.
 fn marked(w: &World, id: &str) {
-    let message = format!("work\n\nPreci-Verified: {id} {}", tree(w));
-    git(
-        &w.fx,
-        &["commit", "-q", "--amend", "--allow-empty", "-m", &message],
-    );
     w.pushed();
+    w.answer(
+        &format!("repos/acme/app/actions/variables/PRECI_PASSED_{}", w.head()),
+        &json!({"value": format!("refs/heads/feat:ci.yml/test; {id}")}).to_string(),
+    );
 }
 
-/// Signoff skips single jobs, so the run of a workflow with another job ends as a success.
+/// A mark skips single jobs, so the run of a workflow with another job ends as a success.
 #[test]
 fn a_job_that_a_claim_made_skip_is_no_pass() {
     let w = checked_world();
@@ -1268,15 +1255,15 @@ fn a_job_that_ran_in_another_run_of_the_workflow_was_checked() {
     assert!(all(&out).contains("hosted CI passed"), "{}", all(&out));
 }
 
-/// Such as the pull request of someone else. GitHub sends the message of the commit.
+/// Such as the pull request of someone else.
 #[test]
-fn a_claim_in_a_commit_that_this_clone_does_not_have_is_seen() {
-    let w = World::on();
-    let files = "7c3b7214d3f64da3c1b7cfc7bc3a7aa4878d891d";
-    let mut run = passed_run(42);
-    run["head_commit"] = json!({"id": SHA, "tree_id": files,
-        "message": format!("work\n\nPreci-Verified: r_0123abcd {files}")});
-    w.runs_pages(&[vec![run]], 1);
+fn a_mark_of_a_commit_that_this_clone_does_not_have_is_seen() {
+    let w = checked_world();
+    w.answer(
+        &format!("repos/acme/app/actions/variables/PRECI_PASSED_{SHA}"),
+        &json!({"value": "refs/heads/x:ci.yml/test; r_0123abcd"}).to_string(),
+    );
+    w.runs_pages(&[vec![passed_run(42)]], 1);
     w.jobs(42, &[job(1, "test", "skipped"), job(2, "lint", "success")]);
     let text = no_result(&w.preci(&["ci", "7"]));
     assert!(text.contains("can't confirm"), "{text}");
@@ -1308,31 +1295,5 @@ fn a_suite_that_never_ended_names_a_command_that_shows_it() {
             let command = format!("gh api repos/acme/app/commits/{head}/check-suites");
             assert!(text.contains(&command), "{how}: {text}");
         }
-    }
-}
-
-/// Workflows from before the condition had the tree id skip for any mark, also for an old one.
-#[test]
-fn a_job_that_an_old_mark_made_skip_is_no_pass() {
-    let w = checked_world();
-    let (id, code) = local_run(&w);
-    assert_eq!(code, Some(0), "control");
-    let old = tree(&w);
-    w.fx.write("more.txt", "y\n");
-    git(&w.fx, &["add", "-A"]);
-    for mark in [format!("{id} {old}"), id.clone()] {
-        let message = format!("more\n\nPreci-Verified: {mark}");
-        git(
-            &w.fx,
-            &["commit", "-q", "--amend", "--allow-empty", "-m", &message],
-        );
-        w.pushed();
-        w.runs_of(&w.head(), &[vec![passed_run(42)]], 1);
-        w.jobs(42, &[job(1, "test", "skipped"), job(2, "lint", "success")]);
-        for args in [vec!["ci"], vec!["ci", "--wait"]] {
-            no_result(&w.preci(&args));
-        }
-        w.jobs(42, &[job(1, "test", "success"), job(2, "lint", "success")]);
-        assert_eq!(w.preci(&["ci"]).status.code(), Some(0), "nothing skipped");
     }
 }

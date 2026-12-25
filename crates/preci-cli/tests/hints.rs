@@ -78,6 +78,8 @@ fn check(name: &str, status: CheckStatus, failures: Vec<Failure>) -> CheckResult
         not_started: None,
         eval: None,
         quarantined: vec![],
+        on_base: None,
+        central: false,
         quarantine_ends: Default::default(),
         ran_on: None,
         fixable: false,

@@ -577,7 +577,12 @@ fn report(state: &mut PartState, found: &Found, recorded: &[&Edit], project: boo
             false,
         );
     }
-    if !found.gone_programs.is_empty() {
+    let bare = |program: &String| !program.contains(['/', '\\']);
+    if project && found.gone_programs.iter().any(bare) {
+        // Adding it again writes the same name.
+        let message = format!("{name}: {}", crate::cmd::add::NOT_ON_PATH);
+        problem(message, "preci status", None, false);
+    } else if !found.gone_programs.is_empty() {
         problem(
             format!(
                 "{name}: it calls preci at {}, which no longer exists, so nothing is checked",

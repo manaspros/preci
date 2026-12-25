@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use preci_testkit::{fake_tool_path, preci_command, sandboxed};
+use preci_testkit::{fake_tool_path, preci_command, sandboxed, write_program};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -831,6 +831,83 @@ fn they_can_hold_a_push_that_a_full_disk_left_unchecked() {
     }
 }
 
+/// A repo's own check only warns about what the base has too. One that the central repo requires keeps
+/// that repo's rule.
+#[test]
+fn an_old_failure_of_a_required_shared_check_holds_the_push() {
+    // Stands for TypeScript, which finds the same on both sides.
+    let shim = "#!/bin/sh\nexec node \"$(dirname \"$0\")/../typescript/bin/tsc\" \"$@\"\n";
+    let tsc = r#"
+const args = process.argv.slice(2);
+if (args.includes("--showConfig")) console.log("{\"compilerOptions\": {\"noEmit\": true}}");
+else if (args.includes("--listFilesOnly")) console.log(require("path").resolve("src/work.txt"));
+else { console.log("src/a.ts(4,5): error TS2304: Cannot find name 'x'."); process.exitCode = 2; }
+"#;
+    let broken = |more: &str| {
+        let run = "[node_modules/.bin/tsc, --noEmit], kind: typecheck, parser: tsc";
+        format!("checks:\n  types: {{ run: {run}{more} }}\n")
+    };
+    for (own, theirs, held) in [
+        (broken(""), String::new(), false),
+        (String::new(), broken(""), true),
+        (String::new(), broken(", required: false"), false),
+    ] {
+        let own = format!("shared: acme/ci\n{own}");
+        let org = format!("name: acme\nallow: [[node_modules/.bin/tsc]]\n{theirs}");
+        let w = World::new(&own, &[("org.yml", &org)]);
+        w.write(".gitignore", "node_modules/\n");
+        w.write("tsconfig.json", "{}\n");
+        // What is named counts for the base only when it is a file there.
+        w.write("src/a.ts", "const a = 1;\n");
+        w.commit_on_main();
+        for (file, text) in [
+            (".package-lock.json", "{}"),
+            ("typescript/package.json", "{\"version\": \"5.9.3\"}"),
+            ("typescript/bin/tsc", tsc),
+        ] {
+            w.write(&format!("node_modules/{file}"), text);
+        }
+        write_program(w.app().join("node_modules/.bin/tsc"), shim);
+        w.commit_on_a_branch();
+        w.approved();
+        let out = w.git_push();
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = match held {
+            true => "the shared rules require this check",
+            false => "already broken on origin/main",
+        };
+        assert!(text(&out).contains(says), "{}", text(&out));
+    }
+}
+
+/// It says nothing about the change, whatever kept it from running.
+#[test]
+fn a_required_shared_check_that_was_skipped_holds_the_push() {
+    let full = format!(
+        "checks:\n  unit: {{ run: [{}, \"--say\", \"No space left on device\", \"--exit\", \"1\"], required: false }}\n",
+        tool()
+    );
+    for (more, held) in [("", true), (", required: false", false)] {
+        let after = check("e2e", 0).replace(" }", &format!(", depends_on: [unit]{more} }}"));
+        let w = World::new(
+            "shared: acme/ci\n",
+            &[("org.yml", &org_yml(&format!("{full}{after}")))],
+        );
+        w.approved();
+        w.commit_on_a_branch();
+        let head = git(&w.app(), &["rev-parse", "HEAD"]);
+        let refs = format!(
+            "refs/heads/work {head} refs/heads/work {}\n",
+            "0".repeat(40)
+        );
+        let args = ["git", "pre-push", "origin", "x"];
+        let out = w.hook_with(&args, &refs, &[("PRECI_TEST_DISK_MB", "10")]);
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = "The push is held: the shared rules require e2e.";
+        assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
+    }
+}
+
 #[test]
 fn a_repo_cannot_turn_off_a_shared_check() {
     let own = format!("shared: acme/ci\n{E2E_OFF}");
@@ -970,4 +1047,31 @@ fn status_shows_where_each_check_comes_from_and_what_is_off() {
     assert_eq!(json["checks"][0]["name"], "lint", "{json}");
     assert_eq!(json["checks"][0]["from"], "org.yml in acme/ci", "{json}");
     assert_eq!(json["off"][0]["name"], "e2e", "{json}");
+}
+
+/// Nobody knows whether it passes, however long the push waited.
+#[cfg(debug_assertions)]
+#[test]
+fn a_required_shared_check_that_is_not_finished_in_time_holds_the_push() {
+    let slow = |more: &str| {
+        check("e2e", 0)
+            .replace("\"--exit\"", "\"--sleep-ms\", \"120000\", \"--exit\"")
+            .replace(" }", &format!("{more} }}"))
+    };
+    for (more, held) in [("", true), (", required: false", false)] {
+        let org = org_yml(&format!("checks:\n{}", slow(more)));
+        let w = World::new("shared: acme/ci\n", &[("org.yml", &org)]);
+        w.approved();
+        w.commit_on_a_branch();
+        let head = git(&w.app(), &["rev-parse", "HEAD"]);
+        let refs = format!(
+            "refs/heads/work {head} refs/heads/work {}\n",
+            "0".repeat(40)
+        );
+        let args = ["git", "pre-push", "origin", "x"];
+        let out = w.hook_with(&args, &refs, &[("PRECI_TEST_PUSH_LIMIT", "15s")]);
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = "The push is held: the shared rules require e2e.";
+        assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
+    }
 }

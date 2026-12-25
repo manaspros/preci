@@ -523,7 +523,7 @@ fn render_check(out: &mut String, name: &str, def: &CheckDef, note: Option<&Note
 /// checks, so saving the file changes nothing about what blocks.
 pub(crate) fn render_yml(found: &[DiscoveredCheck]) -> String {
     let mut out = String::new();
-    out.push_str("# Checks preci runs when an agent pushes or opens a PR. Edit freely.\n");
+    out.push_str("# The checks that preci runs on your computer before a push. Edit freely. Get preci: https://github.com/manaspros/preci\n");
     let checks = found.iter().filter(|c| c.is_check());
     out.push_str(match checks.clone().next() {
         Some(_) => "version: 1\nchecks:\n",
