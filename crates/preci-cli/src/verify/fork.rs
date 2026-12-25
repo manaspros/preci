@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use preci_core::git::Repo;
+use preci_core::git::{Repo, is_object_id};
 
 use crate::cmd::signoff::ask_remote;
 use crate::resolve::no_common_commit;
@@ -37,12 +37,16 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
             }
         }
     }
+    let branch = branch.filter(|name| repo.is_branch_ref(name));
+    let tip = tip.filter(|id| is_object_id(id));
     let (Some(branch), Some(tip)) = (branch, tip) else {
         return Err(format!(
             "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
         ));
     };
     if !has_commit(repo, tip) {
+        // Nothing after the colon: the fetch writes no ref.
+        let spec = format!("{branch}:");
         let fetch = [
             "fetch",
             "--quiet",
@@ -50,8 +54,9 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
             "--no-write-fetch-head",
             "--no-recurse-submodules",
             "--refmap=",
+            "--end-of-options",
             remote,
-            branch,
+            &spec,
         ];
         ask_remote(repo, &fetch, FETCH_TIMEOUT)
             .filter(|_| has_commit(repo, tip))

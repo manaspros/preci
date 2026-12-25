@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use preci_core::config::{CheckDef, ReportFormat, ReportSpec};
+use preci_core::git::Repo;
+use preci_core::inside;
 use preci_core::report::NotStarted;
 
 /// A check ready to execute, plus the report it will leave behind (if we know of one).
@@ -63,15 +65,38 @@ pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
     }
 }
 
-/// Where the report will be written, as an absolute path.
-pub fn report_path(cwd: &Path, spec: &ReportSpec) -> PathBuf {
-    cwd.join(&spec.path)
+/// The report's file, if preci may write or delete it now: see [`inside::scratch_file`].
+pub fn report_file(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Option<PathBuf> {
+    inside::scratch_file(repo, def.cwd.as_deref(), &spec.path).ok()
+}
+
+/// A check whose report is outside the repo, or a file that git tracks, doesn't run.
+pub fn guard_report(repo: &Repo, p: &mut Prepared) {
+    let Some(spec) = &p.report else { return };
+    let Err(why) = inside::scratch_file(repo, p.def.cwd.as_deref(), &spec.path) else {
+        return;
+    };
+    let why = NotStarted {
+        program: p.def.run.first().cloned().unwrap_or_default(),
+        reason: format!(
+            "`report.path: {}` in .preci.yml {why}, and preci deletes and writes that file",
+            spec.path.display()
+        ),
+        fix: "Write a path inside the repo that git doesn't track, such as `path: .preci/out/report.xml`, then run `preci run`".into(),
+    };
+    p.def.run = failing_command(&format!("preci: {}. {}.", why.reason, why.fix));
+    p.def.shell = false;
+    p.def.report = None;
+    p.report = None;
+    p.not_started = Some(why);
 }
 
 /// Make the report's folder, and remove a report left by an earlier run so it is never read as
 /// this run's.
-pub fn clear_report(cwd: &Path, spec: &ReportSpec) {
-    let path = report_path(cwd, spec);
+pub fn clear_report(repo: &Repo, def: &CheckDef, spec: &ReportSpec) {
+    let Some(path) = report_file(repo, def, spec) else {
+        return;
+    };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
