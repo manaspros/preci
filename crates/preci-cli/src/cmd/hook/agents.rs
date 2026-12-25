@@ -8,21 +8,18 @@ use std::cell::OnceCell;
 
 use clap::{Args, ValueEnum};
 use preci_agents::claude::hook::{
-    Applies, BackendError, Goes, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, Verdict,
-    crashed, finished, guarded, guarded_push, match_pre_tool_use, may_push, pre_tool_use, stop,
+    BackendError, Goes, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, Verdict, crashed,
+    finished, guarded, guarded_push, match_pre_tool_use, may_push, pre_tool_use, stop,
     unchecked_message,
 };
 use preci_agents::claude_like::{self, Like, LikePart};
 use preci_agents::cursor::CursorPart;
-use preci_agents::signoff::is_pushed;
 use preci_agents::verify::{EditState, edit_state};
 use preci_agents::{Edit, InstallCtx, Part, codex, copilot, cursor};
 use preci_core::config::{Mode, Trigger};
-use preci_core::git::Repo;
-use preci_core::retry::again;
 
 use super::{CliBackend, OutputMode, emit, force_panic_for_tests, log_error, payload_cwd};
-use super::{NOT_HEAD_NOTE, git_failed, mark_unread, others_note, quiet_panics, read_stdin};
+use super::{NOT_HEAD_NOTE, others_note, quiet_panics, read_stdin};
 use crate::cmd::wait::{Waited, wait_for_done};
 use crate::pipeline::shared;
 
@@ -430,10 +427,19 @@ pub fn git_hook(args: GitHookArgs) -> i32 {
     let remote = args.rest.first().cloned();
     let verdict = finished(HOOK_TIMEOUT, move || {
         force_panic_for_tests();
-        match read_ref_list() {
-            Ok(refs) => pre_push(&refs, remote.as_deref()),
-            Err(e) => Verdict::after(e.into(), false),
+        let refs = match read_ref_list() {
+            Ok(refs) => refs,
+            Err(e) => return Verdict::after(e.into(), false),
+        };
+        let mut verdict = pre_push(&refs, remote.as_deref());
+        // It goes out without a good word about it, so an old one doesn't count any more.
+        if verdict.goes.is_some()
+            && !crate::hosted_mark::looked()
+            && let Some(line) = forget(&refs, remote.as_deref())
+        {
+            verdict.text.push_str(&format!("{line}\n"));
         }
+        verdict
     })
     .unwrap_or_else(crashed);
     if let Some(cause) = &verdict.cause {
@@ -452,45 +458,11 @@ pub fn git_hook(args: GitHookArgs) -> i32 {
     })
 }
 
-/// Why a push has to wait that sends a mark which is not about its commit. git has chosen the commit
-/// already, so it can't be taken off here.
-fn old_mark(repo: &Repo, refs: &str) -> Result<Option<String>, BackendError> {
-    let head = repo.head_if_any().map_err(git_failed)?;
-    for line in refs.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(name), Some(id)) = (fields.next(), fields.next()) else {
-            return Ok(None);
-        };
-        if id.bytes().all(|b| b == b'0') {
-            continue;
-        }
-        let Some(commit) = repo.commit_of(id).map_err(git_failed)? else {
-            continue;
-        };
-        if !super::has_old_mark(repo, &commit)?
-            || again(|| is_pushed(repo, &commit)).map_err(mark_unread)?
-        {
-            continue;
-        }
-        let name = name.strip_prefix("refs/heads/").unwrap_or(name);
-        let how = match head.as_ref() == Some(&commit) {
-            true => "Run `preci signoff --clear`, then push again".to_string(),
-            false => format!(
-                "Check it out with `git switch {name}`, run `preci signoff --clear`, then push again"
-            ),
-        };
-        let what = format!("The last commit of `{name}`");
-        return Ok(Some(super::held_for_mark(&what, &how)));
-    }
-    Ok(None)
-}
-
 const NO_REPO: &str = "git started its pre-push hook, but preci found no repo with files to check here (a bare repo has none). Push from a checkout of the repo, or run `preci doctor`.";
 
 fn pre_push(refs: &str, remote: Option<&str>) -> Verdict {
-    let nothing_to_check = plan_push(refs, "") == PushPlan::NothingToCheck;
-    let only_deletes = nothing_to_check && !refs.contains("refs/tags/");
-    if only_deletes {
+    // A push that only deletes refs or sends tags has nothing to check: no config is read.
+    if plan_push(refs, "") == PushPlan::NothingToCheck {
         return Verdict::goes(Goes::Decided, "");
     }
     // git runs this hook for a repo, so finding none is a problem, and never a pass.
@@ -499,41 +471,7 @@ fn pre_push(refs: &str, remote: Option<&str>) -> Verdict {
         Ok(None) => return Verdict::goes(Goes::Decided, unchecked_message(NO_REPO)),
         Err(e) => return Verdict::after(e, false),
     };
-    let marks = match old_mark(&repo, refs) {
-        Ok(Some(held)) => return Verdict::held(held),
-        marks => marks,
-    };
-    // A push that only deletes refs or sends tags has nothing to check: no config is read.
-    if nothing_to_check {
-        return match marks {
-            Ok(_) => Verdict::goes(Goes::Decided, ""),
-            Err(e) => Verdict::after(e, false),
-        };
-    }
     let applies = CliBackend.mode(None, Trigger::Push);
-    let errors_pass = matches!(&applies, Ok(Some(applies)) if applies.errors_pass);
-    if let (Err(e), Ok(Some(_))) = (&marks, &applies) {
-        return Verdict::after(e.clone(), errors_pass);
-    }
-    let verdict = check_push(&repo, applies, refs, remote);
-    // The checks may have failed for a commit that was marked before.
-    match verdict.goes {
-        None | Some(Goes::NotUsed) => verdict,
-        Some(_) => match old_mark(&repo, refs) {
-            Ok(Some(held)) => Verdict::held(held),
-            Ok(None) => verdict,
-            Err(_) if errors_pass => verdict,
-            Err(e) => Verdict::after(e, false),
-        },
-    }
-}
-
-fn check_push(
-    repo: &Repo,
-    applies: Result<Option<Applies>, BackendError>,
-    refs: &str,
-    remote: Option<&str>,
-) -> Verdict {
     let head = OnceCell::new();
     let exception = || {
         let head: &String = head
@@ -545,7 +483,7 @@ fn check_push(
             return Ok(Some(format!("{NOT_HEAD_NOTE}\n")));
         };
         let alone = others.iter().all(|(_, sha)| sha == head);
-        Ok(alone.then(|| super::only_ci(repo)).flatten())
+        Ok(alone.then(|| super::only_ci(&repo)).flatten())
     };
     may_push(applies, exception, |mode| {
         let head = match head.get() {
@@ -714,14 +652,17 @@ fn check_head(mode: Mode, remote: Option<&str>, refs: &str) -> Result<Verdict, B
     }
     if summary.exit_code == 0 {
         let mut said = String::new();
-        // Signoff: post the commit status once the push has landed. Never amends here, and
-        // never changes the answer to git.
+        // Signoff: post the commit status once the push has landed. It never changes the answer
+        // to git.
         if preci_agents::settings::load_default().signoff && !super::signs_results(None) {
-            match backend.signoff_from_pre_push(remote) {
+            match backend.sign_off(None, remote) {
                 Ok(Some(why)) => said = format!("{why}\n"),
                 Ok(None) => {}
                 Err(cause) => log_error("signoff", None, "pre-push", &cause),
             }
+        }
+        if let Some(line) = tell_github(refs, remote) {
+            said.push_str(&format!("{line}\n"));
         }
         // A guard warning is shown, but the push goes ahead.
         if summary.warned {
@@ -733,6 +674,43 @@ fn check_head(mode: Mode, remote: Option<&str>, refs: &str) -> Result<Verdict, B
         true => Verdict::held(summary.digest),
         false => Verdict::goes(Goes::Checked, summary.digest),
     })
+}
+
+/// Take away what GitHub has about the commits that `refs` sends to branches.
+fn forget(refs: &str, remote: Option<&str>) -> Option<String> {
+    let commits: Vec<String> = refs
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, id, to, _] = fields[..] else {
+                return None;
+            };
+            let sent = to.starts_with("refs/heads/") && id.bytes().any(|b| b != b'0');
+            sent.then(|| id.to_string())
+        })
+        .collect();
+    if commits.is_empty() {
+        return None;
+    }
+    crate::hosted_mark::forget(&super::repo_at(None).ok()??, &commits, remote)
+}
+
+/// Tell GitHub which hosted jobs passed here, for the branches that get HEAD.
+fn tell_github(refs: &str, remote: Option<&str>) -> Option<String> {
+    let repo = super::repo_at(None).ok()??;
+    let head = repo.head().ok()?;
+    let branches: Vec<String> = refs
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, id, to, _] = fields[..] else {
+                return None;
+            };
+            let branch = to.strip_prefix("refs/heads/")?;
+            (id == head).then(|| branch.to_string())
+        })
+        .collect();
+    crate::hosted_mark::before_push(&repo, &branches, remote)
 }
 
 #[cfg(test)]

@@ -16,12 +16,16 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetDiskFreeSpaceExW,
+    GetFileInformationByHandle, GetFileType,
+};
 use windows_sys::Win32::System::JobObjects::{
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcesses, K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -139,6 +143,38 @@ pub(crate) fn limit_job(job: &impl AsHandle, bytes: u64) -> bool {
     change_limits(job, |info| {
         info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
         info.JobMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
+    })
+}
+
+/// Let what is left in `job` live on when the last handle to it closes, with a priority of its choice.
+pub(crate) fn release_job(job: &impl AsHandle) -> bool {
+    change_limits(job, |info| {
+        info.BasicLimitInformation.LimitFlags &=
+            !(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS);
+    })
+}
+
+/// Whether this is a console or the null device, and no pipe or file.
+pub(crate) fn is_character_device(handle: &impl AsHandle) -> bool {
+    // SAFETY: the handle is open for as long as it is borrowed.
+    unsafe { GetFileType(handle.as_handle().as_raw_handle()) == FILE_TYPE_CHAR }
+}
+
+/// Which pipe this is, the same for both of its ends. Empty when Windows doesn't say. `None`: it is
+/// no pipe.
+pub(crate) fn pipe_of(handle: &impl AsHandle) -> Option<String> {
+    let handle = handle.as_handle().as_raw_handle();
+    // SAFETY: the handle is open for as long as it is borrowed.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: as above, and `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(match ok != 0 && id != 0 {
+        true => format!("{id:x}"),
+        false => String::new(),
     })
 }
 
@@ -592,5 +628,11 @@ exit $LASTEXITCODE
             lifted.BasicLimitInformation.PriorityClass,
             NORMAL_PRIORITY_CLASS
         );
+
+        // What is left behind lives on, and is free to choose its priority.
+        assert!(release_job(job));
+        let left = limits().BasicLimitInformation.LimitFlags;
+        let gone = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        assert_eq!(left & gone, 0, "{left:#x}");
     }
 }

@@ -1234,6 +1234,7 @@ fn discovered(repo: &Repo) -> Result<Config> {
         setup: vec![],
         setup_inputs: vec![],
         hosted: vec![],
+        hosted_pull_requests: Default::default(),
         shared: None,
         disabled: vec![],
     })

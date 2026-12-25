@@ -16,7 +16,7 @@ talk to GitHub or to a server of your own: [What leaves your computer](how-it-wo
 ### Does it replace GitHub Actions?
 
 No. Your workflows stay. Failing pushes stop before they start a run, and with
-[signoff](guides/ci-cost.md#stop-paying-twice) hosted CI can skip what has passed here. Releases and deploys stay hosted.
+[`preci hosted`](guides/ci-cost.md#stop-paying-twice) hosted CI can skip what has passed here. Releases and deploys stay hosted.
 
 ### Do I have to write a second CI config?
 
@@ -62,13 +62,14 @@ can't approve that itself. But it works with your permissions: this stops mistak
 
 ### Several agents work at the same time. Is that a problem?
 
-No. Each worktree has its own runs, and the checks of all of them share [one memory budget](guides/memory.md). Commands
-that an agent starts without preci are not covered.
+No. Each worktree has its own runs, and the checks of all of them share [one memory budget](guides/memory.md). A command
+that an agent starts by itself is covered with [`preci --` in front](concepts.md#your-own-commands), and in Claude Code
+`preci add memory` adds that to plain builds and tests.
 
 ### Does it commit or change my files?
 
-Not by itself. Three parts do, when you turn them on and use them: `signoff` adds a line to the message of your last
-commit, `preci fix` repairs files, and `preci propose` opens a pull request.
+Not by itself. Three parts do, when you turn them on and use them: `preci hosted` writes a condition into your
+workflow files, `preci fix` repairs files, and `preci propose` opens a pull request.
 
 ### Why did my push go ahead although nothing was checked?
 
@@ -92,7 +93,7 @@ As much as you trust the person. [What each level proves](concepts.md#trust) is 
 
 ### Does it work with GitLab or Bitbucket?
 
-Local checks and hooks work with any git remote. `preci ci`, `signoff` and `propose` are for GitHub. The org server has
+Local checks and hooks work with any git remote. `preci ci`, `hosted`, `signoff` and `propose` are for GitHub. The org server has
 support for [GitLab](getting-started/gitlab.md) and [Bitbucket Cloud](getting-started/bitbucket.md) that nobody has run
 against the real thing yet.
 

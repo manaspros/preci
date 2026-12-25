@@ -75,8 +75,7 @@ fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     assert_eq!(part(&v, "git-hook")["result"], "installed");
     assert_eq!(v["parts"].as_array().unwrap().len(), 2);
     assert!(hook.exists());
-    let steps = v["person_must"].to_string();
-    assert!(steps.contains("Signoff"), "what is left to do: {steps}");
+    assert_eq!(part(&v, "signoff")["result"], "installed");
 
     // Once more changes nothing.
     let (code, v) = preci(dir, &words);
@@ -133,7 +132,7 @@ fn the_parts_of_the_repo_say_what_they_need() {
     let fx = fixture("empty");
     let dir = fx.dir.path();
     let (_, v) = preci(dir, &["setup", "--agent"]);
-    assert_eq!(v["parts"].as_array().unwrap().len(), 21);
+    assert_eq!(v["parts"].as_array().unwrap().len(), 22);
     for name in ["shared", "evals", "hosts", "server"] {
         assert_eq!(part(&v, name)["recommended"], false);
         assert_ne!(part(&v, name)["why"], "");

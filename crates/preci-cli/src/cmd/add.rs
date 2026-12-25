@@ -3,8 +3,8 @@
 //! The parts are listed in [`crate::parts`]; this module holds the entry point for each one.
 
 use clap::Args;
-use preci_agents::claude::ClaudePart;
 use preci_agents::claude::registration::config_dir_var;
+use preci_agents::claude::{ClaudePart, MemoryPart};
 use preci_agents::claude_like::{self, LikePart};
 use preci_agents::codex::CodexPart;
 use preci_agents::copilot::CopilotPart;
@@ -24,8 +24,8 @@ use crate::repo_parts;
 
 #[derive(Args, Debug)]
 pub struct AddArgs {
-    /// What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook,
-    /// mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server. Without it,
+    /// What to add: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook, mcp,
+    /// guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server. Without it,
     /// preci lists them and says which are on.
     pub part: Option<String>,
     /// For `shared`: the repo with the shared checks, as `owner/name` or `host/owner/name`.
@@ -41,7 +41,7 @@ pub struct AddArgs {
 #[derive(Args, Debug)]
 pub struct RemoveArgs {
     /// What to remove: claude, codex, copilot, cursor, grok, droid, devin, qwen, skill, git-hook,
-    /// mcp, guard, flaky, signoff, ci, stats, fix, shared, evals, hosts or server.
+    /// mcp, guard, flaky, signoff, ci, stats, fix, memory, shared, evals, hosts or server.
     #[arg(required_unless_present = "agent", conflicts_with = "agent")]
     pub part: Option<String>,
     /// Show what would change and change nothing.
@@ -200,7 +200,13 @@ pub fn remove_cmd(args: RemoveArgs) -> i32 {
         return super::agent_setup::remove(&args.parts, args.yes);
     };
     match find_part("remove", &name) {
-        Ok(part) => show(&part.remove(args.dry_run)),
+        Ok(part) => {
+            let code = show(&part.remove(args.dry_run));
+            if part.name == "git-hook" && !args.dry_run {
+                super::hosted::warn_without_hook();
+            }
+            code
+        }
         Err(code) => code,
     }
 }
@@ -212,7 +218,6 @@ fn dry_run_note(add_cmd: &str) -> String {
 /// About a project install, whose files call preci by its name.
 pub(crate) const NOT_ON_PATH: &str = "`preci` is not on your PATH, so the hooks of this project do nothing here. Add the folder of the preci program to PATH, then start Claude Code again.";
 pub(crate) const CODEX_STEP: &str = "Codex: open Codex and run /hooks to review and trust preci's hooks. It runs them only after that.";
-pub(crate) const SIGNOFF_STEP: &str = "Signoff: your CI workflow needs a small snippet to skip commits preci verified. Print it with `preci signoff`.";
 
 // ---------------------------------------------------------------------------------------------
 // claude, codex, git-hook
@@ -268,6 +273,33 @@ pub(crate) fn remove_cursor(dry_run: bool) -> PartOutcome {
     remove_part("cursor", "Cursor integration is", dry_run)
 }
 
+pub(crate) fn add_memory(opts: AddOpts) -> PartOutcome {
+    let part = MemoryPart::default().config_dir(config_dir_var());
+    if !part.detect() {
+        let reason = "Claude Code was not found, and only it lets preci start its commands safely";
+        let mut out = PartOutcome::new(Status::NotInstalled {
+            reason: reason.into(),
+            fix: "preci add memory".into(),
+        });
+        out.message = format!(
+            "preci: {reason}. With another agent, start a build yourself with `preci -- <command>`. Once Claude Code is installed, run `preci add memory`."
+        );
+        return out;
+    }
+    match install_ctx().and_then(|ctx| Ok(install(&part, &ctx, opts)?)) {
+        Ok(changes) => {
+            let mut out = done(Status::Installed, changes);
+            out.message = if opts.dry_run {
+                dry_run_note("preci add memory")
+            } else {
+                "preci: Claude Code now starts plain builds and tests with `preci --`. Undo it any time with `preci remove memory`.".into()
+            };
+            out
+        }
+        Err(e) => failed(e),
+    }
+}
+
 fn like(name: &str) -> &'static claude_like::Like {
     claude_like::by_name(name).expect("every one of these parts is in the table")
 }
@@ -301,6 +333,10 @@ pub(crate) fn add_skill(opts: AddOpts) -> PartOutcome {
         }
         Err(e) => failed(e),
     }
+}
+
+pub(crate) fn remove_memory(dry_run: bool) -> PartOutcome {
+    remove_part("memory", "The hook for safe builds is", dry_run)
 }
 
 pub(crate) fn remove_skill(dry_run: bool) -> PartOutcome {
@@ -543,10 +579,9 @@ pub(crate) fn add_signoff(opts: AddOpts) -> PartOutcome {
             let tail = if opts.dry_run {
                 dry_run_note("preci add signoff")
             } else {
-                out.next_steps.push(SIGNOFF_STEP.into());
                 "\npreci: signoff is on. Undo it any time with `preci remove signoff`.".into()
             };
-            // The workflow snippet, then the closing line, printed as one block.
+            // What it does, then the closing line, printed as one block.
             out.message = format!("{}{tail}", add_text());
             out
         }

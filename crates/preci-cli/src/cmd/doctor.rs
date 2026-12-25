@@ -307,6 +307,8 @@ fn check_all(repo: Option<&Repo>, git: &GitVersion) -> Vec<Finding> {
     out.push(check_config(repo, now.as_ref()));
     out.extend(repo.map(check_org).unwrap_or_default());
     out.extend(repo.map(check_shared).unwrap_or_default());
+    out.extend(repo.and_then(|repo| check_hosted(repo, now.as_ref())));
+    out.extend(repo.and_then(check_marks));
     out.extend(check_state(repo));
     out.push(check_settings(config.as_deref()));
     out
@@ -749,6 +751,54 @@ fn approvals_and_notes(repo: &Repo, check: &'static str) -> Vec<Finding> {
 
 // ---------------------------------------------------------------------------------------------
 // state dir, SQLite, hook errors
+
+/// Only when a workflow asks which jobs passed here.
+fn check_marks(repo: &Repo) -> Option<Finding> {
+    let state = crate::hosted_mark::State::of(repo)?;
+    Some(match crate::hosted_mark::may_mark(repo) {
+        Ok(()) => Finding::info("hosted-skip", state.text()),
+        Err(why) => Finding::skipped(
+            "hosted-skip",
+            format!("GitHub runs all jobs, because preci can't tell it what passed here: {why}"),
+        ),
+    })
+}
+
+/// Only when preci turned workflows off on GitHub.
+fn check_hosted(repo: &Repo, now: Option<&Installed>) -> Option<Finding> {
+    let off = super::hosted::Off::of(repo)?;
+    let names = off.names().join(", ");
+    if !now.is_some_and(|now| now.part("git-hook").works) {
+        return Some(Finding::bad(
+            "hosted",
+            format!(
+                "off on GitHub: {names}. The git hook doesn't work here either, so nothing checks a push from this computer"
+            ),
+            "preci add git-hook",
+        ));
+    }
+    Some(match super::hosted::still_off(repo, &off) {
+        Ok(true) => Finding::info(
+            "hosted",
+            format!(
+                "off on GitHub: {names}. preci turned that off for everyone on {}. To take it back, run `preci hosted on`",
+                off.repo
+            ),
+        ),
+        Ok(false) => Finding::info(
+            "hosted",
+            format!(
+                "someone turned a workflow on again that preci had turned off ({names}). To see which, run `preci hosted`"
+            ),
+        ),
+        Err(why) => Finding::skipped(
+            "hosted",
+            format!(
+                "off on GitHub: {names}, as far as preci knows. It could not ask GitHub: {why}"
+            ),
+        ),
+    })
+}
 
 fn check_state(repo: Option<&Repo>) -> Vec<Finding> {
     let Some(repo) = repo else {

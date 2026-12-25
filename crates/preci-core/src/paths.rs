@@ -130,6 +130,13 @@ impl<'a> CheckDir<'a> {
     }
 }
 
+/// Whether a file says on its first line which program reads it: `#!/bin/sh`.
+pub fn is_script(file: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0; 2];
+    std::fs::File::open(file).is_ok_and(|mut f| f.read_exact(&mut start).is_ok()) && start == *b"#!"
+}
+
 /// `path` relative to `root`, with `/`, when it is an absolute path in it. Slashes, the `\\?\`
 /// prefix, the case of letters, and links on the way to either do not matter.
 pub fn strip_root(path: &str, root: &Path) -> Option<String> {

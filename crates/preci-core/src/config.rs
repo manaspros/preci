@@ -59,6 +59,9 @@ pub struct Config {
     /// The hosted CI jobs that local checks can stand in for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hosted: Vec<HostedJob>,
+    /// Whether GitHub may skip the jobs of a pull request, too.
+    #[serde(skip_serializing_if = "PullRequests::is_run")]
+    pub hosted_pull_requests: PullRequests,
     /// The central repo whose checks this repo shares.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<RepoName>,
@@ -127,6 +130,7 @@ impl Config {
             if let Some(job) = def
                 .replaces
                 .iter()
+                .filter(|id| !names_a_step(id))
                 .find(|id| !self.hosted.iter().any(|job| job.id == **id))
             {
                 return Err(ConfigError::plain(format!(
@@ -151,6 +155,12 @@ impl Config {
             ),
         }))
     }
+}
+
+/// Whether an entry of `replaces` names one step of a hosted job, as in `ci.yml/test: npm test`, and
+/// not a whole job. Then it needs no entry under `hosted`, and counts for no savings.
+pub fn names_a_step(replaces: &str) -> bool {
+    replaces.contains(": ")
 }
 
 /// Checks that wait for each other, in order, if there are any. `depends_on` is by check name;
@@ -321,6 +331,23 @@ impl OnNoResources {
     /// Left out of the JSON then, so that a config without the setting hashes as before.
     pub fn is_push(&self) -> bool {
         *self == OnNoResources::Push
+    }
+}
+
+/// What GitHub does with the jobs of a pull request whose checks passed before the push. GitHub
+/// tests a pull request together with the default branch as it is when the pull request opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequests {
+    #[default]
+    Run,
+    Skip,
+}
+
+impl PullRequests {
+    /// Left out of the JSON then, so that a config without the setting hashes as before.
+    pub fn is_run(&self) -> bool {
+        *self == PullRequests::Run
     }
 }
 
@@ -497,6 +524,9 @@ struct RawConfig {
     /// The hosted CI jobs that checks can stand in for with `replaces`.
     #[serde(default)]
     hosted: Vec<HostedJob>,
+    /// What GitHub does with the jobs of a pull request that `preci hosted` can skip. `run` runs them, unless the default branch only takes branches that are up to date. `skip` skips them always: a pull request that is opened after the default branch moved is then not tested with the newest one.
+    #[serde(default)]
+    hosted_pull_requests: PullRequests,
 }
 
 fn default_version() -> u32 {
@@ -556,7 +586,7 @@ pub(crate) struct RawCheck {
     /// What the check does; drives defaults and digest wording.
     #[serde(default)]
     pub(crate) kind: CheckKind,
-    /// Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`.
+    /// Ids of the `hosted` jobs this check stands in for, such as `ci.yml/test`. With a step, as in `ci.yml/test: npm test`, it says that this check does the same as that step, so that GitHub can skip the job after a passing run here (`preci hosted`).
     #[serde(default)]
     pub(crate) replaces: Vec<String>,
     /// How to run and judge a `kind: eval` check.
@@ -808,6 +838,7 @@ impl RawConfig {
             setup,
             setup_inputs: Vec::new(),
             hosted,
+            hosted_pull_requests: self.hosted_pull_requests,
             shared,
             disabled,
         };

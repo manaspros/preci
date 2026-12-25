@@ -110,7 +110,7 @@ fn check(name: &str, code: i32, extra: &str) -> String {
 }
 
 #[test]
-fn stop_accepts_the_run_after_signoff_amended_the_commit() {
+fn stop_accepts_the_run_of_the_push() {
     let w = world(&check("ok", 0, ""));
     let remote = tempfile::tempdir().unwrap();
     git_ok(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
@@ -126,11 +126,6 @@ fn stop_accepts_the_run_after_signoff_amended_the_commit() {
         &push_payload(w.dir(), command),
     );
     assert_eq!(code, 0, "{err}");
-    let log = git(w.dir(), &["log", "-1", "--format=%B"]);
-    assert!(
-        String::from_utf8_lossy(&log.stdout).contains("Preci-Verified:"),
-        "signoff must have amended HEAD"
-    );
     git_ok(w.dir(), &["push", "-q", "origin", "feat"]);
     let (code, _, err) = w.preci(&["hook", "claude", "stop"]);
     assert_eq!(code, 0, "{err}");

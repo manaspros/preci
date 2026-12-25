@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use preci_core::config::CheckDef;
 use preci_core::report::{Resource, ResourceUse, Shortage, size_of};
 
-use crate::budget::{Answer, Budget, Claim, INSIDE, Need, Slot, Waiting, inside_another};
+use crate::budget::{Answer, Budget, Claim, INSIDE, Need, Slot, Typed, Waiting, inside_another};
 use crate::history::{self, Known};
 use crate::machine::Machine;
 use crate::tame::{self, Limits};
@@ -97,6 +97,7 @@ pub(crate) struct Turn {
     /// What it needs, as far as the kind of tool says it.
     guess: Need,
     what: String,
+    typed: Option<Typed>,
     slot: Option<Arc<Slot>>,
     /// Set for the second try.
     retry: Option<Retry>,
@@ -114,6 +115,8 @@ struct Retry {
 #[derive(Default)]
 pub(crate) struct Share {
     pub workers: usize,
+    /// All that the computer has.
+    pub cores: usize,
     pub limits: Limits,
     pub inside: Option<String>,
 }
@@ -125,6 +128,7 @@ impl Turn {
         name: &str,
         def: &CheckDef,
         root: &Path,
+        typed: Option<Typed>,
         get: impl Fn(&str) -> Option<String>,
     ) -> Turn {
         let most = tame::outer_workers(def, &get).unwrap_or(usize::MAX);
@@ -150,6 +154,7 @@ impl Turn {
             known,
             own_limit: def.memory,
             what: format!("{name} of {}", by.place),
+            typed,
             slot: None,
             retry: None,
             most,
@@ -187,6 +192,7 @@ impl Turn {
             alone: self.retry.is_some(),
             planned: 0,
             used: 0,
+            typed: self.typed.clone(),
             passed: 0,
             asked: 0,
         };
@@ -272,6 +278,7 @@ impl Turn {
         };
         Ok(Share {
             workers,
+            cores,
             limits: tame::limits(def, root, workers, cores, heap, get),
             inside: Some(self.by.governor.inside.clone()),
         })
@@ -319,6 +326,17 @@ impl Turn {
         });
         self.enter();
         true
+    }
+
+    /// After a shortage without a second try: the next run starts with a quarter of the workers.
+    pub(crate) fn fewer_next(&self, peak: u64, workers: usize) {
+        if let Some(dir) = self.by.governor.dir.as_deref() {
+            history::remember(dir, &self.key, |known| {
+                known.measured(peak, workers, self.guess);
+                known.most_workers = Some((workers / 4).max(1));
+                known.limited_at = crate::budget::now_ms();
+            });
+        }
     }
 
     /// Keep what this run showed for the next one.
@@ -380,8 +398,16 @@ fn line_of(w: &Waiting) -> String {
         0..=3 => String::new(),
         n => format!(" and {} more", n - 3),
     };
+    let server = match w.unsure.first() {
+        Some(name) => {
+            format!(
+                ". If that is a server (`{name}`), it never makes room: stop it and start it without preci"
+            )
+        }
+        None => String::new(),
+    };
     format!(
-        "waiting for memory, number {} in line, after {}{more}",
+        "waiting for memory, number {} in line, after {}{more}{server}",
         w.place,
         shown.collect::<Vec<_>>().join(", ")
     )
@@ -428,7 +454,7 @@ mod tests {
             memory: None,
             fix: None,
         };
-        let mut turn = Turn::join(&by, "t", &def, dir.path(), |_| None);
+        let mut turn = Turn::join(&by, "t", &def, dir.path(), None, |_| None);
         // Without a second try there is nothing to keep.
         turn.learn(true, 0, 50, 4);
         assert_eq!(history::recall(dir.path(), &turn.key), None);
@@ -466,7 +492,7 @@ mod tests {
             "PRECI_SET" => Some("CARGO_BUILD_JOBS=1".to_string()),
             _ => None,
         };
-        let turn = Turn::join(&by, "t", &def, dir.path(), get);
+        let turn = Turn::join(&by, "t", &def, dir.path(), None, get);
         assert!(turn.guess.per_worker > 0, "{}", turn.guess.per_worker);
     }
 
@@ -498,7 +524,7 @@ mod tests {
                 "PRECI_SET" => Some(format!("GOMAXPROCS={outer}")),
                 _ => None,
             };
-            let mut turn = Turn::join(&by, "t", &def, dir.path(), get);
+            let mut turn = Turn::join(&by, "t", &def, dir.path(), None, get);
             let first = turn.wait(&def, dir.path(), get, |_| {}).await.ok().unwrap();
             assert_eq!(first.workers, outer, "it had what the outer preci gave");
             assert_eq!(first.limits.env.get("GOMAXPROCS"), None, "never raised");

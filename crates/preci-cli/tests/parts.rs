@@ -106,7 +106,7 @@ fn unknown_part_lists_the_valid_ones_and_ends_with_a_command() {
         assert!(err.contains("`bogus`"), "{err}");
         for name in [
             "claude", "codex", "git-hook", "mcp", "signoff", "guard", "flaky", "copilot", "cursor",
-            "ci", "stats", "fix",
+            "ci", "stats", "fix", "memory",
         ] {
             assert!(err.contains(name), "{verb}: {name} missing from {err}");
         }
@@ -124,8 +124,8 @@ fn signoff_add_is_idempotent_dry_runnable_and_removable() {
     assert!(dry.status.success(), "{dry:?}");
     let out = text(&dry.stdout);
     assert!(
-        out.contains("Preci-Verified"),
-        "the workflow snippet is shown: {out}"
+        out.contains("commit status") && out.contains("preci hosted"),
+        "what it does, and what to use for more: {out}"
     );
     assert!(out.contains("dry run"), "{out}");
     assert!(!env.settings().exists() && !env.manifest().exists());

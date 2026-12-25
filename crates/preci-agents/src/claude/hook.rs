@@ -342,9 +342,9 @@ pub trait HookBackend {
     }
     fn stop_status(&self, cwd: Option<&Path>) -> Result<StopStatus, BackendError>;
     /// Called after a **green, blocking** run for a `git push`, before the push goes ahead, with
-    /// what the command says (without a remote, the branch's default counts). This is where signoff
-    /// adds its trailer: the amend must happen while the tool call is still held. Returns what to
-    /// tell the agent, such as why the commit got none. The default does nothing; an
+    /// what the command says (without a remote, the branch's default counts). This is where GitHub
+    /// is told what passed here, which has to happen before the commit arrives there. Returns what
+    /// to tell the agent, such as why the commit got no mark. The default does nothing; an
     /// implementation handles its own failures and never blocks the push.
     fn after_green_push(
         &self,
@@ -353,15 +353,17 @@ pub trait HookBackend {
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
-    /// Called for every `git push` before anything else, and again for one that goes ahead: hosted
-    /// CI skips a commit with a mark, so one that is not about its files must not go out. Takes it
-    /// off and says so, or holds the push when it can't.
-    fn old_mark(
-        &self,
-        _cwd: Option<&Path>,
-        _push: &Matched,
-    ) -> Result<Option<LeftOut>, BackendError> {
-        Ok(None)
+    /// Called right before `gh pr create` goes ahead, whatever came of the checks. This is where
+    /// GitHub is told that it can't skip jobs any more, when the default branch moved since the push.
+    /// Returns what to tell the agent, and whether that holds the command.
+    fn before_pull_request(&self, _cwd: Option<&Path>) -> Option<LeftOut> {
+        None
+    }
+    /// Called right before a `git push` goes ahead, whatever came of the checks. When they said
+    /// nothing good about the commit, this is where a mark that GitHub has of it from an earlier try is
+    /// taken away. Returns what to tell the agent.
+    fn before_push(&self, _cwd: Option<&Path>, _push: &Matched) -> Option<String> {
+        None
     }
     /// What to tell the agent about the refs a `git push` names (`sources`) that are not at
     /// HEAD: the hook only ever checks HEAD. `None` when there are none.
@@ -537,6 +539,23 @@ fn check_push(stdin: &str, backend: &dyn HookBackend, wakes: bool) -> HookRespon
     };
     m.look_at_folder();
     let mut response = answer(&m, backend, wakes);
+    if m.trigger == Trigger::Pr
+        && response.exit_code == 0
+        && let Some(why) = backend.before_pull_request(m.cwd.as_deref())
+    {
+        if why.holds {
+            response = HookResponse::block(why.text);
+        } else {
+            response.say_first(&why.text);
+        }
+    }
+    if m.trigger == Trigger::Push
+        && response.exit_code == 0
+        && !m.elsewhere
+        && let Some(why) = backend.before_push(m.cwd.as_deref(), &m)
+    {
+        response.say_first(&format!("{why}\n"));
+    }
     let unseen = m.not_seen();
     if !unseen.is_empty() {
         response.say_first(&unseen);
@@ -545,56 +564,12 @@ fn check_push(stdin: &str, backend: &dyn HookBackend, wakes: bool) -> HookRespon
 }
 
 fn answer(m: &Matched, backend: &dyn HookBackend, wakes: bool) -> HookResponse {
-    let old_mark = || match m.trigger {
-        // The commits of this folder are not the ones that are pushed.
-        Trigger::Push if !m.elsewhere && m.sends != Sends::Nothing => {
-            backend.old_mark(m.cwd.as_deref(), m)
-        }
-        _ => Ok(None),
-    };
-    let applies = backend.mode(m.cwd.as_deref(), m.trigger);
-    // Before the checks: a background run would find that HEAD moved.
-    let before = match (old_mark(), &applies) {
-        (Ok(Some(mark)), _) if mark.holds => return HookResponse::block(mark.text),
-        (Ok(mark), _) => mark,
-        (Err(e), Ok(Some(applies))) => return Verdict::after(e, applies.errors_pass).into(),
-        // Without checks no mark can be true, and the first error decides.
-        (Err(_), Ok(None) | Err(_)) => None,
-    };
-    let errors_pass = matches!(&applies, Ok(Some(applies)) if applies.errors_pass);
-    let verdict = decide(m, backend, applies, wakes);
-    // The checks may have failed for a commit that was marked before, and `mode: warn` lets it go.
-    let after = match verdict.goes {
-        None => Ok(None),
-        Some(why) => old_mark().or_else(|e| match why {
-            Goes::NotUsed => Ok(None),
-            _ => Err(e),
-        }),
-    };
-    let mut response = HookResponse::from(verdict);
-    if let Some(mark) = before {
-        response.say_first(&mark.text);
-    }
-    match after {
-        Ok(Some(mark)) if mark.holds => HookResponse::block(mark.text),
-        Ok(mark) => {
-            if let Some(mark) = mark {
-                response.say_first(&mark.text);
-            }
-            response
-        }
-        Err(e) if !errors_pass => Verdict::after(e, false).into(),
-        Err(_) => response,
-    }
+    decide(m, backend, wakes).into()
 }
 
-fn decide(
-    m: &Matched,
-    backend: &dyn HookBackend,
-    applies: Result<Option<Applies>, BackendError>,
-    wakes: bool,
-) -> Verdict {
+fn decide(m: &Matched, backend: &dyn HookBackend, wakes: bool) -> Verdict {
     let cwd = m.cwd.as_deref();
+    let applies = backend.mode(cwd, m.trigger);
     let exception = || Ok(m.alone.then(|| backend.only_ci(cwd, &m.sources)).flatten());
     may_push(applies, exception, |mode| check(m, backend, mode, wakes))
 }
@@ -606,7 +581,6 @@ fn check(
     wakes: bool,
 ) -> Result<Verdict, BackendError> {
     let cwd = m.cwd.as_deref();
-    // Asked before signoff amends HEAD, which would make every name for the old commit differ.
     let note = match m.sources.is_empty() {
         true => None,
         false => backend.unchecked_note(cwd, &m.sources)?,
