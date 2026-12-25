@@ -16,32 +16,23 @@ three.
 
 ## How changes are checked
 
-This repo uses preci. Install it (see [install](docs/getting-started/install.md)) and run
-`preci add git-hook`. The checks also need Rust 1.89 (`rustup toolchain install 1.89`), Node 20 or
-newer, and on Windows the `sh` that comes with Git for Windows.
+Install preci ([install](docs/getting-started/install.md)), run `preci add git-hook`, and push. Your
+computer then runs the checks of `.preci.yml` whose `paths` your change touches. They also need Rust
+1.89 (`rustup toolchain install 1.89`), Node 20 or newer, and on Windows the `sh` of Git for Windows.
+Changed commands in `.preci.yml` count once they are on `main`, and preci asks a person to approve
+them.
 
-A push then runs, for the files it changes (`.preci.yml`): formatting, clippy, the docs commands,
-Rust 1.89, the website, wizard, VS Code and installer checks, and the tests of the crates you changed.
-It does not run the tests of crates that only depend on a changed one, the test files of `preci-cli`,
-or the exit tests. GitHub runs those on the pull request.
+GitHub does what your computer can't ([why it looks like this](docs/guides/example-repo.md)):
 
-The commands in `.preci.yml` count from `main`, not from your branch. When they change there, preci
-asks a person to approve them before it runs them.
+- A pull request that is ready for review: tests and exit tests on Linux and macOS (`ci.yml`). A draft
+  starts nothing. A pull request from a fork also gets Windows and the quick checks.
+- A `v*` tag: everything on all systems, with containers, Helm and VS Code, then the release
+  (`release.yml`).
+- A change to the website on `main`: `site.yml`.
 
-GitHub does only what the computer that pushes can't:
-
-| When | GitHub runs |
-|---|---|
-| Pull request from this repo | Tests and exit tests on Linux, macOS and, for now, Windows (`scope.yml` has the switch). Clippy on Linux, whose Rust is newer. Compose, Helm, VS Code and release builds when their files change. |
-| Pull request from a fork | The same, plus clippy on all three, formatting, Rust 1.89, the docs commands, the website and the wizard: its author may not have preci. |
-| Push to `main` | The website, when its files changed (`site.yml`). |
-| Release tag, or by hand | Everything on all three systems (`before-release.yml`). Nothing is published unless it is green. |
-
-A push of a branch without a pull request starts nothing on GitHub. Start a full run by hand when a
-change could behave differently elsewhere: `gh workflow run before-release.yml --ref <branch>`.
-
-The exit tests in `tests/e2e` are not in `.preci.yml`. Run one with
-`cargo test -p preci-e2e --test local -- --include-ignored` (also `phase1`, `phase2`, `phase3`).
+To run everything yourself: `cargo test --workspace` and
+`cargo test -p preci-e2e -- --include-ignored`, or `preci run --all` with a preci that has `--all`.
+For all systems: `gh workflow run release.yml --ref <branch>`, which publishes nothing.
 
 ## Crate map
 
