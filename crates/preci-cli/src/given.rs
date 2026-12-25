@@ -12,6 +12,15 @@ use preci_core::repo_name::RepoName;
 use preci_core::report::count_of;
 use serde::{Deserialize, Serialize};
 
+/// On one line, with nothing in it that could move a cursor or turn the reading direction.
+pub(crate) fn harmless(text: &str) -> String {
+    let show = |c: char| match c {
+        ' ' | '"' | '\'' | '\\' => c.to_string(),
+        c => c.escape_debug().to_string(),
+    };
+    text.chars().map(show).collect()
+}
+
 /// Where the person said yes. It says what preci was told, and is as good as that.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Via {
@@ -39,7 +48,7 @@ impl std::fmt::Display for Via {
             write!(
                 f,
                 ", with a hook that could have given the second answer ({})",
-                files.escape_debug()
+                harmless(&files)
             )?;
         }
         Ok(())

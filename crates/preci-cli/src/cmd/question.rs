@@ -11,7 +11,7 @@ use preci_core::report::{GuardFlag, count_of};
 use super::ci::hide_secrets;
 use super::store::Store;
 use crate::approvals::rule_name;
-use crate::given::Via;
+use crate::given::{Via, harmless};
 use crate::trust::{Command, Pending, PendingSet};
 
 /// What `preci approve` is given to approve commands instead of a run.
@@ -100,6 +100,10 @@ impl Question {
                 };
                 vec![
                     vec![
+                        format!(
+                            "The history of {} is not the one this computer knows.",
+                            crate::shared::shown(name)
+                        ),
                         "Someone rewrote it, or another owner now has that name.".into(),
                         "Look at that repo before you go on.".into(),
                     ],
@@ -279,15 +283,6 @@ fn is_like(old: &Command, new: &Command) -> bool {
     let (old, new) = (words(old), words(new));
     let same = old.iter().filter(|w| new.contains(w)).count();
     old.first() == new.first() && same * 2 >= old.len().max(new.len())
-}
-
-/// On one line, with nothing in it that could move a cursor or turn the reading direction.
-pub(super) fn harmless(text: &str) -> String {
-    let show = |c: char| match c {
-        ' ' | '"' | '\'' | '\\' => c.to_string(),
-        c => c.escape_debug().to_string(),
-    };
-    text.chars().map(show).collect()
 }
 
 #[cfg(test)]

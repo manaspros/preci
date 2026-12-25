@@ -21,9 +21,9 @@ use preci_core::report::count_of;
 use preci_core::starter::{Process, everyone_above};
 use preci_mcp::{Answer, Client, Person};
 
-use super::question::{POLICY, Question, harmless, of_run};
+use super::question::{POLICY, Question, of_run};
 use super::store::Store;
-use crate::given::Via;
+use crate::given::{Via, harmless};
 
 /// A program that shows a person both windows. Each was tried with preci.
 struct Harness {
@@ -193,7 +193,7 @@ pub(super) fn approve(
         ));
     }
     session.set(&shown.hash, Asked::default());
-    via.hooks = shown.hooks;
+    via.hooks = shown.hooks.iter().map(|file| below_home(file)).collect();
     let said = shown
         .question
         .agree(repo, via)
@@ -241,7 +241,8 @@ fn harness(person: &dyn Person) -> Result<Via, String> {
         let [a, b, c] = harness.since;
         return Err(format!("this needs {} {a}.{b}.{c} or newer", harness.shown));
     }
-    let above = everyone_above(harness.is);
+    // Never satisfied, so that a gap above the harness is bridged as well.
+    let above = everyone_above(|_| false);
     let mut above = above.iter();
     if !above.next().is_some_and(harness.is) {
         return Err(format!(
