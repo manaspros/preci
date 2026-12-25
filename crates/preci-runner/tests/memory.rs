@@ -44,6 +44,40 @@ fn check(args: &[&str]) -> CheckDef {
     }
 }
 
+/// What preci, or whoever runs the tests, may have set about workers.
+const WORKERS: [&str; 8] = [
+    "CARGO_BUILD_JOBS",
+    "RUST_TEST_THREADS",
+    "NEXTEST_TEST_THREADS",
+    "GOMAXPROCS",
+    "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    "VITEST_MAX_WORKERS",
+    "PRECI_INSIDE",
+    "PRECI_SET",
+];
+
+/// Runs the test `name` again in a process of its own, with none of [`WORKERS`] but what `set`
+/// says. A test starts with `if in_its_own_process(..) { return; }`: `false` in that process.
+fn in_its_own_process(name: &str, set: &[(&str, String)]) -> bool {
+    const MARK: &str = "PRECI_TEST_OWN_PROCESS";
+    if std::env::var_os(MARK).is_some() {
+        return false;
+    }
+    let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+    test.args(["--exact", name, "--nocapture"]).env(MARK, "1");
+    for var in WORKERS {
+        test.env_remove(var);
+    }
+    let out = test.envs(set.iter().cloned()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
 struct Room {
     dir: TempDir,
 }
@@ -170,11 +204,13 @@ async fn a_limit_holds_for_what_a_line_of_a_shell_text_starts() {
     assert!(!said.contains("end\n"), "{said}");
 }
 
-#[tokio::test]
-async fn a_second_try_with_fewer_workers_is_a_normal_pass_and_remembered() {
+/// A check that needs 60 MB for each worker it is allowed, and may have half of what every core
+/// would take.
+async fn passes_on_the_second_try() {
     let room = Room::new();
-    // 60 MB for each worker it is allowed.
-    let mut def = check(&["--allocate-mb-per-worker", "60"]);
+    // It holds what it took for a while: where the system sets no limit, preci only looks twice a
+    // second, and a tool that is gone by then was never too large.
+    let mut def = check(&["--allocate-mb-per-worker", "60", "--sleep-ms", "3000"]);
     let cores = preci_runner::machine::cores() as u64;
     if cores < 4 {
         return;
@@ -189,6 +225,29 @@ async fn a_second_try_with_fewer_workers_is_a_normal_pass_and_remembered() {
     let (done, events) = room.run(vec![("t", def)]).await;
     assert_eq!(done[0].status, CheckStatus::Passed);
     assert!(!done[0].resources.as_ref().unwrap().retried, "{events:?}");
+}
+
+#[tokio::test]
+async fn a_second_try_with_fewer_workers_is_a_normal_pass_and_remembered() {
+    let name = "a_second_try_with_fewer_workers_is_a_normal_pass_and_remembered";
+    if in_its_own_process(name, &[]) {
+        return;
+    }
+    passes_on_the_second_try().await;
+}
+
+/// preci inside a check of another preci: the outer one has set the workers, and said so.
+#[tokio::test]
+async fn a_second_try_lowers_what_an_outer_preci_set() {
+    let cores = preci_runner::machine::cores();
+    let set = [
+        ("GOMAXPROCS", cores.to_string()),
+        ("PRECI_SET", format!("GOMAXPROCS={cores}")),
+    ];
+    if in_its_own_process("a_second_try_lowers_what_an_outer_preci_set", &set) {
+        return;
+    }
+    passes_on_the_second_try().await;
 }
 
 #[tokio::test]
@@ -247,6 +306,10 @@ async fn heavy_checks_of_two_runs_never_overlap() {
 
 #[tokio::test]
 async fn tools_get_a_share_of_the_cores_unless_the_check_says_otherwise() {
+    let name = "tools_get_a_share_of_the_cores_unless_the_check_says_otherwise";
+    if in_its_own_process(name, &[]) {
+        return;
+    }
     let room = Room::new();
     // Enough for both, whatever this computer has left now.
     let machine = preci_runner::machine::Machine {
@@ -260,9 +323,21 @@ async fn tools_get_a_share_of_the_cores_unless_the_check_says_otherwise() {
     let mut own = check(&["--print-env", "CARGO_BUILD_JOBS", "--sleep-ms", "3000"]);
     own.env.insert("CARGO_BUILD_JOBS".into(), "77".into());
     let given = check(&["--print-env", "gomaxprocs", "--sleep-ms", "300"]);
+    let told = check(&["--print-env", "preci_set", "--sleep-ms", "300"]);
     let (done, _) = room
-        .run_by(governor, vec![("own", own), ("given", given)])
+        .run_by(
+            governor,
+            vec![("own", own), ("given", given), ("told", told)],
+        )
         .await;
+    // What preci set, it says, so that a preci inside the check may lower it.
+    let note = log(room.dir.path(), "told.log");
+    let gomaxprocs = done[2].resources.as_ref().unwrap().limits.clone();
+    let line = gomaxprocs
+        .iter()
+        .find(|l| l.starts_with("GOMAXPROCS="))
+        .unwrap();
+    assert!(note.contains(line.as_str()), "{note} {line}");
     assert!(log(room.dir.path(), "own.log").contains("CARGO_BUILD_JOBS=77"));
     let text = log(room.dir.path(), "given.log");
     let limits = &done[1].resources.as_ref().unwrap().limits;
@@ -325,6 +400,97 @@ fn the_repo_and_the_user_win() {
         "--no-warnings --max-old-space-size=4096"
     );
     assert_eq!(heap(Some("--max_old_space_size=100")), None);
+}
+
+#[test]
+fn what_an_outer_preci_set_may_be_lowered_and_never_raised() {
+    use preci_runner::tame::limits;
+    let dir = tempfile::tempdir().unwrap();
+    let def = check(&[]);
+    let with = |value: &'static str, note: &'static str| {
+        move |name: &str| match name {
+            "GOMAXPROCS" | "CARGO_BUILD_JOBS" => Some(value.to_string()),
+            "PRECI_SET" => Some(note.to_string()),
+            _ => None,
+        }
+    };
+    let note = "CARGO_BUILD_JOBS=4;GOMAXPROCS=4";
+    let lower = limits(&def, dir.path(), 2, 8, None, with("4", note));
+    assert_eq!(lower.env["GOMAXPROCS"], "2");
+    assert_eq!(lower.env["CARGO_BUILD_JOBS"], "2");
+
+    // More room here than the outer preci gave: its value stays.
+    let more = limits(&def, dir.path(), 6, 8, None, with("4", note));
+    assert!(!more.env.contains_key("GOMAXPROCS"), "{:?}", more.env);
+    assert!(!more.env.contains_key("CARGO_BUILD_JOBS"), "{:?}", more.env);
+
+    // Changed since preci set it: now it is the person's.
+    let theirs = limits(&def, dir.path(), 2, 8, None, with("9", note));
+    assert!(!theirs.env.contains_key("GOMAXPROCS"), "{:?}", theirs.env);
+    assert!(
+        !theirs.env.contains_key("CARGO_BUILD_JOBS"),
+        "{:?}",
+        theirs.env
+    );
+}
+
+/// A value that the check's `env` sets is the person's. An old note must not name it any more.
+#[test]
+fn a_note_that_no_longer_holds_is_taken_back() {
+    use preci_runner::tame::limits;
+    let dir = tempfile::tempdir().unwrap();
+    let mut def = check(&[]);
+    def.env.insert("GOMAXPROCS".into(), "5".into());
+    let get = |name: &str| match name {
+        "GOMAXPROCS" => Some("4".to_string()),
+        "PRECI_SET" => Some("GOMAXPROCS=5".to_string()),
+        _ => None,
+    };
+    let got = limits(&def, dir.path(), 8, 8, None, get);
+    assert_eq!(got.env["PRECI_SET"], "");
+}
+
+/// Windows takes a variable in any case.
+#[cfg(windows)]
+#[test]
+fn a_variable_of_the_check_in_another_case_wins() {
+    use preci_runner::tame::limits;
+    let dir = tempfile::tempdir().unwrap();
+    let mut def = check(&[]);
+    def.env.insert("gomaxprocs".into(), "3".into());
+    let got = limits(&def, dir.path(), 2, 8, None, |_| None);
+    assert!(!got.env.contains_key("GOMAXPROCS"), "{:?}", got.env);
+}
+
+/// The outer preci gave one worker: nothing is left to lower, and preci doesn't say so.
+#[tokio::test]
+async fn a_second_try_of_a_check_with_one_worker_says_how_many_it_has() {
+    let name = "a_second_try_of_a_check_with_one_worker_says_how_many_it_has";
+    let set = [
+        ("GOMAXPROCS", "1".to_string()),
+        ("PRECI_SET", "GOMAXPROCS=1".to_string()),
+    ];
+    if in_its_own_process(name, &set) {
+        return;
+    }
+    let room = Room::new();
+    let mut def = check(&["--allocate-mb", "200", "--sleep-ms", "3000"]);
+    def.memory = Some(60 * MB);
+    let (done, events) = room.run(vec![("t", def)]).await;
+    assert_eq!(done[0].status, CheckStatus::Failed, "{:?}", done[0]);
+    let told: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Waiting(_, t) if t.contains("once more") => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 1, "{events:?}");
+    assert!(
+        told[0].ends_with("It runs once more, alone, with 1 worker"),
+        "{}",
+        told[0]
+    );
 }
 
 #[tokio::test]

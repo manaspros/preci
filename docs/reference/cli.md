@@ -88,7 +88,8 @@ Run the checks for this repo
 
 ###### **Options:**
 
-* `--only <ONLY>` — Run only these checks (comma-separated names)
+* `--only <ONLY>` — Run only these checks (comma-separated names), also when their `paths` didn't change
+* `--all` — Run every check that can run here, also those whose `paths` didn't change. One that is off, has a false `when`, is for another operating system or another machine, or waits for approval doesn't run, and the answer names it
 * `--fresh` — Run the checks also when they passed before with the same files. Use it after a change that git doesn't see, such as in `.env` or of an installed tool
 * `--detach` — Start the run in the background, print its id, and return. Use `preci wait` for the result
 * `--agent` — Print the short digest meant for coding agents
@@ -267,7 +268,7 @@ Detect this repo's checks and save them as `.preci.yml`
 
 * `-y`, `--yes` — Save the detected checks as `.preci.yml` without asking
 * `--force` — Replace an existing `.preci.yml` with the detected checks
-* `--pick <NAME>` — Also run this check on this computer. preci lists the names of those that it found but does not run by itself. Can be given several times
+* `--pick <NAME>` — Also run this check on this computer. preci lists the names of those that it found but does not run by itself. Can be given several times. With `NAME@MARK`, as `preci setup --agent` writes it, the pick only counts for the text that was shown
 * `--shared <REPO>` — Also use the shared checks of this repo, given as `owner/name` or `host/owner/name`
 
 ## `preci setup`

@@ -3,7 +3,7 @@
 //! One [`Governor`] serves a preci process. It joins the line of all preci processes of this user
 //! ([`crate::budget`]), knows what each check needed before ([`crate::history`]), gives its tools
 //! a share of the cores ([`crate::tame`]) and runs a check that ran out of memory once more,
-//! alone and with fewer workers.
+//! alone, with fewer workers where it had more than one.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,6 +100,8 @@ pub(crate) struct Turn {
     slot: Option<Arc<Slot>>,
     /// Set for the second try.
     retry: Option<Retry>,
+    /// What an outer preci gave this check. More would be more than it has.
+    most: usize,
     waited: Duration,
 }
 
@@ -125,6 +127,7 @@ impl Turn {
         root: &Path,
         get: impl Fn(&str) -> Option<String>,
     ) -> Turn {
+        let most = tame::outer_workers(def, &get).unwrap_or(usize::MAX);
         let key = history::key(&by.scope, name, def);
         let dir = by.governor.dir.as_deref();
         let known = dir.and_then(|d| history::recall(d, &key));
@@ -132,7 +135,7 @@ impl Turn {
         let cores = machine.map_or_else(crate::machine::cores, |m| m.cores);
         let mut guess = history::guess(def);
         if tame::runs_cargo(def)
-            && let Some(jobs) = tame::own_cargo_jobs(def, root, cores, get)
+            && let Some(jobs) = tame::own_cargo_jobs(def, root, cores, tame::theirs(&get))
         {
             // It starts that many, whatever its share is, so a smaller share needs no less.
             guess = Need {
@@ -149,6 +152,7 @@ impl Turn {
             what: format!("{name} of {}", by.place),
             slot: None,
             retry: None,
+            most,
             waited: Duration::ZERO,
         };
         turn.enter();
@@ -178,7 +182,8 @@ impl Turn {
             most_workers: match &self.retry {
                 Some(retry) => retry.workers,
                 None => remembered.unwrap_or(usize::MAX),
-            },
+            }
+            .min(self.most),
             alone: self.retry.is_some(),
             planned: 0,
             used: 0,
@@ -258,6 +263,8 @@ impl Turn {
             tokio::time::sleep(pause).await;
         };
         self.waited += started.elapsed();
+        // Also where nothing is planned, and all cores are the answer.
+        let workers = workers.min(self.most);
         let cores = machine.map_or_else(crate::machine::cores, |m| m.cores);
         let heap = match &self.retry {
             Some(retry) => retry.js_heap_mb,
@@ -316,6 +323,7 @@ impl Turn {
 
     /// Keep what this run showed for the next one.
     pub(crate) fn learn(&self, passed: bool, peak: u64, ms: u64, workers: usize) {
+        // What worked is what the check had, which can be fewer than it asked for.
         let Some(dir) = self.by.governor.dir.as_deref() else {
             return;
         };
@@ -336,7 +344,7 @@ impl Turn {
                 known.ms = ms;
             }
             if let Some(retry) = retry {
-                known.most_workers = Some(retry.workers);
+                known.most_workers = Some(retry.workers.min(workers));
                 known.js_heap_mb = retry.js_heap_mb;
                 known.limited_at = crate::budget::now_ms();
             }
@@ -436,5 +444,78 @@ mod tests {
     fn a_night_asleep_is_no_long_wait() {
         assert_eq!(counted(ASK_AGAIN), ASK_AGAIN);
         assert!(counted(Duration::from_secs(8 * 60 * 60)) < WAIT_LIMIT / 10);
+    }
+
+    /// The cargo jobs that an outer preci set are not the person's choice: fewer of them need less.
+    #[test]
+    fn an_outer_preci_s_cargo_jobs_do_not_fix_the_need() {
+        let dir = tempfile::tempdir().unwrap();
+        let by = Governed {
+            governor: Governor::new(Some(dir.path().to_path_buf())),
+            run: "r_1".into(),
+            place: "here".into(),
+            scope: "repo".into(),
+        };
+        let def =
+            preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [cargo, test]\n")
+                .unwrap()
+                .checks["x"]
+                .clone();
+        let get = |name: &str| match name {
+            "CARGO_BUILD_JOBS" => Some("1".to_string()),
+            "PRECI_SET" => Some("CARGO_BUILD_JOBS=1".to_string()),
+            _ => None,
+        };
+        let turn = Turn::join(&by, "t", &def, dir.path(), get);
+        assert!(turn.guess.per_worker > 0, "{}", turn.guess.per_worker);
+    }
+
+    /// Inside a check of another preci, which said that it gave this one `outer` workers.
+    #[tokio::test]
+    async fn the_second_try_has_a_quarter_of_what_the_check_really_had() {
+        for (outer, second) in [(12, 3), (5, 1), (2, 1), (1, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let gib = 1 << 30;
+            let machine = Machine {
+                total: 64 * gib,
+                available: 32 * gib,
+                room: 32 * gib,
+                cores: 22,
+                own_limit: false,
+            };
+            let by = Governed {
+                governor: Governor::on(Some(machine), Some(dir.path().to_path_buf())),
+                run: "r_1".into(),
+                place: "here".into(),
+                scope: "repo".into(),
+            };
+            let def = preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [x]\n")
+                .unwrap()
+                .checks["x"]
+                .clone();
+            let get = |name: &str| match name {
+                "GOMAXPROCS" => Some(outer.to_string()),
+                "PRECI_SET" => Some(format!("GOMAXPROCS={outer}")),
+                _ => None,
+            };
+            let mut turn = Turn::join(&by, "t", &def, dir.path(), get);
+            let first = turn.wait(&def, dir.path(), get, |_| {}).await.ok().unwrap();
+            assert_eq!(first.workers, outer, "it had what the outer preci gave");
+            assert_eq!(first.limits.env.get("GOMAXPROCS"), None, "never raised");
+
+            assert!(turn.again(first.workers, false));
+            let then = turn.wait(&def, dir.path(), get, |_| {}).await.ok().unwrap();
+            assert_eq!(then.workers, second);
+            let lowered = (second < outer).then(|| second.to_string());
+            assert_eq!(
+                then.limits.env.get("GOMAXPROCS"),
+                lowered.as_ref(),
+                "{outer}"
+            );
+
+            turn.learn(true, 0, 1, then.workers);
+            let known = history::recall(dir.path(), &turn.key).unwrap();
+            assert_eq!(known.most_workers, Some(second));
+        }
     }
 }

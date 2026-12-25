@@ -706,6 +706,7 @@ fn setup_failed(
         shared_missing: resolved.shared_missing.clone(),
         checks_change: pipeline::change_remark(repo, opts),
         partial: false,
+        checks_chosen: preci_core::report::Chosen::All,
         // Nothing ran.
         checks_notes: resolved.remarks().lines(&[]),
         worktree: None,
