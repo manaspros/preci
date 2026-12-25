@@ -34,7 +34,7 @@ pub fn ci_only(args: CiOnlyArgs) -> i32 {
 fn run(args: &CiOnlyArgs) -> Result<String, String> {
     let name = args.check.as_str();
     let repo = super::open_repo()
-        .map_err(|e| format!("{e:#}. Run `preci doctor`."))?
+        .map_err(|e| super::with_doctor(&e))?
         .ok_or_else(|| super::NOT_A_REPO.trim_start_matches("preci: ").to_string())?;
     let file = repo.root.join(CONFIG);
     let old = match std::fs::read_to_string(&file) {
@@ -80,7 +80,8 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
         true => format!("✓ `{name}` runs on this computer again."),
         false => format!("✓ `{name}` is left to hosted CI. A push no longer waits for it."),
     };
-    if crate::resolve::has_approved(&repo) {
+    // Only a hint: the file is written.
+    if crate::resolve::has_approved(&repo).unwrap_or(false) {
         said.push_str(&format!(
             " This counts for pushes once {CONFIG} is merged to the default branch: `preci propose`."
         ));

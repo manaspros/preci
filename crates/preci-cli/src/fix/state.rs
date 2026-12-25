@@ -1480,7 +1480,7 @@ fn git_output(mut cmd: std::process::Command, what: &str) -> Result<Vec<u8>> {
     if !out.status.success() {
         bail!(
             "`git {what}` failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            preci_core::git::said(&String::from_utf8_lossy(&out.stderr))
         );
     }
     Ok(out.stdout)

@@ -30,7 +30,7 @@ pub fn wait(args: WaitArgs) -> i32 {
             return 0;
         }
         Err(e) => {
-            eprintln!("preci: {e:#}");
+            eprintln!("preci: {}", super::with_doctor(&e));
             return 1;
         }
     };

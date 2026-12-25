@@ -77,9 +77,12 @@ shows, then push again.
 
 ### `nothing could be checked, so this was blocked`
 
-preci can't read your checks. The rest of the message says why: mostly a mistake in
-[`.preci.yml`](#something-is-wrong-in-preciyml) or a folder that
+The checks have no result, so nobody knows whether the push is right. The rest of the message says why:
+mostly a mistake in [`.preci.yml`](#something-is-wrong-in-preciyml) or a folder that
 [git doesn't trust](#git-refuses-to-use-this-repo-because-another-user-owns-the-folder).
+
+If git can't read one of its files, another program may have had it open. Push again. If it stays, run the git
+command in the message yourself, or `git fsck`.
 
 ## The push went ahead, but was not checked
 
@@ -95,12 +98,11 @@ programs and run `preci run`. If the push is held, the report says why. The tabl
 
 ### `internal error, not blocking (see preci doctor)`
 
-preci itself broke, or the program that the hook calls is gone. It never
-holds a push for its own mistakes. Run `preci doctor`. The cause is in `preci/hook-errors.log` in the repo's
-git folder.
+Before a push, this means that the program that the hook calls is gone, for example after a new Node
+version. Put the hook back with `preci add git-hook`.
 
-If the program has moved, for example after a new Node version, put the hook back with
-`preci add git-hook`.
+At the end of an agent's turn it means that preci itself broke. Nothing was pushed. Run `preci doctor`. The
+cause is in `preci/hook-errors.log` in the repo's git folder.
 
 ### `not checked: over 25 minutes`
 
@@ -331,6 +333,12 @@ preci hosted
 | `so preci does not read hosted runs` | `preci add ci` |
 
 ## Org server
+
+### `doesn't know which checks count here`
+
+The repo belongs to an org, has no checks of its own, and there is no policy to look in. Nothing was checked.
+The rest of the line says why. `preci verify` ends with 1. A push goes ahead when you aren't logged in or the server
+doesn't answer, because hosted CI still runs. It is blocked when something on your computer can't be read.
 
 ### `, so hosted CI will run the checks`
 

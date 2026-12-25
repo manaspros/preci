@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use preci_agents::claude::hook::{
-    BackendError, HookBackend, HookResponse, RunSummary, StopStatus, guarded, pre_tool_use, stop,
+    Applies, BackendError, HookBackend, HookResponse, RunSummary, StopStatus, guarded,
+    guarded_push, pre_tool_use, stop,
 };
 use preci_agents::cursor::{CursorPart, claude_payload, claude_stop_payload, finish, finish_stop};
 use preci_agents::{InstallCtx, Part, apply, remove};
@@ -22,13 +23,13 @@ enum Behave {
 struct Backend(Behave);
 
 impl HookBackend for Backend {
-    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Mode>, BackendError> {
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
         if matches!(self.0, Behave::Panic) {
             panic!("boom");
         }
-        Ok(Some(Mode::Block))
+        Ok(Some(Mode::Block.into()))
     }
-    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, String> {
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
         let fail = matches!(self.0, Behave::Fail);
         Ok(RunSummary {
             exit_code: i32::from(fail),
@@ -41,7 +42,7 @@ impl HookBackend for Backend {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, String> {
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
         Ok("r_1".into())
     }
     fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
@@ -61,7 +62,7 @@ fn payload(command: &str) -> String {
 
 fn hook(stdin: &str, behave: Behave) -> HookResponse {
     let claude = claude_payload(stdin);
-    finish(guarded(Duration::from_secs(30), move || {
+    finish(guarded_push(Duration::from_secs(30), move || {
         pre_tool_use(&claude, &Backend(behave))
     }))
 }
@@ -102,7 +103,8 @@ fn cursor_always_prints_valid_json() {
         let r = hook(&stdin, behave);
         assert_eq!(r.exit_code, 0, "case {i}");
         let v: Value = serde_json::from_str(&r.stdout).unwrap();
-        let expected = if i == 1 { "deny" } else { "allow" };
+        // Checks that failed, and a crash.
+        let expected = if [1, 5].contains(&i) { "deny" } else { "allow" };
         assert_eq!(v["permission"], expected, "case {i}");
     }
 }

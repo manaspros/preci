@@ -118,7 +118,7 @@ pub(crate) async fn run(
     agent: bool,
     on_event: Option<EventSink>,
 ) -> Result<Fixed> {
-    repo.head().map_err(|_| PipelineError::NoCommits)?;
+    crate::resolve::head_of(repo)?;
     let store = Store::open(repo)?;
     if let Some(saved) = store.load()?.filter(|s| s.phase != Phase::Done) {
         return Err(Refused(format!(

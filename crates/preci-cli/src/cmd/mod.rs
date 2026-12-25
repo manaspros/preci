@@ -205,3 +205,8 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
         .build()
         .expect("the tokio runtime starts")
 }
+
+/// What went wrong, and `preci doctor` as the next step when the text has none.
+pub(crate) fn with_doctor(e: &anyhow::Error) -> String {
+    preci_core::git::with_next_step(&format!("{e:#}"), "Run `preci doctor`.")
+}

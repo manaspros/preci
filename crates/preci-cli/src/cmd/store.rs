@@ -57,7 +57,7 @@ impl Store {
                 }
                 return Err(0);
             }
-            Err(e) => return Err(fail(format!("{e:#}. Run `preci doctor`."))),
+            Err(e) => return Err(fail(super::with_doctor(&e))),
         };
         Store::of(&repo).map_err(fail)
     }
@@ -67,7 +67,7 @@ impl Store {
         let paths = PreciPaths::for_repo(repo);
         let there = paths.index_db.is_file();
         let index = there.then(|| Index::open(&paths.index_db)).transpose();
-        let index = index.map_err(|e| format!("{e:#}. Run `preci doctor`."))?;
+        let index = index.map_err(|e| super::with_doctor(&e))?;
         Ok(Store { paths, index })
     }
 

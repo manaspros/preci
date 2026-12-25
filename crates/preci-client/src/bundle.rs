@@ -48,6 +48,12 @@ pub struct Current {
     pub server_version: Option<u64>,
     /// The server answered.
     pub reached: bool,
+    /// With [`BundleState::None`]: nothing on this computer is wrong. It never had a policy, and
+    /// there is no login, no answer from the server, or no policy there.
+    pub never_had: bool,
+    /// With [`BundleState::None`]: a policy is saved on this computer, but its file can't be read, and
+    /// there is no other one.
+    pub unreadable: bool,
 }
 
 /// The bundle for `org`. With `refresh`, the server is asked first.
@@ -59,9 +65,12 @@ pub fn current_bundle(org: &OrgRef, refresh: bool) -> BundleState {
 pub fn bundle_with_notes(org: &OrgRef, refresh: bool) -> Current {
     match state_dir() {
         Some(state) => bundle_in(&state, org, refresh),
-        None => none(
-            "this account has no config folder, so no login can be saved. Set HOME (APPDATA on Windows), then run `preci login`.",
-        ),
+        None => Current {
+            never_had: true,
+            ..none(
+                "this account has no config folder, so no login can be saved. Set HOME (APPDATA on Windows), then run `preci login`.",
+            )
+        },
     }
 }
 
@@ -71,6 +80,8 @@ fn none(why: impl Into<String>) -> Current {
         notes: vec![],
         server_version: None,
         reached: false,
+        never_had: false,
+        unreadable: false,
     }
 }
 
@@ -88,10 +99,12 @@ fn cache_file(state: &Path, server: &str) -> PathBuf {
         .join(format!("{}.json", file_stem(server)))
 }
 
-fn read_cache(path: &Path) -> Cache {
+/// Also whether there is a file that can't be read.
+fn read_cache(path: &Path) -> (Cache, bool) {
     match read_json(path) {
-        Saved::Found(cache) => cache,
-        Saved::Missing | Saved::Damaged => Cache::default(),
+        Saved::Found(cache) => (cache, false),
+        Saved::Missing => (Cache::default(), false),
+        Saved::Damaged => (Cache::default(), true),
     }
 }
 
@@ -151,6 +164,8 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
     let mut server_version = None;
     let mut reached = false;
     let mut served = None;
+    // Whether it is only the server, or the login to it, that gives no policy.
+    let mut not_from_there = true;
     if refresh {
         let client = Client::for_server_in(state, &server);
         let answer = client
@@ -174,6 +189,7 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
             }
             Err(e) => {
                 why_none = Some(e.to_string());
+                not_from_there = !matches!(e, ClientError::BadUrl(_) | ClientError::Local(_));
                 if e != ClientError::NotLoggedIn {
                     reached |= !matches!(e, ClientError::Unreachable | ClientError::Local(_));
                 }
@@ -183,7 +199,8 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
 
     // Read, compare and write under one lock: another run may be saving a newer version.
     let locked = lock(&path);
-    let mut cache = read_cache(&path);
+    let (mut cache, damaged) = read_cache(&path);
+    let never_had = not_from_there && !damaged && served.is_none() && cache.envelope.is_none();
     let mut fresh = None;
     if let Some(envelope) = served {
         match open(&envelope, &keys, cache.highest, &server) {
@@ -253,14 +270,24 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
                 "no org policy is saved on this computer yet. Run `preci login`.".to_string()
             });
             notes.retain(|n| *n != why);
+            let why = match damaged {
+                true => format!(
+                    "the org policy saved in {} can't be read, and preci could not get it from the server again: {why}",
+                    path.display()
+                ),
+                false => why,
+            };
             BundleState::None(why)
         }
     };
+    let unreadable = damaged && matches!(state, BundleState::None(_));
     Current {
         state,
         notes,
         server_version,
         reached,
+        never_had,
+        unreadable,
     }
 }
 

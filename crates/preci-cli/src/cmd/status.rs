@@ -263,7 +263,7 @@ pub fn status(args: StatusArgs) -> i32 {
     // The repo is optional: status also works outside one.
     let repo = match super::open_repo() {
         Ok(r) => r,
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     let (settings, settings_problem) = preci_agents::settings::load_default_checked();
     let mut problem: Option<String> = None;
