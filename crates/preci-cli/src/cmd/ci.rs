@@ -4,7 +4,7 @@
 //! request, so they are cleaned (`hosted_log`), marked as data, and nothing in them is ever run
 //! or suggested as a command: the command shown is one of this repo's own checks.
 
-pub(super) mod gh;
+pub(crate) mod gh;
 mod hosted_log;
 mod report;
 
@@ -24,6 +24,7 @@ use time::format_description::well_known::Rfc3339;
 use self::gh::{Gh, GhError};
 pub(crate) use self::hosted_log::clean_name;
 use super::store::{fail, print_json};
+use crate::hosted_mark::{self, Mark};
 
 #[derive(Args, Debug)]
 pub struct CiArgs {
@@ -98,8 +99,6 @@ struct Run {
     /// The check suite that GitHub made for it.
     suite: Option<u64>,
     created: Option<OffsetDateTime>,
-    /// The local run that the message of its commit names: `signoff::claimed_run`.
-    claim: Option<String>,
 }
 
 impl Run {
@@ -117,10 +116,6 @@ impl Run {
             suite: v["check_suite_id"].as_u64(),
             created: OffsetDateTime::parse(v["created_at"].as_str().unwrap_or_default(), &Rfc3339)
                 .ok(),
-            claim: preci_agents::signoff::claimed_run(
-                v["head_commit"]["message"].as_str().unwrap_or_default(),
-                v["head_commit"]["tree_id"].as_str().unwrap_or_default(),
-            ),
         })
     }
 
@@ -147,7 +142,7 @@ struct Runs {
     unsure: bool,
     /// The answer when runs that GitHub doesn't list are over and none of them passed.
     ended: Option<Answer>,
-    /// Jobs were skipped because the commit says that preci checked it.
+    /// Jobs were skipped because a mark says that preci checked the commit.
     claim: Option<Claim>,
     /// The commit whose runs these are, if a commit was asked about.
     sha: String,
@@ -162,9 +157,9 @@ struct Unlisted {
     ended: usize,
 }
 
-/// What the message of a commit says about a run of preci, when hosted jobs were skipped for it.
+/// What the mark of a commit says about a run of preci, when hosted jobs were skipped for it.
 struct Claim {
-    /// Empty when the message names no run.
+    /// Empty when the mark names no run.
     id: String,
     /// The run is here, and it is a reason to mark the commit.
     vouched: bool,
@@ -269,20 +264,39 @@ impl<'a> Ci<'a> {
             Target::Branch { head, .. } => head,
             _ => runs.first().map_or("", |run| run.sha.as_str()),
         };
-        let marked = match is_sha(sha) {
-            true => preci_agents::signoff::marked_run(self.repo, sha).ok(),
-            false => None,
-        };
+        if !is_sha(sha) {
+            return Ok(None);
+        }
         // This clone doesn't have every commit, such as those of someone else's pull request.
-        let id = marked.unwrap_or_else(|| runs.iter().find_map(|run| run.claim.clone()));
-        let Some(id) = id else { return Ok(None) };
-        // Without a run to name, that nothing was checked says it all.
-        if id.is_empty() && matches!(state(runs), State::NothingRan) {
+        let here = self.repo.commit_of(sha).is_ok_and(|c| c.is_some());
+        if !hosted_mark::asks(self.repo, if here { sha } else { "HEAD" })
+            || !self.skipped_jobs(runs)?
+        {
             return Ok(None);
         }
-        if !self.skipped_jobs(runs)? {
-            return Ok(None);
+        if let Some(mark) = Mark::last(self.repo).filter(|mark| mark.commit == sha) {
+            return Ok(Some(Claim {
+                id: mark.run,
+                vouched: true,
+            }));
         }
+        let mark = preci_discover::skip::variable(sha);
+        let id = match self.gh.json(&format!("actions/variables/{mark}")) {
+            Ok(mark) => {
+                let value = hosted_log::clean_name(mark["value"].as_str().unwrap_or_default());
+                let id = value.split_whitespace().find(|word| {
+                    // It names a folder below, and anyone may have written it.
+                    let hex = word.strip_prefix("r_").unwrap_or_default();
+                    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+                id.filter(|id| id.len() <= 40)
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            Err(GhError::NotFound) => return Ok(None),
+            Err(GhError::NoRight) => String::new(),
+            Err(e) => return Err(e),
+        };
         let vouched = self.vouches(&id, sha);
         Ok(Some(Claim { id, vouched }))
     }
@@ -520,13 +534,13 @@ impl<'a> Ci<'a> {
             false => (format!(" (run {id})"), " with that id"),
         };
         let text = format!(
-            "preci: hosted CI skipped {of}{what}, because the message of the commit says that preci checked it{run}. This computer has no green run{which} for these files, so it can't confirm that. To check here, run `preci run`."
+            "preci: hosted CI skipped {of}{what}, because a mark on GitHub says that preci checked it{run}. This computer has no green run{which} for these files, so it can't confirm that. To check here, run `preci run`."
         );
         Answer::say("unconfirmed", 3, text)
     }
 
-    /// Whether run `id` was made on this computer and is a reason to mark commit `sha`: the rule
-    /// that signoff has for a mark.
+    /// Whether run `id` was made on this computer, was green, and is about exactly the files of
+    /// commit `sha`.
     fn vouches(&self, id: &str, sha: &str) -> bool {
         let report = PreciPaths::for_repo(self.repo)
             .runs
@@ -535,12 +549,11 @@ impl<'a> Ci<'a> {
         let report = std::fs::read(report)
             .ok()
             .and_then(|text| serde_json::from_slice::<RunReport>(&text).ok());
-        let (Some(report), Ok(resolved)) = (report, crate::resolve::resolve_for_push(self.repo))
-        else {
+        let Some(report) = report.filter(preci_agents::signoff::is_green) else {
             return false;
         };
-        let why = preci_agents::signoff::why_not(self.repo, &report, &resolved.config, sha);
-        matches!(why, Ok(None))
+        let other = preci_agents::signoff::other_files(self.repo, &report, sha);
+        matches!(other, Ok(None))
     }
 
     /// The message when GitHub gave no answer. Exit code 1 also means that hosted CI failed, so the

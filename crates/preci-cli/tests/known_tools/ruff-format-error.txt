@@ -1,0 +1,3 @@
+error: Failed to parse pybad\s.py:1:7: Expected a parameter or the end of the parameter list
+Would reformat: pybad\f.py
+1 file would be reformatted

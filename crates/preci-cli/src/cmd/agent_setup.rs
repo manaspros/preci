@@ -28,9 +28,7 @@ fn changes(part: &str) -> &'static str {
         "guard" => "a setting of preci itself; no file of yours",
         "codex" => "hooks.json and the MCP server in config.toml, both in ~/.codex",
         "git-hook" => "the pre-push hook of this repo",
-        "signoff" => {
-            "a setting of preci itself; passing commits then get a trailer and a GitHub status"
-        }
+        "signoff" => "a setting of preci itself; passing commits then get a GitHub status",
         "flaky" => "a setting of preci itself; no file of yours",
         "copilot" => "hooks for the Copilot CLI in ~/.copilot",
         "cursor" => "hooks for Cursor in ~/.cursor",
@@ -44,6 +42,7 @@ fn changes(part: &str) -> &'static str {
         "fix" => {
             "a setting of preci itself; `preci fix` then saves your files in the git folder first"
         }
+        "memory" => "one hook in Claude Code's settings.json",
         "shared" => "one line in .preci.yml, which counts for everyone once it is merged",
         "evals" => "nothing by itself: a person describes the evals in .preci.yml",
         "hosts" => "nothing by itself: a person joins this computer to a server",
@@ -83,7 +82,7 @@ fn why(part: &str, d: &Detection, recommended: bool) -> String {
             yes("another tool has the pre-push hook here, so a person adds preci's line to it")
         }
         "git-hook" => yes("only inside a git repo"),
-        "signoff" => yes("only when the person wants hosted CI to skip commits that passed here"),
+        "signoff" => yes("only when the person wants a commit status on GitHub after a pass here"),
         "copilot" if d.copilot => yes("the Copilot CLI is installed; this part is a beta"),
         "copilot" => yes("the Copilot CLI was not found"),
         "cursor" if d.cursor => yes("Cursor is installed; this part is a beta"),
@@ -104,6 +103,10 @@ fn why(part: &str, d: &Detection, recommended: bool) -> String {
         "fix" => {
             yes("only when the person wants `preci fix` to change files; `--undo` puts them back")
         }
+        "memory" if d.claude => {
+            yes("only when the person wants preci to start Claude's builds and tests")
+        }
+        "memory" => yes("the `claude` command was not found"),
         "shared" => {
             yes("only when a central repo has checks for this one: `preci add shared owner/name`")
         }
@@ -177,12 +180,12 @@ fn person_must() -> Vec<String> {
         && let Ok(Some(pending)) = crate::trust::pending(&repo, &resolved)
     {
         steps.push(format!(
-            "Approve the shared commands of this repo ({} wait): run `preci approve policy` in a terminal. {}",
-            pending.count(),
-            crate::trust::admission(&repo, &resolved)
-                .map(|a| a.until_then())
-                .unwrap_or_default()
+            "Approve the shared commands of this repo ({} wait): run `preci approve policy` in a terminal. preci runs nothing before that.",
+            pending.count()
         ));
+    }
+    if super::hosted::undecided(&repo) {
+        steps.push("Decide where CI should run. Now it runs on this laptop, then everything again on GitHub. Recommended: on this laptop, and GitHub runs only what didn't pass here. `preci hosted` shows that change and asks first. `preci hosted off` turns the workflows that only check off, for everyone on the repo.".into());
     }
     steps
 }

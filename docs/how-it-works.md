@@ -19,8 +19,8 @@ Without a push, `preci run` does steps 2 to 4 with your own copy of `.preci.yml`
 - **Your checks**, with your permissions and your environment variables, as if you had typed them.
 - **Failed tests a second time**, and a few of them on a clean copy of the base branch, to tell your failures from older
   and flaky ones.
-- **`git`**, always. **`gh`**, only for signoff, `preci ci`, `preci stats`, `preci propose` and `preci policy`, and in a
-  repo with more than one GitHub remote, to find the one it is a fork of.
+- **`git`**, always. **`gh`**, only for signoff, `preci hosted`, `preci ci`, `preci stats`, `preci propose` and
+  `preci policy`, and in a repo with more than one GitHub remote, to find the one it is a fork of.
   **`claude mcp`**, when you add or remove the part for Claude Code or the search tools.
 
 ### It is not a sandbox
@@ -44,8 +44,8 @@ back a code. An agent can't.
 
 | Where | What |
 |---|---|
-| `preci/` in the repo's git folder | Logs, reports and the search index of the last 50 runs, up to 500 MB. Also saved passes, the history of tests, approvals and the log of hook errors |
-| `.preci/out/` in the repo | Reports that preci asks test tools to write. git doesn't see the folder: preci adds a line to `.git/info/exclude` |
+| `preci/` in the repo's git folder | Logs, reports (also those that preci asks tools to write) and the search index of the last 50 runs, up to 500 MB. Also saved passes, the history of tests, approvals and the log of hook errors |
+| `.preci/out/` in the repo | Only where a check writes its report there: its command names it, or `report.path` in `.preci.yml` does. git doesn't see it: preci adds a line to `.git/info/exclude` |
 | `preci/` in your config folder | What preci installed, your switches, copies of files it replaced, approved commands, copies of shared checks, the memory budget and, if you turned it on, the counts of `stats` |
 | `preci/` in your cache folder | Clean copies of a commit, for the base branch and `preci verify` |
 | Settings of your coding agents, `.git/hooks/pre-push` | Only with `preci add` or the guided setup. `preci remove` takes it out again |
@@ -80,6 +80,7 @@ These use the network only when you turn them on or use them:
 |---|---|---|
 | `shared` | fetches the central repo, at most every five minutes | git |
 | `signoff` | asks the remote for the commit, then posts a commit status | git, `gh` |
+| `preci hosted` | reads your workflows and their runs; before a push asks for the newest main and sets a variable of the repo | `gh` |
 | `ci`, and `stats` together with it | reads runs, logs and job times from GitHub | `gh` |
 | `preci propose`, `preci policy` | pushes a branch, opens a pull request | git, `gh` |
 | `evals` | calls the model with your key | your tool, through a meter on your computer |
@@ -92,8 +93,8 @@ What the org server gets and keeps is in [SECURITY.md](../SECURITY.md#what-leave
 It lets the push through and says `preci: internal error, not blocking (see preci doctor)`. A tool that
 saves you time must not lock you out.
 
-When the checks take longer than 25 minutes in a hook, the push goes ahead too, unless one has failed by then. preci
-names what was not checked.
+When the checks take longer than 25 minutes in a hook, the push goes ahead too, unless one has failed by then or
+the shared rules require one that isn't finished. preci names what was not checked.
 
 ## Next
 

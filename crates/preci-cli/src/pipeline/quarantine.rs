@@ -9,7 +9,7 @@ use preci_core::report::{CheckStatus, Failure, InputChanges};
 use preci_runner::cache::Snapshot;
 use time::OffsetDateTime;
 
-use super::{Ctx, Evidence, Ran, make_room, read_check, run_single};
+use super::{Ctx, Evidence, Ran};
 use crate::prep::Prepared;
 use crate::select::tool_position;
 
@@ -46,26 +46,17 @@ impl Ctx<'_> {
         };
 
         let root = self.repo.root.as_path();
-        let before = make_room(self.repo, &p.def, p.report.as_ref(), p.named);
         let mut def = p.def.clone();
         def.run = argv;
         let dir = self.run_dir.join("without-quarantined");
-        let exec = run_single(&name, &def, root, dir, None, &self.run_options()).await;
-        if exec.unfinished() {
+        let (exec, read) = self.run_once(&name, p, &def, root, dir, None).await;
+        let Some(read) = read.filter(|_| !exec.unfinished()) else {
             notes.push(format!(
                 "`{name}` stays failed although the org's quarantine lists its failures: there was no time left to see whether the rest passes. Run `preci run`"
             ));
             return changes;
-        }
-        let parsed = read_check(
-            self.repo,
-            root,
-            &name,
-            &def,
-            p.report.as_ref(),
-            before.as_ref(),
-            &exec,
-        );
+        };
+        let parsed = read.output;
         let second = Second {
             passed: exec.status == CheckStatus::Passed && parsed.failures.is_empty(),
             tests_run: parsed.tests_run.filter(|_| parsed.structured),

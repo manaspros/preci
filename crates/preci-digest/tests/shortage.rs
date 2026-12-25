@@ -182,3 +182,64 @@ fn a_pass_on_the_second_try_is_a_pass_with_a_note() {
         "{text}"
     );
 }
+
+fn unfinished(name: &str) -> CheckResult {
+    let mut c = short(name, true);
+    let resources = c.resources.as_mut().unwrap();
+    resources.shortage = Some(Shortage {
+        of: Resource::Time,
+        proven: true,
+        computer: true,
+        why: "over 25 minutes".into(),
+        running: vec![],
+    });
+    c
+}
+
+/// Nobody knows whether it passes, and the central rules say that the push needs it.
+#[test]
+fn a_required_central_check_that_was_not_finished_holds_the_push() {
+    let mut r = report(vec![unfinished("e2e"), unfinished("load")]);
+    r.on_no_resources = OnNoResources::Push;
+    assert!(r.lets_push_through());
+    r.checks[0].central = true;
+    assert!(!r.lets_push_through());
+    for said in [render_agent(&r), render_human(&r, false)] {
+        let says = "The push is held: the shared rules require e2e.";
+        assert!(said.contains(says), "{said}");
+        assert!(!said.contains("goes ahead"), "{said}");
+        // There are no others.
+        assert!(!said.contains("Fix the other problems"), "{said}");
+        assert!(said.contains("preci run"), "{said}");
+    }
+    // Where nothing holds a push, this doesn't either.
+    r.mode = Some(preci_core::config::Mode::Warn);
+    assert!(r.lets_push_through());
+}
+
+/// An agent does what `next:` says, and it was told to leave the old one alone.
+#[test]
+fn the_next_step_never_repairs_what_is_old() {
+    let old = |name: &str| CheckResult {
+        on_base: Some(preci_core::report::OnBase::Same),
+        fixable: true,
+        ..failing(name)
+    };
+    let said = render_agent(&report(vec![old("lint")]));
+    assert!(said.contains("Leave it"), "{said}");
+    assert!(!said.contains("next: preci fix"), "{said}");
+    let new = CheckResult {
+        fixable: true,
+        ..failing("format")
+    };
+    let said = render_agent(&report(vec![old("lint"), new.clone()]));
+    assert!(said.contains("next: preci fix format "), "{said}");
+    let more = CheckResult {
+        name: "types".into(),
+        ..new.clone()
+    };
+    let said = render_agent(&report(vec![old("lint"), new, more]));
+    assert!(!said.contains("next: preci fix  "), "{said}");
+    let human = render_human(&report(vec![old("lint")]), false);
+    assert!(!human.contains("next: preci fix"), "{human}");
+}

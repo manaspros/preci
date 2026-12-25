@@ -163,12 +163,10 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         )
     } else if failed == 0 && changed.is_some() {
         format!("preci ✗ {CHANGED_HEADLINE}, {checks} (run {id}, {secs}s)")
-    } else if report.only_waits() {
-        format!("preci ⚠ {checks} (run {id}, {secs}s)")
     } else if report.only_old() {
         format!(
             "preci ⚠ {}: {checks} (run {id}, {secs}s)",
-            crate::old::HEADLINE
+            crate::old::headline(report)
         )
     } else if report.lets_push_through() {
         format!(
@@ -355,9 +353,6 @@ fn with_room(text: String, line: Option<String>, max: usize) -> String {
 fn not_run_lines(report: &RunReport) -> Vec<String> {
     let old = crate::old::lines(report);
     let mut lines: Vec<String> = old.iter().map(|l| clip(l, MAX_OLD_CHARS)).collect();
-    if let Some(line) = crate::shortage::waiting_line(report, MAX_UNFINISHED_CHARS) {
-        lines.push(format!("⚠ {line}"));
-    }
     if let Some(line) = crate::shortage::unfinished_line(report, MAX_UNFINISHED_CHARS) {
         lines.push(format!("⚠ {line}"));
         let cut = report.checks.iter().find(|c| c.unfinished());
@@ -639,16 +634,21 @@ pub(crate) fn open_failures(c: &CheckResult) -> impl Iterator<Item = &Failure> {
     })
 }
 
-/// The command that repairs what failed, when there is one.
+/// The command that repairs what failed, when there is one. Never for what is old: the digest says to
+/// leave that.
 pub(crate) fn fix_command(report: &RunReport) -> Option<String> {
-    let mut fixable = report.checks.iter().filter(|c| c.fixable);
-    let first = fixable.next()?;
+    let fixable = report.checks.iter().filter(|c| c.fixable);
+    let (old, new): (Vec<_>, Vec<_>) =
+        fixable.partition(|c| c.on_base == Some(preci_core::report::OnBase::Same));
+    let first = new.first()?;
+    let short = first.name.chars().count() <= MAX_HINT_CHECK_CHARS;
     // Without a name it repairs all that failed.
-    let one = fixable.next().is_none() && first.name.chars().count() <= MAX_HINT_CHECK_CHARS;
-    Some(match one {
-        true => command::fix(&first.name),
-        false => "preci fix".to_string(),
-    })
+    match (short, old.is_empty()) {
+        (true, false) => Some(command::fix(&first.name)),
+        (true, true) if new.len() == 1 => Some(command::fix(&first.name)),
+        (_, true) => Some("preci fix".to_string()),
+        (false, false) => None,
+    }
 }
 
 fn footer_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) -> String {
@@ -840,10 +840,6 @@ fn search_query(f: &Failure) -> String {
 }
 
 fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
-    // What waits for a person has one line for all of it: `shortage::waiting_line`.
-    if matches!(c.status, CheckStatus::Skipped(_)) {
-        return Vec::new();
-    }
     let label = clip(&c.name, MAX_CHECK_CHARS);
     let mut units: Vec<Unit> = Vec::new();
     // Lint failures with the same rule in the same file become one unit.

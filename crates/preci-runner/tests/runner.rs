@@ -74,7 +74,9 @@ fn pid_alive(pid: u32) -> bool {
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
             .expect("run tasklist");
-        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+        // Without a clear answer it may still be there.
+        let gone = out.status.success() && !out.stdout.is_empty();
+        !gone || String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
     }
     #[cfg(not(windows))]
     {
@@ -375,10 +377,14 @@ async fn missing_program_fails_with_a_message_in_the_log() {
 async fn wait_dead(pid: u32) -> bool {
     // Generous for the same reason as in `timeout_kills_tree`; returns as soon as it is gone.
     let deadline = Instant::now() + Duration::from_secs(30);
-    while pid_alive(pid) && Instant::now() < deadline {
+    // Gone once is gone: a second look could find a new process with the same number.
+    while pid_alive(pid) {
+        if Instant::now() > deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    !pid_alive(pid)
+    true
 }
 
 fn read_pid(path: &Path) -> u32 {
@@ -531,4 +537,19 @@ async fn nothing_starts_after_the_deadline() {
     let results = execute(&p, &options, |_| {}).await;
     assert!(find(&results, "a").unfinished());
     assert!(!mark.exists());
+}
+
+/// The log is what the digest reads, so one check must never write that of another.
+#[tokio::test]
+async fn checks_with_similar_names_have_logs_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["test:unit", "test/unit", "Test_unit"];
+    let checks = names.map(|name| (name, check(&["--say", name])));
+    let results = execute(&plan(dir.path(), checks.into()), &opts(3), |_| {}).await;
+    for name in names {
+        let log = std::fs::read_to_string(&find(&results, name).log_path).unwrap();
+        assert_eq!(log.trim(), name);
+    }
+    // The usual name stays as it was.
+    assert!(find(&results, names[0]).log_path.ends_with("test_unit.log"));
 }

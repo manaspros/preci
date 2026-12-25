@@ -1,6 +1,7 @@
 //! Checks with a `cwd`: every reported file is relative to the repo root, while the tool itself
 //! still gets paths relative to the folder it runs in.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -219,7 +220,8 @@ fn files_elsewhere_in_the_repo_and_unknown_files() {
     }
 }
 
-/// A stand-in for vitest on PATH: writes its arguments down, and fails only while `fails` holds.
+/// A stand-in for vitest on PATH: writes its arguments down and its report where `--outputFile`
+/// says, and fails only while `fails` holds.
 fn fake_vitest(env: &Env, file: &str, fails: &str) {
     let tools = env.outside("tools");
     std::fs::create_dir_all(&tools).unwrap();
@@ -227,8 +229,8 @@ fn fake_vitest(env: &Env, file: &str, fails: &str) {
     write_program(
         &script,
         format!(
-            "#!/bin/sh\n{HERE}\necho \"$*\" >> '{}'\nmkdir -p .preci/out\nif {fails}; then\ncat > .preci/out/vitest-junit.xml <<EOF\n{}\nEOF\nexit 1\nfi\n\
-             echo '<testsuites><testsuite name=\"s\" tests=\"1\"><testcase classname=\"\" name=\"adds\"/></testsuite></testsuites>' > .preci/out/vitest-junit.xml\n",
+            "#!/bin/sh\n{HERE}\necho \"$*\" >> '{}'\nfor a; do case \"$a\" in --outputFile=*) out=${{a#*=}} ;; esac; done\nif {fails}; then\ncat > \"$out\" <<EOF\n{}\nEOF\nexit 1\nfi\n\
+             echo '<testsuites><testsuite name=\"s\" tests=\"1\"><testcase classname=\"\" name=\"adds\"/></testsuite></testsuites>' > \"$out\"\n",
             slashed(&env.outside("args")),
             junit(file)
         ),
@@ -270,11 +272,21 @@ fn a_rerun_selects_tests_with_paths_from_the_folder_of_the_check() {
         let out = env.preci(&["run", "--agent"]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let args = std::fs::read_to_string(env.outside("args")).unwrap();
+        // Each run has a report of its own.
+        let reports: HashSet<&str> = args
+            .split_whitespace()
+            .filter(|a| a.starts_with("--outputFile="))
+            .collect();
+        assert_eq!(reports.len(), 3, "{args}");
         let lines: Vec<&str> = args.lines().collect();
         // The failing test by itself, and then everything once more.
         assert_eq!(lines.len(), 3, "{args}");
         assert!(lines[1].contains(selected), "{args}");
-        assert_eq!(lines[2], lines[0]);
+        let but_the_report = |line: &str| -> Vec<String> {
+            let args = line.split(' ').filter(|a| !a.starts_with("--outputFile="));
+            args.map(String::from).collect()
+        };
+        assert_eq!(but_the_report(lines[2]), but_the_report(lines[0]));
     }
 }
 
@@ -312,18 +324,11 @@ fn a_test_that_bail_left_out_still_fails_the_check() {
 #[test]
 fn a_failure_the_base_has_too_is_recognised_in_another_checkout() {
     // Relative to the check's folder, absolute inside it, and absolute elsewhere in the repo.
-    let places = [
+    for (printed, want) in [
         ("src/x.test.ts", "packages/a/src/x.test.ts"),
         ("$here/src/x.test.ts", "packages/a/src/x.test.ts"),
         ("${here%/a}/b/y.test.ts", "packages/b/y.test.ts"),
-    ];
-    // The base runs the whole check. After a change of the packages that proves nothing, and then it
-    // runs only the test that failed.
-    let changes = [("src/new.ts", false), ("package.json", true)];
-    for ((printed, want), (changed, only_the_test)) in places
-        .into_iter()
-        .flat_map(|place| changes.map(|change| (place, change)))
-    {
+    ] {
         let env = Env::new(VITEST);
         env.fx.write("packages/a/src/x.test.ts", "x\n");
         env.fx.write("packages/b/y.test.ts", "y\n");
@@ -334,20 +339,18 @@ fn a_failure_the_base_has_too_is_recognised_in_another_checkout() {
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
         );
         git(env.dir(), &["checkout", "-q", "-b", "feature"]);
-        env.fx
-            .write(&format!("packages/a/{changed}"), "{\"name\": \"n\"}\n");
+        env.fx.write("packages/a/src/new.ts", "n\n");
         env.commit("change");
 
         let out = env.preci(&["run", "--agent"]);
         let digest = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(digest.contains("BASE-FAILING"), "{printed}: {digest}");
-        // From the folder of the check.
+        // The probe ran only this test, from the folder of the check.
         let args = std::fs::read_to_string(env.outside("args")).unwrap();
-        let last = args.lines().last().unwrap();
-        assert_eq!(last.contains(".test.ts -t "), only_the_test, "{args}");
-        if !only_the_test {
-            assert_eq!(Some(last), args.lines().next(), "{args}");
-        }
+        assert!(
+            args.lines().last().unwrap().contains(".test.ts -t "),
+            "{args}"
+        );
         assert!(!args.contains("packages/"), "{args}");
         let f = env.json_run();
         assert_eq!(failure(&f, "unit")["novelty"], json!("base_failing"));

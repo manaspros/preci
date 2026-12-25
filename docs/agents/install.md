@@ -65,7 +65,8 @@ preci remove --agent --parts git-hook --yes
 - Trust preci's hooks in Codex, with `/hooks`.
 - Approve shared commands with `preci approve policy`, or a guard finding with `preci approve`.
   Both show a code in a terminal and wait for it.
-- Add the signoff snippet to the CI workflow, unless they ask the agent to.
+- Decide where CI runs. `preci hosted --agent` shows which jobs GitHub can skip after a pass here, and
+  with `--yes` it writes that change on a branch. `preci hosted off` works only for a person.
 
 ## Next
 

@@ -60,7 +60,11 @@ fn point_at(cmd: &mut Command, home: &Path) {
     for name in ["GROK_HOME", "QWEN_HOME"] {
         cmd.env_remove(name);
     }
+    cmd.env_remove("CLAUDE_PID");
     cmd.env("PRECI_TEST_ROOT", std::env::temp_dir())
+        // An agent that runs these tests is not one that runs preci.
+        .env("PRECI_TEST_TOP", std::process::id().to_string())
+        .env("PRECI_TEST_USER_HOME", home)
         .env("PRECI_HOME", home)
         .env("HOME", home)
         .env("USERPROFILE", home)

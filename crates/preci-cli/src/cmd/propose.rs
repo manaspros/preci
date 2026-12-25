@@ -25,7 +25,6 @@ use serde_json::Value;
 use super::store::fail;
 use super::{NOT_A_REPO, open_repo, policy};
 use crate::ci_change::is_ci_file;
-use crate::trust::commands_of;
 use crate::worktree_record;
 
 const CONFIG: &str = ".preci.yml";
@@ -72,24 +71,6 @@ struct Edit {
     files: BTreeMap<String, Option<String>>,
     /// Changed files that aren't part of the proposal.
     left_out: Vec<String>,
-}
-
-impl Edit {
-    /// That others have to approve what is new in here, so that nobody is surprised after the merge.
-    /// The first `.preci.yml` of a repo asks nobody.
-    fn approval_note(&self, repo: &Repo) -> Option<String> {
-        const THEN: &str = "each person who uses it is asked once to approve them in a terminal: `preci approve policy`. Until then the new checks don't run on that computer, and the others do.";
-        if self.policy {
-            return Some(format!("If it has new commands, {THEN}"));
-        }
-        let new = parse_config(self.files.get(CONFIG)?.as_ref()?).ok()?;
-        let old = repo.show(&self.base.tip, CONFIG).ok().flatten()?;
-        let old = parse_config(&old)
-            .map(|c| commands_of(&c))
-            .unwrap_or_default();
-        let added = commands_of(&new).iter().any(|c| !old.contains(c));
-        added.then(|| format!("It has new commands. After the merge {THEN}"))
-    }
 }
 
 fn run(args: &ProposeArgs) -> Outcome {
@@ -139,9 +120,6 @@ fn run(args: &ProposeArgs) -> Outcome {
             edit.base.branch
         );
         print_left_out(&edit.left_out);
-        if let Some(note) = edit.approval_note(&repo) {
-            println!("{note}");
-        }
         return Ok(());
     }
 
@@ -151,9 +129,6 @@ fn run(args: &ProposeArgs) -> Outcome {
     println!("Opened {url}\n\n{changes}");
     print_left_out(&edit.left_out);
     println!("Clients get this on their next run after it is merged.");
-    if let Some(note) = edit.approval_note(&repo) {
-        println!("{note}");
-    }
     Ok(())
 }
 
@@ -334,12 +309,14 @@ fn find_edit(repo: &Repo, remote: &str) -> Outcome<Edit> {
     let (old, new) = (blobs(&start)?, blobs(&base.tip)?);
 
     let mut changed = BTreeSet::new();
-    for args in [
-        &["diff", "--name-only", "--no-renames", "-z", &start][..],
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    ] {
-        let listed = git(root, args)
-            .map_err(|why| format!("git could not list your changes: {why}. Run `git status`."))?;
+    let unlisted =
+        |why: String| format!("git could not list your changes: {why}. Run `git status`.");
+    let edited = repo
+        .look(&["diff", "--name-only", "--no-renames", "-z", &start])
+        .map_err(|e| unlisted(e.to_string()))?;
+    let untracked =
+        git(root, &["ls-files", "--others", "--exclude-standard", "-z"]).map_err(unlisted)?;
+    for listed in [String::from_utf8_lossy(&edited).into_owned(), untracked] {
         changed.extend(
             listed
                 .split('\0')

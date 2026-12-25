@@ -1,6 +1,6 @@
 //! The Claude Code adapter: hooks, MCP server and skill.
 //!
-//! # Claude Code facts this adapter relies on (checked 2026-12-21)
+//! # Claude Code facts this adapter relies on (checked 2026-12-24)
 //!
 //! From <https://code.claude.com/docs/en/hooks>:
 //! - `settings.json` shape: `"hooks": { "<Event>": [ { "matcher": "...", "hooks": [ { "type":
@@ -28,6 +28,12 @@
 //! - `hookSpecificOutput` **requires** `hookEventName`
 //!   (`{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"..."}}`). When
 //!   only adding context, omit `permissionDecision`.
+//! - `hookSpecificOutput.updatedInput` replaces the **whole** `tool_input`, so every other field has
+//!   to be handed back. Without a `permissionDecision` the call goes through the normal permission
+//!   flow, with the **new** input: a deny or ask rule for the old command is not looked at any more
+//!   (tried with Claude Code 2.1.358). `preci hook claude memory` therefore leaves a command alone
+//!   when a rule could be about it. In auto mode a changed call can be denied.
+//! - When several hooks return `updatedInput` they are not merged, and any of them can win.
 //! - Stop stdin adds `stop_hook_active` (true when Claude is already continuing because of a
 //!   stop hook). Block = exit 2 (stderr is the reason) or `{"decision":"block","reason":...}`.
 //!   After eight consecutive continues Claude Code overrides the block
@@ -68,6 +74,9 @@ const HOOK_TIMEOUT_SECS: u64 = 1800;
 const STOP_TIMEOUT_SECS: u64 = 60;
 /// How a file that is shared calls preci.
 const BY_NAME: &str = "preci";
+
+/// It takes a few milliseconds. After this Claude Code goes on without it.
+const MEMORY_TIMEOUT_SECS: u64 = 10;
 const MATCHER: &str = "Bash|PowerShell";
 
 /// Installs preci into Claude Code.
@@ -150,6 +159,47 @@ impl ClaudePart {
                 "preci cannot install into a project because this folder is not a git repository. Run `git init`, or run `preci add claude` without --project.".into(),
             )),
         }
+    }
+}
+
+/// The hook that starts builds and tests through `preci --`. A part of its own, because it
+/// changes commands, which the checks before a push never do.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryPart {
+    claude: ClaudePart,
+}
+
+impl MemoryPart {
+    /// See [`ClaudePart::config_dir`].
+    pub fn config_dir(mut self, dir: Option<std::ffi::OsString>) -> MemoryPart {
+        self.claude = self.claude.config_dir(dir);
+        self
+    }
+}
+
+impl Part for MemoryPart {
+    fn name(&self) -> &'static str {
+        "memory"
+    }
+
+    fn describe(&self) -> &'static str {
+        "Adds a hook to Claude Code that starts builds and tests through `preci --`."
+    }
+
+    fn detect(&self) -> bool {
+        self.claude.detect() || self.claude.config_dir.is_some()
+    }
+
+    fn plan(&self, ctx: &InstallCtx) -> Result<Vec<Edit>> {
+        let handler = hook_handler(&ctx.preci_exe, "memory", MEMORY_TIMEOUT_SECS);
+        Ok(vec![Edit {
+            file: self.claude.dot_claude(ctx)?.join("settings.json"),
+            kind: EditKind::JsonInsert {
+                pointer: "/hooks/PreToolUse/-".into(),
+                value: json!({"matcher": MATCHER, "hooks": [handler]}),
+            },
+            preci_id: "claude.memory".into(),
+        }])
     }
 }
 

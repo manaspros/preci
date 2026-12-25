@@ -274,6 +274,7 @@ impl Backend for CliBackend {
             approved: false,
             fresh,
             deadline: None,
+            failed_there: None,
         };
         let outcome = super::runtime()
             .block_on(run_pipeline_full(&ctx.repo, opts))

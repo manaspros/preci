@@ -188,7 +188,7 @@ mod os {
 
     #[cfg(not(target_os = "linux"))]
     pub(super) fn memory() -> Option<(u64, u64, bool)> {
-        let mut cmd = preci_core::proc::command("sysctl");
+        let mut cmd = preci_core::proc::system("sysctl");
         cmd.args(["-n", "hw.memsize", "kern.memorystatus_level"]);
         super::of_sysctl(&super::told_by(&mut cmd)?)
     }
@@ -199,32 +199,8 @@ mod os {
     }
 }
 
-/// What a small program of the system prints. `None` after 2 seconds: when memory is short even
-/// such a program can hang, and nothing here may wait for it.
 #[cfg(unix)]
-pub(crate) fn told_by(cmd: &mut std::process::Command) -> Option<String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
-    let (tell, told) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = out.read_to_end(&mut bytes);
-        let _ = tell.send(bytes);
-    });
-    let bytes = told.recv_timeout(std::time::Duration::from_secs(2));
-    if bytes.is_err() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    Some(String::from_utf8_lossy(&bytes.ok()?).into_owned())
-}
+pub(crate) use preci_core::proc::told_by;
 
 /// `hw.memsize` in bytes and `kern.memorystatus_level`, the percentage that is still free.
 #[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]

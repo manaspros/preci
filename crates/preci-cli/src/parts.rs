@@ -48,8 +48,8 @@ pub struct PartOutcome {
     pub diffs: Vec<String>,
     /// The closing text `preci add` prints.
     pub message: String,
-    /// Things the person must still do for the part to work (trust Codex's hooks, add the
-    /// signoff snippet to CI), each one plain sentence.
+    /// Things the person must still do for the part to work, such as to trust the hooks of
+    /// Codex, each one plain sentence.
     pub next_steps: Vec<String>,
     /// Longer text that goes with the status, such as the snippet for another hook manager.
     pub detail: String,
@@ -115,7 +115,7 @@ impl PartDef {
 }
 
 /// Every part, in the order the guided setup shows them.
-pub static ALL: [PartDef; 21] = [
+pub static ALL: [PartDef; 22] = [
     PartDef {
         name: "claude",
         title: "Claude Code",
@@ -159,7 +159,7 @@ pub static ALL: [PartDef; 21] = [
     PartDef {
         name: "signoff",
         title: "Signoff",
-        description: "mark commits that passed locally so CI can skip them",
+        description: "show reviewers on GitHub that the checks passed",
         on_by_default: false,
         add: crate::cmd::add::add_signoff,
         remove: crate::cmd::add::remove_signoff,
@@ -253,6 +253,14 @@ pub static ALL: [PartDef; 21] = [
         remove: crate::cmd::optional::remove_fix,
     },
     PartDef {
+        name: "memory",
+        title: "Safe builds",
+        description: "keep Claude's own builds and tests from filling the memory",
+        on_by_default: false,
+        add: crate::cmd::add::add_memory,
+        remove: crate::cmd::add::remove_memory,
+    },
+    PartDef {
         name: "shared",
         title: "Shared checks",
         description: "use the checks of a central git repo, too",
@@ -332,14 +340,11 @@ mod tests {
         );
         assert_eq!(
             line("signoff"),
-            (
-                "Signoff",
-                "mark commits that passed locally so CI can skip them"
-            )
+            ("Signoff", "show reviewers on GitHub that the checks passed")
         );
         assert!(by_name("flaky").is_some());
         assert!(by_name("nope").is_none());
-        assert_eq!(ALL.len(), 21);
+        assert_eq!(ALL.len(), 22);
         let mut seen = std::collections::HashSet::new();
         assert!(ALL.iter().all(|p| seen.insert(p.name)), "names are unique");
     }

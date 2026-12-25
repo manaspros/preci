@@ -38,31 +38,6 @@ pub(crate) fn unfinished_line(report: &RunReport, max: usize) -> Option<String> 
     Some(crate::budget::clip(&format!("{lead}{names}."), max))
 }
 
-/// What waits for a person's approval, on one line that ends with the command.
-pub(crate) fn waiting_line(report: &RunReport, max: usize) -> Option<String> {
-    let waiting: Vec<&CheckResult> = report.waiting().collect();
-    let first = waiting.first()?;
-    let why = first.not_started.as_ref();
-    let end = why.map_or_else(String::new, |why| format!(". {}", why.fix));
-    let lead = "not run, a person has to approve it first: ";
-    let size = |s: &str| s.chars().count();
-    let room = max.saturating_sub(size(lead) + size(&end));
-    let what: Vec<String> = waiting
-        .iter()
-        .map(|c| match &c.not_started {
-            Some(why) => format!("{} ({})", c.name, why.program),
-            None => c.name.clone(),
-        })
-        .collect();
-    let mut what = what.join(", ");
-    if size(&what) > room {
-        // The names say more than one long command.
-        let names: Vec<&str> = waiting.iter().map(|c| c.name.as_str()).collect();
-        what = names.join(", ");
-    }
-    Some(format!("{lead}{}{end}", crate::budget::clip(&what, room)))
-}
-
 /// Where the time went, and the command for a check that always takes so long. It may be one that was
 /// done: the others had to wait for it.
 fn slowest(report: &RunReport) -> Option<String> {
@@ -92,9 +67,13 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
         Resource::Time => {
             let what = match report.lets_push_through() {
                 true => "The push goes ahead, and hosted CI checks the rest.",
-                false => {
+                false if report.has_new_problems() => {
                     "Fix the other problems first. What was not finished says nothing about your code."
                 }
+                false if report.missing_central().any(CheckResult::unfinished) => {
+                    "This says nothing about your code. Run `preci run`, which waits until the check is done and saves a pass, then push again."
+                }
+                false => "What was not finished says nothing about your code.",
             };
             return Some(match slowest(report) {
                 Some(slow) => format!("{what} {slow}"),
@@ -108,7 +87,7 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
         format!(
             "Commit your work and tell the user that the push waits for a check that the shared rules require. This says nothing about your code: the computer lacked {what}. Don't run it again in a loop."
         )
-    } else if report.only_short() {
+    } else if s.computer && !report.has_new_problems() {
         format!(
             "Commit your work and tell the user that this repo holds a push that wasn't checked (`on_no_resources: block`). This says nothing about your code, and running it in a loop won't help while the computer lacks {what}."
         )

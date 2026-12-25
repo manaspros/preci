@@ -27,6 +27,9 @@ fn result_word(code: i32, r: &RunReport) -> &'static str {
     match code {
         0 if r.nothing_ran() => "skipped",
         1 if r.only_old() => "failed, but the base fails in the same way",
+        1 if r.missing_central().any(|c| c.unfinished()) && !r.lets_push_through() => {
+            "NOT CHECKED and held, the shared rules require a check that was not finished"
+        }
         1 if r.only_short() && r.only_unfinished() => "NOT CHECKED, the push waited long enough",
         1 if r.lets_push_through() => "NOT CHECKED, this computer lacked the memory or disk space",
         1 if r.only_short() => {
@@ -35,7 +38,6 @@ fn result_word(code: i32, r: &RunReport) -> &'static str {
         1 if outdated(r) => "not valid, the code changed while it ran",
         0 => "passed",
         1 => "failed",
-        2 if r.only_waits() => "not complete, a check waits for a person's approval",
         2 if !r.guard_holds_push() => "failed on a guard flag",
         2 => "blocked by the guard",
         3 => "timed out",
@@ -273,8 +275,7 @@ pub fn status(args: StatusArgs) -> i32 {
     let mut guard: Option<&'static str> = None;
     let mut org: Option<Org> = None;
     let mut waiting = 0;
-    // The checks that don't run until then. `None` when that is all of them.
-    let mut held: Option<Vec<String>> = None;
+    let mut nothing_runs = true;
     let mut checks = Checks::default();
     if let Some(repo) = &repo {
         let paths = PreciPaths::for_repo(repo);
@@ -301,11 +302,10 @@ pub fn status(args: StatusArgs) -> i32 {
                     .ok()
                     .flatten()
                     .map_or(0, |p| p.count());
-                held = match crate::trust::admission(repo, &r) {
-                    Ok(Admission::Nothing(_)) | Err(_) => None,
-                    Ok(Admission::All) => Some(Vec::new()),
-                    Ok(Admission::Earlier(e)) => Some(e.config.checks.keys().cloned().collect()),
-                };
+                nothing_runs = !matches!(
+                    crate::trust::admission(repo, &r),
+                    Ok(Admission::All | Admission::Earlier(_))
+                );
                 let (config, compliance) = (r.config, r.compliance);
                 guard = Some(match config.guard {
                     _ if !settings.guard => "off",
@@ -328,6 +328,8 @@ pub fn status(args: StatusArgs) -> i32 {
             Err(e) => format!("unknown (could not resolve the checks: {e:#}; run `preci doctor`)"),
         };
     }
+    let hosted_off = repo.as_ref().and_then(super::hosted::Off::of);
+    let hosted_skip = repo.as_ref().and_then(crate::hosted_mark::State::of);
     let exit_code = meta
         .as_ref()
         .and_then(|m| m.get("exit_code")?.as_i64())
@@ -382,8 +384,10 @@ pub fn status(args: StatusArgs) -> i32 {
             "checks": checks.json(),
             "off": checks.off,
             "shared": checks.shared,
+            "hosted_skip": hosted_skip.as_ref().map(|s| serde_json::json!({
+                "on_default_branch": s.waits_for.is_none(), "last": s.last})),
+            "hosted_off": hosted_off.as_ref().map(super::hosted::Off::names).unwrap_or_default(),
             "waiting_for_approval": waiting,
-            "checks_waiting": held,
             "last_run": last_json,
             "running_now": here_now()
                 .iter()
@@ -427,6 +431,19 @@ pub fn status(args: StatusArgs) -> i32 {
         println!("  problem: {}. Run `{}`.", p.message, p.fix);
     }
     println!("  mode: {mode}");
+    // One line for where CI runs.
+    if let Some(off) = &hosted_off {
+        println!(
+            "  CI runs only on this laptop, off on GitHub: {}. To take that back, run `preci hosted on`.",
+            off.names().join(", ")
+        );
+    } else if let Some(skip) = &hosted_skip {
+        println!("  {}.", skip.text());
+    } else if repo.as_ref().is_some_and(super::hosted::undecided) {
+        println!(
+            "  CI runs on this laptop, then everything again on GitHub. To change that, run `preci hosted`."
+        );
+    }
     for line in here_now().iter().map(line_of_claim) {
         println!("  {line}");
     }
@@ -438,7 +455,7 @@ pub fn status(args: StatusArgs) -> i32 {
     }
     checks.print();
     if waiting > 0 {
-        let until = crate::trust::until_then(held.is_none());
+        let until = crate::trust::until_then(nothing_runs);
         println!(
             "  approval: a person has to approve {} from the policy or .preci.yml. {until}",
             count_of(waiting, "command")

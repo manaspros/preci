@@ -64,11 +64,9 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
             "✗ {CHANGED_HEADLINE}, {}",
             report.checks_summary()
         ))
-    } else if report.only_waits() {
-        p.yellow(&format!("⚠ {}", report.checks_summary()))
     } else if report.only_old() {
         let checks = report.checks_summary();
-        p.yellow(&format!("⚠ {}: {checks}", crate::old::HEADLINE))
+        p.yellow(&format!("⚠ {}: {checks}", crate::old::headline(report)))
     } else if report.lets_push_through() {
         p.yellow(&format!(
             "⚠ {}: {}",
@@ -119,9 +117,6 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
     }
 
     out.extend(crate::old::lines(report).iter().map(|line| p.yellow(line)));
-    if let Some(line) = crate::shortage::waiting_line(report, usize::MAX) {
-        out.push(p.yellow(&format!("⚠ {line}")));
-    }
     if let Some(line) = crate::shortage::unfinished_line(report, usize::MAX) {
         out.push(p.yellow(&format!("⚠ {line}")));
         let cut = report.checks.iter().find(|c| c.unfinished());
@@ -202,7 +197,6 @@ fn check_section(out: &mut Vec<String>, c: &CheckResult, report: &RunReport, p: 
                 SkipReason::PathsUnaffected => "none of its `paths` changed",
                 SkipReason::OsMismatch => "it is for another operating system",
                 SkipReason::DependencyFailed => "a check it needs did not pass",
-                SkipReason::NotApproved => "a person has not approved it yet",
                 // `hosted_only` says it once for all of them.
                 SkipReason::RemoteOnly => return,
             };
@@ -332,8 +326,8 @@ fn failure_block(out: &mut Vec<String>, f: &Failure, report: &RunReport, p: &Pai
 
 /// The one command most likely to help next.
 fn next_command(report: &RunReport) -> String {
-    if report.only_waits() {
-        return "preci approve policy".to_string();
+    if report.only_old() {
+        return "git push".to_string();
     }
     let id = report.id.0.as_str();
     // Same order as the agent digest: NEW first, then untagged, base failures, flakes.

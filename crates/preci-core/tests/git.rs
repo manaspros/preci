@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use preci_core::git::Repo;
+use preci_core::git::{Line, Moved, Repo};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -343,4 +343,89 @@ fn a_repo_without_commits_inside_counts() {
     std::fs::write(dir.join("in ner/a"), "2").unwrap();
     assert_ne!(repo.files_id().unwrap(), one);
     assert_ne!(Some(one), repo.tree_of("HEAD").unwrap());
+}
+
+/// A check that runs `git add` fails while somebody else holds the lock of the index. git takes it
+/// for a mere look when it wants to note that a file is as before.
+#[test]
+fn looking_never_writes_the_index() {
+    let dir = init_repo();
+    let inner = dir.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "-q", "-b", "main"]);
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    for folder in [dir.path(), &inner] {
+        let file = folder.join("seen.txt");
+        std::fs::write(&file, "same\n").unwrap();
+        git(folder, &["add", "seen.txt"]);
+        git(folder, &["commit", "-q", "-m", "seen"]);
+        // The same text at another time, so git reads the file again.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let opened = std::fs::File::options().write(true).open(&file).unwrap();
+        opened.set_modified(long_ago).unwrap();
+        drop(opened);
+        let index = folder.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        repo.command().arg("status").output().unwrap();
+        repo.submodule_edits("inner").unwrap();
+        // The new time alone is no change.
+        let changed = Repo::discover(folder).unwrap().unwrap().changed("HEAD");
+        let changed = changed.unwrap().files;
+        assert!(!changed.contains("seen.txt"), "{changed:?}");
+        assert!(before == std::fs::read(&index).unwrap(), "{folder:?}");
+    }
+}
+
+#[test]
+fn a_line_is_followed_back_to_the_commit() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let lines = |all: &[&str]| all.join("\n") + "\n";
+    std::fs::write(
+        dir.join("a [1].txt"),
+        lines(&["1", "2", "3", "4", "5", "6", "7"]),
+    )
+    .unwrap();
+    std::fs::write(dir.join("same.txt"), "x\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "lines"]);
+    // Two before, `2` edited, `4` gone, one more at the end. Not staged.
+    let now = lines(&["a", "b", "1", "-- x", "3", "5", "6", "7", "8"]);
+    std::fs::write(dir.join("a [1].txt"), now).unwrap();
+    // The end of the last line and the kind of the line ends are no change.
+    std::fs::write(dir.join("same.txt"), "x\r\n").unwrap();
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    let files = ["a [1].txt", "same.txt"].map(String::from);
+    let moved = repo.moved_lines("HEAD", &files.into()).unwrap();
+    let lines: Vec<Line> = (1..=9).map(|l| moved["a [1].txt"].line(l)).collect();
+    // `1` and `3` stand alone between two changes, and `5` and `7` have nothing above or below in
+    // their part, so nothing shows that they are the old ones. `6` has both.
+    let (w, u) = (Line::Written, Line::Unsure);
+    let expected = [w, w, u, w, u, u, Line::Was(6), u, w];
+    assert_eq!(lines, expected);
+    assert_eq!(moved["same.txt"].line(1), Line::Was(1));
+    std::fs::write(dir.join("same.txt"), "x\ry\n").unwrap();
+    let moved = repo
+        .moved_lines("HEAD", &["same.txt".to_string()].into())
+        .unwrap();
+    assert_eq!(moved["same.txt"], Moved::OtherLineEnds);
+}
+
+#[test]
+fn a_file_under_a_new_name_is_found_when_nothing_in_it_changed() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "four\nfive\nsix\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "files"]);
+    git(dir, &["mv", "a.txt", "c.txt"]);
+    git(dir, &["mv", "b.txt", "d.txt"]);
+    std::fs::write(dir.join("d.txt"), "four\nfive\nseven\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["config", "diff.renames", "false"]);
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    let renamed = repo.renamed("HEAD").unwrap();
+    let expected = [("c.txt".to_string(), "a.txt".to_string())];
+    assert_eq!(renamed.into_iter().collect::<Vec<_>>(), expected);
 }

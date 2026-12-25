@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 preci-core.workspace = true
+preci-when.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
@@ -19,5 +20,5 @@ indexmap.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-preci-runner.workspace = true
 preci-testkit.workspace = true
+tempfile.workspace = true

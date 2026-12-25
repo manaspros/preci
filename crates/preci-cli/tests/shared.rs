@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use preci_testkit::{fake_tool_path, preci_command, sandboxed};
+use preci_testkit::{fake_tool_path, preci_command, sandboxed, write_program};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -833,12 +833,17 @@ fn they_can_hold_a_push_that_a_full_disk_left_unchecked() {
 /// that repo's rule.
 #[test]
 fn an_old_failure_of_a_required_shared_check_holds_the_push() {
+    // Stands for TypeScript, which finds the same on both sides.
+    let shim = "#!/bin/sh\nexec node \"$(dirname \"$0\")/../typescript/bin/tsc\" \"$@\"\n";
+    let tsc = r#"
+const args = process.argv.slice(2);
+if (args.includes("--showConfig")) console.log("{\"compilerOptions\": {\"noEmit\": true}}");
+else if (args.includes("--listFilesOnly")) console.log(require("path").resolve("src/work.txt"));
+else { console.log("src/a.ts(4,5): error TS2304: Cannot find name 'x'."); process.exitCode = 2; }
+"#;
     let broken = |more: &str| {
-        let error = "error[E0425]: no such name\\n --> src/a.rs:4:5";
-        format!(
-            "checks:\n  lint: {{ run: [{}, \"--say\", \"{error}\", \"--exit\", \"1\"]{more} }}\n",
-            tool()
-        )
+        let run = "[node_modules/.bin/tsc, --noEmit], kind: typecheck, parser: tsc";
+        format!("checks:\n  types: {{ run: {run}{more} }}\n")
     };
     for (own, theirs, held) in [
         (broken(""), String::new(), false),
@@ -846,7 +851,21 @@ fn an_old_failure_of_a_required_shared_check_holds_the_push() {
         (String::new(), broken(", required: false"), false),
     ] {
         let own = format!("shared: acme/ci\n{own}");
-        let w = World::new(&own, &[("org.yml", &org_yml(&theirs))]);
+        let org = format!("name: acme\nallow: [[node_modules/.bin/tsc]]\n{theirs}");
+        let w = World::new(&own, &[("org.yml", &org)]);
+        w.write(".gitignore", "node_modules/\n");
+        w.write("tsconfig.json", "{}\n");
+        // What is named counts for the base only when it is a file there.
+        w.write("src/a.ts", "const a = 1;\n");
+        w.commit_on_main();
+        for (file, text) in [
+            (".package-lock.json", "{}"),
+            ("typescript/package.json", "{\"version\": \"5.9.3\"}"),
+            ("typescript/bin/tsc", tsc),
+        ] {
+            w.write(&format!("node_modules/{file}"), text);
+        }
+        write_program(w.app().join("node_modules/.bin/tsc"), shim);
         w.commit_on_a_branch();
         w.approved();
         let out = w.git_push();
@@ -891,6 +910,209 @@ fn a_new_shared_check_holds_the_push_until_a_person_approved_it() {
     }
 }
 
+/// It says nothing about the change, whatever kept it from running.
+#[test]
+fn a_required_shared_check_that_was_skipped_holds_the_push() {
+    let full = format!(
+        "checks:\n  unit: {{ run: [{}, \"--say\", \"No space left on device\", \"--exit\", \"1\"], required: false }}\n",
+        tool()
+    );
+    for (more, held) in [("", true), (", required: false", false)] {
+        let after = check("e2e", 0).replace(" }", &format!(", depends_on: [unit]{more} }}"));
+        let w = World::new(
+            "shared: acme/ci\n",
+            &[("org.yml", &org_yml(&format!("{full}{after}")))],
+        );
+        w.approved();
+        w.commit_on_a_branch();
+        let head = git(&w.app(), &["rev-parse", "HEAD"]);
+        let refs = format!(
+            "refs/heads/work {head} refs/heads/work {}\n",
+            "0".repeat(40)
+        );
+        let args = ["git", "pre-push", "origin", "x"];
+        let out = w.hook_with(&args, &refs, &[("PRECI_TEST_DISK_MB", "10")]);
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = "The push is held: the shared rules require e2e.";
+        assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
+    }
+}
+
+#[test]
+fn a_repo_cannot_turn_off_a_shared_check() {
+    let own = format!("shared: acme/ci\n{E2E_OFF}");
+    let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("e2e", 0)])))]);
+    w.approved();
+    let out = w.run();
+    assert!(
+        notes(&out).contains("only org.yml can turn off"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(names(&w.report()), ["e2e"]);
+    // Not in an edit either.
+    w.write(
+        ".preci.yml",
+        &format!("{own}  - {{ check: other, reason: x }}\n"),
+    );
+    assert_eq!(names(&w.report()), ["e2e"]);
+}
+
+#[test]
+fn the_same_command_under_a_new_name_is_warned_about() {
+    let own = format!("shared: acme/ci\n{}", checks(&[("e2e", 0)]));
+    let w = World::new(&own, &[("org.yml", &org_yml(E2E_OFF))]);
+    w.write(".preci.yml", &own.replace("e2e:", "browser:"));
+    for out in [w.run(), w.agent()] {
+        let said = notes(&out);
+        assert!(said.contains("browser"), "{said}");
+        assert!(said.contains("the same command as"), "{said}");
+    }
+    assert_eq!(w.report()["off"][0]["name"], "e2e");
+}
+
+#[test]
+fn a_repo_without_shared_checks_can_turn_off_its_own() {
+    let own = format!("{}{E2E_OFF}", checks(&[("unit", 0), ("e2e", 1)]));
+    let w = World::new(&own, &[]);
+    let report = w.report();
+    assert_eq!(names(&report), ["unit"]);
+    assert_eq!(report["off"][0]["by"], ".preci.yml");
+
+    let all_off = format!("{}{E2E_OFF}", checks(&[("e2e", 1)]));
+    let w = World::new(&all_off, &[]);
+    let out = w.run();
+    let said = notes(&out);
+    assert!(said.contains("1 off"), "{said}");
+    assert!(!said.contains('✓'), "{said}");
+}
+
+// ---- together with other things ---------------------------------------------------------------
+
+#[test]
+fn the_fast_path_of_a_hook_never_looks() {
+    let w = World::new("shared: acme/ci\n", &[("org.yml", &org_yml(""))]);
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"},
+        "cwd": w.app(),
+    });
+    let mut cmd = w.preci();
+    cmd.args(["hook", "claude", "pre-tool-use"])
+        .env("PRECI_TEST_TRIPWIRE", "process,config,index")
+        .stdin(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(payload.to_string().as_bytes()).unwrap();
+    drop(pipe);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(!w.path("config/preci/shared").exists());
+}
+
+#[test]
+fn a_signed_policy_of_a_server_wins_and_says_so() {
+    let key = "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let own = format!(
+        "shared: acme/ci\norg: {{ server: \"http://127.0.0.1:9\", bundle_keys: [\"{key}\"] }}\n{}",
+        checks(&[("unit", 0)])
+    );
+    let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("lint", 0)])))]);
+    w.approved();
+    let out = w.run();
+    let said = notes(&out);
+    assert!(said.contains("`shared` is not used"), "{said}");
+    assert_eq!(names(&w.report()), ["unit"]);
+    assert!(!w.path("config/preci/shared").exists());
+}
+
+#[test]
+fn a_proposal_may_name_what_the_shared_checks_define() {
+    let w = World::new(
+        "shared: acme/ci\n",
+        &[("org.yml", &org_yml(&checks(&[("lint", 0)])))],
+    );
+    w.create_central("app", &[]);
+    let bare = w.bare("app").display().to_string();
+    git(
+        &w.app(),
+        &["push", "-q", "-f", &bare, "HEAD:refs/heads/main"],
+    );
+    let tool = tool();
+    w.write(
+        ".preci.yml",
+        &format!("shared: acme/ci\nchecks:\n  unit: {{ run: [{tool}], depends_on: [lint] }}\n"),
+    );
+    let out = w.preci().args(["propose", "--dry-run"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("`unit`: added"), "{}", text(&out));
+}
+
+#[test]
+fn status_shows_where_each_check_comes_from_and_what_is_off() {
+    let own = format!(
+        "shared: acme/ci\nchecks:\n{}{}",
+        check("unit", 0),
+        check("e2e", 0)
+    );
+    let org = org_yml(&format!("{}{E2E_OFF}", checks(&[("lint", 0)])));
+    let w = World::new(&own, &[("org.yml", &org)]);
+    let out = w.preci().arg("status").output().unwrap();
+    let said = text(&out);
+    let line = |name: &str| {
+        let mut lines = said.lines().map(str::trim);
+        lines
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("{name}: {said}"))
+    };
+    assert!(line("lint").ends_with("org.yml in acme/ci"), "{said}");
+    assert!(line("unit").ends_with(".preci.yml"), "{said}");
+    let off = line("e2e");
+    assert!(
+        off.contains("org.yml in acme/ci") && off.contains("the test account is locked"),
+        "{said}"
+    );
+
+    let out = w.preci().args(["status", "--json"]).output().unwrap();
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["checks"][0]["name"], "lint", "{json}");
+    assert_eq!(json["checks"][0]["from"], "org.yml in acme/ci", "{json}");
+    assert_eq!(json["off"][0]["name"], "e2e", "{json}");
+}
+
+#[test]
+fn a_central_repo_that_only_the_default_branch_names_is_asked_after_a_person_said_so() {
+    let w = World::new(&checks(&[("unit", 0)]), &[("org.yml", &org_yml(""))]);
+    // Merged on the default branch; this checkout doesn't have it.
+    w.write(
+        ".preci.yml",
+        &format!("shared: acme/ci\n{}", checks(&[("unit", 0)])),
+    );
+    w.commit_on_main();
+    git(&w.app(), &["reset", "-q", "--hard", "HEAD~1"]);
+    let trace = w.path("trace");
+    let contacted = || fs::read_to_string(&trace).is_ok_and(|t| t.contains("acme/ci"));
+    for args in [&["run"][..], &["fix"], &["doctor"], &["status"]] {
+        let mut cmd = w.preci();
+        let out = cmd.args(args).env("GIT_TRACE", &trace).output().unwrap();
+        assert!(!contacted(), "{args:?}: {}", text(&out));
+    }
+    let mut cmd = w.preci();
+    let out = cmd.arg("run").output().unwrap();
+    assert!(
+        text(&out).contains("preci approve policy"),
+        "{}",
+        text(&out)
+    );
+    let mut cmd = w.preci();
+    cmd.args(["approve", "policy"]).env("GIT_TRACE", &trace);
+    let out = cmd
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(text(&out).contains("acme/ci"), "{}", text(&out));
+    assert!(contacted(), "{}", text(&out));
+}
+
 /// The default branch drops `shared:` and defines the same name itself. The check that was approved
 /// runs on, and what a branch breaks of it holds the push.
 #[test]
@@ -907,5 +1129,32 @@ fn a_shared_check_redefined_by_the_repo_itself_still_holds_until_approved() {
     for out in [w.agent_push(), w.git_push()] {
         assert!(!out.status.success(), "{}", text(&out));
         assert!(text(&out).contains("newer checks"), "{}", text(&out));
+    }
+}
+
+/// Nobody knows whether it passes, however long the push waited.
+#[cfg(debug_assertions)]
+#[test]
+fn a_required_shared_check_that_is_not_finished_in_time_holds_the_push() {
+    let slow = |more: &str| {
+        check("e2e", 0)
+            .replace("\"--exit\"", "\"--sleep-ms\", \"120000\", \"--exit\"")
+            .replace(" }", &format!("{more} }}"))
+    };
+    for (more, held) in [("", true), (", required: false", false)] {
+        let org = org_yml(&format!("checks:\n{}", slow(more)));
+        let w = World::new("shared: acme/ci\n", &[("org.yml", &org)]);
+        w.approved();
+        w.commit_on_a_branch();
+        let head = git(&w.app(), &["rev-parse", "HEAD"]);
+        let refs = format!(
+            "refs/heads/work {head} refs/heads/work {}\n",
+            "0".repeat(40)
+        );
+        let args = ["git", "pre-push", "origin", "x"];
+        let out = w.hook_with(&args, &refs, &[("PRECI_TEST_PUSH_LIMIT", "15s")]);
+        assert_eq!(!out.status.success(), held, "{}", text(&out));
+        let says = "The push is held: the shared rules require e2e.";
+        assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
     }
 }

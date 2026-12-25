@@ -3,8 +3,7 @@
 //! Commands reach a computer in three ways that nobody on it has looked at: in an org's policy
 //! bundle, in a central repo with shared checks, and in a base-branch `.preci.yml` that changed
 //! with a pull. None of them runs before a person approved that set of commands with
-//! `preci approve policy`. A set that only lost commands needs no new approval. So while new ones
-//! wait, those of the earlier set can go on: see [`admit`].
+//! `preci approve policy`. A set that only lost commands needs no new approval.
 //!
 //! In a repo without an org, the `.preci.yml` that the checkout already has when preci first sees the
 //! repo is the baseline: it is recorded without a question, and only later changes ask. Commands in
@@ -578,12 +577,12 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     if first && in_own(commands) {
         return Ok(Standing::FirstSight);
     }
-    let valid: Vec<Entry> = entries
+    let valid: Vec<Vec<Command>> = entries
         .into_iter()
         .flatten()
         .filter_map(|(hash, value)| {
             let entry: Entry = serde_json::from_value(value.clone()).ok()?;
-            (canonical_hash(&entry.commands) == *hash).then_some(entry)
+            (canonical_hash(&entry.commands) == *hash).then_some(entry.commands)
         })
         .collect();
     // One set has to have them all: a person saw those together.
@@ -603,16 +602,13 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         let one = |own: &bool| *own || found.next() == Some(true);
         own_has.iter().map(one).collect()
     };
-    if valid
-        .iter()
-        .any(|set| with(&set.commands).iter().all(|m| *m))
-    {
+    if valid.iter().any(|set| with(set).iter().all(|m| *m)) {
         return Ok(Standing::Approved);
     }
     // For the mark on new ones only. The same command from two approvals counts once.
     let mut seen: Vec<Command> = Vec::new();
     for set in &valid {
-        add_missing(&mut seen, &set.commands);
+        add_missing(&mut seen, set);
     }
     let known = with(&seen);
     let set = PendingSet {

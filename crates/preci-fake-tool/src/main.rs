@@ -14,6 +14,7 @@
 //! --write-file PATH --from F  copy file F to PATH
 //! --bytes N                 emit N bytes of noise (includes invalid UTF-8) on stdout
 //! --echo-args               print each argument on its own line (`arg: ...`) to stdout
+//! --echo-rest ARGS          the same, and nothing behind it is an option
 //! --touch-file PATH         create PATH (empty) once started: a "I am running" signal
 //! --wait-for-file PATH      block until PATH exists. Lets a test hold a check open, or make
 //!                           two checks wait for each other, without guessing durations
@@ -32,10 +33,16 @@
 //! --workers N               with --work: start N copies of this tool that each do all of it
 //! --like-jest               under a folder called `.git`: say that no tests were found and exit 0
 //! --wait-cap-ms N           give up waiting after N ms and exit 97 (default 60000)
+//! --leave-beating P        leave a process behind that writes to file P for 8 seconds
+//! --echo-stdin              copy stdin to stdout, byte for byte, until it ends
+//! --die-by N                end by signal N (Unix)
 //!
 //! --upload-pack-head NAME REPO  be `git upload-pack REPO`, but say that HEAD is a symref to
 //!                               NAME. Only for protocol version 2, git's default.
 //! ```
+//!
+//! With `PRECI_FAKE_ARGS` in the environment, one option a line, the options come from there and the
+//! real arguments are not read. So a copy of this tool can stand in for `pytest -q`.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -69,6 +76,9 @@ struct Opts {
     count_in: Option<String>,
     beat: Option<String>,
     spin: bool,
+    echo_stdin: bool,
+    leave_beating: Option<String>,
+    die_by: Option<u32>,
     work: u64,
     workers: usize,
 }
@@ -123,6 +133,21 @@ fn work(million_steps: u64) {
     }
 }
 
+/// The shell takes the place of this process. Rust has a handler of its own for signal 11, and a
+/// signal that was only sent doesn't end a program that has one.
+#[cfg(unix)]
+fn end_by(signal: u32) {
+    use std::os::unix::process::CommandExt;
+    let script = format!("kill -{signal} $$; sleep 10");
+    let e = Command::new("sh").args(["-c", &script]).exec();
+    die(&format!("start sh: {e}"));
+}
+
+#[cfg(not(unix))]
+fn end_by(_signal: u32) {
+    die("--die-by works on Unix only");
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("preci-fake-tool: {msg}");
     exit(64);
@@ -155,7 +180,14 @@ fn parse(args: &[String]) -> Opts {
             "--from" => o.from = Some(text(a, it.next())),
             "--bytes" => o.bytes = num(a, it.next()),
             "--echo-args" => o.echo_args = true,
+            "--echo-rest" => {
+                o.echo_args = true;
+                break;
+            }
             "--spin" => o.spin = true,
+            "--echo-stdin" => o.echo_stdin = true,
+            "--leave-beating" => o.leave_beating = Some(text(a, it.next())),
+            "--die-by" => o.die_by = Some(num(a, it.next())),
             "--work" => o.work = num(a, it.next()),
             "--workers" => o.workers = num(a, it.next()),
             "--like-jest" => o.like_jest = true,
@@ -240,7 +272,9 @@ fn main() {
     {
         upload_pack_head(name, repo);
     }
-    let o = parse(&raw);
+    let given = std::env::var("PRECI_FAKE_ARGS").ok();
+    let given = given.map(|g| g.lines().map(str::to_string).collect::<Vec<_>>());
+    let o = parse(given.as_ref().unwrap_or(&raw));
     // Jest skips every file whose path has such a folder in it, wherever its own root is.
     if o.like_jest
         && std::env::current_dir().is_ok_and(|d| d.components().any(|c| c.as_os_str() == ".git"))
@@ -293,6 +327,9 @@ fn main() {
         let noise: Vec<u8> = (0..o.bytes).map(|i| ((i + 0x80) % 256) as u8).collect();
         let _ = stdout.write_all(&noise);
     }
+    if o.echo_stdin {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut stdout);
+    }
     let _ = stdout.flush();
     drop(stdout);
 
@@ -302,12 +339,22 @@ fn main() {
         #[allow(clippy::zombie_processes)]
         let child = Command::new(exe)
             .args(["--child-sleep", &ms.to_string()])
+            .env_remove("PRECI_FAKE_ARGS")
             .spawn()
             .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
         if let Some(p) = &o.pid_file {
             fs::write(p, child.id().to_string())
                 .unwrap_or_else(|e| die(&format!("write {p}: {e}")));
         }
+    }
+    if let Some(path) = &o.leave_beating {
+        let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("current_exe: {e}")));
+        #[allow(clippy::zombie_processes)]
+        Command::new(exe)
+            .args(["--beat", path, "--sleep-ms", "8000"])
+            .env_remove("PRECI_FAKE_ARGS")
+            .spawn()
+            .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
     }
     let workers = std::env::var("GOMAXPROCS")
         .ok()
@@ -319,6 +366,7 @@ fn main() {
         let mb = mb.to_string();
         let done = Command::new(exe)
             .args(["--allocate-mb", &mb, "--sleep-ms", "1200"])
+            .env_remove("PRECI_FAKE_ARGS")
             .status()
             .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
         if !done.success() {
@@ -345,6 +393,7 @@ fn main() {
         let start = |_| {
             Command::new(&exe)
                 .args(["--work", &o.work.to_string()])
+                .env_remove("PRECI_FAKE_ARGS")
                 .spawn()
         };
         let all: Vec<_> = (0..o.workers).map(start).collect();
@@ -368,5 +417,8 @@ fn main() {
         let _ = fs::remove_file(file);
     }
     std::hint::black_box(&held);
+    if let Some(signal) = o.die_by {
+        end_by(signal);
+    }
     exit(o.exit);
 }
