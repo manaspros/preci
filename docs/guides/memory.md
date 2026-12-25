@@ -48,15 +48,18 @@ else.
 - When several checks run at once, each tool gets fewer workers. preci sets only variables that the
   tool documents, and never one that you or the repo has set. Your own number of cargo jobs wins, whether
   it is in the command (`-j`), in `CARGO_BUILD_JOBS` or in a cargo config.
+  A preci that runs inside a check knows from `PRECI_SET` which variables the outer preci set. It may
+  lower those, and never raises them.
 - Checks run with a lower priority than your other programs, so beside other heavy work they take
   longer. On Windows a low priority can mean no processor time at all, above all on battery. A check
-  that gets next to none for 10 seconds goes on with normal priority.
+  that gets next to none for 10 seconds goes on with normal priority. A preci inside such a check
+  still starts its own checks below normal, and there a program can't choose another priority.
 
 ## When memory runs out
 
-preci runs the check once more, alone and with fewer workers. If that passes, it remembers the lower
-number for 14 days. The pass counts as a normal one only when preci itself measured the shortage the
-first time: free memory was low, preci stopped the check, or the check reached its own `memory` limit.
+preci runs the check once more, alone, with a quarter of the workers that it had, and never fewer than
+one. If that passes, it remembers that number for 14 days. The pass counts as a normal one only when
+preci itself measured the shortage the first time: free memory was low, preci stopped the check, or the check reached its own `memory` limit.
 
 Words such as `MemoryError`, or an exit code such as 137, prove nothing. Then the first failure counts,
 with a hint about memory. If the first try also found another problem, there is no second try.

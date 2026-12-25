@@ -176,7 +176,7 @@ fn a_pass_on_the_second_try_is_a_pass_with_a_note() {
     assert_eq!(r.exit_code(), 0);
     let text = render_human(&r, false);
     assert!(
-        text.contains("ran again, alone and with fewer workers"),
+        text.contains("seemed to lack memory and ran again, alone") && !text.contains("fewer"),
         "{text}"
     );
 }

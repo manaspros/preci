@@ -320,7 +320,7 @@ fn memory_topic() -> String {
             preci_core::report::size_of(m.reserve())
         ));
     }
-    text.push_str("\nA check that still runs out of memory runs once more, alone and with fewer workers. If that fails, too, it has no result, and `on_no_resources` in .preci.yml says whether the push goes ahead. `memory: 4GB` gives a check a limit of its own. Next: preci status");
+    text.push_str("\nA check that still runs out of memory runs once more, alone. If that fails, too, it has no result, and `on_no_resources` in .preci.yml says whether the push goes ahead. `memory: 4GB` gives a check a limit of its own. Next: preci status");
     text
 }
 
