@@ -691,7 +691,7 @@ fn the_plan_repairs_a_copied_and_an_added_job() {
         "  e2e:\n    needs: test\n    runs-on: {}\n    steps:\n      - run: make e2e\n",
         runner()
     );
-    w.fx.write(CI, &format!("{}\n{copy}{after}", &good[..to].trim_end()));
+    w.fx.write(CI, &format!("{}\n{copy}{after}", good[..to].trim_end()));
     let text = written(&w);
     assert_eq!(text.matches("ci.yml/test;").count(), 1, "{text}");
     assert!(
