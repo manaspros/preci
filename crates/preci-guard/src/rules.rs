@@ -1,5 +1,5 @@
 use preci_core::proc::{Held, Input};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use preci_core::git::Repo;
@@ -61,7 +61,7 @@ pub fn evaluate_with_note(
         }
         None => ("HEAD".to_string(), false),
     };
-    let changes = collect_changes(repo, &from, &mut blind);
+    let (changes, links) = collect_changes(repo, &from, &mut blind);
     let tests = glob_set(TEST_GLOBS.iter().copied());
 
     if full {
@@ -83,7 +83,7 @@ pub fn evaluate_with_note(
             }
         }
     }
-    protected_flags(repo, &from, cfg, &changes, &mut blind, &mut flags);
+    protected_flags(repo, &from, cfg, &changes, &links, &mut blind, &mut flags);
     for c in &changes {
         suppression_flags(c, &mut flags);
     }
@@ -275,6 +275,7 @@ fn protected_flags(
     from: &str,
     cfg: &GuardConfig,
     changes: &[FileChange],
+    links: &Submodules,
     blind: &mut Option<String>,
     flags: &mut Vec<GuardFlag>,
 ) {
@@ -297,7 +298,7 @@ fn protected_flags(
         let hit = whole(&c.path)
             || c.old_path.as_deref().is_some_and(whole)
             || sections.iter().any(|(g, section)| {
-                g.is_match(&c.path) && section_changed(repo, from, c, section, blind)
+                g.is_match(&c.path) && section_changed(repo, from, c, links, section, blind)
             });
         if hit {
             flags.push(protected_edit(&c.path));
@@ -309,16 +310,21 @@ fn section_changed(
     repo: &Repo,
     from: &str,
     c: &FileChange,
+    links: &Submodules,
     section: &str,
     blind: &mut Option<String>,
 ) -> bool {
     let before_path = c.old_path.as_deref().unwrap_or(&c.path);
-    let before = repo.show(from, before_path).unwrap_or_else(|e| {
-        if !no_commit(repo) {
-            blind.get_or_insert_with(|| e.in_short());
-        }
+    let before = if links.before.contains(before_path) {
         None
-    });
+    } else {
+        repo.show_lossy(from, before_path).unwrap_or_else(|e| {
+            if !no_commit(repo) {
+                blind.get_or_insert_with(|| e.in_short());
+            }
+            None
+        })
+    };
     let before = before.unwrap_or_default();
     let now = std::fs::read_to_string(repo.root.join(&c.path)).unwrap_or_default();
     crate::section_changed(&before, &now, section)
@@ -406,13 +412,54 @@ fn diff_origin(repo: &Repo, base: &str) -> Result<Option<String>, String> {
     Ok(Some(shared.unwrap_or_else(|| base.to_string())))
 }
 
+/// The paths that are a submodule before the change, and after it. The id of one is a commit of
+/// another repo, so there are no contents to look at.
+#[derive(Default)]
+struct Submodules {
+    before: HashSet<String>,
+    after: HashSet<String>,
+}
+
+/// The mode of a submodule, as git writes it.
+const SUBMODULE: &str = "160000";
+
+impl Submodules {
+    /// Takes a line of `git diff --raw`: `:<mode> <mode> <id> <id> <status>\t<path>[\t<new path>]`.
+    fn read(&mut self, line: &str) {
+        let Some((about, paths)) = line.strip_prefix(':').and_then(|l| l.split_once('\t')) else {
+            return;
+        };
+        let mut modes = about.split(' ');
+        let (before, after) = (modes.next(), modes.next());
+        let mut paths = paths.split('\t');
+        let Some(old) = paths.next() else {
+            return;
+        };
+        let new = paths.next().unwrap_or(old);
+        if before == Some(SUBMODULE) {
+            self.before.insert(old.to_string());
+        }
+        if after == Some(SUBMODULE) {
+            self.after.insert(new.to_string());
+        }
+    }
+}
+
 /// Added and removed lines of the working tree (staged, unstaged and untracked) versus `from`.
-fn collect_changes(repo: &Repo, from: &str, blind: &mut Option<String>) -> Vec<FileChange> {
+fn collect_changes(
+    repo: &Repo,
+    from: &str,
+    blind: &mut Option<String>,
+) -> (Vec<FileChange>, Submodules) {
+    let mut links = Submodules::default();
     let mut by_path: BTreeMap<String, FileChange> = BTreeMap::new();
     // Nothing in someone's git settings or in `.gitattributes` may change what is read here: another
     // diff program, a converter, other prefixes, or `-diff`, which shows a file as binary.
     let args = [
         "diff",
+        // The modes, also of a file that only moved.
+        "--raw",
+        "--patch",
         "--text",
         "--no-ext-diff",
         "--no-textconv",
@@ -435,7 +482,27 @@ fn collect_changes(repo: &Repo, from: &str, blind: &mut Option<String>) -> Vec<F
         .ok();
     match git_with_index(repo, &args, shown.as_ref()) {
         Ok(out) => {
-            for c in parse_diff(&String::from_utf8_lossy(&out)) {
+            let out = String::from_utf8_lossy(&out);
+            out.lines()
+                .take_while(|line| !line.starts_with("diff --git "))
+                .for_each(|line| links.read(line));
+            for mut c in parse_diff(&out) {
+                // What git prints for a submodule is its id, which is not contents.
+                if links
+                    .before
+                    .contains(c.old_path.as_deref().unwrap_or(&c.path))
+                {
+                    c.removed.clear();
+                }
+                if links.after.contains(&c.path) {
+                    c.added.clear();
+                }
+                // A file that changes its type is there twice: as deleted, then as new.
+                if let Some(old) = by_path.remove(&c.path) {
+                    c.removed.splice(0..0, old.removed);
+                    // For what was a file, a submodule in its place is no file.
+                    c.deleted = links.after.contains(&c.path);
+                }
                 by_path.insert(c.path.clone(), c);
             }
         }
@@ -472,7 +539,10 @@ fn collect_changes(repo: &Repo, from: &str, blind: &mut Option<String>) -> Vec<F
         .map(|c| c.path.clone())
         .collect();
     for old in deleted {
-        let old_text = repo.show(from, &old).unwrap_or_else(|e| {
+        if links.before.contains(&old) {
+            continue;
+        }
+        let old_text = repo.show_lossy(from, &old).unwrap_or_else(|e| {
             blind.get_or_insert_with(|| e.in_short());
             None
         });
@@ -514,7 +584,7 @@ fn collect_changes(repo: &Repo, from: &str, blind: &mut Option<String>) -> Vec<F
             },
         );
     }
-    by_path.into_values().collect()
+    (by_path.into_values().collect(), links)
 }
 
 fn counts(text: &str) -> HashMap<&str, usize> {

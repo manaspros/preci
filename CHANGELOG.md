@@ -18,6 +18,7 @@
   once more, alone, and that result counts.
 - When git gives the test guard no answer, the guard says so instead of finding no changes. `guard: block` holds the
   push; `guard: warn` lets it go, and the run counts for neither signoff nor `preci verify`.
+- The test guard sees the old lines of a file that became a link or a submodule.
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
   approvals stay. Each eval now needs an approval of its own.
 - preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;

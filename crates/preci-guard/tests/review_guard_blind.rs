@@ -227,3 +227,200 @@ fn a_file_that_this_change_adds_has_no_older_form_and_that_is_an_answer() {
     let flags = evaluate(&fx.repo, Some("HEAD"), &GuardConfig::default(), None, None);
     assert!(!blind(&flags), "{flags:?}");
 }
+
+/// The commit of another repo, which this one never has.
+const THERE: &str = "1111111111111111111111111111111111111111";
+const MOVED_ON: &str = "2222222222222222222222222222222222222222";
+
+/// An entry of a submodule, with the folder that git leaves when it isn't checked out.
+fn submodule(fx: &FixtureRepo, path: &str, commit: &str) {
+    std::fs::create_dir_all(fx.dir.path().join(path)).unwrap();
+    let entry = format!("160000,{commit},{path}");
+    git(&fx.repo, &["update-index", "--add", "--cacheinfo", &entry]);
+}
+
+fn without(fx: &FixtureRepo, path: &str) {
+    git(&fx.repo, &["rm", "-q", "--cached", path]);
+    std::fs::remove_dir(fx.dir.path().join(path)).unwrap();
+}
+
+/// Against the last commit, with every file protected in one section, so that each older form the
+/// guard can want is asked for.
+fn looked(fx: &FixtureRepo) -> Vec<preci_core::report::GuardFlag> {
+    let cfg = GuardConfig {
+        protected: vec!["**#tool.pytest".to_string()],
+    };
+    evaluate(&fx.repo, Some("HEAD"), &cfg, None, None)
+}
+
+fn with_submodule() -> FixtureRepo {
+    let fx = repo_with("a.test.js");
+    submodule(&fx, "sub", THERE);
+    git(&fx.repo, &["commit", "-q", "-m", "submodule"]);
+    fx
+}
+
+/// The id of a submodule is a commit of another repo: there are no contents to look at.
+#[test]
+fn a_submodule_has_no_contents_to_look_at() {
+    type Case = (&'static str, fn(&FixtureRepo));
+    let cases: [Case; 8] = [
+        ("removed", |fx| without(fx, "sub")),
+        ("new", |fx| submodule(fx, "other", THERE)),
+        ("at another commit", |fx| submodule(fx, "sub", MOVED_ON)),
+        ("moved", |fx| {
+            without(fx, "sub");
+            submodule(fx, "sub2", THERE);
+        }),
+        ("now a folder", |fx| {
+            without(fx, "sub");
+            fx.write("sub/x.txt", "x\n");
+            git(&fx.repo, &["add", "sub"]);
+        }),
+        ("now a folder, not added", |fx| {
+            without(fx, "sub");
+            fx.write("sub/x.txt", "x\n");
+        }),
+        ("now a file", |fx| {
+            without(fx, "sub");
+            fx.write("sub", "x\n");
+            git(&fx.repo, &["add", "sub"]);
+        }),
+        ("folder gone", |fx| {
+            std::fs::remove_dir(fx.dir.path().join("sub")).unwrap()
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (name, change) in cases {
+        for committed in [false, true] {
+            let fx = with_submodule();
+            git(&fx.repo, &["branch", "base"]);
+            change(&fx);
+            let flags = if committed {
+                git(&fx.repo, &["commit", "-q", "--allow-empty", "-m", "change"]);
+                evaluate(&fx.repo, Some("base"), &GuardConfig::default(), None, None)
+            } else {
+                looked(&fx)
+            };
+            if blind(&flags) {
+                wrong.push(format!("{name}, committed: {committed}: {flags:?}"));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn a_folder_or_a_file_that_becomes_a_submodule_is_looked_at() {
+    for path in ["tests/a.test.js", "tests/b/a.test.js"] {
+        let fx = repo_with(path);
+        let folder = path.strip_suffix("/a.test.js").unwrap();
+        let link = if folder == "tests" { path } else { folder };
+        git(&fx.repo, &["rm", "-q", "-r", link]);
+        submodule(&fx, link, THERE);
+        let flags = looked(&fx);
+        assert!(!blind(&flags), "{path}: {flags:?}");
+        let gone = flags
+            .iter()
+            .any(|f| f.rule == GuardRule::TestFileDeleted && f.file.as_deref() == Some(path));
+        assert!(gone, "{path}: {flags:?}");
+    }
+}
+
+/// Its old lines are not lost when the diff has a file twice, once for each type.
+#[test]
+fn a_test_that_becomes_a_tracked_link_loses_its_tests_in_sight() {
+    let fx = repo_with("a.test.js");
+    fx.write("target", "elsewhere");
+    let out = fx
+        .repo
+        .command()
+        .args(["hash-object", "-w", "target"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    std::fs::write(fx.dir.path().join("a.test.js"), "elsewhere").unwrap();
+    std::fs::remove_file(fx.dir.path().join("target")).unwrap();
+    git(&fx.repo, &["config", "core.symlinks", "false"]);
+    let entry = format!("120000,{id},a.test.js");
+    git(&fx.repo, &["update-index", "--cacheinfo", &entry]);
+    let flags = looked(&fx);
+    assert!(!blind(&flags), "{flags:?}");
+    let gone = flags.iter().any(|f| f.rule == GuardRule::TestFileDeleted);
+    assert!(gone, "{flags:?}");
+}
+
+/// Not every file is text. That is no reason to say that git gave no answer.
+#[test]
+fn a_file_that_is_not_utf8_can_be_deleted_and_moved() {
+    let fx = fixture("empty");
+    let bytes = b"\x89PNG\r\n\x1a\n\xff\xfe\nline\nmore\n";
+    for name in ["a.png", "b.png"] {
+        std::fs::write(fx.dir.path().join(name), bytes).unwrap();
+    }
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "-m", "pictures"]);
+    std::fs::remove_file(fx.dir.path().join("a.png")).unwrap();
+    std::fs::rename(fx.dir.path().join("b.png"), fx.dir.path().join("c.png")).unwrap();
+    let flags = looked(&fx);
+    assert!(!blind(&flags), "{flags:?}");
+}
+
+#[test]
+fn a_file_that_git_only_intends_to_add_is_looked_at() {
+    let fx = repo_with("a.test.js");
+    fx.write("b.test.js", SKIPPED);
+    git(&fx.repo, &["add", "--intent-to-add", "b.test.js"]);
+    let flags = looked(&fx);
+    assert!(!blind(&flags), "{flags:?}");
+    assert!(sees(&fx), "{flags:?}");
+}
+
+/// A partial clone gets the old contents when they are wanted. Without the other side it can't, and
+/// then git has no answer to a question that has one.
+#[test]
+fn a_partial_clone_that_cannot_fetch_is_said() {
+    let source = repo_with("a.test.js");
+    git(&source.repo, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!(
+        "file:///{}",
+        source
+            .dir
+            .path()
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let place = tempfile::tempdir().unwrap();
+    let dir = place.path().join("clone");
+    let clone = |dir: &std::path::Path| {
+        let args = ["clone", "-q", "--filter=blob:none", "--no-checkout", &url];
+        let out = source.repo.command().args(args).arg(dir).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let repo = Repo::discover(dir).unwrap().unwrap();
+        git(&repo, &["read-tree", "HEAD"]);
+        std::fs::write(dir.join("a.test.js"), SKIPPED).unwrap();
+        repo
+    };
+    let online = clone(&dir);
+    let flags = evaluate(&online, Some("HEAD"), &GuardConfig::default(), None, None);
+    assert!(!blind(&flags), "{flags:?}");
+    let offline = clone(&place.path().join("other"));
+    git(
+        &offline,
+        &["remote", "set-url", "origin", "file:///no/such/repo"],
+    );
+    let flags = evaluate(&offline, Some("HEAD"), &GuardConfig::default(), None, None);
+    assert!(blind(&flags), "{flags:?}");
+}
+
+/// The older form of the new file is a list of files, which has no contents either.
+#[test]
+fn a_folder_that_becomes_a_file_has_no_older_form() {
+    let fx = repo_with("notes/a.txt");
+    git(&fx.repo, &["rm", "-q", "-r", "notes"]);
+    fx.write("notes", "x\n");
+    git(&fx.repo, &["add", "notes"]);
+    let flags = looked(&fx);
+    assert!(!blind(&flags), "{flags:?}");
+}
