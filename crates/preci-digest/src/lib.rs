@@ -20,7 +20,7 @@ pub use log_tests::log_tests;
 pub use not_found::{missing_program, real_failures};
 pub use parse::{ParseInput, Parsed, RanTests, Seen, TestRun, inject_reporter, parse, parse_in};
 pub use render_agent::{
-    HOSTED_NOTE, guard_finding, render_agent, render_agent_with_logs,
+    HOSTED_NOTE, for_sending, guard_finding, render_agent, render_agent_with_logs,
     render_agent_with_logs_within, render_agent_within, render_for_sending,
 };
 pub use render_human::render_human;

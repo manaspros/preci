@@ -67,9 +67,13 @@ struct Hit {
 /// not what failed.
 const UNREAD: &str = "preci can't read this output. The lines around an error:";
 
-/// Whether `f` is only a piece of a log around a word such as `error`.
+/// The same line for [`beside`].
+const BESIDE: &str = "preci read only warnings. What else the check printed:";
+
+/// Whether `f` is only a piece of a log, around a word such as `error` or beside warnings.
 pub(crate) fn is_unread(f: &Failure) -> bool {
-    f.detail.as_deref().is_some_and(|d| d.starts_with(UNREAD))
+    let is = |d: &str| d.starts_with(UNREAD) || d.starts_with(BESIDE);
+    f.detail.as_deref().is_some_and(is)
 }
 
 /// The lines of the log that such a failure has, with their numbers.
@@ -181,33 +185,74 @@ fn extract(check: &str, kind: CheckKind, log: &Path) -> std::io::Result<Vec<Fail
     Ok(failures)
 }
 
-/// The end of `log`, below line `from`. For a run in which preci found only warnings: what failed can
-/// be a second command, whose output says so there.
-pub(crate) fn below(check: &str, kind: CheckKind, log: &str, from: u64) -> Option<Failure> {
-    const MOST: usize = 12;
+/// What a linter or a package manager says about warnings, or around the run.
+static ABOUT_WARNINGS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"^\s*(?:\S )?\d+ problems? \(0 errors,|potentially fixable|^Checked \d+ files?",
+        r"|^Found \d+ (?:warnings?|infos?)|^npm (?:error|ERR!)|ELIFECYCLE|^> "
+    ))
+    .expect("warnings pattern")
+});
+
+/// What else a check printed in a run in which preci read only warnings. They may not be why it
+/// failed: a second command can have said why, above them or below.
+pub(crate) fn beside(check: &str, kind: CheckKind, log: &str, read: &[Failure]) -> Option<Failure> {
+    const MOST: usize = 8;
     let lines: Vec<&str> = log.lines().collect();
-    let from = usize::try_from(from).ok()?;
-    let mut end = lines.len();
-    while end > from && lines[end - 1].trim().is_empty() {
-        end -= 1;
+    let mut covered = vec![false; lines.len()];
+    for (from, to) in read.iter().filter_map(|f| f.log_lines) {
+        let from = usize::try_from(from).unwrap_or(1).saturating_sub(1);
+        let to = usize::try_from(to).unwrap_or(0).min(lines.len());
+        covered
+            .iter_mut()
+            .take(to)
+            .skip(from)
+            .for_each(|c| *c = true);
     }
-    let mut start = from.max(end.saturating_sub(MOST));
-    while start < end && lines[start].trim().is_empty() {
-        start += 1;
-    }
-    let last = lines[start..end].last()?;
-    let text: Vec<String> = lines[start..end]
-        .iter()
-        .map(|l| clip(l, MAX_LINE_CHARS))
+    // ESLint names the file on the line above its findings.
+    let heads_a_file = |i: usize| {
+        covered.get(i + 1) == Some(&true)
+            && !lines[i].starts_with(char::is_whitespace)
+            && lines[i].contains(['/', '\\'])
+    };
+    let rest: Vec<usize> = (0..lines.len())
+        .filter(|&i| !covered[i] && !lines[i].trim().is_empty())
+        .filter(|&i| !heads_a_file(i) && !ABOUT_WARNINGS.is_match(lines[i]))
         .collect();
-    let place = Some((start as u64 + 1, end as u64));
-    Some(build(
+    let looks = |i: &usize| error_words(lines[*i].as_bytes()).next().is_some();
+    // Those that look like errors, then the last ones.
+    let mut picked: Vec<usize> = rest
+        .iter()
+        .rev()
+        .copied()
+        .filter(looks)
+        .take(MOST)
+        .collect();
+    for &i in rest.iter().rev() {
+        if picked.len() >= MOST {
+            break;
+        }
+        if !picked.contains(&i) {
+            picked.push(i);
+        }
+    }
+    picked.sort_unstable();
+    let first = *picked.first()?;
+    let last = *picked.last()?;
+    let said = picked.iter().copied().find(looks).unwrap_or(first);
+    let text: Vec<String> = picked
+        .iter()
+        .map(|&i| clip(lines[i], MAX_LINE_CHARS))
+        .collect();
+    let mut found = build(
         check,
         kind,
-        last.trim(),
-        Some(text.join("\n")),
-        place,
-    ))
+        &format!("only warnings read; also printed: {}", lines[said].trim()),
+        None,
+        Some((first as u64 + 1, last as u64 + 1)),
+    );
+    found.detail = Some(format!("{BESIDE}\n{}", text.join("\n")));
+    Some(found)
 }
 
 fn build(

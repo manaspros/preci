@@ -474,3 +474,170 @@ fn the_tools_own_count_is_found_behind_a_prefix_and_with_errors() {
         assert_eq!(output::read(&log).unwrap().counted, Some(count), "{line}");
     }
 }
+
+/// What the parsers read from `text` when it is the log of a check that failed.
+fn read_text(kind: CheckKind, text: &str, root: &Path) -> Vec<preci_core::report::Failure> {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::write(&log, text).unwrap();
+    let input = ParseInput {
+        check: "check",
+        kind,
+        report: None,
+        parser: None,
+        log: &log,
+    };
+    parse_in(&input, Some(root)).failures
+}
+
+fn files(found: &[preci_core::report::Failure]) -> Vec<(&str, Option<&str>)> {
+    found
+        .iter()
+        .map(|f| (f.test_id.as_deref().unwrap_or(""), f.file.as_deref()))
+        .collect()
+}
+
+/// jest writes ` FAIL ` and the path, with colours also ` project ` before it.
+#[test]
+fn a_header_of_jest_with_spaces_or_a_project_is_read() {
+    let block = |head: &str, test: &str| format!("{head}\n  ● {test}\n\n    boom in {test}\n\n");
+    let log = block(" FAIL  web/a.test.js", "shop › adds")
+        + &block(" FAIL  my api/b.test.js (5.1 s)", "user › reads")
+        + &block(" FAIL   api  api/c.test.js", "list › sorts")
+        + "Tests:       3 failed, 3 total\n";
+    let found = read_text(CheckKind::Test, &log, Path::new("/none"));
+    assert_eq!(
+        files(&found),
+        [
+            ("shop › adds", Some("web/a.test.js")),
+            ("user › reads", Some("my api/b.test.js")),
+            ("list › sorts", Some("api/c.test.js")),
+        ]
+    );
+    let detail = found[0].detail.clone().unwrap_or_default();
+    assert!(!detail.contains("b.test.js"), "{detail}");
+}
+
+/// Without colours, `FAIL api api/b.test.js` can be a project and a path, or a path with a space.
+#[test]
+fn a_header_that_cannot_be_read_for_certain_gives_no_file() {
+    let block = |head: &str, test: &str| format!("{head}\n  ● {test}\n\n    boom in {test}\n\n");
+    let log = block("FAIL web/a.test.js", "adds")
+        + &block("FAIL api api/b.test.js", "reads")
+        + &block("FAIL my web/c.test.js", "writes")
+        + "Tests:       3 failed, 3 total\n";
+    let found = read_text(CheckKind::Test, &log, Path::new("/none"));
+    assert_eq!(
+        files(&found),
+        [
+            ("adds", Some("web/a.test.js")),
+            ("reads", None),
+            ("writes", None)
+        ]
+    );
+    // Only one of the ways to read it is a file that is there.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("api")).unwrap();
+    std::fs::write(dir.path().join("api/b.test.js"), "").unwrap();
+    let found = read_text(CheckKind::Test, &log, dir.path());
+    assert_eq!(files(&found)[1], ("reads", Some("api/b.test.js")));
+}
+
+#[test]
+fn a_header_of_vitest_with_spaces_or_a_project_is_read() {
+    let log = " FAIL  web/a.test.js > adds\nAssertionError: boom a\n\n FAIL  my web/b.test.js > reads\nAssertionError: boom b\n\n FAIL   api  api/c.test.js > sorts\nAssertionError: boom c\n\n      Tests  3 failed (3)\n";
+    let found = read_text(CheckKind::Test, log, Path::new("/none"));
+    assert_eq!(
+        files(&found),
+        [
+            ("adds", Some("web/a.test.js")),
+            ("reads", Some("my web/b.test.js")),
+            ("sorts", Some("api/c.test.js")),
+        ]
+    );
+    let detail = found[0].detail.clone().unwrap_or_default();
+    assert!(!detail.contains("boom b"), "{detail}");
+}
+
+/// Two tests of one name, both raising in a helper: which section is whose isn't said.
+#[test]
+fn pytest_does_not_give_a_test_the_place_of_another() {
+    let section = |helper: &str| {
+        format!("___________ test_x ___________\n\n>   {helper}()\n\n{helper}.py:3: ValueError\n")
+    };
+    let log = format!(
+        "=========== FAILURES ===========\n{}{}=========== short test summary info ===========\nFAILED a/test_a.py::test_x - ValueError\nFAILED b/test_b.py::test_x - ValueError\n===== 2 failed in 0.1s =====\n",
+        section("first"),
+        section("second"),
+    );
+    let found = read_text(CheckKind::Test, &log, Path::new("/none"));
+    assert_eq!(
+        files(&found),
+        [
+            ("a/test_a.py::test_x", Some("a/test_a.py")),
+            ("b/test_b.py::test_x", Some("b/test_b.py")),
+        ]
+    );
+}
+
+/// A test without a place doesn't take the one of the test after it.
+#[test]
+fn go_and_jest_names_do_not_take_the_place_of_the_next_block() {
+    let log = "=== RUN   TestA\n--- FAIL: TestA (0.00s)\n=== RUN   TestB\n    b_test.go:9: want 2\n--- FAIL: TestB (0.00s)\n    b_test.go:9: want 2\nFAIL\n";
+    let found = preci_digest::log_tests("check", log);
+    let a = found.iter().find(|f| f.test_id.as_deref() == Some("TestA"));
+    assert_eq!(a.map(|f| f.file.clone()), Some(None), "{found:?}");
+    let log = "  ● shop › adds\n\n    boom\n\n FAIL  b.test.js\n      at x (src/b.js:4:1)\n";
+    let found = preci_digest::log_tests("check", log);
+    assert!(found.iter().all(|f| f.file.is_none()), "{found:?}");
+}
+
+/// The GPL line has no word of an error, and it stands above the warnings.
+#[test]
+fn what_stands_above_the_warnings_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let text = "GPL license found in foo\n\n/work/x/src/a.js\n  1:7  warning  'a' is defined but never used  no-unused-vars\n\n✖ 1 problem (0 errors, 1 warning)\n\n";
+    for after in ["", "exit: licence step\n"] {
+        std::fs::write(&log, format!("{text}{after}")).unwrap();
+        let report = run(vec![check(CheckKind::Lint, &log, None, "/work/x")]);
+        let shown = render_agent_with_logs(&report);
+        says(&shown, &["GPL license found in foo", "only warnings"]);
+        says(&render_agent(&report), &["GPL license found in foo"]);
+        if !after.is_empty() {
+            says(&shown, &["exit: licence step"]);
+        }
+    }
+}
+
+/// A report with a message and a body of several lines, both with colour codes.
+#[test]
+fn control_codes_are_removed_from_the_message_and_the_body() {
+    let xml = "<testsuites><testsuite name=\"s\"><testcase classname=\"a.test.js\" name=\"adds\"><failure message=\"expected #x1B[32m1#x1B[39m,&#10;received #x1B[31m2#x1B[39m\">at #x1B[90ma.test.js:3#x1B[39m</failure></testcase></testsuite></testsuites>";
+    let input = ParseInput {
+        check: "check",
+        kind: CheckKind::Test,
+        report: Some((&ReportFormat::Junit, xml.as_bytes())),
+        parser: None,
+        log: Path::new("none"),
+    };
+    let found = parse_in(&input, None).failures;
+    let all = format!("{}\n{:?}", found[0].message, found[0].detail);
+    assert!(
+        all.contains("expected 1") && all.contains("received 2"),
+        "{all}"
+    );
+    assert!(!all.contains("x1B") && !all.contains("\\u{1b}"), "{all}");
+}
+
+/// preci can't read this linter, so what it has of it is a piece of its output.
+#[test]
+fn what_is_sent_has_no_words_of_a_linter_that_preci_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::write(&log, "bad thing: error in secretName\n").unwrap();
+    let report = run(vec![check(CheckKind::Lint, &log, None, "/work/x")]);
+    says(&render_agent(&report), &["secretName"]);
+    let sent = preci_digest::render_for_sending(&report);
+    assert!(!sent.contains("secretName"), "{sent}");
+}

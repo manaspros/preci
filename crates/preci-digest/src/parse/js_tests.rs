@@ -11,15 +11,67 @@ use super::text::{block, wrap_up};
 use super::{Cx, Report, TestRun};
 use crate::facts::own_frame;
 
-/// vitest. With projects, their name stands between bars. A file that doesn't load has its name
-/// twice, the second time in brackets.
+/// vitest: ` FAIL  a.test.js > suite > test`. With projects, their name stands between bars, or
+/// with colours three spaces behind the word. A file that doesn't load has its name twice, the
+/// second time in brackets.
 static VITEST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*FAIL\s+(?:\|[^|]+\|\s+)?(\S+)(?: > (.+)| \[ .+ \])$").expect("valid regex")
+    Regex::new(
+        r"^\s*FAIL(?:\s{3}\S.*?\s{2}|\s+(?:\|[^|]+\|\s+)?)(\S.*?\.\w+)(?: > (.+)| \[ .+ \])$",
+    )
+    .expect("valid regex")
 });
 static JEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^  ● (.+)$").expect("valid regex"));
-static JEST_FILE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:FAIL|PASS)\s+(\S+\.\w+)(?: \(.*\))?$").expect("valid regex")
+/// The header over the results of a test file, as jest's `getResultHeader` writes it: the word,
+/// the project if it has a name, the path, and how long it took or how much memory. With colours the
+/// word is ` FAIL ` and the project ` name `, so that more spaces stand between them.
+static HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^( ?)(?:FAIL|PASS)( +)(\S.*?)\s*$").expect("valid regex"));
+static TOOK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r" \((?:[\d.]+ ?[a-zµμ]+(?:, \d+ MB heap size)?|\d+ MB heap size)\)$")
+        .expect("valid regex")
 });
+/// For so many headers the disk is asked which way to read them is a file.
+const MAX_LOOKS: usize = 100;
+
+/// The path in a header, when it can be read for certain. `said` are the spaces after the word and
+/// what follows them.
+fn path_of<'a>(cx: &Cx, line: &'a str, looks: &mut usize) -> Option<&'a str> {
+    let c = HEADER.captures(line)?;
+    let tail = c.get(3)?.as_str();
+    let tail = TOOK.find(tail).map_or(tail, |m| &tail[..m.start()]);
+    let coloured = !c[1].is_empty() && c[2].len() >= 2;
+    let path = if coloured && c[2].len() > 2 {
+        // ` FAIL   project  path`
+        tail.split_once("  ")?.1.trim_start()
+    } else if coloured || !tail.contains(' ') {
+        tail
+    } else {
+        // `FAIL project path` and `FAIL path with spaces` look the same.
+        if *looks >= MAX_LOOKS {
+            return None;
+        }
+        *looks += 1;
+        let root = cx.root()?;
+        let ways = [0]
+            .into_iter()
+            .chain(tail.match_indices(' ').map(|(at, _)| at + 1));
+        let mut there = ways
+            .map(|at| &tail[at..])
+            .filter(|p| root.join(p).is_file());
+        let path = there.next()?;
+        if there.next().is_some() {
+            return None;
+        }
+        path
+    };
+    let named = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    named.contains('.').then_some(path)
+}
+
+fn is_header(line: &str) -> bool {
+    (has_word(line, "FAIL") || has_word(line, "PASS")) && HEADER.is_match(line)
+}
+
 /// `Tests:  3 failed, 40 passed, 43 total` and `Tests  3 failed | 40 passed (43)`.
 static TESTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*Tests:?\s+\d").expect("valid regex"));
@@ -43,6 +95,7 @@ fn passed(cx: &Cx, lines: &[&str]) -> Vec<TestRun> {
     let mut tests = Vec::new();
     let mut file: Option<String> = None;
     let mut suites: Vec<(usize, &str)> = Vec::new();
+    let mut looks = 0;
     for line in lines {
         let mark = line.trim_start().starts_with(['✓', '√']);
         if mark && let Some(c) = VITEST_PASSED.captures(line) {
@@ -51,8 +104,8 @@ fn passed(cx: &Cx, lines: &[&str]) -> Vec<TestRun> {
                 file: Some(cx.path(&c[1])),
                 ..TestRun::default()
             });
-        } else if let Some(c) = jest_file(line) {
-            file = Some(cx.path(&c[1]));
+        } else if is_header(line) {
+            file = path_of(cx, line, &mut looks).map(|p| cx.path(p));
             suites.clear();
         } else if let Some(in_file) = &file {
             if let Some(c) = JEST_PASSED.captures(line) {
@@ -107,11 +160,6 @@ fn is_vitest(line: &str) -> bool {
     has_word(line, "FAIL") && VITEST.is_match(line)
 }
 
-fn jest_file(line: &str) -> Option<Captures<'_>> {
-    let first = has_word(line, "FAIL") || has_word(line, "PASS");
-    first.then(|| JEST_FILE.captures(line)).flatten()
-}
-
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     if !["FAIL", "PASS", "Tests", "✓", "√"]
         .iter()
@@ -122,11 +170,13 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     let lines: Vec<&str> = log.lines().collect();
     let mut failures: Vec<Failure> = Vec::new();
     let mut tests_run = None;
-    let mut file: Option<&str> = None;
+    // The last header of jest: its line, and the file when it can be read.
+    let mut head: Option<(&str, Option<&str>)> = None;
+    let mut looks = 0;
     let ends = |l: &str| {
         is_vitest(l)
             || (l.starts_with("  ● ") && JEST.is_match(l))
-            || jest_file(l).is_some()
+            || is_header(l)
             || l.trim_start().starts_with("⎯⎯")
             || l.starts_with("Test Suites:")
             || l.starts_with("Summary of all failing tests")
@@ -157,21 +207,23 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             tests_run = Some(tests_run.unwrap_or(0) + n);
             continue;
         }
-        if let Some(c) = jest_file(line) {
-            file = c.get(1).map(|m| m.as_str());
-            continue;
-        }
-        let (test, in_file) = if let Some(c) = vitest(line) {
+        let (test, in_file, under) = if let Some(c) = vitest(line) {
             let test = c.get(2).map(|m| m.as_str().replace(" > ", " › "));
-            (test, c.get(1).map(|m| m.as_str()))
-        } else if file.is_some()
+            let file = c.get(1).map(|m| m.as_str());
+            head = None;
+            (test, file, file.unwrap_or(""))
+        } else if is_header(line) {
+            head = Some((line, path_of(cx, line, &mut looks)));
+            continue;
+        } else if let Some((header, file)) = head
             && let Some(c) = JEST.captures(line)
         {
             if &c[1] == "Console" {
                 continue;
             }
             let test = (&c[1] != "Test suite failed to run").then(|| c[1].to_string());
-            (test, file)
+            // Without a file, its header tells two tests of one name apart.
+            (test, file, file.unwrap_or(header))
         } else {
             continue;
         };
@@ -186,7 +238,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             continue;
         }
         // jest repeats long lists under a summary.
-        if !known.insert((test.clone(), in_file)) {
+        if !known.insert((test.clone(), under)) {
             continue;
         }
         let own_file = in_file.map(|p| cx.path(p));

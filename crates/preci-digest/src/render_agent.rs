@@ -373,10 +373,11 @@ fn tags_of(c: &CheckResult) -> String {
     parts.join("; ")
 }
 
-/// [`render_agent`] for a copy that leaves this computer. The names of eval cases, and the reason in
-/// words, can quote prompts. Of a failure it has the first line only: values can be anything. Of a
-/// linter's finding it has the rule and the place.
-pub fn render_for_sending(report: &RunReport) -> String {
+/// What of `report` may leave this computer. The names of eval cases, and the reason in words, can
+/// quote prompts. Of a failure it has the first line only: values can be anything. A linter quotes
+/// names from the code, so whatever a lint check says is not in it: of its findings the rule and the
+/// place are left, also when preci couldn't read them.
+pub fn for_sending(report: &RunReport) -> RunReport {
     let mut report = report.clone();
     for eval in report.checks.iter_mut().filter_map(|c| c.eval.as_mut()) {
         eval.worst.clear();
@@ -385,8 +386,7 @@ pub fn render_for_sending(report: &RunReport) -> String {
     for f in report.checks.iter_mut().flat_map(|c| &mut c.failures) {
         // Under the place of a compiler error is a line of code.
         let detail = compiler_block(f).map(|(at, _)| format!("--> {at}"));
-        // A linter quotes names from the code, so of its findings only rule and place are sent.
-        if f.kind == CheckKind::Lint && !is_unread(f) {
+        if f.kind == CheckKind::Lint {
             f.message = match f.test_id {
                 Some(_) => String::new(),
                 None => "a finding without a rule".to_string(),
@@ -394,7 +394,12 @@ pub fn render_for_sending(report: &RunReport) -> String {
         }
         f.detail = detail;
     }
-    render_agent(&report)
+    report
+}
+
+/// [`render_agent`] for [`for_sending`].
+pub fn render_for_sending(report: &RunReport) -> String {
+    render_agent(&for_sending(report))
 }
 
 /// [`render_agent`] in at most `max` characters, for a caller that adds its own lines.
@@ -911,6 +916,16 @@ fn unit_command(u: &Unit, id: &str) -> String {
     }
 }
 
+/// Whether a passed check has failures from a run before the one that passed.
+pub(crate) fn passed_on_a_second_try(c: &CheckResult) -> bool {
+    let excused = |f: &Failure| {
+        f.test_id
+            .as_ref()
+            .is_some_and(|id| c.quarantined.contains(id))
+    };
+    c.status == CheckStatus::Passed && !c.failures.iter().all(excused)
+}
+
 /// `quarantined, passing check`, `eval that could not tell` and a pass on the second try: what a
 /// reader of a green run has to know. One line for each check.
 fn remark_lines(report: &RunReport) -> Vec<String> {
@@ -935,6 +950,11 @@ fn remark_lines(report: &RunReport) -> Vec<String> {
                 c.quarantined.len(),
                 plural(c.quarantined.len(), "failure", "failures"),
                 clip(first, MAX_TITLE_CHARS),
+            ));
+        }
+        if passed_on_a_second_try(c) {
+            lines.push(format!(
+                "{name} ✓ passed on a second try: what follows failed only in the first"
             ));
         }
         if let Some((tag, what)) = c.eval.as_ref().and_then(eval_reservation) {
@@ -1365,7 +1385,7 @@ fn units_for<'a>(c: &'a CheckResult, report: &RunReport) -> Vec<Unit<'a>> {
     let first = first_to_show(c);
     for (at, f) in open_failures(c).enumerate() {
         // A compiler error shows its own line of source, so it is not merged with others.
-        if f.kind == CheckKind::Lint && compiler_block(f).is_none() {
+        if f.kind == CheckKind::Lint && compiler_block(f).is_none() && !is_unread(f) {
             let rule = f
                 .test_id
                 .clone()

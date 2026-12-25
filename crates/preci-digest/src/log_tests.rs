@@ -16,7 +16,7 @@ static NAMES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^---- (?P<cargo>.+) stdout ----$",
         r"|^\s*● (?P<jest>.+)$",
-        r"|^\s*FAIL\s+\S+\s+> (?P<vitest>.+)$",
+        r"|^\s*FAIL\s+\S.*?\.\w+\s+> (?P<vitest>.+)$",
         r"|^\s*--- FAIL: (?P<go>\S+)"
     ))
     .expect("name pattern")
@@ -28,6 +28,25 @@ static PLACE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("place pattern")
 });
+
+/// A header of jest or vitest over another file.
+static HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^ ?(?:FAIL|PASS) +\S").expect("header pattern"));
+
+/// Whether what stands under a name of `kind` ends before `line`, which names no test.
+fn ends(kind: &str, line: &str) -> bool {
+    match kind {
+        // go says where a test failed under its line, and then starts on the next one.
+        "go" => {
+            let line = line.trim_start();
+            ["=== ", "--- ", "ok ", "FAIL", "PASS"]
+                .iter()
+                .any(|w| line.starts_with(w))
+        }
+        "cargo" => false,
+        _ => HEADER.is_match(line),
+    }
+}
 
 /// Most lines name nothing, and a look at the first word is quicker than the pattern.
 fn can_name(line: &str) -> bool {
@@ -50,16 +69,24 @@ pub fn log_tests(check: &str, log: &str) -> Vec<Failure> {
         let block: Vec<&str> = lines[at + 1..]
             .iter()
             .take(BLOCK)
-            .take_while(|l| !(can_name(l) && NAMES.is_match(l)))
+            .take_while(|l| !(can_name(l) && NAMES.is_match(l) || ends(kind, l)))
             .copied()
             .collect();
-        let Some((offset, place)) = block
+        let at_place = block
             .iter()
             .enumerate()
-            .find_map(|(i, l)| Some((i, PLACE.captures(l)?)))
-        else {
-            continue;
+            .find_map(|(i, l)| Some((i, PLACE.captures(l)?)));
+        // A test of go has its own line, with or without a place under it. One with subtests that
+        // failed says nothing of its own.
+        let parent = || {
+            let child = format!("--- FAIL: {name}/");
+            lines[at + 1..]
+                .iter()
+                .any(|l| l.trim_start().starts_with(&child))
         };
+        if at_place.is_none() && (kind != "go" || parent()) {
+            continue;
+        }
         let next_text = |from: usize| {
             block
                 .iter()
@@ -67,18 +94,18 @@ pub fn log_tests(check: &str, log: &str) -> Vec<Failure> {
                 .map(|l| l.trim())
                 .find(|l| !l.is_empty())
         };
-        let message = match kind {
+        let message = match (&at_place, kind) {
             // cargo writes the message under the place, go beside it.
-            "cargo" => next_text(offset + 1),
-            "go" => Some(&place["rest"]).filter(|r| !r.is_empty()),
+            (Some((offset, _)), "cargo") => next_text(offset + 1),
+            (Some((_, place)), "go") => Some(&place["rest"]).filter(|r| !r.is_empty()),
             _ => next_text(0),
         };
         found.push(Failure {
             check: check.to_string(),
             kind: CheckKind::Test,
             test_id: Some(name.chars().take(MAX_CHARS).collect()),
-            file: Some(place["file"].to_string()),
-            line: place["line"].parse().ok(),
+            file: at_place.as_ref().map(|(_, p)| p["file"].to_string()),
+            line: at_place.as_ref().and_then(|(_, p)| p["line"].parse().ok()),
             message: message.unwrap_or(name).chars().take(MAX_CHARS).collect(),
             detail: None,
             log_lines: Some((at as u64 + 1, (at + 2 + block.len()) as u64)),

@@ -137,10 +137,8 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
     if let Some(log) = log_text(input.log) {
         let mut r = text::parse(&cx, &log);
         if r.only_warnings {
-            let end = r.failures.iter().filter_map(|f| f.log_lines).map(|l| l.1);
-            let below =
-                crate::fallback::below(input.check, input.kind, &log, end.max().unwrap_or(0));
-            r.failures.splice(0..0, below);
+            let beside = crate::fallback::beside(input.check, input.kind, &log, &r.failures);
+            r.failures.splice(0..0, beside);
         }
         return Parsed {
             failures: r.failures,
@@ -258,8 +256,10 @@ impl Cx<'_> {
         extra_detail: Option<&str>,
         log_lines: Option<(u64, u64)>,
     ) -> Failure {
-        let (message, rest) = split_message(raw_message);
-        let extra_detail = extra_detail.map(|d| own_paths(d, &self.own));
+        // The one place where control codes are taken out, of the message and of all under it.
+        let (message, rest) = split_message(&uncoded(raw_message));
+        let extra_detail = extra_detail.map(uncoded);
+        let extra_detail = extra_detail.as_deref().map(|d| own_paths(d, &self.own));
         let extra_detail = extra_detail.as_deref();
         let rest = rest.map(|r| own_paths(&r, &self.own).into_owned());
         let detail = match (rest, extra_detail) {
@@ -319,13 +319,16 @@ impl Cx<'_> {
     }
 }
 
-/// Remove colour codes and other control sequences, and trim trailing whitespace on every line.
-fn clean(s: &str) -> String {
-    let coded = s.contains('\x1b') || s.contains("#x1B");
-    let s = match coded {
+/// `s` without colour codes and other control sequences.
+fn uncoded(s: &str) -> Cow<'_, str> {
+    match s.contains('\x1b') || s.contains("#x1B") {
         true => crate::fallback::ANSI.replace_all(s, ""),
         false => Cow::Borrowed(s),
-    };
+    }
+}
+
+/// Trim trailing whitespace on every line, and blank lines at both ends.
+fn clean(s: &str) -> String {
     s.lines()
         .map(str::trim_end)
         .collect::<Vec<_>>()
@@ -368,7 +371,7 @@ fn own_prefixes(root: &Path) -> Vec<String> {
 
 /// First non-empty line, and the remaining text if there is any.
 fn split_message(raw: &str) -> (String, Option<String>) {
-    if !raw.contains(['\n', '\x1b']) && !raw.contains("#x1B") {
+    if !raw.contains('\n') {
         return (raw.trim().to_string(), None);
     }
     let cleaned = clean(raw);

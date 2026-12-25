@@ -111,7 +111,9 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             .copied()
             .collect();
         let named = || found.iter().copied();
-        let section = named().find(|s| s.is_in(nodeid)).or_else(|| named().next());
+        // Of two sections that don't go through the test's file, neither is for certain its own.
+        let alone = named().next().filter(|_| found.len() == 1);
+        let section = named().find(|s| s.is_in(nodeid)).or(alone);
         let mut failure = from_section(cx, nodeid, Some(nodeid), *summary_msg, section);
         // Without a section, the summary is all that pytest says about it.
         failure.log_lines = failure.log_lines.or(Some((*at, *at)));
