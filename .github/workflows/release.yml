@@ -1,27 +1,10 @@
+# A release: everything on all systems (before-release.yml), then the builds, then publishing. Only a
+# pushed v* tag publishes; a run by hand does the rest: gh workflow run release.yml --ref <branch>
 name: release
 
-# A pushed v* tag publishes. Branch pushes and pull requests that touch release
-# files, and manual runs, do the same builds and tests and publish nothing.
 on:
   push:
-    # The path filter applies to branches only; GitHub ignores it for tags.
-    branches: ["**"]
     tags: ["v*"]
-    paths:
-      - ".github/workflows/release.yml"
-      - "install/**"
-      - "site/install.*"
-      - "packages/npm/**"
-      - "packaging/**"
-      - "Cargo.toml"
-  pull_request:
-    paths:
-      - ".github/workflows/release.yml"
-      - "install/**"
-      - "site/install.*"
-      - "packages/npm/**"
-      - "packaging/**"
-      - "Cargo.toml"
   workflow_dispatch:
 
 permissions: {}
@@ -30,7 +13,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Nothing is built or published before this is green.
+  before-release:
+    uses: ./.github/workflows/before-release.yml
+    permissions:
+      contents: read
+
   version:
+    needs: before-release
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -116,6 +106,7 @@ jobs:
 
   installers:
     name: installers (${{ matrix.os }})
+    needs: before-release
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -174,7 +165,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [assemble, installers]
+    needs: [assemble, installers, before-release]
     runs-on: ubuntu-latest
     environment: release # can ask a reviewer first, see CONTRIBUTING.md
     permissions:
