@@ -16,10 +16,18 @@ three.
 
 ## How changes are checked
 
-This repo uses preci. With preci installed, run `preci add git-hook`, and each push is checked on
-your computer with the checks in `.preci.yml`: the quick ones, clippy, and the tests of the crates
-that the push changes. The whole test suite runs on GitHub, because it takes too long for a push. A
-push of a branch without a pull request starts nothing on GitHub.
+This repo uses preci. Install it (see [install](docs/getting-started/install.md)) and run
+`preci add git-hook`. The checks also need Rust 1.89 (`rustup toolchain install 1.89`), Node 20 or
+newer, and on Windows the `sh` that comes with Git for Windows.
+
+A push then runs, for the files it changes (`.preci.yml`): formatting, clippy, the docs commands,
+Rust 1.89, the website, wizard, VS Code and installer checks, and the tests of the crates you changed.
+It does not run the tests of crates that only depend on a changed one, the test files of `preci-cli`,
+or the exit tests. GitHub runs the whole suite. A push of a branch without a pull request starts
+nothing on GitHub.
+
+The commands in `.preci.yml` count from `main`, not from your branch. When they change there, preci
+asks a person to approve them before it runs them.
 
 - A pull request runs on GitHub too, on Linux, macOS and Windows, because its author may not have
   preci: `ci.yml`, `e2e.yml`, `compose.yml`, `helm.yml`, and `vscode.yml` or `release.yml` when it
