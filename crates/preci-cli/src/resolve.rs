@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::hint::hinted;
 use crate::shared;
-use crate::trust::{Source, commands_of};
+use crate::trust::{Source, commands_of, through_proxy};
 use crate::verify::fork::{fetch_tip, is_shallow};
 use anyhow::{Result, anyhow};
 use indexmap::IndexMap;
@@ -252,18 +252,8 @@ pub(crate) fn has_approved(repo: &Repo) -> bool {
     text.is_some_and(|text| parse_config(&text).is_ok())
 }
 
-/// [`resolve_unchecked`], refusing a config that names a file or folder outside the repo.
-fn resolve_with(
-    repo: &Repo,
-    working: impl Fn(Option<&String>) -> Option<String>,
-) -> Result<Resolved> {
-    let resolved = resolve_unchecked(repo, working)?;
-    resolved.config.check_paths()?;
-    Ok(resolved)
-}
-
 /// `working` gives the working copy's `.preci.yml` from the one on the base branch.
-fn resolve_unchecked(
+fn resolve_with(
     repo: &Repo,
     working: impl Fn(Option<&String>) -> Option<String>,
 ) -> Result<Resolved> {
@@ -884,7 +874,10 @@ fn with_org(
         shared: None,
         shared_missing: None,
         sources: vec![Source {
-            commands: commands_of(&approved.config),
+            commands: through_proxy(
+                commands_of(&approved.config),
+                approved.model_proxy.as_ref().map(|_| &org.server),
+            ),
             from,
             baseline: false,
             shared: None,

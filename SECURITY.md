@@ -7,6 +7,7 @@
   them preci does not ask.** A `.preci.yml` in your working copy runs even if it differs from the base
   branch, also when it is a stranger's pull request that you checked out. A person has to approve the
   commands of shared checks and of an org's policy, and new ones in the `.preci.yml` of the base branch. Do not run preci, or let an agent push, in a repo you would not run tests in.
+  An approval covers what runs, where it runs, the report file it writes, and what an eval may spend and where its model calls go. It does not cover whether a failure counts (`required`, `mode`, `when` and the score limits of an eval), how long or how often a check runs, or that a check was removed.
 - Some failing tests again on the base branch, in a temporary git worktree.
 - `git`, always. `gh`, only for signoff, `preci ci`, `preci stats`, `preci propose` and the `preci policy`
   commands. `claude mcp add` and `claude mcp remove`, when you add or
