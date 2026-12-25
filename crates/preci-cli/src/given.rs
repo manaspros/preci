@@ -16,9 +16,18 @@ use serde::{Deserialize, Serialize};
 pub(crate) fn harmless(text: &str) -> String {
     let show = |c: char| match c {
         ' ' | '"' | '\'' | '\\' => c.to_string(),
+        c if looks_blank(c) => c.escape_unicode().to_string(),
         c => c.escape_debug().to_string(),
     };
     text.chars().map(show).collect()
+}
+
+/// Letters and signs that show nothing, and that Rust prints as they are.
+fn looks_blank(c: char) -> bool {
+    matches!(
+        c,
+        '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{fffc}' | '\u{1d159}'
+    )
 }
 
 /// Where the person said yes. It says what preci was told, and is as good as that.

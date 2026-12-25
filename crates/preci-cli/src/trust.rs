@@ -270,7 +270,8 @@ pub(crate) fn quoted(text: &str) -> String {
     if !text.is_empty() && text.chars().all(safe) {
         text.to_string()
     } else {
-        format!("{text:?}")
+        // Some that only look blank are still in there.
+        crate::given::harmless(&format!("{text:?}"))
     }
 }
 

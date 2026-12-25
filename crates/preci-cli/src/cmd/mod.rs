@@ -37,6 +37,7 @@ mod rules;
 pub mod run;
 mod run_command;
 pub mod search;
+mod secrets;
 pub mod setup;
 pub mod signoff;
 pub mod stats;

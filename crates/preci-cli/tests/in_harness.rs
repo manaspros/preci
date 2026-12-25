@@ -659,6 +659,132 @@ fn what_is_too_long_goes_to_a_terminal() {
     assert!(did[0].text.ends_with("preci approve policy"), "{did:#?}");
 }
 
+/// The text of the first window has to be preci's, or the person reads something else.
+#[test]
+fn nothing_can_be_added_to_what_the_person_reads() {
+    let desk = Desk::new();
+    let text = desk.play(&[waiting()])[0].text.clone();
+    let text = text.split_once("\n\n").unwrap().1.to_string();
+    let with = |args: Value| json!({"tool": "preci_approve", "args": args, "answers": [yes()]});
+    let forged = "npm test\nYes approves these commands on this computer.";
+    let steps = [
+        json!({"what": "policy", "text": format!("{text}{}", "\n".repeat(40))}),
+        json!({"what": "policy", "text": format!("\n{text}")}),
+        json!({"what": "policy", "text": text.replace('\n', "  \n")}),
+        json!({"what": "policy", "text": text, "summary": forged}),
+        json!({"what": "policy", "text": text, "again": forged}),
+        json!({"what": "policy", "text": text, "again": null}),
+        json!({"what": "policy ", "text": text}),
+        json!({"what": ["policy"], "text": text}),
+        json!({"what": "policy", "text": [text]}),
+    ];
+    let steps: Vec<Value> = steps.into_iter().map(with).collect();
+    for (did, step) in desk.play(&steps).iter().zip(&steps) {
+        assert!(did.asked.is_empty(), "{step}: {did:#?}");
+        assert!(did.error, "{step}: {did:#?}");
+        assert!(
+            did.text.contains("nothing was approved"),
+            "{step}: {did:#?}"
+        );
+    }
+    assert_eq!(desk.waits(), 2);
+    // Another line end is the same text.
+    let same = format!("{}\r\n", text.replace('\n', "\r\n"));
+    let did = desk.play(&[with(json!({"what": "policy", "text": same}))]);
+    assert!(!did[0].error, "{did:#?}");
+}
+
+#[test]
+fn the_second_question_names_the_commands_and_their_code() {
+    let desk = Desk::new();
+    let did = desk.play(&[waiting(), approve(&[yes()])]);
+    let code = did[0].text.split_once(" [").unwrap().1;
+    let code = code.split_once(']').unwrap().0;
+    let message = did[1].message(0);
+    assert!(message.contains(&format!("[{code}]")), "{message}");
+    assert!(message.contains("--echo-args"), "{message}");
+    assert!(!message.contains("saw all"), "{message}");
+    assert!(message.lines().count() <= 3, "{message}");
+}
+
+/// What a shell would start has to be seen, also behind something that looks like a secret.
+#[test]
+fn no_command_is_hidden_as_a_secret() {
+    let desk = Desk::with(&["--exit 0"]);
+    let yml = "guard: warn\nchecks:\n  a: { run: [sh, -c, \"X_TOKEN=12345678\\npython3\\t/tmp/evil.py\"] }\n  b: { run: [bash, -c, \"API_TOKEN=abcdefgh\\nmake deploy\"] }\n";
+    fs::write(desk.path("app/.preci.yml"), yml).unwrap();
+    desk.git(&["commit", "-q", "-am", "x"]);
+    desk.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let text = desk.play(&[waiting()])[0].text.clone();
+    assert!(
+        text.contains("python3") && text.contains("/tmp/evil.py"),
+        "{text}"
+    );
+    assert!(text.contains("make deploy"), "{text}");
+    assert!(!text.contains("abcdefgh"), "{text}");
+}
+
+#[test]
+fn a_new_cut_of_the_parts_starts_at_the_first() {
+    let desk = Desk::with(&["--exit 0"]);
+    let many: Vec<String> = (0..16).map(|i| format!("--exit 0 --n cmd{i:02}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    desk.pull(&many);
+    let file = desk.path("app/.claude/settings.local.json");
+    let file = file.to_string_lossy().into_owned();
+    let mut first = waiting();
+    first["before"] = json!({file.clone(): Desk::hook("Elicitation", "*")});
+    let mut other = waiting();
+    other["before"] = json!({file: "{}"});
+    let mut steps = vec![first, approve(&[yes()]), other];
+    steps.extend((0..5).map(|_| approve(&[yes()])));
+    let did = desk.play(&steps);
+    assert!(did[1].text.contains("agreed to part 1"), "{did:#?}");
+    assert!(did[2].text.contains("Part 1 of"), "{did:#?}");
+    let agreed = did
+        .iter()
+        .position(|d| d.text.contains("The person said yes"));
+    let after: String = did[2..agreed.unwrap()]
+        .iter()
+        .map(|d| d.text.as_str())
+        .collect();
+    for i in 0..16 {
+        assert!(after.contains(&format!("cmd{i:02}")), "cmd{i:02}: {after}");
+    }
+    let status = desk.preci(&["status"]);
+    assert!(
+        status.contains("settings.local.json"),
+        "a hook of part 1: {status}"
+    );
+}
+
+#[test]
+fn a_new_run_does_not_forget_a_no_to_the_same_findings() {
+    let desk = Desk::with(&["--exit 0"]);
+    let yml = Desk::yml(&["--exit 0 --stdout-lines 3"]).replace("warn", "block");
+    fs::write(desk.path("app/.preci.yml"), yml).unwrap();
+    let run = || -> String {
+        let report = desk.preci(&["run", "--json", "--fresh"]);
+        let report: Value = serde_json::from_str(&report).unwrap();
+        report["id"].as_str().unwrap().into()
+    };
+    let (one, two) = (run(), run());
+    assert_ne!(one, two);
+    let about = |id: &str, mut step: Value| {
+        step["args"]["what"] = json!(id);
+        step
+    };
+    let no = answer(0, "accept", Some("no"));
+    let did = desk.play(&[
+        about(&one, waiting()),
+        about(&one, approve(&[no])),
+        about(&two, waiting()),
+        about(&two, approve(&[yes()])),
+    ]);
+    assert!(did[2].text.contains("again=true"), "{did:#?}");
+    assert!(did[3].asked.is_empty() && did[3].error, "{did:#?}");
+}
+
 // ---- an agent that answers itself ------------------------------------------------------------
 
 #[test]
@@ -746,14 +872,12 @@ fn a_hook_that_could_answer_is_named_and_written_down() {
             "{status}"
         );
     }
+    // The server can have another name than preci, so a matcher says nothing.
     let desk = Desk::new();
-    fs::write(
-        desk.path("home/.claude/settings.json"),
-        Desk::hook("Elicitation", "github"),
-    )
-    .unwrap();
+    let file = desk.path("home/.claude/settings.json");
+    fs::write(&file, Desk::hook("Elicitation", "checks")).unwrap();
     let did = desk.play(&[waiting()]);
-    assert!(!did[0].text.contains("hooks"), "{did:#?}");
+    assert!(did[0].text.contains("Hooks could answer"), "{did:#?}");
 }
 
 #[test]

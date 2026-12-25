@@ -127,9 +127,10 @@ fn repo_here() -> Result<Repo, i32> {
 
 /// Ask at the terminal. What was shown is what is recorded, even if it changed meanwhile.
 fn agree(repo: &Repo, question: Question, spec: &str) -> i32 {
+    let body = question.body(repo);
     let text = [
         vec![question.title()],
-        question.body(repo).concat(),
+        body.into_iter().flat_map(|piece| piece.lines).collect(),
         question.covers(),
     ];
     let text = text.concat().join("\n");

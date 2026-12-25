@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use self::gh::{Gh, GhError};
-pub(crate) use self::hosted_log::{clean_name, hide_secrets};
+pub(crate) use self::hosted_log::clean_name;
 use super::store::{fail, print_json};
 
 #[derive(Args, Debug)]

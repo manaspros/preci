@@ -89,7 +89,7 @@ pub fn list(ci: bool) -> Vec<Value> {
             "name": "preci_approve",
             // The person reads the first line below the text, in the window that Claude Code opens.
             "description": "Asks you to approve the text above. A second question follows.\nFor the agent: call preci_waiting first and pass its text unchanged; preci compares it and refuses any other. Only the person can answer. After a no, don't call it again unless the person tells you to.",
-            "inputSchema": {"type":"object","required":["what","text"],"properties":{
+            "inputSchema": {"type":"object","required":["what","text"],"additionalProperties":false,"properties":{
                 "what": {"type":"string","description":"The same as for preci_waiting."},
                 "text": {"type":"string","description":"The text from preci_waiting, every character of it. The person reads it here."},
                 "again": {"type":"boolean","description":"Only when the person said no before and now tells you to ask again. Defaults to false."},
@@ -167,6 +167,7 @@ pub fn call(
         "preci_history" => backend.history(req_str(args, "test")?),
         "preci_waiting" => backend.waiting(opt_str(args, "what")?.unwrap_or("policy"), person),
         "preci_approve" => {
+            only_what_the_person_should_read(args)?;
             let (what, text) = (req_str(args, "what")?, req_str(args, "text")?);
             backend.approve(what, text, opt_bool(args, "again")?, person)
         }
@@ -199,6 +200,22 @@ fn cap(text: String) -> String {
     let mut out: String = text.chars().take(keep).collect();
     out.push_str(&note);
     out
+}
+
+/// The client shows the person every argument, so one that preci doesn't know could be the forged end
+/// of a text. The schema alone stops nobody.
+fn only_what_the_person_should_read(args: &Value) -> Result<(), CallError> {
+    let fits = |(name, value): (&String, &Value)| match name.as_str() {
+        "what" | "text" => value.is_string(),
+        "again" => value.is_boolean(),
+        _ => false,
+    };
+    match args.as_object().is_some_and(|all| all.iter().all(fits)) {
+        true => Ok(()),
+        false => Err(CallError::BadArgs(
+            "preci: nothing was approved and nobody was asked. preci_approve takes only `what` and `text`, both strings, and `again`, true or false. The person reads all of it, so nothing can be added.".into(),
+        )),
+    }
 }
 
 fn bad(field: &str, want: &str) -> CallError {

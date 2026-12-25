@@ -10,7 +10,7 @@
 //! the agent: only a program in [`HARNESSES`] that started this server itself, with no other agent
 //! above it. See `super::approve` for what that stops and what not.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -54,28 +54,49 @@ const TOO_FAST: Duration = Duration::from_secs(2);
 const AT_ONCE: Duration = Duration::from_millis(300);
 const MOST_REFUSALS: u32 = 3;
 
-/// What happened since the server started.
+/// The window of the second question shows no more of its text.
+const ROWS: usize = 3;
+
+/// What happened since the server started, by what was asked about: see [`Question::subject`].
 #[derive(Default)]
 pub(super) struct Session(Mutex<HashMap<String, Asked>>);
 
-/// About one question, by its hash.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Asked {
+    /// The whole text that `agreed` and `seen` are about, as it was cut. For another one they are void.
+    cut: String,
     /// How many parts the person agreed to, one after the other.
     agreed: usize,
+    /// What was in those parts, as in [`Question::items`].
+    seen: BTreeSet<String>,
+    /// The hooks that could have answered for any part, also of an earlier cut.
+    hooks: BTreeSet<String>,
     /// How often there was no yes.
     refused: u32,
 }
 
+impl Asked {
+    fn start_over(&mut self) {
+        self.cut.clear();
+        self.agreed = 0;
+        self.seen.clear();
+    }
+}
+
 impl Session {
-    fn get(&self, hash: &str) -> Asked {
+    fn get(&self, shown: &Shown) -> Asked {
         let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        all.get(hash).copied().unwrap_or_default()
+        let mut asked = all.get(&shown.subject).cloned().unwrap_or_default();
+        if asked.cut != shown.cut {
+            asked.start_over();
+            asked.cut = shown.cut.clone();
+        }
+        asked
     }
 
-    fn set(&self, hash: &str, asked: Asked) {
+    fn set(&self, shown: &Shown, asked: Asked) {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        all.insert(hash.to_string(), asked);
+        all.insert(shown.subject.clone(), asked);
     }
 }
 
@@ -83,8 +104,21 @@ impl Session {
 struct Shown {
     question: Question,
     hash: String,
+    subject: String,
+    /// The hash of all parts, with what their text hides.
+    cut: String,
+    /// The start of `cut`, in every part and in the second question.
+    code: String,
     hooks: Vec<String>,
-    parts: Vec<String>,
+    parts: Vec<Part>,
+}
+
+#[derive(Default)]
+struct Part {
+    text: String,
+    /// What it shows, as in [`Question::items`], and the line of each.
+    items: Vec<String>,
+    lines: Vec<String>,
 }
 
 pub(super) fn waiting(
@@ -98,7 +132,7 @@ pub(super) fn waiting(
     };
     harness(person).map_err(|why| at_a_terminal(repo, what, &why))?;
     let shown = show(repo, question).map_err(|why| at_a_terminal(repo, what, &why))?;
-    let asked = session.get(&shown.hash);
+    let asked = session.get(&shown);
     let again = match asked.refused {
         0 => String::new(),
         n => format!(
@@ -106,7 +140,7 @@ pub(super) fn waiting(
             times(n)
         ),
     };
-    let text = &shown.parts[asked.agreed.min(shown.parts.len() - 1)];
+    let text = &shown.parts[asked.agreed.min(shown.parts.len() - 1)].text;
     Ok(format!(
         "Call preci_approve with what=\"{what}\" and the text below, unchanged.{again} preci then asks the person. You can't answer for them.\n\n{text}"
     ))
@@ -120,16 +154,21 @@ pub(super) fn approve(
     person: &dyn Person,
     session: &Session,
 ) -> Result<String, String> {
+    // The person reads this argument too.
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-:".contains(c);
+    if !what.chars().all(plain) {
+        return Err("preci: nothing was approved and nobody was asked, because `what` is not `policy` or the id of a run.".into());
+    }
     let Some(question) = question(repo, what)? else {
         return Ok("Nothing waits for a person here. Call preci_rerun to check.".into());
     };
     let terminal = |why: &str| at_a_terminal(repo, what, why);
     let mut via = harness(person).map_err(|why| terminal(&why))?;
     let shown = show(repo, question).map_err(|why| terminal(&why))?;
-    let mut asked = session.get(&shown.hash);
+    let mut asked = session.get(&shown);
     let part = asked.agreed.min(shown.parts.len() - 1);
-    if !same(text, &shown.parts[part]) {
-        return Err("preci: nothing was approved and nobody was asked, because this is not the text of what waits now. Something changed, or the text was not passed on whole. Call preci_waiting and use the text it returns, unchanged.".into());
+    if !same(text, &shown.parts[part].text) {
+        return Err("preci: nothing was approved and nobody was asked, because this is not the text of what waits now. Something changed, or the text was not passed on as it was. Call preci_waiting and use the text it returns, unchanged.".into());
     }
     if asked.refused >= MOST_REFUSALS {
         return Err(terminal(&format!(
@@ -146,9 +185,10 @@ pub(super) fn approve(
 
     let refuse = |mut asked: Asked, why: String| {
         asked.refused += 1;
-        asked.agreed = 0;
-        session.set(&shown.hash, asked);
-        let next = match asked.refused >= MOST_REFUSALS {
+        asked.start_over();
+        let refused = asked.refused;
+        session.set(&shown, asked);
+        let next = match refused >= MOST_REFUSALS {
             true => "preci does not ask about this again in this session.",
             false => {
                 "Don't call this again on your own. If the person tells you to ask once more, call preci_waiting, then preci_approve with again=true."
@@ -156,7 +196,7 @@ pub(super) fn approve(
         };
         Err(format!(
             "preci: nothing was approved: {why}. That was {} without a yes. {next}",
-            times(asked.refused)
+            times(refused)
         ))
     };
     if let Err(why) = ask(&shown, part, asked.refused, person) {
@@ -184,16 +224,25 @@ pub(super) fn approve(
         return Err("preci: nothing was approved, because what waits changed while the person was asked. Call preci_waiting for the new text.".into());
     }
     asked.agreed = part + 1;
+    asked.seen.extend(shown.parts[part].items.iter().cloned());
+    asked.hooks.extend(shown.hooks.iter().cloned());
     if let Some(next) = shown.parts.get(asked.agreed) {
-        session.set(&shown.hash, asked);
-        return Ok(format!(
-            "The person agreed to part {} of {}. Nothing is approved before the last one. Call preci_approve with what=\"{what}\" and this text, unchanged:\n\n{next}",
+        let said = format!(
+            "The person agreed to part {} of {}. Nothing is approved before the last one. Call preci_approve with what=\"{what}\" and this text, unchanged:\n\n{}",
             asked.agreed,
-            shown.parts.len()
-        ));
+            shown.parts.len(),
+            next.text
+        );
+        session.set(&shown, asked);
+        return Ok(said);
     }
-    session.set(&shown.hash, Asked::default());
-    via.hooks = shown.hooks.iter().map(|file| below_home(file)).collect();
+    if !all_seen(&shown.question.items(), &asked.seen) {
+        asked.start_over();
+        session.set(&shown, asked);
+        return Err("preci: nothing was approved, because the person did not see all of it. Call preci_waiting to start at the first part.".into());
+    }
+    session.set(&shown, Asked::default());
+    via.hooks = asked.hooks.iter().map(|file| below_home(file)).collect();
     let said = shown
         .question
         .agree(repo, via)
@@ -205,6 +254,11 @@ pub(super) fn approve(
         _ => "",
     };
     Ok(format!("The person said yes: {said}{more}"))
+}
+
+/// Whether each of `items`, all that would be approved, was in a part with a yes.
+fn all_seen(items: &[String], seen: &BTreeSet<String>) -> bool {
+    !items.is_empty() && items.iter().all(|item| seen.contains(item))
 }
 
 fn times(n: u32) -> String {
@@ -288,8 +342,10 @@ fn at_a_terminal(repo: &Repo, what: &str, why: &str) -> String {
 fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     let hooks = super::answering_hooks::files(&repo.root)?;
     let hash = question.hash();
-    // Without it, a change in something hidden would not change the text.
-    let code = canonical_hash(&(&hash, &hooks));
+    let body = question.body(repo);
+    let lines: Vec<&Vec<String>> = body.iter().map(|piece| &piece.lines).collect();
+    // With the hash, or a change in something hidden would not change the code.
+    let code = canonical_hash(&(&hash, &hooks, lines))[..12].to_string();
     let mut end: Vec<String> = Vec::new();
     if !hooks.is_empty() {
         let files: Vec<String> = hooks.iter().map(|file| below_home(file)).collect();
@@ -300,7 +356,7 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     }
     end.extend(question.covers());
     let last = end.last_mut().expect("a question says what it covers");
-    last.push_str(&format!(" [{}]", &code[..12]));
+    last.push_str(&format!(" [{code}]"));
 
     let around = |part: usize, of: usize| -> (String, String) {
         if of == 1 {
@@ -315,33 +371,43 @@ fn show(repo: &Repo, question: Question) -> Result<Shown, String> {
     let (title, yes) = around(9, 9);
     let around_it = height(&title) + height(&yes) + end.iter().map(|l| height(l)).sum::<usize>();
     let room = LINES.saturating_sub(around_it);
-    let mut pages: Vec<Vec<String>> = vec![Vec::new()];
+    let mut pages: Vec<(Vec<String>, Part)> = vec![Default::default()];
     let mut used = 0;
-    for piece in question.body(repo) {
-        let lines: usize = piece.iter().map(|l| height(l)).sum();
+    for piece in body {
+        let lines: usize = piece.lines.iter().map(|l| height(l)).sum();
         if lines > room {
             return Err("it is too long for the window here".into());
         }
         if used + lines > room {
-            pages.push(Vec::new());
+            pages.push(Default::default());
             used = 0;
         }
         used += lines;
-        pages.last_mut().expect("never empty").extend(piece);
+        let (page, part) = pages.last_mut().expect("never empty");
+        if let Some(item) = piece.item {
+            part.items.push(item);
+            part.lines.push(piece.lines[0].trim_start().to_string());
+        }
+        page.extend(piece.lines);
     }
     let of = pages.len();
     if of > MOST_PARTS {
         return Err(format!("it would take {} here", count_of(of, "window")));
     }
-    let parts = pages.into_iter().enumerate().map(|(i, page)| {
+    let parts = pages.into_iter().enumerate().map(|(i, (page, mut part))| {
         let (title, yes) = around(i + 1, of);
         let lines = [vec![title], page, end.clone(), vec![yes]];
-        lines.concat().join("\n")
+        part.text = lines.concat().join("\n");
+        part
     });
-    let parts = parts.collect();
+    let parts: Vec<Part> = parts.collect();
+    let texts: Vec<&String> = parts.iter().map(|part| &part.text).collect();
     Ok(Shown {
+        subject: question.subject(),
+        cut: canonical_hash(&(&hash, &hooks, texts)),
         question,
         hash,
+        code,
         hooks,
         parts,
     })
@@ -373,31 +439,63 @@ fn height(line: &str) -> usize {
     }
 }
 
-/// Whether the agent passed on `ours`. Line ends and spaces at them say nothing.
+/// Whether the agent passed on `ours`, every character of it: the person reads what the agent sent.
+/// Only the kind of line end may differ, and one more at the end.
 fn same(theirs: &str, ours: &str) -> bool {
-    let lines = |text: &str| -> Vec<String> {
-        let lines = text.trim().lines();
-        lines.map(|l| l.trim_end().to_string()).collect()
+    let theirs = theirs.replace("\r\n", "\n");
+    theirs.strip_suffix('\n').unwrap_or(&theirs) == ours
+}
+
+/// The second question: how many and which code, then the commands as far as they fit. The code is in
+/// the first window too, so a person can compare them.
+fn message(shown: &Shown, part: usize, note: &str) -> String {
+    let of = match shown.parts.len() {
+        1 => String::new(),
+        of => format!(" Part {} of {of}.", part + 1),
     };
-    lines(theirs) == lines(ours)
+    let mut rows = vec![format!("{}{of} [{}]", shown.question.title(), shown.code)];
+    if !note.is_empty() {
+        rows.push(note.to_string());
+    }
+    let room = ROWS.saturating_sub(rows.iter().map(|row| height(row)).sum());
+    let lines = &shown.parts[part].lines;
+    // The last row says how many more there are.
+    let whole = match lines.len() > room {
+        true => room.saturating_sub(1),
+        false => lines.len(),
+    };
+    rows.extend(lines.iter().take(whole).map(|line| cut(line)));
+    if room > 0 && whole < lines.len() {
+        rows.push(format!("and {} more", lines.len() - whole));
+    }
+    rows.join("\n")
+}
+
+/// `line` in one row, with a sign when something is missing.
+fn cut(line: &str) -> String {
+    if height(line) == 1 {
+        return line.to_string();
+    }
+    // Two columns for each character is the most.
+    let room = if line.is_ascii() {
+        COLUMNS
+    } else {
+        COLUMNS / 2
+    };
+    let start: String = line.chars().take(room - 2).collect();
+    format!("{start}…")
 }
 
 /// Ask for the second yes. `Err` says why there is none.
 fn ask(shown: &Shown, part: usize, refused: u32, person: &dyn Person) -> Result<(), String> {
-    let title = shown.question.title();
-    let part = match shown.parts.len() {
-        1 => String::new(),
-        of => format!(" Part {} of {of}.", part + 1),
-    };
     let before = match refused {
         0 => String::new(),
-        n => format!(" You did not say yes {} before.", times(n)),
+        n => format!("You did not say yes {} before.", times(n)),
     };
-    let message = format!("{title}{part}{before} You just saw all of it.");
-    let mut reply = person.ask(&message, "Your answer");
+    let mut reply = person.ask(&message(shown, part, &before), "Your answer");
     if reply.answer == Answer::Yes && reply.after < TOO_FAST {
-        let message = format!("{title}{part} That yes came in under 2 seconds. Is it yours?");
-        reply = person.ask(&message, "Your answer");
+        let note = "That yes came in under 2 seconds. Is it yours?";
+        reply = person.ask(&message(shown, part, note), "Your answer");
         if reply.answer == Answer::Yes && reply.after < TOO_FAST {
             return Err(
                 "the yes came in under 2 seconds, twice, so it may not be a person's".into(),
@@ -431,10 +529,33 @@ mod tests {
 
     #[test]
     fn only_line_ends_may_differ() {
-        assert!(same("a\r\nb \r\n", "a\nb"));
-        assert!(!same("a\nb", "a\n b"));
-        assert!(!same("a", "a\nb"));
-        assert!(!same("a\n\nb", "a\nb"));
+        for same_text in ["a\nb", "a\r\nb", "a\r\nb\r\n", "a\nb\n"] {
+            assert!(same(same_text, "a\nb"), "{same_text:?}");
+        }
+        for other in [
+            "a\nb\n\n", "\na\nb", "a \nb", "a\nb ", "a\rb", "a", "a\n b", "a\nb\r",
+        ] {
+            assert!(!same(other, "a\nb"), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_approved_that_was_in_no_part_with_a_yes() {
+        let items = |all: &[&str]| -> Vec<String> { all.iter().map(|i| i.to_string()).collect() };
+        let seen = |all: &[&str]| -> BTreeSet<String> { items(all).into_iter().collect() };
+        assert!(all_seen(&items(&["a", "b"]), &seen(&["b", "a", "old"])));
+        assert!(!all_seen(&items(&["a", "b"]), &seen(&["a"])));
+        assert!(!all_seen(&items(&["a"]), &seen(&[])));
+        assert!(!all_seen(&[], &seen(&[])));
+    }
+
+    #[test]
+    fn a_line_that_is_cut_says_so() {
+        assert_eq!(cut("npm test"), "npm test");
+        for long in ["x".repeat(200), "語".repeat(200)] {
+            assert!(cut(&long).ends_with('…'));
+            assert_eq!(height(&cut(&long)), 1);
+        }
     }
 
     #[test]

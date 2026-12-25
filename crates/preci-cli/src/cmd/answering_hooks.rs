@@ -1,7 +1,8 @@
 //! Hooks of Claude Code that could answer a question of preci's MCP server for the person.
 //!
 //! `Elicitation` and `ElicitationResult` hooks can. What a hook does can't be seen from outside, so
-//! each one that could is named, also one that only watches.
+//! each one is named, also one that only watches. So is one with a matcher for another server: preci
+//! doesn't know under which name it was added here.
 //! <https://code.claude.com/docs/en/hooks#elicitation>
 
 use std::path::{Path, PathBuf};
@@ -99,7 +100,7 @@ fn could_answer(settings: &Value) -> bool {
     let in_list = |hooks: &Value| {
         ["Elicitation", "ElicitationResult"].iter().any(|event| {
             let groups = hooks[event].as_array();
-            groups.is_some_and(|groups| groups.iter().any(|g| matches(g["matcher"].as_str())))
+            groups.is_some_and(|groups| !groups.is_empty())
         })
     };
     match &settings["hooks"] {
@@ -108,40 +109,23 @@ fn could_answer(settings: &Value) -> bool {
     }
 }
 
-/// Whether a matcher could mean preci's server. Only a plain list of other names surely doesn't.
-fn matches(matcher: Option<&str>) -> bool {
-    let matcher = matcher.unwrap_or_default().trim().to_lowercase();
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-|, :".contains(c);
-    matcher.is_empty() || matcher.contains("preci") || !matcher.chars().all(plain)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn a_hook_for_other_servers_cant_answer() {
-        for (matcher, could) in [
-            (json!("*"), true),
-            (json!(""), true),
-            (json!(null), true),
-            (json!("preci"), true),
-            (json!("github|preci"), true),
-            (json!("p.*"), true),
-            (json!("^(?!github)"), true),
-            (json!("github"), false),
-            (json!("github|my-server"), false),
-        ] {
+    fn every_hook_for_questions_counts_whatever_its_matcher() {
+        for matcher in [json!("*"), json!(null), json!("preci"), json!("github")] {
             for event in ["Elicitation", "ElicitationResult"] {
-                let group =
-                    json!({"matcher": matcher, "hooks": [{"type": "command", "command": "x"}]});
+                let group = json!({"matcher": matcher, "hooks": []});
                 let settings = json!({"hooks": {event: [group]}});
-                assert_eq!(could_answer(&settings), could, "{settings}");
+                assert!(could_answer(&settings), "{settings}");
             }
         }
         let other = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": []}]}});
         assert!(!could_answer(&other));
+        assert!(!could_answer(&json!({"hooks": {"Elicitation": []}})));
         assert!(!could_answer(&json!({"hooks": "./hooks.json"})));
     }
 

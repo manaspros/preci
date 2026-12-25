@@ -87,18 +87,6 @@ pub(super) fn clean_message(text: &str, max: usize) -> String {
     }
 }
 
-/// `line` without the secrets that can be told by their looks.
-pub(crate) fn hide_secrets(line: &str) -> String {
-    let line = TOKENS.replace_all(line, "[hidden]");
-    // What a shell could run stays to be seen.
-    let runs = |value: &str| value.contains(|c| "$`(;|&<>".contains(c));
-    let hide = |found: &regex::Captures| match runs(&found[0][found[1].len()..]) {
-        true => found[0].to_string(),
-        false => format!("{}[hidden]", &found[1]),
-    };
-    ASSIGNED.replace_all(&line, hide).into_owned()
-}
-
 struct Cleaner {
     keys: Redactor,
     in_private_key: bool,
