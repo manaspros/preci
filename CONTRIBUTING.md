@@ -60,6 +60,11 @@ Fixture repos are in `examples/fixtures/`.
 
 ## Add a parser in 4 steps
 
+A tool whose plain output has a shape of its own needs no setting: save the output, write the test in
+`crates/preci-digest/tests/parse_text.rs`, and add the parser to `tools` in `parse/text.rs`. It must
+find nothing in the output of other tools. The steps below are for a structured report, or for a
+text format that has to be named in the config.
+
 1. Save real output from the tool under `crates/preci-digest/tests/data/<tool>/`, and write a
    failing test in `crates/preci-digest/tests/parse.rs`.
 2. Add a variant to `ReportFormat` (structured report) or `ParserKind` (text log) in

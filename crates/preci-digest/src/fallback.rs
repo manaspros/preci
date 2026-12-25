@@ -43,10 +43,20 @@ fn error_words(text: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// CSI sequences (colors, cursor moves), OSC sequences (titles, hyperlinks) and two-byte escapes.
+/// Whether `line` looks like an error.
+pub(crate) fn says_error(line: &str) -> bool {
+    error_words(line.as_bytes()).next().is_some()
+}
+
+/// CSI sequences (colors, cursor moves), OSC sequences (titles, hyperlinks) and two-byte escapes. Also
+/// in the `#x1B` spelling that pytest's JUnit writer leaves, because XML can't hold the character.
 pub(crate) static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
-        .expect("ansi pattern")
+    regex::Regex::new(concat!(
+        r"(?:\x1b|#x1B)\[[0-?]*[ -/]*[@-~]",
+        r"|(?:\x1b|#x1B)\][^\x07\x1b\n]*?(?:\x07|#x07|\x1b\\|#x1B\\)",
+        r"|\x1b[@-Z\\-_]"
+    ))
+    .expect("ansi pattern")
 });
 
 /// `text` without colors and other codes for a terminal.
@@ -62,6 +72,30 @@ static FILE_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
 struct Hit {
     offset: u64,
     number: u64,
+}
+
+/// The first line of the detail of a failure from here: preci knows where words of an error are, but
+/// not what failed.
+const UNREAD: &str = "preci can't read this output. The lines around an error:";
+
+/// The same line for [`beside`].
+const BESIDE: &str = "preci read only warnings. What else the check printed:";
+
+/// Whether `f` is only a piece of a log, around a word such as `error` or beside warnings.
+pub(crate) fn is_unread(f: &Failure) -> bool {
+    let is = |d: &str| d.starts_with(UNREAD) || d.starts_with(BESIDE);
+    f.detail.as_deref().is_some_and(is)
+}
+
+/// The lines of the log that such a failure has, with their numbers.
+pub(crate) fn window_of(f: &Failure) -> impl Iterator<Item = (u64, &str)> {
+    let detail = f.detail.as_deref().unwrap_or("");
+    let lines = detail
+        .strip_prefix(UNREAD)
+        .unwrap_or("")
+        .trim_start_matches('\n');
+    let (from, to) = f.log_lines.unwrap_or((1, 0));
+    (from..=to).zip(lines.split('\n'))
 }
 
 pub fn fallback_failures(check: &str, kind: CheckKind, log: &Path) -> Vec<Failure> {
@@ -162,6 +196,88 @@ fn extract(check: &str, kind: CheckKind, log: &Path) -> std::io::Result<Vec<Fail
     Ok(failures)
 }
 
+/// What a linter or a package manager says about warnings, or around the run.
+static ABOUT_WARNINGS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"^\s*(?:\S )?\d+ problems? \(0 errors,|potentially fixable|^Checked \d+ files?",
+        r"|^Found \d+ (?:warnings?|infos?)|ELIFECYCLE|^> "
+    ))
+    .expect("warnings pattern")
+});
+static NPM_SAYS: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^npm (?:error|ERR!)").expect("npm pattern"));
+
+/// What else a check printed in a run in which preci read only warnings. They may not be why it
+/// failed: a second command can have said why, above them or below.
+pub(crate) fn beside(check: &str, kind: CheckKind, log: &str, read: &[Failure]) -> Option<Failure> {
+    const MOST: usize = 8;
+    let lines: Vec<&str> = log.lines().collect();
+    let mut covered = vec![false; lines.len()];
+    for (from, to) in read.iter().filter_map(|f| f.log_lines) {
+        let from = usize::try_from(from).unwrap_or(1).saturating_sub(1);
+        let to = usize::try_from(to).unwrap_or(0).min(lines.len());
+        covered
+            .iter_mut()
+            .take(to)
+            .skip(from)
+            .for_each(|c| *c = true);
+    }
+    // ESLint names the file on the line above its findings.
+    let heads_a_file = |i: usize| {
+        covered.get(i + 1) == Some(&true)
+            && !lines[i].starts_with(char::is_whitespace)
+            && lines[i].contains(['/', '\\'])
+    };
+    let rest: Vec<usize> = (0..lines.len())
+        .filter(|&i| !covered[i] && !lines[i].trim().is_empty())
+        .filter(|&i| !heads_a_file(i) && !ABOUT_WARNINGS.is_match(lines[i]))
+        .collect();
+    let looks = |i: &usize| says_error(lines[*i]);
+    let (npm, rest): (Vec<usize>, Vec<usize>) =
+        rest.into_iter().partition(|&i| NPM_SAYS.is_match(lines[i]));
+    // Here preci read no error, so what npm says about a script that failed is never left out.
+    let warned = covered.iter().position(|c| *c).unwrap_or(0);
+    // npm's, those that look like errors, those above the warnings, then the last ones.
+    let by_weight = (npm.iter().copied().take(MOST / 2))
+        .chain(rest.iter().rev().copied().filter(looks))
+        .chain(
+            rest.iter()
+                .rev()
+                .copied()
+                .filter(|&i| i < warned)
+                .take(MOST / 2),
+        )
+        .chain(rest.iter().rev().copied());
+    let mut picked: Vec<usize> = Vec::new();
+    for i in by_weight {
+        if picked.len() >= MOST {
+            break;
+        }
+        if !picked.contains(&i) {
+            picked.push(i);
+        }
+    }
+    picked.sort_unstable();
+    let first = *picked.first()?;
+    let last = *picked.last()?;
+    let said = (npm.first().copied())
+        .or_else(|| picked.iter().copied().find(looks))
+        .unwrap_or(first);
+    let text: Vec<String> = picked
+        .iter()
+        .map(|&i| clip(lines[i], MAX_LINE_CHARS))
+        .collect();
+    let mut found = build(
+        check,
+        kind,
+        &format!("only warnings read; also printed: {}", lines[said].trim()),
+        None,
+        Some((first as u64 + 1, last as u64 + 1)),
+    );
+    found.detail = Some(format!("{BESIDE}\n{}", text.join("\n")));
+    Some(found)
+}
+
 fn build(
     check: &str,
     kind: CheckKind,
@@ -184,7 +300,7 @@ fn build(
         line,
         fingerprint: canonical_hash(&(check, &message)),
         message,
-        detail,
+        detail: detail.map(|d| format!("{UNREAD}\n{d}")),
         log_lines,
         novelty: Novelty::Unknown,
     }
@@ -192,7 +308,7 @@ fn build(
 
 /// Number of lines in the file, counted in a streaming pass, and whether the last line lacks a
 /// newline.
-fn count_lines(file: &mut File) -> std::io::Result<(u64, bool)> {
+pub(crate) fn count_lines(file: &mut File) -> std::io::Result<(u64, bool)> {
     file.seek(SeekFrom::Start(0))?;
     let mut buf = vec![0u8; CHUNK as usize];
     let mut newlines = 0u64;
@@ -349,11 +465,11 @@ fn split_lines(buf: &[u8], drop_first: bool, bytes_end_at_line_start: bool) -> V
 
 /// Lossy UTF-8 with colors and terminal control sequences removed, and only the last
 /// `\r`-overwritten segment of a progress line kept.
-fn clean_line(raw: &[u8]) -> String {
+pub(crate) fn clean_line(raw: &[u8]) -> String {
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     let raw = raw.rsplit(|&b| b == b'\r').next().unwrap_or(raw);
     let text = String::from_utf8_lossy(raw);
-    if !text.contains('\x1b') {
+    if !text.contains('\x1b') && !text.contains("#x1B") {
         return text.into_owned();
     }
     ANSI.replace_all(&text, "").into_owned()

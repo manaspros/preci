@@ -1,0 +1,43 @@
+Scope: 3 of 4 workspace projects
+packages/api test$ vitest run
+packages/core test$ vitest run
+packages/ui test$ vitest run
+packages/core test:  RUN  v5.1.2 /work/pnpm/packages/core
+packages/api test:  RUN  v5.1.2 /work/pnpm/packages/api
+packages/ui test:  RUN  v5.1.2 /work/pnpm/packages/ui
+packages/core test:  ✓ i.test.js (1 test) 6ms
+packages/core test:  Test Files  1 passed (1)
+packages/core test:       Tests  1 passed (1)
+packages/core test:    Start at  15:44:00
+packages/core test:    Duration  702ms (import 49%, transform 39%, worker 7%, tests 4%)
+packages/ui test:  ✓ i.test.js (1 test) 5ms
+packages/ui test:  Test Files  1 passed (1)
+packages/ui test:       Tests  1 passed (1)
+packages/ui test:    Start at  15:44:00
+packages/ui test:    Duration  637ms (import 45%, transform 43%, worker 7%, tests 4%, environment 1%)
+packages/api test:  ❯ i.test.js (1 test | 1 failed) 14ms
+packages/api test:    × v is one in api 11ms
+packages/api test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+packages/api test:  FAIL  i.test.js > v is one in api
+packages/api test: AssertionError: expected 42 to be 1 // Object.is equality
+packages/api test: - Expected
+packages/api test: + Received
+packages/api test: - 1
+packages/api test: + 42
+packages/api test:  ❯ i.test.js:3:39
+packages/api test:       1| import {it,expect} from 'vitest'
+packages/api test:       2| import {v} from './src/i.js'
+packages/api test:       3| it('v is one in api',()=>{expect(v()).toBe(1)})
+packages/api test:        |                                       ^
+packages/api test:       4|
+packages/api test: ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+packages/api test:  Test Files  1 failed (1)
+packages/api test:       Tests  1 failed (1)
+packages/api test:    Start at  15:44:00
+packages/api test:    Duration  748ms (import 42%, transform 41%, tests 9%, worker 7%)
+packages/ui test: Done
+packages/core test: Done
+packages/api test: Failed
+\work\pnpm\packages\api:
+[ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL] @m/api@1.0.0 test: `vitest run`
+Exit status 1

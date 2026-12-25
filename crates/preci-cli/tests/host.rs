@@ -722,6 +722,27 @@ fn the_report_of_a_host_has_no_line_of_code() {
     assert!(!sent.contains("4711-secret-line"), "{sent}");
 }
 
+/// preci can't read this linter. What it says still isn't sent.
+#[test]
+fn the_report_of_a_host_has_no_words_of_a_linter() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log.txt");
+    std::fs::write(&log, "bad thing: error in secretName\n").unwrap();
+    let w = World::new(|_| {
+        check(
+            "bad",
+            &format!("--stdout-file, {}, --exit, \"1\"", quoted(&log)),
+        )
+        .replace("where: host", "kind: lint, where: host")
+    });
+    w.trusted(&[]);
+    let _host = w.start_host();
+    let done = w.ask(&["bad"]);
+    done.is("done");
+    let sent = done.body["report"].to_string();
+    assert!(!sent.contains("secretName"), "{sent}");
+}
+
 /// A host runs for weeks. A policy that was released a moment ago counts for its next job.
 #[test]
 fn a_new_policy_counts_for_the_next_job() {

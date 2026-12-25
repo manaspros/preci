@@ -1,0 +1,79 @@
+
+ NX   Running target test for 3 projects:
+
+- @m/core
+- @m/api
+- @m/ui
+
+
+√  nx run @m/ui:test
+
+> nx run @m/api:test
+
+
+> @m/api@1.0.0 test
+> vitest run
+
+(node:42452) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+ RUN  v5.1.2 /work/nx/packages/api
+
+ ❯ i.test.js (1 test | 1 failed) 15ms
+   × v is one in api 12ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  i.test.js > v is one in api
+AssertionError: expected 42 to be 1 // Object.is equality
+
+- Expected
++ Received
+
+- 1
++ 42
+
+ ❯ i.test.js:3:39
+      1| import {it,expect} from 'vitest'
+      2| import {v} from './src/i.js'
+      3| it('v is one in api',()=>{expect(v()).toBe(1)})
+       |                                       ^
+      4|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  1 failed (1)
+   Start at  15:44:05
+   Duration  1.16s (import 49%, transform 35%, worker 10%, tests 6%)
+
+npm error Lifecycle script `test` failed with error:
+npm error code 1
+npm error path \work\nx\packages\api
+npm error workspace @m/api@1.0.0
+npm error location \work\nx\packages\api
+npm error command failed
+npm error command C:\WINDOWS\system32\cmd.exe /d /s /c vitest run
+√  nx run @m/core:test
+
+
+  Run duration:      5.5s
+  Cache:             0/2 hit (0%)
+  Critical path:     5.5s (1 task)
+  Recoverable time:  <1ms
+
+ NX   It's time to update Nx 🎉
+
+Your repository uses a higher version of Nx (24.2.1) than your global CLI version (23.3.3)
+For more information, see https://nx.dev/docs/getting-started/installation#global-installation
+
+
+ NX   Running target test for 3 projects failed
+
+Failed tasks:
+
+- @m/api:test
+
+Output of 2 successful tasks were not shown. Run with --verbose or --output-style=static to see it.
+

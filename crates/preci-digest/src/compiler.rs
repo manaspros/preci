@@ -1,6 +1,7 @@
 //! Errors in the plain output of cargo and rustc: an `error:` line and the `-->` line under it.
 //! A hosted log has no report file, and what else such a step printed is noise beside these.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use preci_core::config::CheckKind;
@@ -28,8 +29,13 @@ static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
 pub fn compiler_errors(check: &str, kind: CheckKind, log: &str) -> Vec<Failure> {
     let lines: Vec<&str> = log.lines().collect();
     let mut found: Vec<Failure> = Vec::new();
+    let mut known = HashSet::new();
     for (at, line) in lines.iter().enumerate() {
-        let Some(error) = ERROR.captures(line) else {
+        let Some(error) = line
+            .contains("error")
+            .then(|| ERROR.captures(line))
+            .flatten()
+        else {
             continue;
         };
         let under = lines.iter().enumerate().skip(at + 1).take(2);
@@ -42,10 +48,7 @@ pub fn compiler_errors(check: &str, kind: CheckKind, log: &str) -> Vec<Failure> 
         let message: String = error["said"].chars().take(MAX_CHARS).collect();
         let file = place["file"].to_string();
         let number = place["line"].parse().ok();
-        if found
-            .iter()
-            .any(|f| f.message == message && f.file.as_ref() == Some(&file) && f.line == number)
-        {
+        if !known.insert((message.clone(), file.clone(), number)) {
             continue;
         }
         let source = lines

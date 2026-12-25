@@ -1,11 +1,12 @@
 //! pytest's terminal output. The `short test summary info` block names every failing test;
 //! the `FAILURES` section holds the details (assertion text, source line, location).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Cx, Report};
+use super::{Cx, Report, TestRun};
 
 static SUMMARY_LINE: LazyLock<Regex> = LazyLock::new(|| {
     // The values of a parametrized test are in the brackets, and can hold spaces and ` - `.
@@ -24,9 +25,35 @@ static RULE: LazyLock<Regex> =
 static LOCATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\S+?\.py):(\d+): ").expect("valid regex"));
 
+/// `tests/a.py::test_x PASSED  [ 50%]` with `-v`, and `PASSED tests/a.py::test_x` with `-rA`.
+static PASSED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\S+?\.py::.+?) PASSED(?:\s+\[ *\d+%\])?$|^PASSED (\S+?\.py::.+)$")
+        .expect("valid regex")
+});
+
 static COUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d+) (failed|passed|errors?|xfailed|xpassed)").expect("valid regex")
 });
+
+/// The test and the message of a line in the summary.
+fn summary(line: &str) -> Option<(&str, Option<&str>)> {
+    let rest = ["FAILED ", "ERROR "]
+        .iter()
+        .find_map(|w| line.strip_prefix(w))?;
+    if !rest.contains('[') && !rest.starts_with(' ') && !rest.is_empty() {
+        return Some(match rest.split_once(" - ") {
+            Some((name, said)) => (name, Some(said)),
+            None => (rest, None),
+        });
+    }
+    let c = SUMMARY_LINE.captures(line)?;
+    Some((c.get(2)?.as_str(), c.get(3).map(|m| m.as_str())))
+}
+
+fn rule(line: &str) -> Option<regex::Captures<'_>> {
+    let first = line.starts_with("===");
+    first.then(|| RULE.captures(line)).flatten()
+}
 
 struct Section<'a> {
     header: &'a str,
@@ -52,16 +79,13 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
 
     let mut summaries = Vec::new();
     let mut in_summary = false;
-    for l in &lines {
-        if let Some(c) = RULE.captures(l) {
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(c) = rule(l) {
             in_summary = c[1].starts_with("short test summary");
             continue;
         }
-        if in_summary && let Some(c) = SUMMARY_LINE.captures(l) {
-            summaries.push((
-                c[2].replace('\\', "/"),
-                c.get(3).map(|m| m.as_str().to_string()),
-            ));
+        if in_summary && let Some((name, said)) = summary(l) {
+            summaries.push((name.replace('\\', "/"), said, i as u64 + 1));
         }
     }
 
@@ -72,22 +96,52 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             failures.push(from_section(cx, s.header, None, None, Some(s)));
         }
     }
-    for (nodeid, summary_msg) in &summaries {
+    let mut by_header: HashMap<&str, Vec<&Section>> = HashMap::new();
+    for s in &sections {
+        by_header.entry(s.header).or_default().push(s);
+    }
+    for (nodeid, summary_msg, at) in &summaries {
         // The header has no file, and two files can have a test of the same name.
-        let named = || sections.iter().filter(|s| matches_header(s.header, nodeid));
-        let section = named().find(|s| s.is_in(nodeid)).or_else(|| named().next());
-        failures.push(from_section(
-            cx,
-            nodeid,
-            Some(nodeid.as_str()),
-            summary_msg.as_deref(),
-            section,
-        ));
+        let names = (!by_header.is_empty()).then(|| headers(nodeid));
+        let found: Vec<&Section> = names
+            .iter()
+            .flatten()
+            .filter_map(|h| by_header.get(h.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        let named = || found.iter().copied();
+        // Of two sections that don't go through the test's file, neither is for certain its own.
+        let alone = named().next().filter(|_| found.len() == 1);
+        let section = named().find(|s| s.is_in(nodeid)).or(alone);
+        let mut failure = from_section(cx, nodeid, Some(nodeid), *summary_msg, section);
+        // Without a section, the summary is all that pytest says about it.
+        failure.log_lines = failure.log_lines.or(Some((*at, *at)));
+        failures.push(failure);
     }
 
+    let passed: HashSet<String> = lines
+        .iter()
+        .filter(|l| l.contains("PASSED"))
+        .filter_map(|l| PASSED.captures(l))
+        .filter_map(|c| Some(c.get(1).or(c.get(2))?.as_str().replace('\\', "/")))
+        .collect();
+    let run = |name: String, failed: bool| TestRun {
+        failed: failed.then(|| name.clone()),
+        name,
+        ..TestRun::default()
+    };
+    let mut tests: Vec<TestRun> = passed.into_iter().map(|name| run(name, false)).collect();
+    tests.extend(
+        summaries
+            .iter()
+            .map(|(nodeid, ..)| run(nodeid.clone(), true)),
+    );
     Report {
         failures,
         tests_run: tests_run(&lines),
+        tests,
+        ..Report::default()
     }
 }
 
@@ -97,7 +151,7 @@ fn sections<'a>(lines: &[&'a str]) -> Vec<Section<'a>> {
     let mut in_failures = false;
     for (i, l) in lines.iter().enumerate() {
         let n = i as u64 + 1;
-        if let Some(c) = RULE.captures(l) {
+        if let Some(c) = rule(l) {
             if let Some(mut s) = open.take() {
                 s.last = n - 1;
                 out.push(s);
@@ -108,7 +162,9 @@ fn sections<'a>(lines: &[&'a str]) -> Vec<Section<'a>> {
         if !in_failures {
             continue;
         }
-        if let Some(c) = SECTION.captures(l) {
+        if l.starts_with("___")
+            && let Some(c) = SECTION.captures(l)
+        {
             if let Some(mut s) = open.take() {
                 s.last = n - 1;
                 out.push(s);
@@ -130,14 +186,16 @@ fn sections<'a>(lines: &[&'a str]) -> Vec<Section<'a>> {
     out
 }
 
-/// Does a section header (`test_slugify`, `TestSlug.test_a`, `ERROR collecting x.py`) belong to
-/// this node id (`tests/test_text.py::TestSlug::test_a`)?
-fn matches_header(header: &str, nodeid: &str) -> bool {
+/// The section headers (`test_slugify`, `TestSlug.test_a`, `ERROR collecting x.py`) that this node
+/// id (`tests/test_text.py::TestSlug::test_a`) can have.
+fn headers(nodeid: &str) -> [String; 4] {
     let tail = nodeid.split_once("::").map_or(nodeid, |(_, t)| t);
-    header == tail.replace("::", ".")
-        || header == format!("ERROR collecting {nodeid}")
-        || header == format!("ERROR at setup of {tail}")
-        || header == format!("ERROR at teardown of {tail}")
+    [
+        tail.replace("::", "."),
+        format!("ERROR collecting {nodeid}"),
+        format!("ERROR at setup of {tail}"),
+        format!("ERROR at teardown of {tail}"),
+    ]
 }
 
 fn from_section(

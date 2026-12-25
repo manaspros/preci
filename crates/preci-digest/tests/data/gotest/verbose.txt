@@ -1,0 +1,13 @@
+=== RUN   TestAdds
+=== RUN   TestAdds/one
+--- PASS: TestAdds (0.00s)
+    --- PASS: TestAdds/one (0.00s)
+=== RUN   TestPrice
+    shop_test.go:9: got 2, want 3
+--- FAIL: TestPrice (0.00s)
+=== RUN   TestLater
+    shop_test.go:11: 
+--- SKIP: TestLater (0.00s)
+FAIL
+FAIL	shop	1.974s
+FAIL

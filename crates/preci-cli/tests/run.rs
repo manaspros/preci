@@ -334,6 +334,52 @@ fn base_probe_fake_tool_marks_base_failing() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// A tool that only prints, and no report. Its tests have names, so they are compared with the base
+/// too. Once they have failed in three runs, the same failures in the same code take one start and no
+/// more.
+#[test]
+fn tests_named_only_in_the_log_are_labelled_and_not_run_again_and_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("cargo.txt");
+    std::fs::write(
+        &log,
+        "running 1 test\ntest tests::rounds ... FAILED\n\nfailures:\n\n---- tests::rounds stdout ----\n\nthread 'tests::rounds' panicked at src/lib.rs:9:5:\nassertion `left == right` failed\n  left: 253\n right: 750\n\n\nfailures:\n    tests::rounds\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+    )
+    .unwrap();
+    let starts = dir.path().join("starts");
+    let checks = format!(
+        "  tests:\n    kind: test\n    run: [{tool}, \"--stdout-file\", {log}, \"--append-to\", {starts}, \"--exit\", \"1\"]\n",
+        tool = quoted(&fake_tool_path()),
+        log = quoted(&log),
+        starts = quoted(&starts)
+    );
+    let fx = repo_with(&checks);
+    git(fx.dir.path(), &["checkout", "-q", "-b", "feature"]);
+    fx.write("src.txt", "change\n");
+    git(fx.dir.path(), &["add", "-A"]);
+    git(fx.dir.path(), &["commit", "-q", "-m", "feature work"]);
+    let count = || std::fs::read_to_string(&starts).unwrap().lines().count();
+
+    let out = preci(&fx).args(["run", "--agent"]).assert().code(1);
+    let text = stdout_of(&out);
+    assert!(text.contains("BASE-FAILING"), "{text}");
+    assert!(text.contains("tests::rounds"), "{text}");
+    assert_eq!(count(), 3, "the run, a second try and the base");
+
+    let out = preci(&fx).args(["run", "--agent"]).assert().code(1);
+    let text = stdout_of(&out);
+    assert!(text.contains("BASE-FAILING"), "{text}");
+    assert_eq!(count(), 5, "the run and a second try, the base is known");
+
+    preci(&fx).args(["run", "--agent"]).assert().code(1);
+    assert_eq!(count(), 6, "it has failed in three runs");
+
+    // Each run adds one failure, not one for each try, so the second run above still tried again.
+    // From the third on the count is reached, and it stays at one start.
+    preci(&fx).args(["run", "--agent"]).assert().code(1);
+    assert_eq!(count(), 7, "and so it stays");
+}
+
 fn write_ci(fx: &FixtureRepo, script: &str) {
     write_program(
         fx.dir.path().join("bin/ci"),

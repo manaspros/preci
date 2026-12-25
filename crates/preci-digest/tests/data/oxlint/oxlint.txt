@@ -1,0 +1,2 @@
+src/a.js:2:11: warning eslint(no-debugger): `debugger` statement is not allowed help: Remove the debugger statement
+src/a.js:3:17: warning eslint(no-dupe-keys): Duplicate key 'x' help: Consider removing the duplicated key

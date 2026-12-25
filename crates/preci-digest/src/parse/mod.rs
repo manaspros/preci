@@ -1,8 +1,9 @@
 //! Parsers that turn a check's report (or, failing that, its log) into [`Failure`]s.
 //!
-//! [`parse`] tries the structured report first, then the check's text parser, and otherwise
-//! reports that nothing could be read (`structured: false`, no failures). Failures come back with
-//! `novelty = Unknown` and an empty fingerprint; the flaky/index layers fill those in.
+//! [`parse`] tries the structured report first, then the check's text parser, then every tool whose
+//! output [`text`] knows by its shape. Otherwise it reports that nothing could be read
+//! (`structured: false`, no failures). Failures come back with `novelty = Unknown` and an empty
+//! fingerprint; the flaky/index layers fill those in.
 //!
 //! # Conventions every parser follows
 //!
@@ -16,27 +17,42 @@
 //!   type checks (`no-unused-vars`, `TS2322`, `return-value`).
 //! - `tests_run` counts tests that actually ran (skipped ones are not counted).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
 use preci_core::config::{CheckKind, ParserKind, ReportFormat, ReportSpec};
 use preci_core::report::{Failure, Novelty};
 use regex::Regex;
 
+mod biome;
+mod cargo;
 mod eslint;
 mod golangci;
 mod gotest;
 mod jest;
+mod js_tests;
 mod junit;
 mod libtest;
+mod lint_lines;
+mod mocha;
 mod mypy;
+mod node_test;
+mod prettier;
 mod pytest;
+mod ran;
 mod ruff;
+mod runners;
 mod sarif;
+mod text;
 mod tsc;
+mod unittest;
+
+pub use ran::{RanTests, Seen, TestRun};
 
 /// Longest `detail` kept for one failure, in characters.
-const MAX_DETAIL_CHARS: usize = 4000;
+const MAX_DETAIL_CHARS: usize = 16_000;
 
 pub struct ParseInput<'a> {
     /// Name of the check the output belongs to.
@@ -56,6 +72,10 @@ pub struct Parsed {
     pub tests_run: Option<u32>,
     /// True when the failures came from a structured report rather than scraped text.
     pub structured: bool,
+    /// How many tests ran, by the report or by the text of the log.
+    pub counted: Option<u32>,
+    /// The tests that the report or the log names as run. Not every tool names the ones that pass.
+    pub tests: RanTests,
 }
 
 impl Parsed {
@@ -64,14 +84,20 @@ impl Parsed {
             failures: Vec::new(),
             tests_run: None,
             structured: false,
+            counted: None,
+            tests: RanTests::default(),
         }
     }
 }
 
 /// What a structured parser hands back; `parse_in` wraps it in [`Parsed`].
+#[derive(Default)]
 pub(crate) struct Report {
     pub failures: Vec<Failure>,
     pub tests_run: Option<u32>,
+    pub tests: Vec<TestRun>,
+    /// `failures` are findings that by themselves fail no run.
+    pub only_warnings: bool,
 }
 
 /// Parse a check's output, resolving absolute paths against the process's current directory.
@@ -85,11 +111,7 @@ pub fn parse(input: &ParseInput) -> Parsed {
 
 /// Like [`parse`], with the folder the check ran in given.
 pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
-    let cx = Cx {
-        check: input.check,
-        kind: input.kind,
-        root,
-    };
+    let cx = Cx::new(input.check, input.kind, root);
     if let Some((format, body)) = input.report
         && let Some(r) = parse_report(&cx, *format, body)
     {
@@ -97,6 +119,8 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
             failures: r.failures,
             tests_run: r.tests_run,
             structured: true,
+            counted: r.tests_run,
+            tests: RanTests::new(r.tests),
         };
     }
     if let Some(kind) = input.parser
@@ -106,9 +130,32 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
             failures: r.failures,
             tests_run: r.tests_run,
             structured: false,
+            counted: r.tests_run,
+            tests: RanTests::new(r.tests),
+        };
+    }
+    if let Some(log) = log_text(input.log) {
+        let mut r = text::parse(&cx, &log);
+        if r.only_warnings {
+            let beside = crate::fallback::beside(input.check, input.kind, &log, &r.failures);
+            r.failures.splice(0..0, beside);
+        }
+        return Parsed {
+            failures: r.failures,
+            tests_run: None,
+            structured: false,
+            counted: r.tests_run,
+            tests: RanTests::new(r.tests),
         };
     }
     Parsed::unreadable()
+}
+
+/// The end of a log as the text parsers read it: without colours, and of a line that a progress
+/// bar wrote again and again only the last state. Lines keep their numbers unless the log is cut.
+fn log_text(log: &Path) -> Option<String> {
+    let bytes = read_tail(log, MAX_TEXT_LOG_BYTES).ok()?;
+    Some(crate::output::clean(&bytes))
 }
 
 fn parse_report(cx: &Cx, format: ReportFormat, body: &[u8]) -> Option<Report> {
@@ -174,6 +221,28 @@ pub(crate) struct Cx<'a> {
     check: &'a str,
     kind: CheckKind,
     root: Option<&'a Path>,
+    /// The root as it stands in front of the check's own files in a text.
+    own: Vec<String>,
+    /// Absolute paths that were asked for before. Finding out about one can take a look at the disk.
+    paths: Mutex<HashMap<String, String>>,
+    /// The root without links.
+    real_root: OnceLock<Option<PathBuf>>,
+}
+
+/// For more absolute paths than this the disk isn't asked whether they lead into the root by a link.
+const MAX_LOOKS: usize = 100;
+
+impl<'a> Cx<'a> {
+    fn new(check: &'a str, kind: CheckKind, root: Option<&'a Path>) -> Cx<'a> {
+        Cx {
+            check,
+            kind,
+            root,
+            own: root.map(own_prefixes).unwrap_or_default(),
+            paths: Mutex::default(),
+            real_root: OnceLock::new(),
+        }
+    }
 }
 
 impl Cx<'_> {
@@ -187,7 +256,12 @@ impl Cx<'_> {
         extra_detail: Option<&str>,
         log_lines: Option<(u64, u64)>,
     ) -> Failure {
-        let (message, rest) = split_message(raw_message);
+        // The one place where control codes are taken out, of the message and of all under it.
+        let (message, rest) = split_message(&uncoded(raw_message));
+        let extra_detail = extra_detail.map(uncoded);
+        let extra_detail = extra_detail.as_deref().map(|d| own_paths(d, &self.own));
+        let extra_detail = extra_detail.as_deref();
+        let rest = rest.map(|r| own_paths(&r, &self.own).into_owned());
         let detail = match (rest, extra_detail) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
             (Some(a), None) => Some(a),
@@ -217,19 +291,44 @@ impl Cx<'_> {
     /// `/`-separated form of a path (or `file://` URI) a tool printed, relative to the check's
     /// folder when it is in it.
     pub(crate) fn path(&self, raw: &str) -> String {
-        relative_path(raw, self.root)
+        let raw = tidy_path(raw);
+        let absolute = raw.starts_with('/') || raw.as_bytes().get(1) == Some(&b':');
+        let Some(root) = self.root.filter(|_| absolute) else {
+            return raw;
+        };
+        if let Some(own) = preci_core::paths::strip_root_as_written(&raw, root) {
+            return own;
+        }
+        let real = self.real_root.get_or_init(|| root.canonicalize().ok());
+        let own = real
+            .as_deref()
+            .and_then(|real| preci_core::paths::strip_root_as_written(&raw, real));
+        if let Some(own) = own {
+            return own;
+        }
+        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = paths.get(&raw) {
+            return known.clone();
+        }
+        if paths.len() >= MAX_LOOKS {
+            return raw;
+        }
+        let path = preci_core::paths::strip_root(&raw, root).unwrap_or_else(|| raw.clone());
+        paths.insert(raw, path.clone());
+        path
     }
 }
 
-static ANSI: LazyLock<Regex> = LazyLock::new(|| {
-    // Real escapes, plus the `#x1B` spelling pytest's JUnit writer leaves when XML cannot hold
-    // the control character.
-    Regex::new(r"(?:\x1b|#x1B)\[[0-9;]*[A-Za-z]").expect("valid regex")
-});
+/// `s` without colour codes and other control sequences.
+fn uncoded(s: &str) -> Cow<'_, str> {
+    match s.contains('\x1b') || s.contains("#x1B") {
+        true => crate::fallback::ANSI.replace_all(s, ""),
+        false => Cow::Borrowed(s),
+    }
+}
 
-/// Remove colour codes and trim trailing whitespace on every line.
+/// Trim trailing whitespace on every line, and blank lines at both ends.
 fn clean(s: &str) -> String {
-    let s = ANSI.replace_all(s, "");
     s.lines()
         .map(str::trim_end)
         .collect::<Vec<_>>()
@@ -238,17 +337,43 @@ fn clean(s: &str) -> String {
         .to_string()
 }
 
+/// Keeps both ends of a long text: the error is at the start, the place in one's own code often at
+/// the end.
 fn cap(s: &str) -> String {
-    if s.chars().count() <= MAX_DETAIL_CHARS {
-        return s.to_string();
+    crate::budget::clip_middle(s, MAX_DETAIL_CHARS)
+}
+
+/// `text` with the paths of the check's own files as seen from its folder.
+fn own_paths<'t>(text: &'t str, prefixes: &[String]) -> Cow<'t, str> {
+    let mut text = Cow::Borrowed(text);
+    for prefix in prefixes {
+        if text.contains(prefix.as_str()) {
+            text = Cow::Owned(text.replace(prefix.as_str(), ""));
+        }
     }
-    let mut out: String = s.chars().take(MAX_DETAIL_CHARS).collect();
-    out.push('…');
-    out
+    text
+}
+
+/// The ways to write `root` in front of a file in it.
+fn own_prefixes(root: &Path) -> Vec<String> {
+    let root = root.to_string_lossy().replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    if root.len() < 4 {
+        return Vec::new();
+    }
+    let slash = if root.starts_with('/') { "" } else { "/" };
+    vec![
+        format!("file://{slash}{root}/"),
+        format!("{root}/"),
+        format!("{}\\", root.replace('/', "\\")),
+    ]
 }
 
 /// First non-empty line, and the remaining text if there is any.
 fn split_message(raw: &str) -> (String, Option<String>) {
+    if !raw.contains('\n') {
+        return (raw.trim().to_string(), None);
+    }
     let cleaned = clean(raw);
     let mut lines = cleaned.lines().skip_while(|l| l.trim().is_empty());
     let first = lines.next().unwrap_or("").trim().to_string();
@@ -288,8 +413,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Make `raw` relative to `root` when it is absolute and lives under it.
-pub(crate) fn relative_path(raw: &str, root: Option<&Path>) -> String {
+/// A path or `file://` URI with `/` and without `./` in front.
+fn tidy_path(raw: &str) -> String {
     let mut p = raw.trim().to_string();
     if let Some(rest) = p.strip_prefix("file://") {
         p = percent_decode(rest);
@@ -303,8 +428,7 @@ pub(crate) fn relative_path(raw: &str, root: Option<&Path>) -> String {
     while let Some(rest) = p.strip_prefix("./") {
         p = rest.to_string();
     }
-    root.and_then(|root| preci_core::paths::strip_root(&p, root))
-        .unwrap_or(p)
+    p
 }
 
 pub(crate) fn to_u32(n: u64) -> Option<u32> {
