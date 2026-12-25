@@ -1,5 +1,6 @@
 # preci checks this repo on the computer that pushes. GitHub runs only what that computer can't
 # (.github/workflows). A check runs when the push changes a file in its `paths`.
+# cargo-nextest makes the tests several times faster: `cargo install cargo-nextest --locked`.
 version: 1
 checks:
   # Formatting. `preci fix` repairs it.
@@ -11,10 +12,11 @@ checks:
   installers:
     kind: test
     shell: true
+    depends_on: [build]
     run: |
       sh -n install/install.sh
       sh -n site/install.sh
-      CARGO_TARGET_DIR=target/installers node --test packaging/test/installers.test.mjs packaging/test/release.test.mjs
+      CARGO_TARGET_DIR=target/preci-testkit node --test packaging/test/installers.test.mjs packaging/test/release.test.mjs
     paths: ["install/**", "site/install.*", "packaging/**", "packages/npm/**", "LICENSE", "Cargo.toml", ".github/workflows/*.yml"]
     timeout: 30m
   # A dead link, a page that the menu lacks, or a quoted message that preci no longer prints.
@@ -64,17 +66,36 @@ checks:
   msrv:
     kind: build
     run: ["cargo", "check", "--workspace", "--locked"]
-    env: { RUSTUP_TOOLCHAIN: "1.89" }
+    # Its own folder, so that it holds no lock that the tests wait for.
+    env: { RUSTUP_TOOLCHAIN: "1.89", CARGO_TARGET_DIR: target/msrv }
     depends_on: [clippy]
     paths: *rust
     timeout: 20m
 
+  # Builds what the tests and the checks after it run, so that none waits for another's build.
+  build:
+    kind: build
+    shell: true
+    run: |
+      if cargo nextest --version >/dev/null 2>&1; then
+        cargo nextest run --workspace --locked --no-run
+      else
+        cargo test --workspace --locked --no-run
+      fi
+      cargo build --locked -p preci-fake-tool
+      cargo build --locked -p preci-cli --bin preci --target-dir target/preci-testkit
+      cargo build --locked -p preci-server --bin preci-server --target-dir target/preci-testkit
+      cargo build --locked -p xtask --target-dir target/preci-testkit
+    depends_on: [clippy]
+    paths: *rust
+    timeout: 25m
+
   # The crates that start few processes.
   test-libs:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-core", "-p", "preci-digest", "-p", "preci-index", "-p", "preci-flaky", "-p", "preci-mcp", "-p", "preci-attest", "-p", "preci-evals", "-p", "preci-llm", "-p", "preci-when", "-p", "preci-client", "-p", "preci-stubs"]
-    depends_on: [clippy]
-    paths: ["crates/preci-{core,digest,index,flaky,mcp,attest,evals,llm,when,client}/**", "tests/stubs/**", "schemas/**", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+    run: ["sh", "tests/run.sh", "preci-core", "preci-digest", "preci-index", "preci-flaky", "preci-mcp", "preci-attest", "preci-evals", "preci-llm", "preci-when", "preci-client", "preci-stubs"]
+    depends_on: [build]
+    paths: ["crates/preci-{core,digest,index,flaky,mcp,attest,evals,llm,when,client}/**", "tests/stubs/**", "schemas/**", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "tests/run.sh"]
     timeout: 20m
   # The crates that run git and real tools.
   test-tools:
@@ -83,51 +104,51 @@ checks:
     # two tests of preci-runner fail. Until that is fixed the tests run without those variables.
     shell: true
     run: |
-      crates="-p preci-runner -p preci-discover -p preci-agents -p preci-guard -p preci-testkit -p preci-fake-tool"
-      cargo test --locked --no-run $crates
+      export PRECI_JOBS="${NEXTEST_TEST_THREADS:-}"
       unset CARGO_BUILD_JOBS RUST_TEST_THREADS NEXTEST_TEST_THREADS GOMAXPROCS PYTEST_XDIST_AUTO_NUM_WORKERS VITEST_MAX_WORKERS
-      cargo test --locked --no-fail-fast $crates
-    depends_on: [clippy]
-    paths: ["crates/preci-{runner,discover,agents,guard,testkit,fake-tool}/**", "examples/**"]
+      sh tests/run.sh preci-runner preci-discover preci-agents preci-guard preci-testkit preci-fake-tool
+    depends_on: [build]
+    paths: ["crates/preci-{runner,discover,agents,guard,testkit,fake-tool}/**", "examples/**", "tests/run.sh"]
     timeout: 30m
   test-server:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-server"]
-    depends_on: [clippy]
-    paths: ["crates/preci-server/**", "tests/stubs/**", "schemas/api.openapi.yaml", "wizard/dist/**"]
+    run: ["sh", "tests/run.sh", "preci-server"]
+    depends_on: [build]
+    paths: ["crates/preci-server/**", "tests/stubs/**", "schemas/api.openapi.yaml", "wizard/dist/**", "tests/run.sh"]
     timeout: 20m
   # The unit tests of the `preci` program, which every crate is part of.
   test-cli-unit:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--lib"]
-    depends_on: [clippy]
+    run: ["sh", "tests/run.sh", "--lib", "preci-cli"]
+    depends_on: [build]
     paths: *rust
     timeout: 20m
   # Its test files, more than 60 programs that start preci for real: too slow for every push.
   test-cli:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-cli", "--tests"]
-    depends_on: [clippy]
-    paths: ["crates/preci-cli/tests/**"]
+    run: ["sh", "tests/run.sh", "--tests", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/**", "tests/run.sh"]
     timeout: 45m
   # A repo, an agent and a push, from start to end.
   exit-tests:
     kind: test
-    run: ["cargo", "test", "--locked", "--no-fail-fast", "-p", "preci-e2e", "--", "--include-ignored"]
-    depends_on: [clippy]
-    paths: ["tests/e2e/**"]
+    run: ["sh", "tests/run.sh", "preci-e2e"]
+    depends_on: [build]
+    paths: ["tests/e2e/**", "tests/run.sh"]
     timeout: 45m
 
   # The generated reference is current, and the commands in the docs work as written.
   docs:
     kind: test
     shell: true
-    # The commands build preci with other features: their own folder, so the tests keep theirs.
+    # The commands build preci alone, with other features than the tests, where tests of other
+    # crates keep that build.
     run: |
-      CARGO_TARGET_DIR=target/docs-check cargo run --locked -p xtask -- docs --check --check-commands
-      cargo test --locked --no-fail-fast -p xtask
-    depends_on: [clippy]
-    paths: ["docs/**", "README.md", "CONTRIBUTING.md", "SECURITY.md", "xtask/**", "crates/**", "examples/**", "schemas/**", "templates/**", "tests/stubs/**", "wizard/dist/**", "**/Cargo.toml", "Cargo.lock"]
+      CARGO_TARGET_DIR=target/preci-testkit cargo run --locked -p xtask -- docs --check --check-commands
+      sh tests/run.sh xtask
+    depends_on: [build]
+    paths: ["docs/**", "README.md", "CONTRIBUTING.md", "SECURITY.md", "xtask/**", "crates/**", "examples/**", "schemas/**", "templates/**", "tests/stubs/**", "wizard/dist/**", "**/Cargo.toml", "Cargo.lock", "tests/run.sh"]
     timeout: 30m
 triggers: [push]
 mode: block
