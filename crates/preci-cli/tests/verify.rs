@@ -2285,7 +2285,8 @@ fn with_a_failing_call(at: usize, (mut cmd, input): (Command, String)) -> (Faili
 fn without_one_answer(cmd: impl Fn() -> (Command, String)) -> Vec<String> {
     let (git, run) = with_a_failing_call(0, cmd());
     let out = run.wait_with_output().unwrap();
-    let copies = |call: &String| call.contains("--no-replace-objects");
+    // It starts with a list of the commit's files.
+    let copies = |call: &String| call.contains("--full-tree");
     let asks = (1..)
         .map_while(|at| git.call(at))
         .take_while(|c| !copies(c));
