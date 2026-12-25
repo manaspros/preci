@@ -15,7 +15,7 @@
 //! `<config dir>/preci/trusted-commands.json` holds every approved set under the hash of its
 //! content. An entry whose content does not match its hash counts for nothing. The file is not
 //! tamper-proof: whoever can write it can also recompute a hash. What it keeps out is an agent
-//! that goes through preci, because approving needs a person at a terminal.
+//! that goes through preci, because approving needs a person (see [`crate::cmd::approve`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ use preci_core::repo_name::RepoName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::given::Via;
 use crate::resolve::Resolved;
 
 /// Commands of the approved config that need a person's consent.
@@ -269,7 +270,8 @@ pub(crate) fn quoted(text: &str) -> String {
     if !text.is_empty() && text.chars().all(safe) {
         text.to_string()
     } else {
-        format!("{text:?}")
+        // Some that only look blank are still in there.
+        crate::given::harmless(&format!("{text:?}"))
     }
 }
 
@@ -381,7 +383,9 @@ pub struct PendingSet {
     /// See [`Source::shared`].
     pub shared: Option<RepoName>,
     /// For each command, whether an earlier approval already had it.
-    known: Vec<bool>,
+    pub(crate) known: Vec<bool>,
+    /// What the newest approval had and nothing asked now is.
+    pub(crate) gone: Vec<Command>,
 }
 
 impl PendingSet {
@@ -442,7 +446,7 @@ impl Pending {
             }
         }
         text.push_str(
-            "Agents can't approve them. A person has to run this in a terminal: preci approve policy",
+            "An agent can't approve them, a person has to say yes. In Claude Code, call the MCP tool preci_waiting: they are asked there. Everywhere else, they run this in a terminal: preci approve policy",
         );
         text
     }
@@ -463,12 +467,15 @@ struct Entry {
     commands: Vec<Command>,
     how: How,
     at: String,
+    /// How the person said yes. Older approvals don't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<Via>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum How {
-    /// A person typed the code.
+    /// A person said yes.
     Person,
     /// The first set seen in a repo without an org.
     Baseline,
@@ -504,6 +511,33 @@ enum Standing {
     Pending(PendingSet),
 }
 
+/// The entries whose content fits their hash.
+fn valid(entries: Option<&BTreeMap<String, Value>>) -> Vec<Entry> {
+    let entries = entries.into_iter().flatten();
+    entries
+        .filter_map(|(hash, value)| {
+            let entry: Entry = serde_json::from_value(value.clone()).ok()?;
+            (canonical_hash(&entry.commands) == *hash).then_some(entry)
+        })
+        .collect()
+}
+
+/// When, how many commands and how, for each approval that counts in `repo`.
+pub(crate) fn given(repo: &Repo, shared: Option<&RepoName>) -> Vec<(String, usize, Via)> {
+    let Ok(Saved::Found(file)) = trust_file().map(|path| read_json::<TrustFile>(&path)) else {
+        return Vec::new();
+    };
+    let keys = [
+        Some(key_of(repo, None)),
+        shared.map(|s| key_of(repo, Some(s))),
+    ];
+    keys.into_iter()
+        .flatten()
+        .flat_map(|key| valid(file.repos.get(&key)))
+        .filter_map(|entry| Some((entry.at, entry.commands.len(), entry.via?)))
+        .collect()
+}
+
 fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     let commands = &source.commands;
     if commands.is_empty() {
@@ -518,14 +552,10 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     if entries.is_none() && source.baseline && !damaged && !file.lost_entries {
         return Ok(Standing::FirstSight);
     }
-    let valid: Vec<Vec<Command>> = entries
-        .into_iter()
-        .flatten()
-        .filter_map(|(hash, value)| {
-            let entry: Entry = serde_json::from_value(value.clone()).ok()?;
-            (canonical_hash(&entry.commands) == *hash).then_some(entry.commands)
-        })
-        .collect();
+    let valid = valid(entries);
+    let newest = valid.iter().max_by_key(|e| e.at.clone());
+    let newest = newest.map_or_else(Vec::new, |e| e.commands.clone());
+    let valid: Vec<Vec<Command>> = valid.into_iter().map(|e| e.commands).collect();
     // One set has to have them all: a person saw those together.
     let asked: Vec<&Command> = commands.iter().collect();
     if valid
@@ -546,11 +576,14 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         }
     }
     let known = matched(&seen, &asked);
+    let still = |old: &Command| asked.iter().any(|new| old.covers(new));
+    let gone = newest.into_iter().filter(|old| !still(old)).collect();
     Ok(Standing::Pending(PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
         shared: source.shared.clone(),
         known,
+        gone,
     }))
 }
 
@@ -571,7 +604,7 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
             Standing::Pending(set) => waiting.sets.push(set),
             Standing::FirstSight if about_to_run => {
                 // Without a place to write, the next run sees this repo for the first time again.
-                let _ = record(repo, None, source.commands.clone(), How::Baseline);
+                let _ = record(repo, None, source.commands.clone(), How::Baseline, None);
             }
             Standing::Approved | Standing::FirstSight => {}
         }
@@ -593,12 +626,13 @@ pub fn unapproved(repo: &Repo, r: &Resolved) -> Result<Vec<Vec<String>>> {
 }
 
 /// Remember `commands` as approved in this repo, or for a central repo. Only `preci approve policy` may pass
-/// [`How::Person`], after the person typed the code.
+/// [`How::Person`], after the person said yes.
 pub(crate) fn record(
     repo: &Repo,
     shared: Option<&RepoName>,
     commands: Vec<Command>,
     how: How,
+    via: Option<Via>,
 ) -> Result<()> {
     let path = trust_file()?;
     let failed = |e: std::io::Error| {
@@ -628,7 +662,12 @@ pub(crate) fn record(
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
     let hash = canonical_hash(&commands);
-    let entry = Entry { commands, how, at };
+    let entry = Entry {
+        commands,
+        how,
+        at,
+        via,
+    };
     sets.insert(hash, serde_json::to_value(entry)?);
     preci_core::atomic::write(&path, serde_json::to_vec_pretty(&file)?).map_err(failed)
 }
@@ -887,6 +926,7 @@ mod tests {
             from: "x".into(),
             shared: None,
             known: vec![false],
+            gone: Vec::new(),
         };
         let text = Pending { sets: vec![set] }.message();
         assert!(text.contains("$0.009") && text.contains("r.json"), "{text}");
@@ -916,6 +956,7 @@ mod tests {
                 from: "x".into(),
                 shared: None,
                 known,
+                gone: Vec::new(),
             }],
         };
         let text = p.message();

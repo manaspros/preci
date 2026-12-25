@@ -1,6 +1,6 @@
 //! preci's MCP server: JSON-RPC 2.0 over stdio, one message per line.
 //!
-//! The server knows the protocol and the seven tools; a [`Backend`] supplies the data. That keeps
+//! The server knows the protocol and the tools; a [`Backend`] supplies the data. That keeps
 //! this crate free of the run pipeline (`preci-cli` implements `Backend` and depends on us).
 //! See README.md for why the protocol layer is hand-written.
 //!
@@ -8,15 +8,17 @@
 //! one is running the reader still answers `ping` and honours `notifications/cancelled`, so a long
 //! `preci_wait` never makes the client think the server has hung.
 
+mod person;
 mod tools;
 
 use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use serde_json::{Value, json};
 
+pub use person::{Answer, Client, Nobody, Person, Reply};
 pub use tools::MAX_OUTPUT_CHARS;
 use tools::{CallError, call};
 
@@ -73,6 +75,20 @@ pub trait Backend {
         tests: &[String],
     ) -> Result<String, String>;
     fn history(&self, test: &str) -> Result<String, String>;
+    /// What waits for a person's yes, as the text that [`Backend::approve`] wants back.
+    fn waiting(&self, _what: &str, _person: &dyn Person) -> Result<String, String> {
+        Err("preci: nothing here can wait for a person.".into())
+    }
+    /// Ask `person` about `what`. `text` is what the window before this call showed them.
+    fn approve(
+        &self,
+        _what: &str,
+        _text: &str,
+        _again: bool,
+        _person: &dyn Person,
+    ) -> Result<String, String> {
+        Err("preci: nothing here can wait for a person.".into())
+    }
     /// Whether the `preci_ci` tool is offered: only with the part `ci` on.
     fn offers_ci(&self) -> bool {
         false
@@ -99,6 +115,11 @@ struct Shared {
     /// Set by the reader when input ends.
     eof: AtomicBool,
     cancelled: Mutex<Vec<Value>>,
+    /// Who is at the other end, once it said so.
+    client: Mutex<Option<Client>>,
+    /// The question that waits for an answer: its id, and where the answer goes.
+    asked: Mutex<Option<(String, mpsc::Sender<Value>)>>,
+    questions: AtomicU64,
 }
 
 impl Shared {
@@ -107,6 +128,9 @@ impl Shared {
             busy: AtomicBool::new(false),
             eof: AtomicBool::new(false),
             cancelled: Mutex::new(Vec::new()),
+            client: Mutex::new(None),
+            asked: Mutex::new(None),
+            questions: AtomicU64::new(0),
         }
     }
 
@@ -122,6 +146,15 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|c| c != id);
+    }
+
+    /// Whether `msg` is the answer to the question that waits. Then it goes there.
+    fn take_answer(&self, msg: &Value) -> bool {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let is_it = |(id, _): &mut (String, _)| msg.get("id").and_then(Value::as_str) == Some(id);
+        asked
+            .take_if(is_it)
+            .is_some_and(|(_, answer)| answer.send(msg.clone()).is_ok())
     }
 
     fn was_cancelled(&self, id: &Value) -> bool {
@@ -190,7 +223,7 @@ pub fn serve(
         for item in &rx {
             let response = match item {
                 Item::Bad(why) => Some(error(Value::Null, PARSE_ERROR, why)),
-                Item::Message(msg) => handle(backend, &shared, &msg),
+                Item::Message(msg) => handle(backend, &shared, &msg, &send),
             };
             if let Some(r) = response
                 && let Err(e) = send(&r)
@@ -220,6 +253,7 @@ fn intercept(
             }
             Ok(true)
         }
+        None if shared.take_answer(msg) => Ok(true),
         Some("ping") if shared.busy.load(Ordering::SeqCst) => {
             if let Some(id) = msg.get("id") {
                 send(&json!({"jsonrpc":"2.0","id":id,"result":{}}))?;
@@ -230,7 +264,12 @@ fn intercept(
     }
 }
 
-fn handle(backend: &dyn Backend, shared: &Shared, msg: &Value) -> Option<Value> {
+fn handle(
+    backend: &dyn Backend,
+    shared: &Shared,
+    msg: &Value,
+    send: person::Out<'_>,
+) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(error(
             Value::Null,
@@ -240,7 +279,7 @@ fn handle(backend: &dyn Backend, shared: &Shared, msg: &Value) -> Option<Value> 
     };
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         if obj.contains_key("result") || obj.contains_key("error") {
-            // A response to something we sent (we send nothing): nothing to answer.
+            // A response to a question that waits no longer.
             return None;
         }
         return obj.get("id").map(|id| {
@@ -258,7 +297,7 @@ fn handle(backend: &dyn Backend, shared: &Shared, msg: &Value) -> Option<Value> 
     let outcome = if shared.was_cancelled(&id) {
         None
     } else {
-        Some(dispatch(backend, shared, &id, method, &params))
+        Some(dispatch(backend, shared, &id, method, &params, send))
     };
     shared.busy.store(false, Ordering::SeqCst);
     // A cancelled request gets no response.
@@ -277,9 +316,14 @@ fn dispatch(
     id: &Value,
     method: &str,
     params: &Value,
+    send: person::Out<'_>,
 ) -> Result<Value, (i64, String)> {
     match method {
-        "initialize" => Ok(initialize(params)),
+        "initialize" => {
+            let client = Client::of(params);
+            *shared.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
+            Ok(initialize(params))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools::list(backend.offers_ci())})),
         "tools/call" => {
@@ -294,7 +338,12 @@ fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let cancel = Cancel { shared, id };
-            match call(backend, name, &args, &cancel) {
+            let person = person::AtTheClient {
+                shared,
+                cancel: &cancel,
+                send,
+            };
+            match call(backend, name, &args, &cancel, &person) {
                 Ok(out) => Ok(json!({
                     "content": [{"type":"text","text":out.text}],
                     "isError": out.is_error,

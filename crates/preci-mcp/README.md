@@ -9,7 +9,7 @@ It handles `initialize` (protocol version negotiation across 2025-11-25, 2025-06
 `rmcp` 3.16.0 was the current release when this was written. We did not use it:
 
 - The design doc says the Rust MCP SDK has broken compatibility often, and offers pinning or hand-rolling the small stdio layer as the two options.
-- We need four methods and seven tools. That is about 150 lines, with no macro layer, no async runtime and no `schemars` version to keep in step with the rest of the workspace.
+- We need five methods and a few tools. That is about 150 lines, with no macro layer, no async runtime and no `schemars` version to keep in step with the rest of the workspace.
 - `serve` takes a plain `BufRead` and `Write`, so the protocol tests run in memory with a fake `Backend`.
 
 Revisit this if we need resources, prompts, streaming or progress notifications.

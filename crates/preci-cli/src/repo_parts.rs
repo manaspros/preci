@@ -197,7 +197,7 @@ pub(crate) fn add_shared(name: Option<&str>, dry_run: bool) -> PartOutcome {
             diff,
             dry_run,
             format!(
-                "preci: {CONFIG} now names the shared checks of {shown}. They count once that is merged to the default branch: run `preci propose`. On the first run, a person agrees to their commands with `preci approve policy`. Undo it with `preci remove shared`."
+                "preci: {CONFIG} now names the shared checks of {shown}. They count once that is merged to the default branch: run `preci propose`. On the first run, a person agrees to their commands: in Claude Code in the session, everywhere else with `preci approve policy`. Undo it with `preci remove shared`."
             ),
             &format!("preci add shared {shown}"),
         );

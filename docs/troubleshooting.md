@@ -38,13 +38,13 @@ what and why:
 preci explain r_1a2b3c4d
 ```
 
-Undo the change. If it is right as it is, a **person** runs `preci approve r_1a2b3c4d` in a terminal. An
-agent can't do that. See [Test guard](concepts.md#test-guard).
+Undo the change. If it is right as it is, a **person** has to [say yes](agents/saying-yes.md): in Claude Code
+in the session, everywhere else with `preci approve r_1a2b3c4d` in a terminal. See [Test guard](concepts.md#test-guard).
 
 ### `nothing ran, because a person has not approved these commands on this computer yet`
 
 The commands come from shared checks, an org's policy, or a change to `.preci.yml` that somebody merged. Nobody at this
-computer has seen them yet. Run this in a terminal:
+computer has seen them yet. In Claude Code, tell your agent to have you asked. Everywhere else, run this in a terminal:
 
 ```sh
 preci approve policy
@@ -52,7 +52,7 @@ preci approve policy
 
 It lists the commands. If you trust them, type the code that it shows, then push again.
 
-An agent gets `needs a human at a terminal` and has to ask you. If you get it yourself, a variable that
+An agent gets `needs a person's yes`, and the message says how it can have you asked. If you get it yourself, a variable that
 coding agents set, such as `AGENT`, is set in your terminal. The message names it. Open a terminal that no
 agent started, or unset the variable there.
 
@@ -296,7 +296,7 @@ git ls-remote https://github.com/acme/ci-checks
 ### `The history of <repo> is not the one this computer knows`
 
 Someone rewrote the central repo, or another repo has taken its name. preci keeps the old version. Ask the
-people who own it. If the new one is right, a person runs `preci approve policy`.
+people who own it. If the new one is right, a person [says yes](agents/saying-yes.md).
 
 ## Signoff
 
