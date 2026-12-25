@@ -241,7 +241,7 @@ impl World {
         let hook = self.bare.path().join("hooks/pre-receive");
         if yes {
             fs::create_dir_all(hook.parent().unwrap()).unwrap();
-            preci_testkit::write_program(&hook, "#!/bin/sh\nexit 1\n".to_string());
+            preci_testkit::write_program(&hook, "#!/bin/sh\nexit 1\n");
         } else {
             fs::remove_file(hook).unwrap();
         }
