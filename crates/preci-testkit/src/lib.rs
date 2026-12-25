@@ -612,7 +612,7 @@ pub fn hold(path: &Path) -> Held {
     {
         use std::os::unix::fs::PermissionsExt;
         let was = fs::metadata(path).unwrap().permissions();
-        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o0)).unwrap();
         Held {
             was: (path.to_path_buf(), was),
         }
