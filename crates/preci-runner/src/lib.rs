@@ -344,7 +344,8 @@ fn log_path(plan: &ExecPlan, check: &str) -> PathBuf {
     }
 }
 
-fn safe_name(check: &str) -> String {
+/// A check's name as the name of a file or folder.
+pub fn safe_name(check: &str) -> String {
     check
         .chars()
         .map(|c| match c {

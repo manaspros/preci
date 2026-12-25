@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use preci_core::git::Repo;
+use preci_core::git::{Line, Moved, Repo};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -392,13 +392,39 @@ fn a_line_is_followed_back_to_the_commit() {
     // Two before, `2` edited, `4` gone, one more at the end. Not staged.
     let now = lines(&["a", "b", "1", "-- x", "3", "5", "6", "7"]);
     std::fs::write(dir.join("a [1].txt"), now).unwrap();
-    std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+    // The end of the last line and the kind of the line ends are no change.
+    std::fs::write(dir.join("same.txt"), "x\r\n").unwrap();
     let repo = Repo::discover(dir).unwrap().unwrap();
-    let files = ["a [1].txt", "same.txt", "new.txt"].map(String::from);
+    let files = ["a [1].txt", "same.txt"].map(String::from);
     let moved = repo.moved_lines("HEAD", &files.into()).unwrap();
-    let before: Vec<Option<u32>> = (1..=8).map(|l| moved["a [1].txt"].before(l)).collect();
-    let expected = [None, None, Some(1), None, Some(3), Some(5), Some(6), None];
-    assert_eq!(before, expected);
-    assert_eq!(moved["same.txt"].before(1), Some(1));
-    assert_eq!(moved["new.txt"].before(1), None);
+    let lines: Vec<Line> = (1..=8).map(|l| moved["a [1].txt"].line(l)).collect();
+    // `1` and `3` stand alone between two changes, so nothing shows that they are the old ones.
+    let (w, u) = (Line::Written, Line::Unsure);
+    let expected = [w, w, u, w, u, Line::Was(5), Line::Was(6), w];
+    assert_eq!(lines, expected);
+    assert_eq!(moved["same.txt"].line(1), Line::Was(1));
+    std::fs::write(dir.join("same.txt"), "x\ry\n").unwrap();
+    let moved = repo
+        .moved_lines("HEAD", &["same.txt".to_string()].into())
+        .unwrap();
+    assert_eq!(moved["same.txt"], Moved::OtherLineEnds);
+}
+
+#[test]
+fn a_file_under_a_new_name_is_found_when_nothing_in_it_changed() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "four\nfive\nsix\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "files"]);
+    git(dir, &["mv", "a.txt", "c.txt"]);
+    git(dir, &["mv", "b.txt", "d.txt"]);
+    std::fs::write(dir.join("d.txt"), "four\nfive\nseven\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["config", "diff.renames", "false"]);
+    let repo = Repo::discover(dir).unwrap().unwrap();
+    let renamed = repo.renamed("HEAD").unwrap();
+    let expected = [("c.txt".to_string(), "a.txt".to_string())];
+    assert_eq!(renamed.into_iter().collect::<Vec<_>>(), expected);
 }

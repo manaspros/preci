@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use preci_testkit::{FixtureRepo, fixture, preci_command, sandboxed};
+use preci_testkit::{FixtureRepo, fixture, preci_command, sandboxed, write_program};
 use serde_json::{Value, json};
 
 const AGENT_ENV: [&str; 5] = [
@@ -45,7 +45,8 @@ const what = args.find((a) => !a.startsWith("-")).replace(/^\.$/, "all");
 const out = args.find((a) => a.startsWith("--output-file=")).slice("--output-file=".length);
 const lines = fs.readFileSync(what + ".lint", "utf8").split("\n").filter(Boolean);
 const report = lines.map((l) => l.split("|")).map(([file, line, ruleId, message]) => ({
-  filePath: path.resolve(file),
+  // As node answers on macOS: with the links of the folder it was started in followed.
+  filePath: path.resolve(fs.realpathSync(process.cwd()), file),
   messages: [{ ruleId, severity: 2, message, ...(line && { line: Number(line), column: 1 }) }],
 }));
 fs.appendFileSync(process.env.COUNT + ".reports", path.resolve(out) + "\n");
@@ -78,6 +79,9 @@ fn text(out: &Output) -> String {
 struct World {
     fx: FixtureRepo,
     outside: tempfile::TempDir,
+    /// Where preci is started and where it keeps its state, when that is not by way of `dir` and
+    /// `outside`.
+    by: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl World {
@@ -86,6 +90,7 @@ impl World {
         let w = World {
             fx: fixture("empty"),
             outside: tempfile::tempdir().unwrap(),
+            by: None,
         };
         w.fx.write(
             ".preci.yml",
@@ -95,6 +100,8 @@ impl World {
         for config in ["tsconfig.json", "other.json"] {
             w.fx.write(config, CONFIG);
         }
+        // The file of [`OLD`]: a finding counts for the base only in a file that is there.
+        w.fx.write("src/a.ts", "const a = 1;\n");
         for (name, text) in files {
             w.fx.write(name, text);
         }
@@ -120,13 +127,7 @@ impl World {
             let shim = format!(
                 "#!/bin/sh\nexec node \"$(dirname \"$0\")/../{package}/bin/{name}\" \"$@\"\n"
             );
-            self.fx.write(&format!("node_modules/.bin/{name}"), &shim);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let shim = self.dir().join(format!("node_modules/.bin/{name}"));
-                std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            write_program(self.dir().join(format!("node_modules/.bin/{name}")), shim);
         }
     }
 
@@ -158,8 +159,11 @@ impl World {
     fn preci(&self, args: &[&str]) -> Command {
         let mut cmd = preci_command();
         cmd.args(args)
-            .current_dir(self.dir())
-            .env("PRECI_CONFIG_DIR", self.outside.path())
+            .current_dir(self.by.as_ref().map_or(self.dir(), |by| &by.0))
+            .env(
+                "PRECI_CONFIG_DIR",
+                self.by.as_ref().map_or(self.outside.path(), |by| &by.1),
+            )
             .env(
                 "COUNT",
                 self.outside
@@ -207,7 +211,7 @@ impl World {
     fn push_with(&self, expected: i32, envs: &[(&str, &str)]) -> String {
         let payload = json!({
             "tool_name": "Bash", "tool_input": {"command": "git push"},
-            "cwd": self.dir().to_string_lossy(),
+            "cwd": self.by.as_ref().map_or(self.dir(), |by| &by.0).to_string_lossy(),
         });
         let args = ["hook", "claude", "pre-tool-use"];
         let out = self.hook_with(&args, &payload.to_string(), envs);
@@ -403,16 +407,9 @@ fn whatever_differs_on_the_base_holds_the_push() {
     proves_nothing(&w, "`gen`");
 }
 
-/// The base would read the package as this change has it.
-#[test]
-fn a_package_of_the_repo_itself_proves_nothing() {
-    let w = World::new(
-        TYPES,
-        &[("tsconfig.txt", OLD), ("packages/lib/index.ts", "")],
-    );
-    let link = w.dir().join("node_modules/@me/lib");
+/// A link to the folder `target`: a junction on Windows, which needs no rights.
+fn link(link: &Path, target: &Path) {
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    let target = w.dir().join("packages/lib");
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
@@ -420,11 +417,24 @@ fn a_package_of_the_repo_itself_proves_nothing() {
         let native = |p: &Path| -> std::path::PathBuf { p.components().collect() };
         let out = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .args([native(&link), native(&target)])
+            .args([native(link), native(target)])
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", text(&out));
     }
+}
+
+/// The base would read the package as this change has it.
+#[test]
+fn a_package_of_the_repo_itself_proves_nothing() {
+    let w = World::new(
+        TYPES,
+        &[("tsconfig.txt", OLD), ("packages/lib/index.ts", "")],
+    );
+    link(
+        &w.dir().join("node_modules/@me/lib"),
+        &w.dir().join("packages/lib"),
+    );
     proves_nothing(&w, "@me/lib");
 }
 
@@ -679,10 +689,11 @@ fn at_the_limit_an_old_failure_is_known_to_be_old() {
     assert!(!said.contains("Fix the other problems"), "{said}");
 }
 
-/// A second push of the same commit waits for the first one, and takes what that one knows by then.
+/// A file can still change while the checks run, so the answer of the base counts for nobody until
+/// the run has looked at the end. A second push of the same commit that can't wait is held.
 #[cfg(debug_assertions)]
 #[test]
-fn at_the_limit_an_old_failure_of_the_other_run_is_old_too() {
+fn an_old_failure_is_not_called_old_before_the_run_is_over() {
     let slow = "  slow: { run: [node, -e, \"setTimeout(() => {}, 600000)\"], kind: test }\n";
     let w = World::new(&format!("{TYPES}{slow}"), &[("tsconfig.txt", OLD)]);
     let payload = json!({
@@ -699,25 +710,27 @@ fn at_the_limit_an_old_failure_of_the_other_run_is_old_too() {
     let mut pipe = first.stdin.take().unwrap();
     pipe.write_all(payload.to_string().as_bytes()).unwrap();
     drop(pipe);
-    // The first one has to have the answer of the base, however busy the computer is.
-    let runs = w.dir().join(".git/preci/runs");
-    let knows = || {
-        let mut all = std::fs::read_dir(&runs).into_iter().flatten().flatten();
-        all.any(|run| {
-            std::fs::read_to_string(run.path().join("finished.txt"))
-                .is_ok_and(|text| text.contains("old\ttypes"))
-        })
-    };
+    // The answer of the base is saved as soon as there is one.
+    let answers = w.dir().join(".git/preci/cache/base");
+    let answered = || std::fs::read_dir(&answers).is_ok_and(|mut all| all.next().is_some());
     let start = std::time::Instant::now();
-    while !knows() && start.elapsed().as_secs() < 180 {
+    while !answered() && start.elapsed().as_secs() < 180 {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let asked = w.runs();
-    let said = w.push_with(GOES, &[("PRECI_TEST_PUSH_LIMIT", "15s")]);
+    let had_an_answer = answered();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let runs = std::fs::read_dir(w.dir().join(".git/preci/runs")).unwrap();
+    let noted: String = runs
+        .flatten()
+        .filter_map(|run| std::fs::read_to_string(run.path().join("finished.txt")).ok())
+        .collect();
+    let said = w.push_with(HELD, &[("PRECI_TEST_PUSH_LIMIT", "15s")]);
     first.kill().unwrap();
     first.wait().unwrap();
-    assert_eq!(asked, 2, "the base was asked while the slow check ran");
-    assert!(said.contains("Not finished: types, slow."), "{said}");
+    assert!(had_an_answer, "the base was asked while the slow check ran");
+    assert!(noted.contains("failed\ttypes"), "{noted}");
+    assert!(!noted.contains("old\ttypes"), "{noted}");
+    assert!(!said.contains("already broken"), "{said}");
 }
 
 /// Somebody can run `git add` at any time, and it fails while another git holds the lock.
@@ -736,4 +749,325 @@ fn a_push_never_writes_the_index() {
     assert!(!said.contains("not in this push"), "{said}");
     assert!(w.git_push().status.success());
     assert!(before == index());
+}
+
+/// A finding of the ESLint stand-in.
+fn found(file: &str, line: u32, rule: &str) -> String {
+    format!("{file}|{line}|{rule}|the {rule} message.\n")
+}
+
+/// `before` is on the base with the findings `old`. The push makes `after` of it, and the tool finds
+/// `now` then. Each diff algorithm that a person can set.
+#[track_caller]
+fn push_of(before: &str, old: &str, after: &str, now: &str, expected: i32) {
+    for algorithm in ["myers", "minimal", "patience", "histogram"] {
+        let w = World::new(LINT, &[("all.lint", old), ("src/a.py", before)]);
+        w.git(&["config", "diff.algorithm", algorithm]);
+        w.fx.write("src/a.py", after);
+        w.change("all.lint", now);
+        let said = w.push(expected);
+        assert_eq!(
+            said.contains("already broken"),
+            expected == GOES,
+            "{algorithm}: {said}"
+        );
+    }
+}
+
+/// The diff can give the new code the lines of the repaired one.
+#[test]
+fn a_repaired_finding_does_not_vouch_for_a_copy_of_its_code() {
+    let f = "def f():\n    try:\n        print(1)\n    except:\n        pass\n";
+    let repaired = f.replace("except:", "except ValueError:");
+    let g = f.replace("f()", "g()").replace("print(1)", "print(2)");
+    let old = found("src/a.py", 4, "E722");
+    let behind = format!("{repaired}\n\n{g}");
+    push_of(f, &old, &behind, &found("src/a.py", 11, "E722"), HELD);
+    let before = format!("{g}\n\n{repaired}");
+    push_of(f, &old, &before, &found("src/a.py", 4, "E722"), HELD);
+
+    let users = "def load_users():\n    try:\n        return read(\"users\")\n    except OSError as e:\n        return []\n";
+    let repaired = users.replace(" as e:", ":");
+    let orders = users.replace("users", "orders");
+    let old = found("src/a.py", 4, "F841");
+    let behind = format!("{repaired}\n\n{orders}");
+    push_of(users, &old, &behind, &found("src/a.py", 11, "F841"), HELD);
+    let before = format!("{orders}\n\n{repaired}");
+    push_of(users, &old, &before, &found("src/a.py", 4, "F841"), HELD);
+}
+
+const SERVICE: &str = r#"import json
+import os
+import logging
+
+log = logging.getLogger(__name__)
+
+
+def load(path):
+    with open(path) as handle:
+        return json.load(handle)
+
+
+def save(path, data):
+    try:
+        with open(path, "w") as handle:
+            json.dump(data, handle)
+    except:
+        log.warning("could not save %s", path)
+
+
+def names(data):
+    return sorted(data)
+"#;
+
+const ROUTES: &str = r#"const express = require("express");
+const users = require("./users");
+
+const router = express.Router();
+
+router.get("/users", async (req, res) => {
+  const all = await users.all();
+  res.json(all);
+});
+
+router.post("/users", async (req, res) => {
+  var created = await users.create(req.body);
+  res.status(201).json(created);
+});
+
+router.delete("/users/:id", async (req, res) => {
+  await users.remove(req.params.id);
+  res.status(204).end();
+});
+
+module.exports = router;
+"#;
+
+const CART: &str = r#"export interface Item {
+  id: string;
+  price: number;
+}
+
+export class Cart {
+  private items: Item[] = [];
+
+  add(item: Item): void {
+    this.items.push(item);
+  }
+
+  total(): number {
+    let sum: any = 0;
+    for (const item of this.items) {
+      sum += item.price;
+    }
+    return sum;
+  }
+
+  clear(): void {
+    this.items = [];
+  }
+}
+"#;
+
+/// Old lint in a file that somebody works on must not hold the push.
+#[test]
+fn an_old_finding_still_only_warns_when_the_code_around_it_changes() {
+    // The unused import and the bare except.
+    let old = found("src/a.py", 2, "F401") + &found("src/a.py", 17, "E722");
+    // A line added above, and the function after the finding changed.
+    let after = SERVICE
+        .replace("import json\n", "import csv\nimport json\n")
+        .replace("sorted(data)", "sorted(data, key=str.lower)");
+    let now = found("src/a.py", 3, "F401") + &found("src/a.py", 18, "E722");
+    push_of(SERVICE, &old, &after, &now, GOES);
+
+    let old = found("src/a.py", 12, "no-var");
+    // The route before it got two lines more, the one after it one.
+    let after = ROUTES
+        .replace(
+            "  const all = await users.all();\n",
+            "  const page = Number(req.query.page || 1);\n  const all = await users.all(page);\n  res.set(\"x-page\", page);\n",
+        )
+        .replace("  res.status(204).end();", "  log(req.params.id);\n  res.status(204).end();");
+    push_of(ROUTES, &old, &after, &found("src/a.py", 14, "no-var"), GOES);
+
+    let old = found("src/a.py", 14, "no-explicit-any");
+    // An import above, and the functions before and after it changed.
+    let after = format!("import {{ round }} from \"./money\";\n\n{CART}")
+        .replace("this.items.push(item);", "this.items.push({ ...item });")
+        .replace("this.items = [];\n  }\n}", "this.items.length = 0;\n  }\n}");
+    push_of(
+        CART,
+        &old,
+        &after,
+        &found("src/a.py", 16, "no-explicit-any"),
+        GOES,
+    );
+    // Lines taken away above.
+    let after = CART.replace("  id: string;\n", "");
+    push_of(
+        CART,
+        &old,
+        &after,
+        &found("src/a.py", 13, "no-explicit-any"),
+        GOES,
+    );
+}
+
+/// ESLint and Ruff end a line at a lone CR, U+2028 and U+2029, and git doesn't, so the numbers of
+/// the two are not the same lines.
+#[test]
+fn other_line_ends_in_a_touched_file_prove_nothing() {
+    for end in ["\r", "\u{2028}", "\u{2029}"] {
+        let code = format!("a = 1{end}b = 2\nc = 3\nd = 4\n");
+        let w = World::new(
+            LINT,
+            &[
+                ("all.lint", &found("src/a.py", 3, "E1")),
+                ("src/a.py", &code),
+            ],
+        );
+        w.push(GOES);
+        w.change("src/a.py", &format!("{code}e = 5\n"));
+        proves_nothing(&w, "line ends");
+    }
+}
+
+/// The added line end makes git call the last line changed.
+#[test]
+fn a_line_added_after_a_finding_on_the_last_line_keeps_it_old() {
+    let code = "a = 1\nb = 2\nprint(c)";
+    let old = found("src/a.py", 3, "F821");
+    push_of(code, &old, &format!("{code}\nd = 4\n"), &old, GOES);
+}
+
+/// What the tool calls `SRC/a.py` or a link is not known to be what git calls so.
+#[test]
+fn a_finding_in_no_file_of_the_base_under_that_name_proves_nothing() {
+    let old = found("SRC/a.py", 1, "E1");
+    let w = World::new(LINT, &[("all.lint", &old), ("src/a.py", "a = 1\nb = 2\n")]);
+    proves_nothing(&w, "SRC/a.py");
+
+    // A link, whose target can change while git names only the target.
+    let old = found("link.py", 1, "E1");
+    let w = World::new(LINT, &[("all.lint", &old)]);
+    w.git(&["checkout", "-q", "main"]);
+    w.fx.write("target", "src/a.py");
+    let id = sandboxed("git")
+        .arg("-C")
+        .arg(w.dir())
+        .args(["hash-object", "-w", "target"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(id.stdout).unwrap();
+    let info = format!("120000,{},link.py", id.trim());
+    std::fs::remove_file(w.dir().join("target")).unwrap();
+    std::fs::write(w.dir().join("link.py"), "src/a.py").unwrap();
+    w.git(&["config", "core.symlinks", "false"]);
+    w.git(&["update-index", "--add", "--cacheinfo", &info]);
+    w.git(&["commit", "-q", "-m", "link"]);
+    w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    w.git(&["checkout", "-q", "-b", "other"]);
+    w.change("work.txt", "work\n");
+    proves_nothing(&w, "link.py");
+}
+
+#[test]
+fn a_renamed_file_keeps_its_old_findings() {
+    let code = "a = 1\nb = c\nd = 4\n";
+    let old = found("src/a.py", 2, "F821");
+    let w = World::new(LINT, &[("all.lint", &old), ("src/a.py", code)]);
+    w.git(&["mv", "src/a.py", "src/b.py"]);
+    w.change("all.lint", &found("src/b.py", 2, "F821"));
+    w.push(GOES);
+    // One more on another line is new there too.
+    w.change(
+        "all.lint",
+        &(found("src/b.py", 2, "F821") + &found("src/b.py", 3, "F821")),
+    );
+    w.push(HELD);
+}
+
+/// The folders of a run are named after the check, and `:` can't be in a name on Windows.
+#[test]
+fn a_check_with_a_colon_in_its_name_can_be_old() {
+    let checks = TYPES.replace("types:", "\"types:all\":");
+    let w = World::new(&checks, &[("tsconfig.txt", OLD)]);
+    w.push(GOES);
+}
+
+/// `prettier --check .` reads every file of the folder that nothing ignores, also a report that
+/// another check is writing. It doesn't read `.git/info/exclude`.
+#[test]
+fn the_reports_that_preci_asks_for_are_not_in_the_folder() {
+    let w = World::new(LINT, &[("all.lint", "")]);
+    w.change("all.lint", &found("src/a.py", 1, "E1"));
+    w.push(HELD);
+    let reports = std::fs::read_to_string(w.outside.path().join("count.reports")).unwrap();
+    let dir = w.dir().canonicalize().unwrap();
+    for report in reports.lines() {
+        let mut at = Path::new(report).parent().unwrap();
+        // The report itself is gone by now, and so may be its folders.
+        while !at.exists() {
+            at = at.parent().unwrap();
+        }
+        let inside = at.canonicalize().unwrap();
+        let inside = inside.strip_prefix(&dir);
+        assert!(inside.map_or(true, |at| at.starts_with(".git")), "{report}");
+    }
+}
+
+#[test]
+fn a_notebook_finding_names_a_line_of_a_cell_and_not_of_the_file() {
+    let ruff = sandboxed("ruff").arg("--version").output();
+    if !ruff.is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: ruff is not installed");
+        return;
+    }
+    let cell = |code: &[&str]| {
+        json!({"cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [],
+               "source": code.iter().map(|l| format!("{l}\n")).collect::<Vec<_>>()})
+    };
+    let notebook = |cells: &[Value]| {
+        let all = json!({"cells": cells, "metadata": {}, "nbformat": 4, "nbformat_minor": 5});
+        format!("{}\n", serde_json::to_string_pretty(&all).unwrap())
+    };
+    let bad = ["try:", "    print(1)", "", "except:", "    pass"];
+    let good = ["try:", "    print(1)", "", "except ValueError:", "    pass"];
+    let first = ["x = 1", "y = 2", "z = 3"];
+    let checks = "  py: { run: [ruff, check, .], kind: lint }\n";
+    let w = World::new(
+        checks,
+        &[("n.ipynb", &notebook(&[cell(&bad), cell(&first)]))],
+    );
+    w.push(GOES);
+    let cells = [cell(&good), cell(&first), cell(&bad)];
+    w.change("n.ipynb", &notebook(&cells));
+    proves_nothing(&w, "names no line");
+}
+
+/// Such as `/var` on macOS: the tool answers with the real path, and preci may know the folder by
+/// the way through the link.
+#[test]
+fn an_old_finding_is_old_when_folders_are_reached_through_a_link() {
+    let old = found("src/a.py", 1, "E1");
+    for (repo_by_link, state_by_link) in [(false, true), (true, false)] {
+        let mut w = World::new(LINT, &[("all.lint", &old), ("src/a.py", "a = 1\nb = 2\n")]);
+        let links = tempfile::tempdir().unwrap();
+        let state = links.path().join("state");
+        let repo = links.path().join("repo");
+        link(&state, w.outside.path());
+        link(&repo, w.dir());
+        let repo = match repo_by_link {
+            true => repo,
+            false => w.dir().to_path_buf(),
+        };
+        let state = match state_by_link {
+            true => state,
+            false => w.outside.path().to_path_buf(),
+        };
+        w.by = Some((repo, state));
+        let said = w.push(GOES);
+        assert!(said.contains("already broken"), "{said}");
+    }
 }

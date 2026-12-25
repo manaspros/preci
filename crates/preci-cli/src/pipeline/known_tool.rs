@@ -18,6 +18,8 @@ pub(crate) struct Finding {
     /// From the root of the repo, with `/`.
     pub file: String,
     pub line: Option<u32>,
+    /// `line` counts in a part of the file only.
+    pub in_cell: bool,
     /// The rule and the whole message.
     pub what: String,
 }
@@ -465,11 +467,24 @@ impl Output<'_> {
         let file = in_repo(self.root, &self.cwd.join(file).to_string_lossy())
             .ok_or_else(|| format!("it found something outside of the repo, in {file}"))?;
         // The folder of the run is no part of the message.
-        let root = self.root.to_string_lossy();
-        let what = [root.replace('\\', "/"), root.replace('/', "\\")]
+        let real = self.root.canonicalize().ok();
+        let mut forms: Vec<String> = Vec::new();
+        for root in [Some(self.root.to_path_buf()), real].into_iter().flatten() {
+            let root = root.to_string_lossy();
+            let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
+            forms.extend([root.replace('\\', "/"), root.replace('/', "\\")]);
+        }
+        // The longer one first: one can be a part of the other.
+        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+        let what = forms
             .iter()
             .fold(what, |what, root| what.replace(root.as_str(), ""));
-        Ok(Finding { file, line, what })
+        Ok(Finding {
+            file,
+            line,
+            what,
+            in_cell: false,
+        })
     }
 
     /// The report, for a tool that then prints nothing.
@@ -488,8 +503,17 @@ impl Output<'_> {
     }
 }
 
-/// `path` from `root`, with `/`. `None` when it is somewhere else.
+/// `path` from `root`, with `/`. `None` when it is somewhere else. A tool may name a folder that is
+/// reached through a link by its real path, such as `/private/var` for `/var` on macOS, or the other
+/// way around.
 pub(crate) fn in_repo(root: &Path, path: &str) -> Option<String> {
+    below_as_written(root, path).or_else(|| {
+        let real = preci_core::paths::strip_root(path, root)?;
+        below_as_written(Path::new(""), &real)
+    })
+}
+
+fn below_as_written(root: &Path, path: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let clean = |path: &str| {
         let mut parts: Vec<String> = Vec::new();
@@ -663,11 +687,14 @@ fn ruff_check(out: &Output) -> Result<Vec<Finding>, String> {
         let file = one["filename"]
             .as_str()
             .ok_or("its report has no file names")?;
-        found.push(out.finding(
+        let mut finding = out.finding(
             file,
             number(&one["location"]["row"]),
             format!("{rule}: {text}"),
-        )?);
+        )?;
+        // In a notebook, the row is one in a cell.
+        finding.in_cell = !one["cell"].is_null();
+        found.push(finding);
     }
     Ok(found)
 }

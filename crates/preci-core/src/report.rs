@@ -100,7 +100,23 @@ pub struct NotStarted {
     pub fix: String,
 }
 
+/// Around the name of the source in [`NotStarted::waiting`].
+const WAITS: (&str, &str) = (
+    "a person has not approved its command from ",
+    " on this computer yet",
+);
+
 impl NotStarted {
+    /// The reason of a check whose command waits for a person. `from`: where the command comes from.
+    pub fn waiting(from: &str) -> String {
+        format!("{}{from}{}", WAITS.0, WAITS.1)
+    }
+
+    /// Where the command comes from, when it waits for a person.
+    pub fn waits_from(&self) -> Option<&str> {
+        self.reason.strip_prefix(WAITS.0)?.strip_suffix(WAITS.1)
+    }
+
     pub fn not_installed(program: &str) -> NotStarted {
         NotStarted {
             program: program.to_string(),

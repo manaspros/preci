@@ -369,6 +369,8 @@ pub struct Waiting {
     pub checks: BTreeMap<String, NotStarted>,
     /// The checks whose `fix` waits. They run themselves, unless they are in `checks` too.
     pub fixes: Vec<String>,
+    /// Where those come from.
+    fixes_from: String,
 }
 
 impl Waiting {
@@ -388,7 +390,10 @@ impl Waiting {
             .collect();
         let names = names.join(", ");
         (!names.is_empty()).then(|| {
-            format!("the `fix` of {names} waits for a person, who runs in a terminal: {APPROVE}")
+            let from = &self.fixes_from;
+            format!(
+                "the `fix` of {names}, from {from}, waits for a person, who runs in a terminal: {APPROVE}"
+            )
         })
     }
 }
@@ -461,6 +466,17 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
         let from_sources = r.sources.iter().any(|s| s.commands.contains(command));
         from_sources && !refused.contains(&command)
     };
+    // Each source that has one of them, for the person who is asked.
+    let from = |commands: &[Command]| {
+        let has = |set: &&PendingSet| set.commands.iter().any(|c| commands.contains(c));
+        let all: Vec<&str> = pending
+            .sets
+            .iter()
+            .filter(has)
+            .map(|s| s.from.as_str())
+            .collect();
+        all.join(" and ")
+    };
     // The checks may need what it does, so without it their results say nothing.
     if !r
         .config
@@ -484,7 +500,7 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
                 name.clone(),
                 NotStarted {
                     program: format!("{mark}{}", command.describe()),
-                    reason: "a person has not approved its command on this computer yet".into(),
+                    reason: NotStarted::waiting(&from(std::slice::from_ref(&command))),
                     fix: format!("Ask the user to run in a terminal: {APPROVE}"),
                 },
             );
@@ -506,13 +522,23 @@ fn sort_out(r: &Resolved, pending: Pending) -> Admission {
     if here().all(|(name, _)| checks.contains_key(name)) {
         return Admission::Nothing(pending);
     }
-    let fix_waits = |def: &CheckDef| {
-        let fix = def.fix.as_ref();
-        fix.is_some_and(|run| !approved(&check_command(def, run, true)))
+    let waiting_fix = |def: &CheckDef| {
+        let fix = check_command(def, def.fix.as_ref()?, true);
+        (!approved(&fix)).then_some(fix)
     };
-    let fixes = here().filter(|(_, def)| fix_waits(def));
-    let fixes = fixes.map(|(name, _)| name.clone()).collect();
-    Admission::Without(Waiting { checks, fixes })
+    let waiting_fixes: Vec<(&String, Command)> = here()
+        .filter_map(|(name, def)| Some((name, waiting_fix(def)?)))
+        .collect();
+    let (fixes, commands): (Vec<String>, Vec<Command>) = waiting_fixes
+        .into_iter()
+        .map(|(name, command)| (name.clone(), command))
+        .unzip();
+    let fixes_from = from(&commands);
+    Admission::Without(Waiting {
+        checks,
+        fixes,
+        fixes_from,
+    })
 }
 
 /// Commands of the checks and of `setup` that nobody has approved in this repo yet, all of them

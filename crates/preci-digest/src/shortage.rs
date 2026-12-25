@@ -46,6 +46,18 @@ pub(crate) fn waiting_line(report: &RunReport, max: usize) -> Option<String> {
     let end = why.map_or_else(String::new, |why| format!(". {}", why.fix));
     let lead = "not run, a person has to approve it first: ";
     let size = |s: &str| s.chars().count();
+    // Who is asked has to know whose commands these are. It takes no room from the commands, which
+    // have to be seen too.
+    let mut from: Vec<&str> = waiting
+        .iter()
+        .filter_map(|c| c.not_started.as_ref()?.waits_from())
+        .collect();
+    from.sort_unstable();
+    from.dedup();
+    let source = match from.is_empty() {
+        true => String::new(),
+        false => crate::budget::clip(&format!(". From {}", from.join(" and ")), 160),
+    };
     let room = max.saturating_sub(size(lead) + size(&end));
     let what: Vec<String> = waiting
         .iter()
@@ -60,7 +72,8 @@ pub(crate) fn waiting_line(report: &RunReport, max: usize) -> Option<String> {
         let names: Vec<&str> = waiting.iter().map(|c| c.name.as_str()).collect();
         what = names.join(", ");
     }
-    Some(format!("{lead}{}{end}", crate::budget::clip(&what, room)))
+    let what = crate::budget::clip(&what, room);
+    Some(format!("{lead}{what}{source}{end}"))
 }
 
 /// Where the time went, and the command for a check that always takes so long. It may be one that was

@@ -177,8 +177,9 @@ fn person_must() -> Vec<String> {
         && let Ok(Some(pending)) = crate::trust::pending(&repo, &resolved)
     {
         steps.push(format!(
-            "Approve the shared commands of this repo ({} wait): run `preci approve policy` in a terminal. {}",
+            "Approve the shared commands of this repo ({} from {} wait): run `preci approve policy` in a terminal. {}",
             pending.count(),
+            pending.from(),
             crate::trust::admission(&repo, &resolved)
                 .map(|a| a.until_then())
                 .unwrap_or_default()

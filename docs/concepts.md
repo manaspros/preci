@@ -245,10 +245,22 @@ An old failure is still no pass. The check stays failed, `preci run` exits with 
 marked as checked, so hosted CI runs.
 
 preci has to prove that all the check found is old. It runs the check on the base commit, in a temporary
-worktree, and compares finding by finding: the file, the rule, the whole message and the line. Lines that
-your change only moved count as the same. One finding that is not on the base holds the push. A finding on
-a line that your change added or edited is always new, even if you repaired one with the same text
-elsewhere in the file.
+worktree, and compares finding by finding: the file, the rule, the whole message and the line. One finding
+that is not proven to be on the base holds the push.
+
+- The file has to be a file that the base commit has under exactly the name that the tool gave, not a
+  link and not reached through one. Upper and lower case count.
+- A file that your change doesn't touch: the finding is old if the base has it on the same line.
+- A file that your change touches: the finding's line has to be in a part that didn't change, and that part
+  needs one more line that the file had exactly once before and has exactly once now. Without it a copy of
+  old code could not be told from the old code.
+- A line that your change added or edited is new, even if you repaired a finding with the same text
+  elsewhere in the file.
+- A file that you renamed and didn't edit keeps its findings. After a rename with edits they count as new.
+
+So an old finding can hold the push although you didn't write it, when everything around it is repeated
+elsewhere or was changed. One limit remains: if you repair code in one place and write the same lines
+again in another, and after that they are the only such lines, preci takes them for the old ones, moved.
 
 Formatting has a limit. Prettier and `ruff format` only say that a file is not formatted. So a file that
 was already unformatted keeps warning, also when your change makes its formatting worse.
@@ -278,11 +290,13 @@ With any doubt the push is held, and the report says why:
   your change.
 - The check needs another check that makes files for it, or it ran on a build host.
 - No remote has the base commit. It goes out with this push then, and so does what it broke.
-- A finding names no line, and the change touches its file.
+- A finding names no line of its file, such as one in a notebook, and the change touches that file.
+- A touched file ends lines with something else than LF or CRLF. Some tools count those as lines and git
+  doesn't.
 - Two checks that can run at the same time write one report file, because `report.path` in `.preci.yml` is the
   same for both. Give each its own. Reports that preci asks for by itself are always apart.
 - It doesn't finish on the base. All checks together get five minutes there. In a push, preci asks the base
-  while the slower checks still run.
+  while the slower checks still run. That answer counts only when the run sees at its end that no file changed.
 
 A passing run never waits for this, nor does one that fails for something known to be new. A proven
 answer for a base commit is kept for an hour. `preci run --fresh` asks again.

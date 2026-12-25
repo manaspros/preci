@@ -731,12 +731,11 @@ impl Ctx<'_> {
         let shared_reports = self.shared_reports(&prepared);
         let mut readers = HashMap::new();
         for (name, p) in &prepared {
-            prep::sweep_reports(&prep::cwd_of(root, &p.def));
             let shared = shared_reports.iter().find(|s| s.checks.contains(name));
             let reader = Reader::new(p, self.known_tool(name), shared.map(SharedReport::why));
             readers.insert(name.clone(), reader);
         }
-        let tries = Tries::new(root, root, readers);
+        let tries = Tries::new(root, root, &self.run_dir, readers);
         let looks = Arc::clone(&tries);
         // Files that `run_on_hosts` and the evals are about are the same ones.
         let passes = Passes::new(
@@ -778,7 +777,7 @@ impl Ctx<'_> {
         let (executions, from_hosts, asked) = tokio::join!(
             local,
             self.run_on_hosts(&on_hosts, &passes),
-            self.ask_meanwhile(done, &tries, &prepared, &hashes, &env, &progress),
+            self.ask_meanwhile(done, &tries, &prepared, &hashes, &env),
         );
         passes.finish();
         // The results below are evidence for `before` only if those files are still there. An
@@ -922,7 +921,8 @@ impl Ctx<'_> {
             self.new_if_passed_on_base(&mut ran, &cache, &env);
         }
         if valid && !changes.invalidates() {
-            self.compare_with_base(&mut ran, &prepared, history.as_ref(), asked, &mut notes)
+            let history = history.as_ref();
+            self.compare_with_base(&mut ran, &prepared, history, asked, &progress, &mut notes)
                 .await;
         }
         // Nothing is spent on a run that is red anyway. What was already broken doesn't make it so.
@@ -1306,7 +1306,7 @@ impl Ctx<'_> {
     ) -> (CheckExecution, Option<Read>) {
         let reader = Reader::new(p, self.known_tool(name), None);
         let readers = HashMap::from([(name.to_string(), reader)]);
-        let tries = Tries::new(at, &self.repo.root, readers);
+        let tries = Tries::new(at, &self.repo.root, &run_dir, readers);
         let options = tries.followed(self.run_options());
         let exec = run_single(name, def, at, run_dir, timeout, &options).await;
         tries.ended(&exec);
@@ -1515,7 +1515,10 @@ impl Ctx<'_> {
             }
             let limit = p.def.timeout.map_or(remaining, |t| t.min(remaining));
             let cwd = prep::cwd_of(probe_root, &p.def);
-            let dir = self.run_dir.join("base").join(name);
+            let dir = self
+                .run_dir
+                .join("base")
+                .join(preci_runner::safe_name(name));
             let wanted: Vec<Failure> = ran
                 .iter()
                 .filter(|r| &r.name == name)

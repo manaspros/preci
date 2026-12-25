@@ -622,6 +622,11 @@ fn more_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) ->
             )
         }
         None if report.checks.iter().any(CheckResult::unfinished) => "next: preci run".to_string(),
+        // What is left to do is for a person.
+        None if report.waiting().next().is_some() => format!(
+            "more: {}   |  a person runs in a terminal: preci approve policy",
+            command::explain(id)
+        ),
         None => format!("more: {}", command::explain(id)),
         Some(u) if u.not_started => format!("next: {}", unit_command(u, id)),
         Some(u) => {

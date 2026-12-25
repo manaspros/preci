@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use preci_testkit::{fake_tool_path, preci_command, sandboxed};
+use preci_testkit::{fake_tool_path, preci_command, sandboxed, write_program};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -829,21 +829,17 @@ else { console.log("src/a.ts(4,5): error TS2304: Cannot find name 'x'."); proces
         let w = World::new(&own, &[("org.yml", &org)]);
         w.write(".gitignore", "node_modules/\n");
         w.write("tsconfig.json", "{}\n");
+        // What is named counts for the base only when it is a file there.
+        w.write("src/a.ts", "const a = 1;\n");
         w.commit_on_main();
         for (file, text) in [
             (".package-lock.json", "{}"),
             ("typescript/package.json", "{\"version\": \"5.9.3\"}"),
             ("typescript/bin/tsc", tsc),
-            (".bin/tsc", shim),
         ] {
             w.write(&format!("node_modules/{file}"), text);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let shim = w.app().join("node_modules/.bin/tsc");
-            fs::set_permissions(shim, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(w.app().join("node_modules/.bin/tsc"), shim);
         w.commit_on_a_branch();
         w.approved();
         let out = w.git_push();

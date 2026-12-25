@@ -58,15 +58,23 @@ pub(super) struct Tries {
     root: PathBuf,
     /// The checkout that `root` was made from.
     home: PathBuf,
+    /// The folder of this run, for the reports.
+    run_dir: PathBuf,
     readers: HashMap<String, Reader>,
     tries: Mutex<HashMap<String, Vec<Try>>>,
 }
 
 impl Tries {
-    pub fn new(root: &Path, home: &Path, readers: HashMap<String, Reader>) -> Arc<Tries> {
+    pub fn new(
+        root: &Path,
+        home: &Path,
+        run_dir: &Path,
+        readers: HashMap<String, Reader>,
+    ) -> Arc<Tries> {
         Arc::new(Tries {
             root: root.to_path_buf(),
             home: home.to_path_buf(),
+            run_dir: run_dir.to_path_buf(),
             readers,
             tries: Mutex::default(),
         })
@@ -88,7 +96,7 @@ impl Tries {
         };
         let (def, report) = match &reader.report {
             Some(spec) if reader.own_report => {
-                let (def, spec) = prep::with_own_report(def, spec);
+                let (def, spec) = prep::with_own_report(def, spec, &self.run_dir);
                 (def, Some(spec))
             }
             report => (def.clone(), report.clone()),
@@ -200,7 +208,7 @@ mod tests {
             let config = "checks:\n  lint: { run: [npx, eslint, .], kind: lint }\n";
             let p = prep::prepare(root, &parse_config(config).unwrap().checks["lint"]);
             let readers = HashMap::from([("lint".to_string(), Reader::new(&p, None, None))]);
-            let tries = Tries::new(root, root, readers);
+            let tries = Tries::new(root, root, &root.join("run"), readers);
             let mut files = Vec::new();
             for text in ["first", "second"] {
                 let def = tries.start("lint", &p.def);

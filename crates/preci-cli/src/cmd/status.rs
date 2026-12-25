@@ -276,6 +276,7 @@ pub fn status(args: StatusArgs) -> i32 {
     let mut guard: Option<&'static str> = None;
     let mut org: Option<Org> = None;
     let mut waiting = 0;
+    let mut waiting_from = String::new();
     // The checks that don't run until then. `None` when that is all of them.
     let mut held: Option<Vec<String>> = None;
     let mut checks = Checks::default();

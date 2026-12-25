@@ -540,7 +540,7 @@ fn new_shared_check(w: &World, central: &Path, web: &Path, api: &Path) {
     w.branch(web, "cart", &[("src/cart.js", GOOD)]);
     w.branch(api, "orders", &[("src/orders.js", GOOD)]);
     // A new command waits for a person again. The one that is known is not marked as new.
-    let asked = w.is_blocked(web, "cart", "a person has not approved these commands");
+    let asked = w.is_blocked(web, "cart", "not run, a person has to approve it first");
     let new: Vec<&str> = asked.lines().filter(|l| l.contains("(new) ")).collect();
     assert_eq!(new.len(), 1, "{asked}");
     assert!(new[0].contains("CHANGELOG.md is missing"), "{asked}");

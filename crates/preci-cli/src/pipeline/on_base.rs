@@ -17,14 +17,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use indexmap::IndexMap;
 use preci_core::config::{CheckDef, CheckKind, OnNoResources};
-use preci_core::git::{Moved, Repo};
+use preci_core::git::{Line, Moved, Repo};
 use preci_core::hash::canonical_hash;
 use preci_core::proc::command;
 use preci_core::report::{CheckStatus, Failure, Novelty, OnBase, Resource};
 use preci_flaky::{History, fingerprint};
 use preci_index::Index;
 use preci_runner::cache::{PassCache, Snapshot};
-use preci_runner::{CheckExecution, Deadline};
+use preci_runner::{CheckExecution, Deadline, safe_name};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -48,14 +48,17 @@ const OTHER: &str = "preci can compare only eslint, prettier, tsc and ruff, and 
 /// The lines on which each finding is.
 type Places = BTreeMap<String, Vec<Option<u32>>>;
 
-fn key(f: &Finding) -> String {
-    format!("{}\n{}", f.file, f.what)
+fn key(file: &str, what: &str) -> String {
+    format!("{file}\n{what}")
 }
 
 fn places(findings: &[Finding]) -> Places {
     let mut places = Places::new();
     for f in findings {
-        places.entry(key(f)).or_default().push(f.line);
+        places
+            .entry(key(&f.file, &f.what))
+            .or_default()
+            .push(f.line);
     }
     places
 }
@@ -64,8 +67,8 @@ fn places(findings: &[Finding]) -> Places {
 struct Here {
     known: Known,
     findings: Vec<Finding>,
-    /// The files with findings that the push changes.
-    changed: BTreeMap<String, Moved>,
+    /// The files with findings that the base has, too.
+    files: BTreeMap<String, There>,
     /// The name of the saved answer. `None`: nobody can say when it would be out of date.
     saved_as: Option<String>,
 }
@@ -85,40 +88,71 @@ struct Proof {
     found: Places,
 }
 
-/// What a finding of this run is, compared with the base.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Is {
-    Old,
-    New,
-    /// It names no line, and the push changes its file.
-    Unclear,
+/// A file of this run, as the base has it. Only a tracked regular file of the base has one, under
+/// the very name that the tool gave: no link on the way, and the same upper and lower case.
+struct There {
+    name: String,
+    /// `None`: the push doesn't change what is in it.
+    moved: Option<Moved>,
 }
 
-/// Compares each finding. A line that the push wrote has no old finding, however many of the same
-/// kind the push repaired.
+/// What a finding of this run is, compared with the base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Is {
+    /// Proven to be on the base.
+    Old,
+    /// The base doesn't have it, or the push wrote its line.
+    New,
+    /// Nobody can tell, for this reason.
+    Unclear(String),
+}
+
+/// Whether it is proven that each finding is on the base. This is the only place that says so.
 fn compare(here: &Here, proof: &Proof) -> Vec<Is> {
-    let mut there = proof.found.clone();
-    let mut take = |f: &Finding, line: Option<u32>| {
-        let lines = there.get_mut(&key(f));
-        let found = lines.and_then(|lines| {
-            let at = lines.iter().position(|l| *l == line)?;
-            Some(lines.swap_remove(at))
-        });
-        match found {
-            Some(_) => Is::Old,
-            None => Is::New,
-        }
-    };
+    let mut left = proof.found.clone();
     let one = |f: &Finding| {
+        let there = here.files.get(&f.file);
+        let name = there.map_or(&f.file, |there| &there.name);
+        let Some(lines) = left.get_mut(&key(name, &f.what)) else {
+            return Is::New;
+        };
+        let file = &f.file;
+        let Some(there) = there else {
+            return Is::Unclear(format!("{file} is no file of the base under this name"));
+        };
         // A formatter looks at whole files, and so says nothing about lines.
-        let moved = here.changed.get(&f.file);
-        match (f.line, moved.filter(|_| !here.known.tool.whole_files)) {
-            (None, Some(_)) if proof.found.contains_key(&key(f)) => Is::Unclear,
-            (Some(line), Some(moved)) => match moved.before(line) {
-                Some(line) => take(f, Some(line)),
-                None => Is::New,
+        let moved = there
+            .moved
+            .as_ref()
+            .filter(|_| !here.known.tool.whole_files);
+        let line = match (moved, f.line.filter(|_| !f.in_cell || moved.is_none())) {
+            (None, _) => f.line,
+            (Some(_), None) => {
+                return Is::Unclear(format!(
+                    "a finding in {file} names no line, and the push changes that file"
+                ));
+            }
+            (Some(Moved::OtherLineEnds), _) => {
+                return Is::Unclear(format!(
+                    "{file} has line ends that are no LF or CRLF, and the push changes that file"
+                ));
+            }
+            (Some(moved), Some(line)) => match moved.line(line) {
+                Line::Was(line) => Some(line),
+                Line::Written => return Is::New,
+                Line::Unsure => {
+                    return Is::Unclear(format!(
+                        "nothing shows that line {line} of {file} is an old line and not a copy"
+                    ));
+                }
             },
-            (line, _) => take(f, line),
+        };
+        match lines.iter().position(|l| *l == line) {
+            Some(at) => {
+                lines.swap_remove(at);
+                Is::Old
+            }
+            None => Is::New,
         }
     };
     here.findings.iter().map(one).collect()
@@ -168,7 +202,6 @@ impl Ctx<'_> {
         prepared: &HashMap<String, Prepared>,
         hashes: &HashMap<String, String>,
         env: &BTreeMap<String, String>,
-        progress: &Progress,
     ) -> Asked {
         let mut asked = Asked::default();
         // Without a limit there is time for it when the checks are done, and then it is clear
@@ -188,7 +221,7 @@ impl Ctx<'_> {
                         // The shortest one first: it may settle it.
                         open.sort_by_key(|r| std::cmp::Reverse(r.exec.duration_ms));
                         let Some(r) = open.pop() else { continue };
-                        let ask = self.ask_early(r, prepared, base, &mut asked, progress);
+                        let ask = self.ask_early(r, prepared, base, &mut asked);
                         match Deadline::bound(self.opts.deadline, ask).await {
                             Some(true) => continue,
                             // It holds the push, whatever the base says about the others.
@@ -229,7 +262,6 @@ impl Ctx<'_> {
         prepared: &HashMap<String, Prepared>,
         base: &str,
         asked: &mut Asked,
-        progress: &Progress,
     ) -> bool {
         let Some(known) = self.tool_of(&r.name) else {
             return false;
@@ -249,9 +281,6 @@ impl Ctx<'_> {
             self.label(&mut r, here, answer);
         }
         let old = r.on_base == Some(OnBase::Same);
-        if old {
-            progress.old(&r.name);
-        }
         let early = Early {
             found: r.found,
             exit_code: r.exec.exit_code,
@@ -312,6 +341,7 @@ impl Ctx<'_> {
         prepared: &HashMap<String, Prepared>,
         history: Option<&History>,
         mut asked: Asked,
+        progress: &Progress,
         notes: &mut Vec<String>,
     ) {
         let Some(base) = self.base_to_ask() else {
@@ -364,6 +394,10 @@ impl Ctx<'_> {
                 }
             };
             self.label(r, &here, &answer);
+            // Only now is it known that no file changed while the base was asked.
+            if r.on_base == Some(OnBase::Same) {
+                progress.old(&r.name);
+            }
             if let Some(h) = history {
                 for f in &r.failures {
                     // When the check fails there too, a new finding is not saved as passed: one more
@@ -437,11 +471,10 @@ impl Ctx<'_> {
             Some(found) => found.clone().map_err(unclear)?,
             None => return Err(unclear("nobody read what it found".into())),
         };
-        let files = findings.iter().map(|f| f.file.clone());
-        let files: BTreeSet<String> = files.filter(|f| changed.contains(f)).collect();
+        let named: BTreeSet<String> = findings.iter().map(|f| f.file.clone()).collect();
         let (repo, from) = (self.repo.clone(), base.to_string());
-        let changed = aside(move || repo.moved_lines(&from, &files)).await;
-        let changed = changed.map_err(|e| unclear(git_fails(&e)))?;
+        let files = aside(move || as_on_base(&repo, &from, &named, &changed)).await;
+        let files = files.map_err(|e| unclear(git_fails(&e)))?;
         let (around, tool) = (self.surroundings(), known.clone());
         let (version, installed) =
             aside(move || (around.version(&tool), around.installed(&tool))).await;
@@ -456,7 +489,7 @@ impl Ctx<'_> {
         Ok(Here {
             known,
             findings,
-            changed,
+            files,
             saved_as,
         })
     }
@@ -483,7 +516,8 @@ impl Ctx<'_> {
             def.run.push(flag.into());
             (def.shell, def.report, def.parser) = (false, None, None);
             let def = prep::prepare_plain(root, &def).def;
-            let dir = self.run_dir.join("base").join(format!("{}{flag}", r.name));
+            let name = safe_name(&r.name);
+            let dir = self.run_dir.join("base").join(format!("{name}{flag}"));
             let left = self.left(until).min(Duration::from_secs(60));
             let exec = run_single(&r.name, &def, root, dir, Some(left), &self.run_options()).await;
             if exec.status != CheckStatus::Passed {
@@ -503,14 +537,9 @@ impl Ctx<'_> {
         if !options["tsBuildInfoFile"].is_null() {
             return Err("tsc saves a file in a folder of its own (`tsBuildInfoFile`)".into());
         }
-        let roots = [Some(root.clone()), std::fs::canonicalize(root).ok()];
         let mut read = Vec::new();
         for path in said[1].lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let file = roots
-                .iter()
-                .flatten()
-                .find_map(|root| known_tool::in_repo(root, path));
-            match file {
+            match known_tool::in_repo(root, path) {
                 Some(file) if file.starts_with("node_modules/") => {}
                 Some(file) if file.contains("/node_modules/") => {
                     return Err(format!("{file} is not there on the base"));
@@ -608,7 +637,8 @@ impl Ctx<'_> {
         }
         let root = worktree.root();
         let limit = p.def.timeout.map_or(left, |t| t.min(left));
-        let dir = self.run_dir.join("base").join(format!("{}-all", r.name));
+        let name = safe_name(&r.name);
+        let dir = self.run_dir.join("base").join(format!("{name}-all"));
         let (exec, read) = self
             .run_once(&r.name, p, &p.def, root, dir, Some(limit))
             .await;
@@ -661,11 +691,12 @@ impl Ctx<'_> {
         };
         let compared = compare(here, proof);
         let any_new = compared.contains(&Is::New);
-        if !any_new && let Some(at) = compared.iter().position(|is| *is == Is::Unclear) {
-            r.on_base = unclear(format!(
-                "a finding in {} names no line, and the push changes that file",
-                here.findings[at].file
-            ));
+        let unsure = compared.iter().find_map(|is| match is {
+            Is::Unclear(why) => Some(why),
+            _ => None,
+        });
+        if !any_new && let Some(why) = unsure {
+            r.on_base = unclear(why.clone());
             return;
         }
         for f in &mut r.failures {
@@ -675,12 +706,14 @@ impl Ctx<'_> {
                         .as_deref()
                         .is_some_and(|file| file.replace('\\', "/") == one.file)
             });
-            let same: Vec<Is> = of_it.map(|(_, is)| *is).collect();
+            let same: Vec<&Is> = of_it.map(|(_, is)| is).collect();
             f.novelty = match (any_new, same.is_empty()) {
                 (false, _) => Novelty::BaseFailing,
                 (true, true) => Novelty::Unknown,
-                (true, false) if same.contains(&Is::New) => Novelty::New,
-                (true, false) if same.contains(&Is::Unclear) => Novelty::Unknown,
+                (true, false) if same.contains(&&Is::New) => Novelty::New,
+                (true, false) if same.iter().any(|is| matches!(is, Is::Unclear(_))) => {
+                    Novelty::Unknown
+                }
                 (true, false) => Novelty::BaseFailing,
             };
         }
@@ -715,6 +748,45 @@ fn failure(check: &str, kind: CheckKind, found: &Finding) -> Failure {
 struct Surroundings {
     repo: Repo,
     all_checks: IndexMap<String, CheckDef>,
+}
+
+/// The files among `named` that the base has too, under this name or, with nothing in them changed,
+/// under an older one. `changed`: the files that differ from the base.
+fn as_on_base(
+    repo: &Repo,
+    base: &str,
+    named: &BTreeSet<String>,
+    changed: &BTreeSet<String>,
+) -> preci_core::git::Result<BTreeMap<String, There>> {
+    let entries = repo.tree_entries(base)?.into_iter();
+    // A link has a mode of its own, and nothing under a linked folder is listed.
+    let regular: BTreeSet<String> = entries
+        .filter(|e| e.mode.starts_with("100"))
+        .map(|e| e.path)
+        .collect();
+    let touched: BTreeSet<String> = named
+        .iter()
+        .filter(|f| regular.contains(*f) && changed.contains(*f))
+        .cloned()
+        .collect();
+    let mut moved = repo.moved_lines(base, &touched)?;
+    let mut renamed = match named.iter().all(|f| regular.contains(f)) {
+        true => BTreeMap::new(),
+        false => repo.renamed(base)?,
+    };
+    let there = |file: &String| {
+        let there = if regular.contains(file) {
+            There {
+                name: file.clone(),
+                moved: moved.remove(file),
+            }
+        } else {
+            let name = renamed.remove(file).filter(|old| regular.contains(old))?;
+            There { name, moved: None }
+        };
+        Some((file.clone(), there))
+    };
+    Ok(named.iter().filter_map(there).collect())
 }
 
 fn git_fails(e: &dyn std::fmt::Display) -> String {

@@ -70,11 +70,17 @@ pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
 }
 
 /// `def` for one run, with a report file that no other run writes to: another check can use the same
-/// tool. `spec` is the report that [`prepare`] asked for.
-pub fn with_own_report(def: &CheckDef, spec: &ReportSpec) -> (CheckDef, ReportSpec) {
+/// tool. `spec` is the report that [`prepare`] asked for. The file is in `run_dir` and not with the
+/// files of the repo: `prettier --check .` reads all of those, also a report that is being written.
+pub fn with_own_report(
+    def: &CheckDef,
+    spec: &ReportSpec,
+    run_dir: &Path,
+) -> (CheckDef, ReportSpec) {
     let pattern = spec.path.to_string_lossy().replace('\\', "/");
-    let (folder, file) = pattern.rsplit_once('/').unwrap_or((".", &pattern));
-    let own = format!("{folder}/{}/{file}", crate::pipeline::new_run_id());
+    let file = pattern.rsplit('/').next().unwrap_or(&pattern);
+    let folder = run_dir.join("reports").join(crate::pipeline::new_run_id());
+    let own = folder.join(file).to_string_lossy().replace('\\', "/");
     let mut def = def.clone();
     for arg in &mut def.run {
         *arg = arg.replace(&pattern, &own);
@@ -85,21 +91,6 @@ pub fn with_own_report(def: &CheckDef, spec: &ReportSpec) -> (CheckDef, ReportSp
     };
     def.report = Some(spec.clone());
     (def, spec)
-}
-
-/// Remove the reports of runs that were killed.
-pub fn sweep_reports(cwd: &Path) {
-    let day = std::time::Duration::from_secs(24 * 60 * 60);
-    let folders = std::fs::read_dir(cwd.join(".preci").join("out"));
-    for entry in folders.into_iter().flatten().flatten() {
-        let old = entry.metadata().is_ok_and(|about| {
-            let age = about.modified().ok().and_then(|at| at.elapsed().ok());
-            about.is_dir() && age.is_some_and(|age| age > day)
-        });
-        if old && entry.file_name().to_string_lossy().starts_with("r_") {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
 }
 
 /// Where the report will be written, as an absolute path.

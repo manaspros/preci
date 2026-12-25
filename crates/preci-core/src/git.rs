@@ -622,48 +622,53 @@ impl Repo {
         }
     }
 
-    /// Where the lines of `files` were in the commit `from`, for the files as they are now.
+    /// Where the lines of `files` were in the commit `from`, for the files as they are now. All of
+    /// `files` have to be files there.
     pub fn moved_lines(
         &self,
         from: &str,
         files: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, Moved>> {
         let mut moved = BTreeMap::new();
-        if files.is_empty() {
-            return Ok(moved);
-        }
-        let place = tempfile::tempdir()?;
-        let index = place.path().join("index");
-        self.index_that_hides_nothing(&index, true)?;
         for file in files {
-            // Nothing in `.gitattributes` or in someone's settings may change what is read here.
-            let diff = self.look_with(
-                &index,
-                &[
-                    "--literal-pathspecs",
-                    "diff",
-                    "--text",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--no-renames",
-                    "--inter-hunk-context=0",
-                    "-U0",
-                    from,
-                    "--",
-                    file,
-                ],
-            )?;
-            // An untracked file is in no diff.
+            // As a checkout would write it, which is what a tool reads there.
             let spec = format!("{from}:{file}");
-            let is_new = diff.is_empty() && self.git(&["cat-file", "-e", &spec])?.code != 0;
-            let lines = match is_new {
-                true => Moved::New,
-                false => Moved::Lines(hunks(&String::from_utf8_lossy(&diff))),
-            };
-            moved.insert(file.clone(), lines);
+            let args = ["cat-file", "--filters", &spec];
+            let out = self.git(&args)?;
+            if out.code != 0 {
+                return Err(failed(&args, &out));
+            }
+            let now = std::fs::read(self.root.join(file))?;
+            moved.insert(
+                file.clone(),
+                compare_lines(&out.stdout, &now, DIFF_ALGORITHM)?,
+            );
         }
         Ok(moved)
+    }
+
+    /// The files that are the same as a file of the commit `from` under a new name, to the byte:
+    /// new name to old name.
+    pub fn renamed(&self, from: &str) -> Result<BTreeMap<String, String>> {
+        let out = self.look(&[
+            "diff",
+            "--name-status",
+            "--no-ext-diff",
+            "--find-renames=100%",
+            "--diff-filter=R",
+            "--ignore-submodules=none",
+            "-l0",
+            "-z",
+            from,
+        ])?;
+        let out = text(&["diff", "--name-status"], out)?;
+        let mut fields = split_nul(&out);
+        let mut renamed = BTreeMap::new();
+        // `R100`, the old name, the new one.
+        while let (Some(_), Some(old), Some(new)) = (fields.next(), fields.next(), fields.next()) {
+            renamed.insert(new.to_string(), old.to_string());
+        }
+        Ok(renamed)
     }
 
     /// Write a copy of the index to `to`, without the marks that tell git not to look at a file
@@ -986,44 +991,150 @@ impl Repo {
     }
 }
 
+/// What [`Repo::moved_lines`] asks git to compare with. Nothing that is said about a line depends on
+/// which one it is.
+const DIFF_ALGORITHM: &str = "histogram";
+
 /// What happened to the lines of a file since a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Moved {
-    /// The commit doesn't have the file.
-    New,
-    /// The file has these changes, in order.
-    Lines(Vec<Hunk>),
+    /// A tool can count other lines than git does: a CR alone, or U+2028 or U+2029, ends a line
+    /// for some of them.
+    OtherLineEnds,
+    /// For each line as it is now.
+    Lines(Vec<Line>),
+}
+
+/// What is known of one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line {
+    /// It was added or changed.
+    Written,
+    /// It is the line with this number in the commit.
+    Was(u32),
+    /// A diff pairs it with an old line, and nothing shows that it is that one: a new copy of old
+    /// code can look the same.
+    Unsure,
+}
+
+impl Moved {
+    pub fn line(&self, line: u32) -> Line {
+        let Moved::Lines(lines) = self else {
+            return Line::Unsure;
+        };
+        let at = (line as usize).checked_sub(1);
+        at.and_then(|at| lines.get(at))
+            .copied()
+            .unwrap_or(Line::Unsure)
+    }
+}
+
+/// The lines of a file, without their ends. `None` when it has a line end that git doesn't count.
+fn lines_of(text: &[u8]) -> Option<Vec<&[u8]>> {
+    let other = |at: usize| match text[at] {
+        b'\r' => text.get(at + 1) != Some(&b'\n'),
+        // U+2028 and U+2029.
+        0xE2 => matches!(text.get(at + 1..at + 3), Some([0x80, 0xA8 | 0xA9])),
+        _ => false,
+    };
+    if (0..text.len()).any(other) {
+        return None;
+    }
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let lines = text.split(|b| *b == b'\n');
+    Some(lines.map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect())
+}
+
+/// Follow each line of `now` back to `before`. A line is proven to be an old one only when it is in
+/// a stretch without changes that has another line which the file had exactly once before and has
+/// exactly once now.
+fn compare_lines(before: &[u8], now: &[u8], algorithm: &str) -> Result<Moved> {
+    let (Some(before), Some(now)) = (lines_of(before), lines_of(now)) else {
+        return Ok(Moved::OtherLineEnds);
+    };
+    let number = |at: usize| u32::try_from(at + 1).unwrap_or(u32::MAX);
+    if before == now {
+        let all = (0..now.len()).map(|at| Line::Was(number(at)));
+        return Ok(Moved::Lines(all.collect()));
+    }
+    // git compares two files of our own, so that no setting of the repo has a say, and with every
+    // line ended, so that an added end of the last line changes nothing.
+    let place = tempfile::tempdir()?;
+    for (name, lines) in [("before", &before), ("now", &now)] {
+        let mut text = lines.join(&b'\n');
+        text.push(b'\n');
+        std::fs::write(place.path().join(name), text)?;
+    }
+    let algorithm = format!("--diff-algorithm={algorithm}");
+    let args = [
+        "diff",
+        "--no-index",
+        "--text",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        &algorithm,
+        "--no-indent-heuristic",
+        "--inter-hunk-context=0",
+        "-U0",
+        "before",
+        "now",
+    ];
+    let out = run(in_dir(command("git"), place.path()), &args)?;
+    // 1: they differ.
+    if out.code != 1 && out.code != 0 {
+        return Err(failed(&args, &out));
+    }
+    let hunks = hunks(&String::from_utf8_lossy(&out.stdout));
+
+    let once = |lines: &[&[u8]]| {
+        let mut count: std::collections::HashMap<Vec<u8>, u32> = Default::default();
+        for line in lines {
+            *count.entry(line.to_vec()).or_default() += 1;
+        }
+        count
+    };
+    let (old_count, new_count) = (once(&before), once(&now));
+    let mut lines = vec![Line::Written; now.len()];
+    // Both count from 0: the next line that no change has been seen for.
+    let (mut old, mut new) = (0, 0);
+    let ends = hunks.iter().map(Some).chain([None]);
+    for hunk in ends {
+        let (end, gone, added) = match hunk {
+            // Without new lines, `new` is the line above the gap.
+            Some(h) => (
+                (h.new + u32::from(h.added == 0)).saturating_sub(1) as usize,
+                h.gone as usize,
+                h.added as usize,
+            ),
+            None => (now.len(), 0, 0),
+        };
+        let length = end.saturating_sub(new);
+        let same = before.get(old..old + length) == now.get(new..end);
+        let anchors: Vec<usize> = (0..length)
+            .filter(|at| {
+                let line = now[new + at];
+                same && old_count.get(line) == Some(&1) && new_count.get(line) == Some(&1)
+            })
+            .collect();
+        for at in 0..length {
+            lines[new + at] = match anchors.iter().any(|anchor| *anchor != at) {
+                true => Line::Was(number(old + at)),
+                false => Line::Unsure,
+            };
+        }
+        old += length + gone;
+        new = end + added;
+    }
+    Ok(Moved::Lines(lines))
 }
 
 /// `@@ -<old>,<gone> +<new>,<added> @@`, without lines around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Hunk {
+struct Hunk {
     gone: u32,
     new: u32,
     added: u32,
-}
-
-impl Moved {
-    /// Where `line` was. `None` when it was added or changed since.
-    pub fn before(&self, line: u32) -> Option<u32> {
-        let Moved::Lines(hunks) = self else {
-            return None;
-        };
-        let (mut gone, mut added) = (0, 0);
-        for hunk in hunks {
-            // Without new lines, `new` is the line above the gap.
-            let first = hunk.new + u32::from(hunk.added == 0);
-            if line < first {
-                break;
-            }
-            if line < first + hunk.added {
-                return None;
-            }
-            gone += hunk.gone;
-            added += hunk.added;
-        }
-        (line + gone).checked_sub(added)
-    }
 }
 
 /// The changes in a diff of one file with `-U0`. Every line of the file starts with `+` or `-` there.
@@ -1060,6 +1171,41 @@ pub fn program_of_git(path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The proof must hold whichever lines a diff pairs.
+    #[test]
+    fn a_copy_of_old_code_is_never_proven_old_with_any_algorithm() {
+        let f = "def f():\n    try:\n        print(1)\n    except:\n        pass\n";
+        let g = f.replace("f()", "g()").replace("print(1)", "print(2)");
+        let users = "def load_users():\n    try:\n        return read(\"users\")\n    except OSError as e:\n        return []\n";
+        let orders = users.replace("users", "orders");
+        for (before, repaired, copy, bad) in [
+            (
+                f,
+                f.replace("except:", "except ValueError:"),
+                g,
+                "    except:",
+            ),
+            (
+                users,
+                users.replace(" as e:", ":"),
+                orders,
+                "    except OSError as e:",
+            ),
+        ] {
+            let now = format!("{repaired}\n\n{copy}");
+            let at = now.lines().position(|l| l == bad).unwrap() as u32 + 1;
+            for algorithm in ["myers", "minimal", "patience", "histogram"] {
+                let moved = compare_lines(before.as_bytes(), now.as_bytes(), algorithm).unwrap();
+                assert!(
+                    !matches!(moved.line(at), Line::Was(_)),
+                    "{algorithm}: {moved:?}"
+                );
+                // What stayed as it was above the repair is still known.
+                assert_eq!(moved.line(2), Line::Was(2), "{algorithm}: {moved:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_linked_worktree_has_its_own_git_folder() {

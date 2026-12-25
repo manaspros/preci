@@ -620,10 +620,12 @@ impl Org {
     #[track_caller]
     pub fn approve_commands(&self, repo: &Repo) -> String {
         let waiting = self.says(&repo.dir, 2, &["run"]);
-        assert!(
-            waiting.contains("a person has not approved these commands"),
-            "{waiting}"
-        );
+        // All of the commands wait, or only some of them.
+        let told = [
+            "nothing ran, because a person has not approved these commands",
+            "not run, a person has to approve it first",
+        ];
+        assert!(told.iter().any(|t| waiting.contains(t)), "{waiting}");
         let out = self.preci_with(
             &repo.dir,
             &["approve", "policy"],
