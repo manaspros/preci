@@ -45,10 +45,16 @@ fn tests_that_need_a_browser_or_an_app_are_only_offered() {
         "jest --ci",
         "node --test",
         "mocha",
-        "tsx run-tests.ts",
     ] {
         assert_eq!(npm_test(script), "here", "{script}");
     }
+    // A file counts by its name, if it is there.
+    let ci = job("", &["run: npm test"]);
+    let package = package(&[("test", "tsx run-tests.ts")]);
+    let files = [(CI, &*ci), ("package.json", &*package)];
+    assert_eq!(here(&files), [""; 0]);
+    let there = [&files[..], &[("run-tests.ts", "import './a.test';\n")]].concat();
+    assert_eq!(here(&there), ["j/npm-test: npm test"]);
     let ci = job(
         "",
         &[
@@ -80,7 +86,7 @@ fn tests_that_change_a_database_are_only_offered() {
     ] {
         let why = npm_test(script);
         assert!(
-            ["Services", "RealUsers"].contains(&&*why),
+            ["Services", "RealUsers", "Data"].contains(&&*why),
             "{script}: {why}"
         );
     }

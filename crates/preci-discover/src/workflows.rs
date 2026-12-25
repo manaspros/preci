@@ -18,7 +18,7 @@
 //! the first one of a job waits for the last one of every job in its `needs:`. Nothing waits for a
 //! remote check.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -237,7 +237,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
     files.sort();
 
     let mut out = Vec::new();
-    let mut used = HashSet::new();
+    let mut used = Names::new();
     for file in files {
         let rel = format!(".github/workflows/{file}");
         let text =
@@ -282,7 +282,7 @@ fn jobs(
     prefix: &str,
     outer: &Outer,
     calls: &mut Vec<String>,
-    used: &mut HashSet<String>,
+    used: &mut Names,
     out: &mut Vec<DiscoveredCheck>,
 ) -> IndexMap<String, JobInfo> {
     let mut infos: IndexMap<String, JobInfo> = IndexMap::new();
@@ -380,7 +380,7 @@ fn job_checks(
     job_id: &str,
     job: Job,
     outer: Outer,
-    used: &mut HashSet<String>,
+    used: &mut Names,
     out: &mut Vec<DiscoveredCheck>,
 ) -> (Option<usize>, Option<String>) {
     let job_runs = runs(job.condition.as_ref(), &outer.facts());
@@ -480,12 +480,14 @@ fn job_checks(
 
             // A linter needs no database, so neither the service nor its address matters to it.
             let in_job = services.is_some();
+            let reads =
+                verdict::only_reads(&text) || package::only_reads(root, dir.as_deref(), &text);
             let services = services
                 .clone()
                 .or_else(|| {
                     verdict::local_store(&text, &env).map(|line| reason(Why::Services, &line))
                 })
-                .filter(|_| !verdict::only_reads(&text));
+                .filter(|_| !reads);
             let mut without = vec![];
             if services.is_none() && in_job {
                 env.retain(|name, value| {
@@ -497,34 +499,57 @@ fn job_checks(
                 });
             }
 
-            // A linter needs no secret either.
-            let reads = verdict::only_reads(&text);
+            // A linter needs no secret either. Tests without theirs are other tests, and may find the
+            // person's own accounts.
             env.retain(|name, value| {
-                // What stands above all jobs is often for one of them. A database is for the tests.
+                // What stands above all jobs is often for one of them.
                 let wide = outer.wide.contains(name)
                     && !step.env.contains_key(name)
+                    && !["secrets", "vars.", "inputs."]
+                        .iter()
+                        .any(|v| value.contains(v))
                     && !verdict::names_a_service(name, value);
-                let secret = value.contains("${{") && (reads || wide || values::only_helps(name));
-                let spare = (secret || verdict::only_odd(name, value)) && !text.contains(&**name);
+                let github = value.contains("${{") && (reads || wide || values::only_helps(name));
+                // A linter does the same without a setting that the project made up.
+                let own = || {
+                    let one = BTreeMap::from([(name.clone(), value.clone())]);
+                    verdict::judge_env(&one).is_err_and(|n| n.why == Why::Unclear)
+                        && !verdict::starts_code(&name.to_ascii_uppercase())
+                };
+                let spare = (github || (reads && own())) && !text.contains(&**name);
                 if spare {
                     without.push(name.clone());
                 }
                 !spare
             });
+            let of_env = verdict::judge_env(&env).err();
+            let of_github = needs_github("", None, &env);
+            let setting = [services.as_ref(), of_env.as_ref(), of_github.as_ref()];
+            let setting = setting.into_iter().flatten().next();
+            let setting = setting.map(|n| n.line.clone()).filter(|_| !reads);
 
             let judged = verdict::judge(&text, dir.as_deref(), writes);
             // A harmful variable is a reason too, but a command says more.
             let judged = match judged {
                 Err(r) if !r.why.may_be_a_check() => Err(r),
-                judged => verdict::judge_env(&env).and(judged),
+                judged => of_env.map_or(judged, Err),
             };
             let (harmful, unclear) = match judged {
                 Err(r) if r.why.may_be_a_check() => (None, Some(r)),
                 other => (other.err(), None),
             };
-            let not_here = harmful
-                .or_else(|| verdict::production(&text, &env))
-                .or_else(|| package::held_back(root, dir.as_deref(), &text))
+            let read = package::read(root, dir.as_deref(), &text);
+            let (inside, odd) = match read.held.clone() {
+                Some(n) if n.why == Why::Unclear => (None, Some(n)),
+                held => (held, None),
+            };
+            let first = harmful.or_else(|| verdict::production(&text, &env));
+            // What a script does counts more than what the step says.
+            let first = match (first, inside) {
+                (Some(own), Some(n)) if n.why.weight() > own.why.weight() => Some(n),
+                (own, inside) => own.or(inside),
+            };
+            let not_here = first
                 .map(|n| match n.why {
                     // It is the step that brings the service, and needs none.
                     Why::Services if is_the_start => NotHere {
@@ -540,6 +565,7 @@ fn job_checks(
                 .or_else(|| needs_github(&text, dir.as_deref(), &env))
                 .or(condition)
                 .or(unclear)
+                .or(odd)
                 .or_else(|| {
                     // It looks at what a step made that doesn't run here, or at GitHub's computer.
                     let looks = verdict::only_looks(&text) && (gap || text.contains("uname"));
@@ -556,7 +582,23 @@ fn job_checks(
                     let is_check = n.check.is_some()
                         || verdict::title_names_a_check(title)
                         || !verdict::surely_no_check(&text);
-                    NotHere { is_check, ..n }
+                    let mut script = read.script.clone();
+                    // The part that can run here has to be fine through every level, too.
+                    let check = n.check.filter(|part| {
+                        let part = package::read(root, dir.as_deref(), part);
+                        let good = part.held.as_ref().is_none_or(|n| !n.why.does_harm());
+                        if good {
+                            script.clone_from(&part.script);
+                        }
+                        good
+                    });
+                    NotHere {
+                        is_check,
+                        check,
+                        script,
+                        setting: setting.clone(),
+                        ..n
+                    }
                 });
 
             if not_here.is_none() {
@@ -607,7 +649,8 @@ fn job_checks(
                     );
                 }
                 None => {
-                    let (check, reason) = action(uses);
+                    let (check, mut reason) = action(uses);
+                    reason.setting = services.as_ref().map(|n| n.line.clone());
                     gap = true;
                     push(slug, check, Some(reason));
                 }
@@ -641,10 +684,8 @@ fn is_posix(shell: &str) -> bool {
 
 fn reason(why: Why, text: &str) -> NotHere {
     NotHere {
-        why,
-        line: first_line(text).trim().to_string(),
-        check: None,
         is_check: true,
+        ..NotHere::new(why, first_line(text).trim())
     }
 }
 
@@ -684,7 +725,9 @@ fn needs_github(text: &str, dir: Option<&str>, env: &BTreeMap<String, String>) -
     env.iter()
         .filter(|(_, value)| value.contains("${{"))
         .find(|(name, value)| {
-            text.contains(name.as_str()) || GITHUB_ONLY.iter().any(|g| value.contains(g))
+            // Without `DB: ${{ matrix.db }}` the tests could take another database.
+            let store = verdict::names_a_store(name) && !value.contains("matrix.os");
+            store || text.contains(name.as_str()) || GITHUB_ONLY.iter().any(|g| value.contains(g))
         })
         .map(|(name, value)| reason(Why::OnlyOnGitHub, &format!("{name}: {value}")))
 }
@@ -815,14 +858,19 @@ fn non_empty(slug: String, fallback: &str) -> String {
     }
 }
 
+/// The names that are taken, each with the last number that was added to it.
+type Names = HashMap<String, usize>;
+
 /// `name`, or `name-2`, `name-3`... if it is already taken.
-fn unique(used: &mut HashSet<String>, name: String) -> String {
+fn unique(used: &mut Names, name: String) -> String {
     let name = name.trim_end_matches('/').to_string();
+    let mut n = used.get(&name).copied().unwrap_or(0);
     let mut candidate = name.clone();
-    let mut n = 2;
-    while !used.insert(candidate.clone()) {
+    while used.contains_key(&candidate) {
+        n = n.max(1) + 1;
         candidate = format!("{name}-{n}");
-        n += 1;
     }
+    used.insert(name, n);
+    used.entry(candidate.clone()).or_default();
     candidate
 }

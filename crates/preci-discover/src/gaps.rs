@@ -49,7 +49,7 @@ pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), 
     for check in found.iter().filter(|c| c.def.r#where == Where::Local) {
         let dir = check.def.cwd.as_ref().map(|d| d.display().to_string());
         let text = check.def.run.join(" ");
-        let commands = package::commands_of(root, dir.as_deref(), &text);
+        let commands = &package::read(root, dir.as_deref(), &text).commands;
         missing.retain(|kind| !commands.iter().any(|c| kinds(c).contains(kind)));
     }
 
@@ -65,7 +65,7 @@ pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), 
     }
     let mut filled: Vec<CheckKind> = vec![];
     for kind in &missing {
-        let better = best(root, "", *kind, &at_root, &database, &mut used);
+        let better = best(root, "", *kind, &at_root, &database, found, &mut used);
         let runs = |c: &DiscoveredCheck| c.def.r#where == Where::Local;
         if better.as_ref().is_some_and(runs) {
             filled.push(*kind);
@@ -76,7 +76,7 @@ pub(crate) fn fill(root: &Path, found: &mut Vec<DiscoveredCheck>) -> Result<(), 
     for (folder, own) in &projects {
         for kind in missing.iter().filter(|kind| !filled.contains(kind)) {
             let offered = at_root.iter().any(|c| c.kind == *kind);
-            let better = best(root, folder, *kind, own, &database, &mut used);
+            let better = best(root, folder, *kind, own, &database, found, &mut used);
             found_too(
                 found,
                 better.filter(|c| !offered || c.def.r#where == Where::Local),
@@ -102,13 +102,44 @@ fn found_too(found: &mut Vec<DiscoveredCheck>, check: Option<DiscoveredCheck>) {
     }
 }
 
+/// The reason why hosted CI gives this very command a secret, a service or a setting that isn't here.
+fn same_held(found: &[DiscoveredCheck], folder: &str, command: &str) -> Option<NotHere> {
+    let plain = |words: &str| {
+        let words = words.replace(" run test", " test");
+        words.trim_end_matches(" --").to_string()
+    };
+    let held = found.iter().filter(|c| {
+        let dir = c.def.cwd.as_ref().map(|d| d.display().to_string());
+        dir.unwrap_or_default().trim_matches(['.', '/']) == folder
+    });
+    let mut held = held.filter_map(|c| match &c.note {
+        Some(Note::NotHere(n)) => Some((c, n, n.setting.as_ref()?)),
+        _ => None,
+    });
+    held.find_map(|(check, reason, setting)| {
+        let text = check.def.run.join(" ");
+        let commands = crate::shell::commands(&text).unwrap_or_default();
+        let same = |c: &crate::shell::Command| plain(&c.words.join(" ")) == plain(command);
+        let why = match reason.why.may_be_a_check() || reason.why == Why::OnlyOnGitHub {
+            true => reason.why,
+            false => Why::Services,
+        };
+        commands
+            .iter()
+            .any(same)
+            .then(|| NotHere::new(why, setting.as_str()))
+    })
+}
+
 /// The first command of this kind that can run here, or the first one to offer.
+#[allow(clippy::too_many_arguments)]
 fn best(
     root: &Path,
     folder: &str,
     kind: CheckKind,
     all: &[Candidate],
     database: &Option<String>,
+    found: &[DiscoveredCheck],
     used: &mut HashSet<String>,
 ) -> Option<DiscoveredCheck> {
     let name = match kind {
@@ -136,18 +167,26 @@ fn best(
         };
         let command = candidate.run.join(" ");
         let dir = Some(folder).filter(|f| !f.is_empty());
-        let mut held = package::held_back(root, dir, &command);
+        let read = package::read(root, dir, &command);
+        // What it needs says more than a part that preci doesn't know.
+        let (inside, odd) = match read.held.clone() {
+            Some(n) if n.why == Why::Unclear => (None, Some(n)),
+            held => (held, None),
+        };
+        let mut held = inside.or_else(|| same_held(found, folder, &command));
         if kind == CheckKind::Test {
             held = held
                 .or_else(|| script_needs(database, &candidate.script))
                 .or_else(|| spring_database(root, folder, &command));
         }
+        let held = held.or(odd);
         let runs = held.is_none();
         // Hosted CI has its own way to check this, so nobody has to wait for it.
         hold(
             &mut check,
             held.map(|n| NotHere {
                 is_check: false,
+                script: read.script.clone(),
                 ..n
             }),
         );
@@ -165,6 +204,7 @@ fn best(
             ..
         })) = &check.note
         && kinds(form).contains(&kind)
+        && package::held_back(root, Some(folder).filter(|f| !f.is_empty()), form).is_none()
     {
         let form = form.clone();
         check.def.run = vec![form];
@@ -187,10 +227,8 @@ fn hold(check: &mut DiscoveredCheck, reason: Option<NotHere>) {
 fn script_needs(database: &Option<String>, script: &str) -> Option<NotHere> {
     let line = database.as_ref().filter(|_| !has(script, "unit"))?;
     Some(NotHere {
-        why: Why::Services,
-        line: line.clone(),
-        check: None,
         is_check: true,
+        ..NotHere::new(Why::Services, line.as_str())
     })
 }
 
@@ -201,6 +239,21 @@ fn needs_a_database(root: &Path, found: &[DiscoveredCheck]) -> Option<String> {
         let text = c.def.run.join(" ");
         kinds(&text).contains(&CheckKind::Test)
     };
+    // Nobody can say what `./ci/run-suite.sh` or an action does, so in a job with a database or a
+    // secret it may be the tests.
+    let may_be = |c: &DiscoveredCheck| match &c.note {
+        Some(Note::NotHere(n)) => {
+            n.is_check && n.setting.is_some() && kinds(&c.def.run.join(" ")).is_empty()
+        }
+        _ => false,
+    };
+    let setting = found.iter().find_map(|c| match &c.note {
+        Some(Note::NotHere(n)) if is_test(c) || may_be(c) => n.setting.clone(),
+        _ => None,
+    });
+    if setting.is_some() {
+        return setting;
+    }
     let held = found.iter().filter(|c| is_test(c));
     let there = held.filter_map(|c| match &c.note {
         Some(Note::NotHere(n)) => Some(n),
@@ -269,10 +322,8 @@ fn spring_database(root: &Path, folder: &str, command: &str) -> Option<NotHere> 
                         .any(|m| l.contains(m))
                 })
                 .map(|_| NotHere {
-                    why: Why::Services,
-                    line: file.clone(),
-                    check: None,
                     is_check: true,
+                    ..NotHere::new(Why::Services, file.as_str())
                 });
         }
     }

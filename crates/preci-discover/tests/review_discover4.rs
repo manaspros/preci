@@ -1,8 +1,11 @@
 //! Fourth look at the rule for workflow steps: databases of a job, letters, production, and what a
 //! package script does behind its name. Only asks for the verdict: nothing here is ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::{DiscoveredCheck, Source, discover};
+use preci_discover::{DiscoveredCheck, Source};
 use preci_testkit::fixture;
 
 fn found(workflow: &str) -> Vec<DiscoveredCheck> {
@@ -31,11 +34,18 @@ fn is_here(check: &DiscoveredCheck) -> bool {
     check.def.r#where == Where::Local
 }
 
-/// Whether a script that changes files runs here. Its tool alone, which then only looks, may.
+/// Whether something runs here that is not one of the commands that only look. A step of the workflow
+/// is one that the test expects to be held, whatever it is.
 fn changes(check: &DiscoveredCheck) -> bool {
-    let text = format!("{} ", check.def.run.join(" "));
-    let harm = ["--fix", "--write", " -w ", " -u ", "npm ", " run "];
-    is_here(check) && (check.source == Source::Workflow || harm.iter().any(|h| text.contains(h)))
+    const ONLY_LOOK: &[&str] = &[
+        "npx eslint .",
+        "npx prettier --check .",
+        "npx eslint \"{src,test}/**/*.ts\"",
+        "npx jest",
+    ];
+    let command = check.def.run.join(" ");
+    let looks = check.source != Source::Workflow && ONLY_LOOK.contains(&&*command);
+    is_here(check) && !looks
 }
 
 fn local<'a>(steps: &[&'a str], more: &str) -> Vec<&'a str> {

@@ -2,7 +2,7 @@
 //! stops it. Such a command is offered, and runs here only when a person picks it.
 
 use crate::Why;
-use crate::verdict::{self, has, listed, started, tool_name};
+use crate::verdict::{self, has, innermost, listed, program_name};
 
 /// Whether the name of a script says that it tests the whole app: `test:e2e`.
 pub(crate) fn names_the_app(name: &str) -> bool {
@@ -17,14 +17,10 @@ pub(crate) fn of(words: &[&str]) -> Option<Why> {
     if verdict::starts_a_service(&words.join(" ")).is_some() {
         return Some(Why::Services);
     }
-    let [program, args @ ..] = through(words) else {
+    let [program, args @ ..] = innermost(words) else {
         return None;
     };
-    let name = tool_name(program);
-    let name = match name.split('@').next() {
-        Some(name) if !name.is_empty() => name,
-        _ => name,
-    };
+    let name = program_name(program);
     let said: Vec<&str> = args
         .iter()
         .copied()
@@ -33,6 +29,12 @@ pub(crate) fn of(words: &[&str]) -> Option<Why> {
     let first = said.first().copied().unwrap_or("");
     if the_app(name, first, &said, args) {
         return Some(Why::EndToEnd);
+    }
+    if loses_data(name, &said, args) {
+        return Some(Why::Data);
+    }
+    if name == "firebase" && first.starts_with("emulators:") {
+        return Some(Why::Services);
     }
     if a_database(name, first, &said) {
         return Some(Why::Services);
@@ -51,33 +53,63 @@ pub(crate) fn of(words: &[&str]) -> Option<Why> {
     endless(name, first, &said, args).then_some(Why::Unclear)
 }
 
-/// The command behind `npx`, `uv run`, `bundle exec` and the like.
-fn through<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
-    match started(words) {
-        // `yarn cypress run`, but not `yarn test`, which is a script.
-        ["yarn" | "pnpm" | "bun", rest @ ..]
-            if rest.first().is_some_and(|w| {
-                listed("playwright cypress detox wdio testcafe nightwatch", w)
-            }) =>
-        {
-            rest
+/// Whether it empties or deletes a database: nobody gets that back.
+fn loses_data(name: &str, said: &[&str], args: &[&str]) -> bool {
+    let first = said.first().copied().unwrap_or("");
+    let second = said.get(1).copied().unwrap_or("");
+    let option = |list: &[&str]| args.iter().any(|a| list.contains(a));
+    let task = |w: &&str| {
+        let of_tests = w.starts_with("db:test:");
+        !of_tests && w.starts_with("db:") && has(w, "reset drop purge load setup replant truncate")
+    };
+    match name {
+        "prisma" => {
+            (first == "migrate" && second == "reset")
+                || option(&["--force-reset", "--accept-data-loss"])
         }
-        [
-            "uv" | "poetry" | "pdm" | "pipenv" | "rye" | "hatch",
-            "run",
-            rest @ ..,
-        ]
-        | ["bundle", "exec", rest @ ..]
-        | ["timeout", _, rest @ ..]
-        | ["python" | "python3" | "py", "-m", rest @ ..]
-        | ["php", rest @ ..]
-        | ["ruby" | "python" | "python3" | "py", rest @ ..]
-            if !rest.is_empty() =>
-        {
-            let start = rest.iter().position(|w| !w.starts_with('-')).unwrap_or(0);
-            through(&rest[start..])
+        "drizzle-kit" => first == "drop" || option(&["--force"]),
+        "typeorm" | "typeorm-ts-node-commonjs" | "typeorm-ts-node-esm" | "mikro-orm" => {
+            said.iter().any(|w| {
+                listed(
+                    "schema:drop schema:fresh migration:revert migration:fresh",
+                    w,
+                )
+            })
         }
-        words => words,
+        "knex" => first.starts_with("migrate:rollback") || first == "migrate:down",
+        "sequelize" | "sequelize-cli" => has(first, "drop undo"),
+        "supabase" => first == "db" && second == "reset",
+        "rails" | "rake" => said.iter().any(task),
+        "artisan" => listed(
+            "migrate:fresh migrate:refresh migrate:reset migrate:rollback db:wipe",
+            first,
+        ),
+        "manage.py" => listed("flush reset_db sqlflush", first),
+        "alembic" | "aerich" => first == "downgrade",
+        "flask" => first == "db" && second == "downgrade",
+        "mix" => listed("ecto.drop ecto.reset ecto.rollback", first),
+        "dbmate" | "goose" | "sqlx" | "diesel" | "migrate" | "flyway" | "liquibase" => {
+            said.iter().any(|w| {
+                listed(
+                    "drop reset redo down down-to rollback clean drop-all revert",
+                    w,
+                )
+            })
+        }
+        "dropdb" | "dropuser" => true,
+        "redis-cli" => said
+            .iter()
+            .any(|w| listed("flushall flushdb", &w.to_ascii_lowercase())),
+        "psql" | "mysql" | "mongosh" | "sqlite3" => args
+            .iter()
+            .any(|a| has(a, "drop truncate delete dropdatabase")),
+        // The volumes hold the data.
+        "docker" | "podman" | "docker-compose" => {
+            let down = said.contains(&"down") && option(&["-v", "--volumes"]);
+            let removes = listed("volume system", first) && listed("rm prune", second);
+            down || removes || (said.contains(&"rm") && option(&["-v", "-fv", "-fsv", "-vf"]))
+        }
+        _ => false,
     }
 }
 

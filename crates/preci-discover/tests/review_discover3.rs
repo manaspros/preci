@@ -1,7 +1,9 @@
 //! Third look at the rule for workflow steps. Only asks for the verdict: nothing here is ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::discover;
 use preci_testkit::fixture;
 
 /// Each step in a workflow of its own: its text, whether it runs here, and the note.

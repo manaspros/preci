@@ -2,8 +2,10 @@
 //! name, a program that runs another one, a second line, a here document or `shell:`. Nothing here is
 //! ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::discover;
 use preci_testkit::fixture;
 
 fn local_jobs(workflow: &str) -> Vec<String> {

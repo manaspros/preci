@@ -168,13 +168,15 @@ fn a_value_that_the_file_itself_gives() {
 
 /// A key that stands above all jobs is often for one of them.
 #[test]
-fn a_key_of_the_whole_workflow_holds_no_test_back() {
+fn a_key_of_the_whole_workflow_holds_tests_back_and_no_linter() {
     let run = |top: &str, step: &str| {
         let ci = format!("on: push\nenv:\n  {top}\njobs:\n  j:\n    steps:\n      - {step}\n");
         here(&[(CI, &ci)]).len()
     };
     let key = "TRANSLATE_KEY: ${{ secrets.TRANSLATE_KEY }}";
-    assert_eq!(run(key, "run: npm test"), 1);
+    // Without it, a test could take the person's own account.
+    assert_eq!(run(key, "run: npm test"), 0);
+    assert_eq!(run(key, "run: npx eslint ."), 1);
     assert_eq!(run(key, "run: npm test -- --key $TRANSLATE_KEY"), 0);
     let own = format!(
         "{{ run: npm test, env: {{ {} }} }}",

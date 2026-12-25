@@ -1,8 +1,11 @@
 //! What `env:` says about a step: a dummy for the tests is no setting of production, and a real key
 //! is never taken for a dummy. Only asks for the verdict: nothing here is ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::{Note, discover};
+use preci_discover::Note;
 use preci_testkit::fixture;
 
 /// For each step with these variables: `here`, `here without X`, or the reason.
@@ -152,4 +155,16 @@ fn a_variable_of_the_project_that_the_step_does_not_use_is_left_out() {
     .filter(|(here, _)| *here)
     .collect();
     assert!(runs.is_empty(), "{runs:#?}");
+}
+
+/// The form of a key says that it is real, whatever else stands in it.
+#[test]
+fn a_known_form_of_a_key_comes_before_the_word_test() {
+    let runs = |name, value| with_env(&[(name, value)], "npm test") == "here";
+    assert!(!runs(
+        "STRIPE_KEY",
+        key("sk_live_", "test51Habcdefgh12345678")
+    ));
+    assert!(!runs("GH_PAT", key("ghp_", "testAbCdEfGh1234567890abcdef")));
+    assert!(runs("AWS_ACCESS_KEY_ID", key("AKIA", "IOSFODNN7EXAMPLE")));
 }

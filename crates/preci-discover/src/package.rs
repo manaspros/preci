@@ -1,9 +1,16 @@
 //! What the scripts of a repo do: those in a `package.json`, also in the packages of a workspace, the
-//! recipes of `make`, `just`, `task`, `mise` and `composer`, and files such as `bin/ci`.
+//! recipes of `make`, `just`, `task`, `mise` and `composer`, hooks, and files such as `bin/ci`.
 //!
 //! `npm run lint` is a check by its name. In many projects it is `eslint . --fix`, and that changes
-//! the user's files. So the text of a script is read for commands that change files, publish, or need
-//! more than the source. Any other command is fine: most scripts start a program that no list knows.
+//! the user's files. So every script is read, through every level, and each of its commands has to
+//! follow the same rule as a step of a workflow ([`verdict::command`]). The answer is one of three:
+//!
+//! * Safe: preci knows every command, and each one is a check or does no harm. [`Read::held`] is `None`.
+//! * Harmful ([`Why::does_harm`]): one of them publishes, installs, deletes data and the like.
+//! * Unknown: everything else. A script that isn't there, a text or a file that preci can't read, a
+//!   program or an option that no list has.
+//!
+//! All of a script is read, and the heaviest reason counts.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -13,51 +20,81 @@ use std::rc::Rc;
 
 use serde_norway::Value;
 
-use crate::shell;
-use crate::verdict::{self, tool_name};
-use crate::{NotHere, Why, is_file, needs, read_optional};
+use crate::recipes::{self, Recipes};
+use crate::shell::{self, Command};
+use crate::verdict::{self, Inner, innermost, launched, program_name, tool_name};
+use crate::{NotHere, Why, is_file, needs, read_optional, text_of};
 
-/// Scripts of one step that are read. More than this is a circle, or nothing to decide by reading.
-const MOST_SCRIPTS: usize = 400;
+/// Scripts of one step that are read. More than this is nothing to decide by reading.
+const MOST_SCRIPTS: usize = 2000;
 /// Folders of a workspace that are looked at.
-const MOST_PACKAGES: usize = 300;
+const MOST_PACKAGES: usize = 1000;
+/// Folders that are opened to find these.
+const MOST_FOLDERS: usize = 5000;
+/// Commands of one step that are looked at, with those of its scripts.
+const MOST_COMMANDS: usize = 5000;
+/// How deep scripts start each other.
+const MOST_DEEP: usize = 40;
+/// Scripts whose text is kept to show it.
+const MOST_SHOWN: usize = 30;
 
 type Folder = Vec<String>;
 
-/// The reason why a step, or a script that it runs, has to stay in hosted CI or be picked by a
-/// person. `None` also when there is no such script: then only its name counts. `dir` is the folder
-/// that the step starts in.
-pub(crate) fn held_back(root: &Path, dir: Option<&str>, step: &str) -> Option<NotHere> {
-    let find = || {
-        let start = enter(&vec![], dir.unwrap_or("."))?;
-        let mut reader = Reader::new(root);
-        let (mut reason, folder) = reader.text(&start, step, None)?;
-        // The command would run in another folder than the step.
-        reason.check = reason.check.filter(|_| folder == start);
-        Some(reason)
-    };
-    let key = (dir.unwrap_or(".").to_string(), step.to_string());
-    known(root, |k| &mut k.held, key, find)
+/// What is known about a step after reading it and all scripts that it runs.
+#[derive(Default)]
+pub(crate) struct Read {
+    /// Why it doesn't run here unasked.
+    pub held: Option<NotHere>,
+    /// The scripts that it runs, each as `name: text`.
+    pub script: Vec<String>,
+    /// Every command that it runs, also in the scripts that it starts.
+    pub commands: Vec<String>,
+    /// All of them only read the source, as linters and type checks do.
+    only_reads: bool,
 }
 
-/// Every command that a step runs, also in the scripts that it starts.
-pub(crate) fn commands_of(root: &Path, dir: Option<&str>, step: &str) -> Vec<String> {
+/// Reads a step. `dir` is the folder that it starts in.
+pub(crate) fn read(root: &Path, dir: Option<&str>, step: &str) -> Rc<Read> {
     let find = || {
         let mut reader = Reader::new(root);
-        if let Some(start) = enter(&vec![], dir.unwrap_or(".")) {
-            reader.text(&start, step, None);
+        let start = enter(&vec![], dir.unwrap_or("."));
+        match &start {
+            Some(start) => reader.text(start, step, None),
+            None => reader.unknown(dir.unwrap_or(".")),
         }
-        reader.commands
+        let held = reader.worst.map(|(mut reason, folder)| {
+            // The command would run in another folder than the step.
+            reason.check = reason.check.filter(|_| Some(&folder) == start.as_ref());
+            reason.script.clone_from(&reader.script);
+            reason
+        });
+        Rc::new(Read {
+            only_reads: held.is_none() && reader.reads && !reader.others,
+            held,
+            script: reader.script,
+            commands: reader.commands,
+        })
     };
     let key = (dir.unwrap_or(".").to_string(), step.to_string());
-    known(root, |k| &mut k.commands, key, find)
+    known(root, |k| &mut k.read, key, find)
+}
+
+/// The reason why a step, or a script that it runs, has to stay in hosted CI or be picked by a
+/// person.
+pub(crate) fn held_back(root: &Path, dir: Option<&str>, step: &str) -> Option<NotHere> {
+    read(root, dir, step).held.clone()
+}
+
+/// Whether a step only reads the source, by all commands of the scripts that it runs.
+pub(crate) fn only_reads(root: &Path, dir: Option<&str>, step: &str) -> bool {
+    read(root, dir, step).only_reads
 }
 
 /// Whether a package of the workspace has this script.
 pub(crate) fn a_package_has(root: &Path, script: &str) -> bool {
     let all = all_packages(root);
-    all.iter()
-        .any(|p| p.scripts.iter().any(|(s, _)| s == script))
+    let mut all = all.list.iter();
+    all.any(|p| p.scripts.iter().any(|(s, _)| s == script))
 }
 
 /// The folder `to`, seen from `from`. `None` if it isn't inside the repo or not known.
@@ -93,18 +130,20 @@ struct Inside<'a> {
     manager: &'a str,
 }
 
+/// The reason for a command: by its folder, its words and what it writes.
+type Judged = HashMap<(usize, String), Option<Why>>;
+
 /// What one discovery has read and judged. The workflows of a big workspace have hundreds of steps,
 /// and each `turbo run test` reads the scripts of hundreds of packages.
 #[derive(Default)]
 struct Known {
     root: PathBuf,
-    packages: HashMap<(), Rc<Vec<Package>>>,
+    packages: HashMap<(), Rc<Packages>>,
     scripts: HashMap<Folder, Option<Rc<Scripts>>>,
-    /// Why a command stays in hosted CI, by whether a script runs it, and its words.
-    reasons: HashMap<(bool, String), Option<Why>>,
-    /// The answers of `held_back` and `commands_of`, by folder and step.
-    held: HashMap<(String, String), Option<NotHere>>,
-    commands: HashMap<(String, String), Vec<String>>,
+    recipes: HashMap<(Folder, String), Option<Rc<Recipes>>>,
+    reasons: Judged,
+    /// The answers of [`read`], by folder and step.
+    read: HashMap<(String, String), Rc<Read>>,
 }
 
 thread_local! {
@@ -139,13 +178,11 @@ fn known<K: Eq + Hash, V: Clone>(
     })
 }
 
-fn all_packages(root: &Path) -> Rc<Vec<Package>> {
+fn all_packages(root: &Path) -> Rc<Packages> {
     known(root, |k| &mut k.packages, (), || Rc::new(packages(root)))
 }
 
 type Scripts = Vec<(String, String)>;
-
-type Found = Option<(NotHere, Folder)>;
 
 struct Package {
     folder: Folder,
@@ -153,12 +190,23 @@ struct Package {
     scripts: Vec<(String, String)>,
 }
 
+struct Packages {
+    list: Vec<Package>,
+    /// The part of the workspace that couldn't be read.
+    unknown: Option<String>,
+}
+
 struct Reader<'r> {
     root: &'r Path,
     seen: HashSet<String>,
-    packages: Option<Rc<Vec<Package>>>,
-    /// Those that were read.
+    /// The scripts that led to the one that is read.
+    deep: usize,
+    worst: Option<(NotHere, Folder)>,
+    script: Vec<String>,
     commands: Vec<String>,
+    /// Whether a command reads the source, and whether one does something else.
+    reads: bool,
+    others: bool,
 }
 
 impl<'r> Reader<'r> {
@@ -166,196 +214,537 @@ impl<'r> Reader<'r> {
         Reader {
             root,
             seen: HashSet::new(),
-            packages: None,
+            deep: 0,
+            worst: None,
+            script: vec![],
             commands: vec![],
+            reads: false,
+            others: false,
         }
     }
 
+    /// Keeps the heaviest reason, and of equal ones the first.
+    fn hold(&mut self, reason: NotHere, folder: &Folder) {
+        let worse = |(old, _): &(NotHere, Folder)| reason.why.weight() > old.why.weight();
+        if self.worst.as_ref().is_none_or(worse) {
+            self.worst = Some((reason, folder.clone()));
+        }
+    }
+
+    fn held(&mut self, why: Why, line: impl Into<String>) {
+        let reason = NotHere {
+            is_check: true,
+            ..NotHere::new(why, one_line(&line.into()))
+        };
+        self.hold(reason, &vec![]);
+    }
+
+    fn unknown(&mut self, part: impl Into<String>) {
+        self.held(Why::Unclear, part);
+    }
+
     /// Every command of a step or script.
-    fn text(&mut self, start: &Folder, text: &str, inside: Option<Inside>) -> Found {
+    fn text(&mut self, start: &Folder, text: &str, inside: Option<Inside>) {
+        if self.deep > MOST_DEEP || self.commands.len() > MOST_COMMANDS {
+            return self.unknown(text);
+        }
+        let named = |line: &str| match inside {
+            Some(inside) => format!("{}: {line}", inside.name),
+            None => line.to_string(),
+        };
+        let Some(commands) = shell::commands(text) else {
+            self.unknown(named(one_line(text).as_str()));
+            // A part of it can still say that it does harm.
+            let lines: Vec<&str> = text.lines().filter(|l| !is_comment(l)).collect();
+            for piece in verdict::pieces(&lines.join("\n")).take(MOST_COMMANDS) {
+                let words: Vec<String> = piece.split_whitespace().map(str::to_string).collect();
+                let command = Command {
+                    words,
+                    ..Command::default()
+                };
+                if let Some(why) = self
+                    .reason(start, &command, false)
+                    .filter(|w| w.does_harm())
+                {
+                    self.held(why, named(piece));
+                }
+            }
+            return;
+        };
+        if inside.is_some_and(|i| MANAGERS.contains(&i.manager))
+            && let Some(line) = shell::differs_in_cmd(text)
+        {
+            // npm starts its scripts with `cmd` on Windows.
+            self.unknown(named(line.trim()));
+        }
+        if let Some(reason) = verdict::production(text, &Default::default()) {
+            self.held(reason.why, named(&reason.line));
+        }
+        let compares = commands
+            .iter()
+            .any(|c| c.words.starts_with(&["git".into(), "diff".into()]));
         let mut now = Some(start.clone());
         let mut outer = vec![];
-        for command in shell::commands(text)? {
+        for command in &commands {
             // A `cd` in a subshell ends with it.
             match command.scope {
                 1 => outer.push(now.clone()),
                 -1 => now = outer.pop().unwrap_or(now),
                 _ => {}
             }
-            let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
-            let words = verdict::without_keywords(&words);
-            if let ["cd" | "pushd", to] = words {
-                now = now.and_then(|n| enter(&n, to));
+            if command.scope != 0 {
                 continue;
             }
-            let folder = now.clone();
-            if let Some(found) = self.command(folder.as_ref(), words, inside) {
-                return Some(found);
+            let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+            let words = verdict::without_keywords(&words);
+            self.judge(
+                now.as_ref().unwrap_or(start),
+                command,
+                words,
+                compares,
+                inside,
+            );
+            match (words, now.clone()) {
+                (["cd" | "pushd", to], Some(folder)) => now = enter(&folder, to),
+                (["popd"], _) => now = None,
+                ([], _) => {}
+                (words, folder) => {
+                    self.commands.push(words.join(" "));
+                    let read_it = self.starts(folder.as_ref(), words, inside);
+                    if !read_it {
+                        match verdict::source_only(words) {
+                            Some(true) => self.reads = true,
+                            Some(false) => self.others = true,
+                            None => {}
+                        }
+                    }
+                }
             }
         }
-        None
     }
 
-    fn command(
-        &mut self,
-        folder: Option<&Folder>,
-        words: &[&str],
-        inside: Option<Inside>,
-    ) -> Found {
-        let nowhere = vec![];
-        self.commands.push(words.join(" "));
-        // The words of the step itself are judged in `verdict`.
-        let judge = || {
-            let harm = inside.and_then(|_| verdict::script_harm(words));
-            harm.or_else(|| needs::of(words))
+    /// Why one command doesn't run here, by its own words.
+    fn reason(&self, folder: &Folder, command: &Command, compares: bool) -> Option<Why> {
+        let find = || {
+            let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+            let words = verdict::without_keywords(&words);
+            let own = verdict::command(command, folder.len(), compares).err();
+            let more = needs::of(words);
+            // How it only looks is known, whatever else isn't.
+            let own = own.map(|why| match why {
+                Why::Unclear if verdict::checking_form(innermost(words)).is_some() => Why::Rewrites,
+                why => why,
+            });
+            match (own, more) {
+                (Some(own), Some(more)) if more.weight() > own.weight() => Some(more),
+                (own, more) => own.or(more),
+            }
         };
         // Words can hold spaces, so they are not joined with one.
-        let key = (inside.is_some(), words.join("\0"));
-        let reason = known(self.root, |k| &mut k.reasons, key, judge);
-        let line = || match inside {
-            Some(inside) => format!("{}: {}", inside.name, words.join(" ")),
-            None => words.join(" "),
+        let key = [command.words.join("\0"), command.writes.join("\0")].join("\0>");
+        let key = format!("{compares}{key}");
+        known(self.root, |k| &mut k.reasons, (folder.len(), key), find)
+    }
+
+    fn judge(
+        &mut self,
+        folder: &Folder,
+        command: &Command,
+        words: &[&str],
+        compares: bool,
+        inside: Option<Inside>,
+    ) {
+        let mut line = command.words.join(" ");
+        for file in &command.writes {
+            line.push_str(&format!(" > {file}"));
+        }
+        let line = match inside {
+            Some(inside) => format!("{}: {line}", inside.name),
+            None => line,
         };
-        if let Some(why) = reason {
+        if let Some(why) = self.reason(folder, command, compares) {
             let form = (why == Why::Rewrites)
-                .then(|| verdict::checking_form(verdict::started(words)))
+                .then(|| verdict::checking_form(innermost(words)))
                 .flatten();
             let manager = inside.map_or("npm", |i| i.manager);
-            return Some((
-                NotHere {
-                    why,
-                    line: line(),
-                    check: form.map(|f| startable(manager, &f)),
-                    is_check: true,
-                },
-                folder.cloned().unwrap_or(nowhere),
-            ));
-        }
-        let folder = folder?;
-        if let Some(why) = self.hooks(words) {
-            return Some((why, folder.clone()));
+            let reason = NotHere {
+                check: form.map(|f| startable(manager, &f)),
+                is_check: true,
+                ..NotHere::new(why, one_line(&line))
+            };
+            self.hold(reason, folder);
         }
         if let Some(file) = self.database_of(folder, words) {
-            let why = NotHere {
-                why: Why::Services,
-                line: format!("{} ({file})", line()),
-                check: None,
-                is_check: true,
-            };
-            return Some((why, folder.clone()));
+            self.held(Why::Services, format!("{line} ({file})"));
         }
-        if let Some(call) = script_call(words) {
-            let folder = match call.folder {
-                Some(to) => enter(folder, to)?,
-                None => folder.clone(),
+    }
+
+    /// Reads the scripts that a command starts. `false` when it is a program and no script.
+    fn starts(&mut self, folder: Option<&Folder>, words: &[&str], inside: Option<Inside>) -> bool {
+        let mut words = words;
+        let mut folder = folder.cloned();
+        // `npx @acme/lint` and `docker run acme/lint` name a package and an image, no file.
+        let mut fetched = false;
+        for _ in 0..MOST_DEEP {
+            match self.call(folder.as_ref(), words) {
+                Called::Yes => return true,
+                Called::No => {}
+            }
+            let Some((inner, moved)) = launched(words) else {
+                break;
             };
-            return match &call.pick {
-                Some(pick) => self.in_packages(&[call.script], pick, call.manager),
-                None => self.script(&folder, call.script, call.manager),
-            };
+            if moved {
+                folder = None;
+            }
+            fetched |= NAMES_NO_FILE.contains(&tool_name(words[0]));
+            match inner {
+                Inner::Words(rest) => words = verdict::without_keywords(rest),
+                Inner::Text(text) => {
+                    match &folder {
+                        Some(folder) => {
+                            self.deep += 1;
+                            self.text(folder, text, inside);
+                            self.deep -= 1;
+                        }
+                        None => self.unknown(text),
+                    }
+                    return true;
+                }
+            }
         }
-        let [program, args @ ..] = verdict::started(words) else {
-            return None;
+        let [program, args @ ..] = words else {
+            return false;
         };
         let names: Vec<&str> = args
             .iter()
             .copied()
             .filter(|a| !a.starts_with('-'))
             .collect();
-        match tool_name(program) {
-            "turbo" | "nx" | "lerna" | "moon" => {
+        let name = program_name(program);
+        let starts_scripts = [
+            "turbo",
+            "lerna",
+            "nx",
+            "moon",
+            "run-s",
+            "run-p",
+            "npm-run-all",
+            "npm-run-all2",
+            "concurrently",
+            "make",
+            "gmake",
+            "just",
+            "task",
+            "mise",
+            "composer",
+            "deno",
+            "lefthook",
+            "pre-commit",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun",
+        ];
+        let own_file = tool_name(program).contains('/') && (!fetched || program.starts_with('.'));
+        let is_file = own_file || INTERPRETERS.contains(&name);
+        let Some(folder) = folder else {
+            // It runs in a folder that nobody here knows.
+            if starts_scripts.contains(&name) || is_file {
+                self.unknown(words.join(" "));
+            }
+            return false;
+        };
+        match name {
+            "turbo" | "lerna" => {
+                let tasks = tasks_of(args);
+                let tasks = match (name, text_of(self.root, "turbo.json")) {
+                    ("turbo", Some(text)) => match recipes::turbo_needs(&text, &tasks) {
+                        Some(tasks) => tasks,
+                        None => {
+                            self.unknown("turbo.json");
+                            tasks
+                        }
+                    },
+                    _ => tasks,
+                };
+                let tasks: Vec<&str> = tasks.iter().map(String::as_str).collect();
+                self.in_packages(&tasks, &pick_of(args), "npm", false);
+            }
+            // Its targets come from plugins and `project.json`, too, and these aren't read.
+            "nx" | "moon" => {
                 let tasks = tasks_of(args);
                 let tasks: Vec<&str> = tasks.iter().map(String::as_str).collect();
-                self.in_packages(&tasks, &pick_of(args), "npm")
+                self.in_packages(&tasks, &pick_of(args), "npm", true);
+                self.unknown(words.join(" "));
             }
             "run-s" | "run-p" | "npm-run-all" | "npm-run-all2" => {
                 let manager = inside.map_or("npm", |i| i.manager);
-                names
-                    .iter()
-                    .find_map(|name| self.some(folder, name, manager))
+                for pattern in verdict::several(name, args).unwrap_or(names) {
+                    self.some(&folder, pattern, manager);
+                }
             }
             // Each argument is a command: `concurrently "npm:lint" "tsc --noEmit"`.
-            "concurrently" => names
-                .iter()
-                .find_map(|name| match name.strip_prefix("npm:") {
-                    Some(name) => self.some(folder, name, "npm"),
-                    None if name.contains(' ') => self.text(folder, name, inside),
-                    None => None,
-                }),
+            "concurrently" => {
+                for text in verdict::several(name, args).unwrap_or(names) {
+                    let script = MANAGERS.iter().find_map(|manager| {
+                        Some((*manager, text.strip_prefix(manager)?.strip_prefix(':')?))
+                    });
+                    match script {
+                        Some((manager, pattern)) => self.some(&folder, pattern, manager),
+                        None => self.text(&folder, text, inside),
+                    }
+                }
+            }
             "make" | "gmake" => {
-                let at = args
+                let at = args.iter().position(|a| *a == "-C");
+                let at = at.and_then(|i| args.get(i + 1)).copied();
+                if args
                     .iter()
-                    .position(|a| *a == "-C")
-                    .and_then(|i| args.get(i + 1));
-                let folder = at.map_or(Some(folder.clone()), |to| enter(folder, to))?;
-                let targets = names.iter().filter(|n| Some(*n) != at && !n.contains('='));
+                    .any(|a| a.starts_with("-f") || a.starts_with("--file"))
+                {
+                    self.unknown(words.join(" "));
+                }
+                let number = |n: &str| n.chars().all(|c| c.is_ascii_digit());
+                let targets = names.iter().filter(|n| !n.contains('=') && **n != "$()");
+                let targets = targets.filter(|n| Some(**n) != at && !number(n));
                 let targets: Vec<&str> = targets.copied().collect();
-                self.recipes(&folder, "make", &targets)
+                match at.map_or(Some(folder.clone()), |to| enter(&folder, to)) {
+                    Some(folder) => self.recipes(&folder, "make", &targets),
+                    None => self.unknown(words.join(" ")),
+                }
             }
-            tool @ ("just" | "task" | "mise") => {
-                let skip = usize::from(tool == "mise" && names.first() == Some(&"run"));
-                self.recipes(folder, tool, &names[skip..])
+            "just" | "task" => {
+                let other = ["-f", "--justfile", "-d", "--dir", "-t", "--taskfile", "-g"];
+                if args
+                    .iter()
+                    .any(|a| other.contains(&a.split('=').next().unwrap_or(a)))
+                {
+                    self.unknown(words.join(" "));
+                }
+                self.recipes(&folder, name, &names);
             }
-            "composer" => {
-                let run = ["run", "run-script"].contains(names.first()?);
-                self.recipes(folder, "composer", names.get(usize::from(run)..)?.get(..1)?)
+            "mise" => self.recipes(&folder, "mise", names.get(1..).unwrap_or_default()),
+            "composer" => match names[..] {
+                ["install" | "validate" | "audit" | "check-platform-reqs", ..] => return false,
+                ["run" | "run-script", script, ..] | [script, ..] => {
+                    self.recipes(&folder, "composer", &[script]);
+                }
+                [] => return false,
+            },
+            "deno" => match names[..] {
+                ["task", task, ..] => self.recipes(&folder, "deno", &[task]),
+                ["run", ..] => self.unknown(words.join(" ")),
+                _ => return false,
+            },
+            "lefthook" => match names[..] {
+                ["run", hook, ..] => self.lefthook(hook),
+                _ => return false,
+            },
+            "pre-commit" => {
+                self.hooks();
+                return false;
             }
-            "bash" | "sh" => self.file(folder, args.iter().find(|a| !a.starts_with('-'))?),
-            _ if program.contains('/') => self.file(folder, program),
-            _ => None,
+            "bash" | "sh" | "zsh" | "dash" | "source" | "." => {
+                let options = ["-o", "-eo", "-euo", "-exo", "-euxo"];
+                let mut args = args.iter();
+                let mut file = None;
+                while let Some(arg) = args.next() {
+                    if options.contains(arg) {
+                        args.next();
+                    } else if !arg.starts_with('-') {
+                        file = Some(*arg);
+                        break;
+                    }
+                }
+                match file {
+                    // The environment of a Python project.
+                    Some(file) if file.ends_with("/activate") => return false,
+                    Some(file) => self.file(&folder, file, true),
+                    None => return false,
+                }
+            }
+            _ if INTERPRETERS.contains(&name) => {
+                let file = names.first().filter(|f| f.contains(['.', '/']));
+                // What follows the file is for the file: `tsx generate.ts --check` runs it.
+                let own = args.iter().take_while(|a| Some(*a) != file);
+                let runs = !own
+                    .clone()
+                    .any(|a| ["-m", "--check", "-c", "-l", "--test"].contains(a));
+                match file.filter(|_| runs) {
+                    Some(file) => self.file(&folder, file, false),
+                    None => return false,
+                }
+            }
+            _ if own_file => self.file(&folder, program, false),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The script of a `package.json` that these words start, or what an install runs.
+    fn call(&mut self, folder: Option<&Folder>, words: &[&str]) -> Called {
+        let installs = matches!(
+            words,
+            ["npm", "ci" | "install" | "i" | "clean-install", ..]
+                | ["pnpm" | "bun" | "yarn", "install" | "i", ..]
+                | ["yarn"]
+        );
+        if installs {
+            if let Some(folder) = folder
+                && !words.contains(&"--ignore-scripts")
+            {
+                self.installs(folder, words[0]);
+            }
+            return Called::No;
+        }
+        let Some(call) = script_call(words) else {
+            return Called::No;
+        };
+        if let Some(pick) = &call.pick {
+            self.in_packages(&[call.script], pick, call.manager, call.if_present);
+            // `pnpm -r test` runs it at the root, too.
+            if pick.is_empty() && call.manager == "pnpm" {
+                self.if_there(&vec![], call.script, call.manager);
+            }
+            return Called::Yes;
+        }
+        let folder = match (folder, call.folder) {
+            (Some(folder), Some(to)) => enter(folder, to),
+            (folder, None) => folder.cloned(),
+            (None, Some(_)) => None,
+        };
+        let Some(folder) = folder else {
+            if call.bare {
+                return Called::No;
+            }
+            self.unknown(words.join(" "));
+            return Called::Yes;
+        };
+        let there = self
+            .near(&folder)
+            .is_some_and(|(_, scripts)| scripts.iter().any(|(name, _)| name == call.script));
+        // `yarn jest` is the program, unless a script has its name.
+        if !there && call.bare {
+            return Called::No;
+        }
+        if there || !call.if_present {
+            self.script(&folder, call.script, call.manager);
+        }
+        Called::Yes
+    }
+
+    /// What a package manager runs after an install. It has run here before, when the person
+    /// installed the project, so a script that formats files is fine.
+    fn installs(&mut self, folder: &Folder, manager: &str) {
+        let before = self.worst.take();
+        let commands = self.commands.len();
+        let (reads, others) = (self.reads, self.others);
+        for name in ["preinstall", "install", "postinstall", "prepare"] {
+            self.if_there(folder, name, manager);
+        }
+        self.commands.truncate(commands);
+        (self.reads, self.others) = (reads, others);
+        let own = std::mem::replace(&mut self.worst, before);
+        if let Some((reason, folder)) = own.filter(|(r, _)| r.why != Why::Rewrites) {
+            self.hold(reason, &folder);
         }
     }
 
-    /// `lint:*` is each script that starts so.
-    fn some(&mut self, folder: &Folder, pattern: &str, manager: &str) -> Found {
-        let names = match pattern.split_once('*') {
-            None => vec![pattern.to_string()],
-            Some((start, _)) => {
-                let scripts = self.scripts(folder)?;
-                let names = scripts.iter().map(|(name, _)| name);
-                names.filter(|n| n.starts_with(start)).cloned().collect()
+    fn if_there(&mut self, folder: &Folder, name: &str, manager: &str) {
+        let scripts = self.scripts(folder);
+        if scripts.is_some_and(|all| all.iter().any(|(script, _)| script == name)) {
+            self.script(folder, name, manager);
+        }
+    }
+
+    /// `lint:*` is each script that starts so. Words after it are its arguments.
+    fn some(&mut self, folder: &Folder, pattern: &str, manager: &str) {
+        let mut words = pattern.split_whitespace();
+        let name = words.next().unwrap_or("");
+        let rest: Vec<&str> = words.collect();
+        if !rest.is_empty() {
+            // The same as `npm run db:reset -- --force`.
+            let command = [&["npm", "run", name], &rest[..]].concat();
+            let command = Command {
+                words: command.iter().map(|w| (*w).to_string()).collect(),
+                ..Command::default()
+            };
+            if let Some(why) = self.reason(folder, &command, false) {
+                self.held(why, pattern);
             }
+        }
+        let Some((start, _)) = name.split_once('*') else {
+            return self.script(folder, name, manager);
         };
-        names
-            .iter()
-            .find_map(|name| self.script(folder, name, manager))
+        let scripts = self.near(folder).map(|(_, scripts)| scripts);
+        let names = scripts.iter().flat_map(|s| s.iter().map(|(name, _)| name));
+        let names: Vec<String> = names.filter(|n| n.starts_with(start)).cloned().collect();
+        if names.is_empty() {
+            self.unknown(pattern);
+        }
+        for name in names {
+            self.script(folder, &name, manager);
+        }
     }
 
     fn scripts(&self, folder: &Folder) -> Option<Rc<Scripts>> {
-        // A file that can't be read says nothing, so the name has to do.
         let find = || {
             let file = path_in(folder, "package.json");
-            let text = read_optional(self.root, &file).ok()??;
+            let text = text_of(self.root, &file)?;
             let scripts = crate::scripts::package_scripts(&text, &file).ok()?;
             Some(Rc::new(scripts))
         };
         known(self.root, |k| &mut k.scripts, folder.clone(), find)
     }
 
-    /// Whether this is read for the first time.
+    /// The scripts of the `package.json` in this folder, or in the next one above that has the file.
+    fn near(&self, folder: &Folder) -> Option<(Folder, Rc<Scripts>)> {
+        let mut folder = folder.clone();
+        loop {
+            if self.root.join(path_in(&folder, "package.json")).exists() {
+                let scripts = self.scripts(&folder)?;
+                return Some((folder, scripts));
+            }
+            folder.pop()?;
+        }
+    }
+
+    /// Whether this is read for the first time. A circle ends here.
     fn enters(&mut self, folder: &Folder, tool: &str, name: &str) -> bool {
-        self.seen.len() < MOST_SCRIPTS
-            && self
-                .seen
-                .insert(format!("{}:{tool}:{name}", folder.join("/")))
+        if self.seen.len() >= MOST_SCRIPTS || self.deep > MOST_DEEP {
+            self.unknown(name);
+            return false;
+        }
+        self.seen
+            .insert(format!("{}:{tool}:{name}", folder.join("/")))
+    }
+
+    fn show(&mut self, name: &str, text: &str) {
+        if self.script.len() < MOST_SHOWN {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !is_comment(l))
+                .collect();
+            let text: String = lines.join("; ").chars().take(1000).collect();
+            self.script.push(format!("{name}: {text}"));
+        }
     }
 
     /// Reads a script with its `pre` and `post` scripts, and the scripts that these run.
-    fn script(&mut self, folder: &Folder, name: &str, manager: &str) -> Found {
-        if !self.enters(folder, "package", name) {
-            return None;
-        }
-        let Some(scripts) = self.scripts(folder) else {
-            return self.named(folder, name);
+    fn script(&mut self, folder: &Folder, name: &str, manager: &str) {
+        let Some((folder, scripts)) = self.near(folder) else {
+            return self.unknown(format!("{name}: package.json not found"));
         };
+        if !self.enters(&folder, "package", name) {
+            return;
+        }
         let of = |name: &str| {
-            scripts
-                .iter()
-                .find(|(s, _)| s == name)
-                .map(|(_, text)| text)
+            let mut all = scripts.iter();
+            all.find(|(s, _)| s == name).map(|(_, text)| text)
         };
         if of(name).is_none() {
-            return self.named(folder, name);
+            self.not_found(name);
         }
         for name in [
             format!("pre{name}"),
@@ -363,142 +752,294 @@ impl<'r> Reader<'r> {
             format!("post{name}"),
         ] {
             let Some(text) = of(&name) else { continue };
+            self.show(&name, text);
             let inside = Inside {
                 name: &name,
                 manager,
             };
-            if let Some(found) = self.text(folder, text, Some(inside)) {
-                return Some(found);
-            }
+            self.deep += 1;
+            self.text(&folder, text, Some(inside));
+            self.deep -= 1;
         }
-        self.named(folder, name)
+        self.named(name);
+    }
+
+    /// Nothing says what it does but its name.
+    fn not_found(&mut self, name: &str) {
+        match verdict::resets_data(name) {
+            true => self.held(Why::Data, name),
+            false => self.unknown(format!("{name}: not found")),
+        }
     }
 
     /// `test:e2e` may start a program of its own that no list knows.
-    fn named(&self, folder: &Folder, name: &str) -> Found {
-        needs::names_the_app(name).then(|| {
-            let why = NotHere {
-                why: Why::EndToEnd,
-                line: name.to_string(),
-                check: None,
-                is_check: true,
-            };
-            (why, folder.clone())
-        })
+    fn named(&mut self, name: &str) {
+        if needs::names_the_app(name) {
+            self.held(Why::EndToEnd, name);
+        }
     }
 
     /// The scripts that `turbo run test` or `pnpm -r test` starts.
-    fn in_packages(&mut self, names: &[&str], pick: &[String], manager: &str) -> Found {
-        if self.packages.is_none() {
-            self.packages = Some(all_packages(self.root));
+    fn in_packages(&mut self, names: &[&str], pick: &[String], manager: &str, if_present: bool) {
+        let all = all_packages(self.root);
+        if let Some(part) = &all.unknown {
+            self.unknown(part);
         }
-        let all = self.packages.as_ref().map_or(&[][..], |all| &all[..]);
         let picked = |p: &&Package| pick.iter().any(|pick| p.is(pick));
-        let mut chosen: Vec<&Package> = all.iter().filter(picked).collect();
+        let mut chosen: Vec<&Package> = all.list.iter().filter(picked).collect();
         if chosen.is_empty() {
-            chosen = all.iter().collect();
+            // Such as `...[origin/main]`: it could be any of them.
+            chosen = all.list.iter().collect();
         }
-        let mut calls: Vec<(Folder, &str)> = vec![];
+        let mut found = false;
         for package in chosen {
-            let has = |name: &str| package.scripts.iter().any(|(s, _)| s == name);
-            let names = names.iter().copied().filter(|name| has(name));
-            calls.extend(names.map(|name| (package.folder.clone(), name)));
-        }
-        let found = calls
-            .iter()
-            .find_map(|(folder, name)| self.script(folder, name, manager));
-        found.or_else(|| names.iter().find_map(|name| self.named(&vec![], name)))
-    }
-
-    /// The recipes of a Makefile and the like, with those that they need.
-    fn recipes(&mut self, folder: &Folder, tool: &str, names: &[&str]) -> Found {
-        for name in names {
-            if !self.enters(folder, tool, name) {
-                continue;
-            }
-            let Some(recipe) = recipe(self.root, folder, tool, name) else {
-                continue;
-            };
-            let needs: Vec<&str> = recipe.needs.iter().map(String::as_str).collect();
-            if let Some(found) = self.recipes(folder, tool, &needs) {
-                return Some(found);
-            }
-            let inside = Inside {
-                name,
-                manager: "npm",
-            };
-            for line in &recipe.lines {
-                if let Some(found) = self.text(folder, line, Some(inside)) {
-                    return Some(found);
+            for name in names {
+                if package.scripts.iter().any(|(s, _)| s == name) {
+                    found = true;
+                    self.script(&package.folder, name, manager);
                 }
             }
         }
-        None
+        if !found && !if_present {
+            self.not_found(names.first().unwrap_or(&""));
+        }
+        for name in names {
+            self.named(name);
+        }
     }
 
-    /// A script file of the repo, such as `bin/setup`.
-    fn file(&mut self, folder: &Folder, path: &str) -> Found {
-        let at = enter(folder, path)?;
-        let file = at.join("/");
-        if !is_file(self.root, &file) || !self.enters(&at, "file", "") {
-            return None;
+    /// The recipes of a Makefile and the like, with those that they need.
+    fn recipes(&mut self, folder: &Folder, tool: &str, names: &[&str]) {
+        let key = (folder.clone(), tool.to_string());
+        let find = || Recipes::read(self.root, &folder.join("/"), tool).map(Rc::new);
+        let Some(all) = known(self.root, |k| &mut k.recipes, key, find) else {
+            return self.unknown(format!("{tool} {}: no file for it", names.join(" ")));
+        };
+        let mut next: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        if next.is_empty() {
+            match all.first() {
+                Some(name) => next.push(name),
+                None => return self.unknown(tool),
+            }
         }
-        let text = read_optional(self.root, &file).ok()??;
+        while let Some(name) = next.pop() {
+            if !self.enters(folder, tool, &name) {
+                continue;
+            }
+            let recipe = all.get(&name);
+            // `test: node_modules` is about a file that is there.
+            if recipe.unknown.is_some()
+                && !names.contains(&&*name)
+                && tool == "make"
+                && recipe.lines.is_empty()
+                && name != "."
+                && self.root.join(path_in(folder, &name)).exists()
+            {
+                continue;
+            }
+            if let Some(part) = &recipe.unknown {
+                match verdict::resets_data(&name) && recipe.lines.is_empty() {
+                    true => self.held(Why::Data, name.as_str()),
+                    false => self.unknown(format!("{name}: {part}")),
+                }
+            }
+            if let Err(reason) = verdict::judge_env(&recipe.env.iter().cloned().collect()) {
+                self.held(reason.why, format!("{name}: {}", reason.line));
+            }
+            let production = recipe
+                .env
+                .iter()
+                .any(|(name, value)| name == "NODE_ENV" && value == "production");
+            if production {
+                self.held(Why::RealUsers, format!("{name}: NODE_ENV=production"));
+            }
+            let at = match &recipe.folder {
+                Some(to) => enter(folder, to),
+                None => Some(folder.clone()),
+            };
+            if !recipe.lines.is_empty() {
+                self.show(&name, &recipe.lines.join("\n"));
+            }
+            for line in &recipe.lines {
+                let inside = Inside {
+                    name: &name,
+                    manager: tool,
+                };
+                match &at {
+                    Some(at) => {
+                        self.deep += 1;
+                        self.text(at, line, Some(inside));
+                        self.deep -= 1;
+                    }
+                    None => self.unknown(format!("{name}: {line}")),
+                }
+            }
+            self.named(&name);
+            next.extend(recipe.needs);
+        }
+    }
+
+    /// A script file of the repo, such as `bin/setup`. `shell`: a shell reads it, whatever it is.
+    fn file(&mut self, folder: &Folder, path: &str, shell: bool) {
+        let Some(at) = enter(folder, path) else {
+            return self.unknown(path);
+        };
+        if !self.enters(&at, "file", "") {
+            return;
+        }
+        let file = at.join("/");
+        let Some(text) = text_of(self.root, &file) else {
+            return self.unknown(format!("{path}: not found, or no text that preci can read"));
+        };
         let first = text.lines().next().unwrap_or("");
+        let language = path.rsplit('/').next().and_then(|f| f.rsplit_once('.'));
+        let other = language.is_some_and(|(_, end)| !["sh", "bash", "zsh"].contains(&end));
+        let is_shell = shell
+            || match first.strip_prefix("#!") {
+                Some(program) => program
+                    .split([' ', '/'])
+                    .any(|w| ["sh", "bash", "zsh", "dash"].contains(&w.trim())),
+                None => !other,
+            };
         let inside = Some(Inside {
             name: path,
             manager: "npm",
         });
-        if !first.starts_with("#!") || first.contains("sh") {
-            if shell::commands(&text).is_some() {
-                return self.text(folder, &text, inside);
-            }
-            // Such as a function. Each line may be a command.
-            let mut lines = text.lines().map(str::trim).filter(|l| !l.starts_with('#'));
-            return lines.find_map(|line| self.text(folder, line, inside));
+        if is_shell {
+            self.show(path, &text);
+            self.deep += 1;
+            // The scripts of npm are for `cmd` on Windows, but this one is for a shell.
+            let inside = inside.map(|i| Inside { manager: "sh", ..i });
+            self.text(folder, &text, inside);
+            self.deep -= 1;
+            return;
         }
-        // Another language starts its commands from texts: `system! "bin/rails db:prepare"`.
-        let mut texts = text.lines().flat_map(|l| l.split('"').skip(1).step_by(2));
-        texts.find_map(|line| self.text(folder, line, inside))
+        // Nobody here reads another language, so its name has to say that it checks something, as in
+        // a workflow. A text in it can still say that it does harm: `system! "bin/rails db:reset"`.
+        if let Err(why) = verdict::names_a_check_file(path) {
+            self.held(why, path);
+        }
+        let texts = text.lines().flat_map(|l| {
+            let mut out: Vec<&str> = vec![];
+            for quote in ['"', '\'', '`'] {
+                out.extend(l.split(quote).skip(1).step_by(2));
+            }
+            out
+        });
+        let texts = texts.filter(|t| t.trim().contains(' ')).take(MOST_COMMANDS);
+        for text in texts {
+            for command in shell::commands(text).unwrap_or_default() {
+                let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+                let words = verdict::without_keywords(&words);
+                let why = verdict::surely_harmful(words).or_else(|| needs::of(words));
+                if let Some(why) = why {
+                    self.held(why, format!("{path}: {}", words.join(" ")));
+                }
+            }
+        }
     }
 
-    /// Hooks that repair what they find. `pre-commit` has no way to only look.
-    fn hooks(&self, words: &[&str]) -> Option<NotHere> {
+    /// Hooks that repair what they find, and those of the repo itself. `pre-commit` has no way to
+    /// only look.
+    fn hooks(&mut self) {
         const REPAIR: &str = "\
             black isort ruff-format prettier end-of-file-fixer trailing-whitespace pretty-format-json \
             mixed-line-ending double-quote-string-fixer fix-byte-order-marker gofmt go-fmt \
             terraform_fmt nixfmt shfmt clang-format autoflake pyupgrade add-trailing-comma \
             requirements-txt-fixer file-contents-sorter rustfmt cargo-fmt fmt taplo-format";
-        if !words
-            .windows(2)
-            .any(|w| tool_name(w[0]) == "pre-commit" && w[1] == "run")
-        {
-            return None;
+        const FILE: &str = ".pre-commit-config.yaml";
+        let doc = text_of(self.root, FILE).and_then(|t| serde_norway::from_str::<Value>(&t).ok());
+        let repos = doc.as_ref().and_then(|d| d.get("repos")?.as_sequence());
+        let Some(repos) = repos else {
+            return self.unknown(FILE);
+        };
+        for repo in repos {
+            let own = repo.get("repo").and_then(Value::as_str) == Some("local");
+            let hooks = repo.get("hooks").and_then(Value::as_sequence);
+            for hook in hooks.into_iter().flatten() {
+                let of = |key: &str| hook.get(key).and_then(Value::as_str);
+                let id = of("id").unwrap_or("");
+                let args = hook.get("args").and_then(Value::as_sequence);
+                let args = args.into_iter().flatten().filter_map(Value::as_str);
+                let args: Vec<&str> = args.collect();
+                let looks = args.iter().any(|a| ["--check", "--diff"].contains(a));
+                let fixes = args
+                    .iter()
+                    .any(|a| a.starts_with("--fix") || *a == "--write" || *a == "-w");
+                if (verdict::listed(REPAIR, id) && !looks) || fixes {
+                    self.held(Why::Rewrites, format!("{FILE}: {id}"));
+                }
+                let language = of("language").unwrap_or("");
+                // These only search the files, or say no.
+                if !own || ["pygrep", "fail"].contains(&language) {
+                    continue;
+                }
+                let entry = format!("{} {}", of("entry").unwrap_or(""), args.join(" "));
+                if language.starts_with("docker") || entry.trim().is_empty() {
+                    self.unknown(format!("{FILE}: {id}"));
+                    continue;
+                }
+                self.hook(id, entry.trim());
+            }
         }
-        let file = ".pre-commit-config.yaml";
-        let text = read_optional(self.root, file).ok()??;
-        let doc: Value = serde_norway::from_str(&text).ok()?;
-        let repos = doc.get("repos")?.as_sequence()?.iter();
-        let hooks = repos
-            .filter_map(|r| r.get("hooks")?.as_sequence())
-            .flatten();
-        let mut hooks = hooks.filter_map(|hook| {
-            let id = hook.get("id")?.as_str()?;
-            let args = hook.get("args").and_then(Value::as_sequence);
-            let args = args.into_iter().flatten().filter_map(Value::as_str);
-            let args: Vec<&str> = args.collect();
-            let looks = args.iter().any(|a| ["--check", "--diff"].contains(a));
-            let fixes = args
-                .iter()
-                .any(|a| a.starts_with("--fix") || *a == "--write" || *a == "-w");
-            ((verdict::listed(REPAIR, id) && !looks) || fixes).then(|| id.to_string())
-        });
-        hooks.next().map(|id| NotHere {
-            why: Why::Rewrites,
-            line: format!("{file}: {id}"),
-            check: None,
-            is_check: true,
-        })
+    }
+
+    fn hook(&mut self, name: &str, text: &str) {
+        self.show(name, text);
+        let inside = Inside {
+            name,
+            manager: "sh",
+        };
+        self.deep += 1;
+        self.text(&vec![], text, Some(inside));
+        self.deep -= 1;
+    }
+
+    /// The commands of a hook of lefthook.
+    fn lefthook(&mut self, hook: &str) {
+        let files = [
+            "lefthook.yml",
+            "lefthook.yaml",
+            ".lefthook.yml",
+            ".lefthook.yaml",
+        ];
+        let doc = files.iter().find_map(|f| text_of(self.root, f));
+        let doc = doc.and_then(|t| serde_norway::from_str::<Value>(&t).ok());
+        let Some(doc) = doc else {
+            return self.unknown("lefthook.yml");
+        };
+        // More commands from other files and other repos.
+        for key in ["extends", "remotes", "remote", "rc"] {
+            if doc.get(key).is_some() {
+                self.unknown(format!("lefthook.yml: {key}"));
+            }
+        }
+        let local = ["lefthook-local.yml", ".lefthook-local.yml"];
+        if local.iter().any(|f| is_file(self.root, f)) {
+            self.unknown("lefthook-local.yml");
+        }
+        let Some(own) = doc.get(hook) else {
+            return self.not_found(hook);
+        };
+        if own.get("scripts").is_some() {
+            self.unknown(format!("{hook}: scripts"));
+        }
+        let commands = own.get("commands").and_then(Value::as_mapping);
+        let commands = commands.into_iter().flatten().map(|(_, command)| command);
+        let jobs = own.get("jobs").and_then(Value::as_sequence);
+        for job in commands.chain(jobs.into_iter().flatten()) {
+            match job.get("run").and_then(Value::as_str) {
+                Some(run) => {
+                    let mut run = run.to_string();
+                    // The names of files.
+                    for files in ["{staged_files}", "{push_files}", "{all_files}", "{files}"] {
+                        run = run.replace(files, ".");
+                    }
+                    self.hook(hook, &run);
+                }
+                None => self.unknown(format!("{hook}: a job without `run`")),
+            }
+        }
     }
 
     /// The file that says that the tests of a web app use a database on a server.
@@ -532,6 +1073,38 @@ impl<'r> Reader<'r> {
     }
 }
 
+/// Whether the scripts that a command starts are read.
+enum Called {
+    Yes,
+    No,
+}
+
+/// A line of a shell script that does nothing. One with a command in it may be part of a longer text.
+fn is_comment(line: &str) -> bool {
+    line.trim_start().starts_with('#') && !line.contains("$(") && !line.contains('`')
+}
+
+const MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
+
+const NAMES_NO_FILE: [&str; 9] = [
+    "npx", "bunx", "pnpx", "uvx", "npm", "pnpm", "yarn", "docker", "podman",
+];
+
+/// They run a file of the repo in another language.
+const INTERPRETERS: [&str; 9] = [
+    "node", "tsx", "ts-node", "bun", "python", "python3", "py", "ruby", "php",
+];
+
+/// The first line of a text, with `…` for the others.
+fn one_line(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first: String = lines.next().unwrap_or("").chars().take(300).collect();
+    match lines.next() {
+        Some(_) => first + " …",
+        None => first,
+    }
+}
+
 impl Package {
     /// `web`, `@acme/web`, `./apps/web`, `@acme/*`, `web...`
     fn is(&self, pick: &str) -> bool {
@@ -546,7 +1119,7 @@ impl Package {
 }
 
 /// The packages of the workspace at the root.
-fn packages(root: &Path) -> Vec<Package> {
+fn packages(root: &Path) -> Packages {
     let read = |file: &str| read_optional(root, file).ok().flatten();
     let list = |value: Option<&Value>| -> Vec<String> {
         let items = value.and_then(Value::as_sequence).into_iter().flatten();
@@ -566,18 +1139,31 @@ fn packages(root: &Path) -> Vec<Package> {
         globs.extend(list(value));
         globs.extend(list(value.and_then(|v| v.get("packages"))));
     }
-    let mut folders: Vec<Folder> = vec![];
+    let mut found = Folders {
+        opened: 0,
+        out: vec![],
+        seen: HashSet::new(),
+        full: false,
+    };
+    let mut unknown = None;
     for glob in globs.iter().filter(|g| !g.starts_with('!')) {
         let Some(glob) = enter(&vec![], glob) else {
+            unknown.get_or_insert(glob.clone());
             continue;
         };
-        matching(root, &vec![], &glob, &mut folders);
+        found.matching(root, &vec![], &glob);
     }
+    if found.full {
+        unknown.get_or_insert("the workspace has too many folders".to_string());
+    }
+    let mut folders = found.out;
     folders.sort();
     folders.dedup();
+    folders.retain(|f| root.join(path_in(f, "package.json")).exists());
+    let count = folders.len();
     let package = |folder: Folder| {
         let file = path_in(&folder, "package.json");
-        let text = read(&file)?;
+        let text = text_of(root, &file)?;
         let scripts = crate::scripts::package_scripts(&text, &file).ok()?;
         let name = serde_json::from_str::<serde_json::Value>(&text).ok()?;
         let name = name.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -587,38 +1173,64 @@ fn packages(root: &Path) -> Vec<Package> {
             scripts,
         })
     };
-    folders.into_iter().filter_map(package).collect()
+    let list: Vec<Package> = folders.into_iter().filter_map(package).collect();
+    if list.len() < count {
+        unknown.get_or_insert("a package.json that preci can't read".to_string());
+    }
+    Packages { list, unknown }
 }
 
-/// The folders below `at` that `glob` names. `**` goes three folders deep.
-fn matching(root: &Path, at: &Folder, glob: &[String], out: &mut Vec<Folder>) {
-    if out.len() >= MOST_PACKAGES {
-        return;
-    }
-    let Some((first, rest)) = glob.split_first() else {
-        out.push(at.clone());
-        return;
-    };
-    if !first.contains('*') {
-        let mut at = at.clone();
-        at.push(first.clone());
-        return matching(root, &at, rest, out);
-    }
-    let deep = first == "**";
-    if deep {
-        matching(root, at, rest, out);
-        if at.len() > 3 {
+/// The search for the folders of a workspace.
+struct Folders {
+    opened: usize,
+    out: Vec<Folder>,
+    /// What was searched already: a folder, with what is left of the pattern.
+    seen: HashSet<(Folder, Vec<String>)>,
+    /// There were more than anybody looks at.
+    full: bool,
+}
+
+impl Folders {
+    /// The folders below `at` that `glob` names. `**` goes three folders deep.
+    fn matching(&mut self, root: &Path, at: &Folder, glob: &[String]) {
+        // Several `**` in a row are one.
+        let more = glob.windows(2).take_while(|w| w[0] == "**" && w[1] == "**");
+        let glob = &glob[more.count()..];
+        if self.out.len() >= MOST_PACKAGES || self.opened >= MOST_FOLDERS {
+            self.full = true;
             return;
         }
-    }
-    for name in subfolders(root, at) {
-        let fits = first.split_once('*').is_some_and(|(start, end)| {
-            deep || (name.starts_with(start) && name.ends_with(end.trim_matches('*')))
-        });
-        if fits {
+        if !self.seen.insert((at.clone(), glob.to_vec())) {
+            return;
+        }
+        let Some((first, rest)) = glob.split_first() else {
+            self.out.push(at.clone());
+            return;
+        };
+        if !first.contains('*') {
             let mut at = at.clone();
-            at.push(name);
-            matching(root, &at, if deep { glob } else { rest }, out);
+            at.push(first.clone());
+            return self.matching(root, &at, rest);
+        }
+        let deep = first == "**";
+        if deep {
+            self.matching(root, at, rest);
+            if at.len() > 3 {
+                // Packages further below are not seen.
+                self.full |= !subfolders(root, at).is_empty();
+                return;
+            }
+        }
+        self.opened += 1;
+        for name in subfolders(root, at) {
+            let fits = first.split_once('*').is_some_and(|(start, end)| {
+                deep || (name.starts_with(start) && name.ends_with(end.trim_matches('*')))
+            });
+            if fits {
+                let mut at = at.clone();
+                at.push(name);
+                self.matching(root, &at, if deep { glob } else { rest });
+            }
         }
     }
 }
@@ -640,194 +1252,31 @@ pub(crate) fn subfolders(root: &Path, at: &[String]) -> Vec<String> {
     names
 }
 
-struct Recipe {
-    needs: Vec<String>,
-    lines: Vec<String>,
-}
-
-fn recipe(root: &Path, folder: &Folder, tool: &str, name: &str) -> Option<Recipe> {
-    let read = |files: &[&str]| {
-        let mut texts = files.iter();
-        texts.find_map(|f| read_optional(root, &path_in(folder, f)).ok().flatten())
-    };
-    let texts = |value: Option<&Value>| -> Vec<Value> {
-        match value {
-            Some(Value::Sequence(items)) => items.clone(),
-            Some(value) => vec![value.clone()],
-            None => vec![],
-        }
-    };
-    let strings = |value: Option<&Value>| -> Vec<String> {
-        let items = texts(value).into_iter();
-        items
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect()
-    };
-    match tool {
-        "make" => made(
-            &read(&["GNUmakefile", "makefile", "Makefile"])?,
-            name,
-            false,
-        ),
-        "just" => made(&read(&["justfile", "Justfile", ".justfile"])?, name, true),
-        "task" => {
-            let text = read(&["Taskfile.yml", "Taskfile.yaml", "taskfile.yml"])?;
-            let doc: Value = serde_norway::from_str(&text).ok()?;
-            let task = doc.get("tasks")?.get(name)?;
-            let of = |key: &str, items: &[Value]| -> Vec<String> {
-                let texts = items.iter().filter_map(|v| match key {
-                    "cmd" if v.is_string() => v.as_str(),
-                    _ => v.get(key)?.as_str(),
-                });
-                texts.map(str::to_string).collect()
-            };
-            let mut items = match task {
-                Value::Mapping(_) => texts(task.get("cmds")),
-                other => texts(Some(other)),
-            };
-            items.extend(texts(task.get("cmd")));
-            let deps = texts(task.get("deps"));
-            let mut needs = strings(task.get("deps"));
-            needs.extend(of("task", &deps));
-            needs.extend(of("task", &items));
-            Some(Recipe {
-                needs,
-                lines: of("cmd", &items),
-            })
-        }
-        "composer" => {
-            let doc: Value = serde_norway::from_str(&read(&["composer.json"])?).ok()?;
-            let all = strings(doc.get("scripts")?.get(name));
-            let (needs, lines): (Vec<_>, Vec<_>) = all.into_iter().partition(|l| {
-                l.starts_with('@') && !l.starts_with("@php") && !l.starts_with("@composer")
-            });
-            let bare = |l: String| l.trim_start_matches('@').to_string();
-            Some(Recipe {
-                needs: needs.into_iter().map(bare).collect(),
-                lines: lines.into_iter().map(bare).collect(),
-            })
-        }
-        _ => {
-            let text = read(&["mise.toml", ".mise.toml"])?;
-            let head = format!("[tasks.{name}]");
-            let mut lines = text
-                .lines()
-                .map(str::trim)
-                .skip_while(|l| *l != head)
-                .skip(1);
-            let own: Vec<&str> = lines.by_ref().take_while(|l| !l.starts_with('[')).collect();
-            let quoted = |key: &str| -> Vec<String> {
-                let mut own = own.iter().filter(|l| l.starts_with(key));
-                let line = own.next().copied().unwrap_or("");
-                line.split('"')
-                    .skip(1)
-                    .step_by(2)
-                    .map(str::to_string)
-                    .collect()
-            };
-            Some(Recipe {
-                needs: quoted("depends"),
-                lines: quoted("run"),
-            })
-        }
-    }
-}
-
-/// The recipe `name` of a Makefile or justfile.
-fn made(text: &str, name: &str, just: bool) -> Option<Recipe> {
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut found: Option<Recipe> = None;
-    let mut inside = false;
-    for line in joined.lines() {
-        if line.starts_with([' ', '\t']) {
-            if let Some(recipe) = found.as_mut().filter(|_| inside) {
-                let line = line.trim().trim_start_matches(['@', '-', '+']);
-                recipe.lines.push(resolved(line, &joined, just));
-            }
-            continue;
-        }
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        inside = false;
-        let Some((head, needs)) = line.split_once(':') else {
-            continue;
-        };
-        let head = head.trim_start_matches('@');
-        let mut names = head.split_whitespace();
-        let named = match just {
-            true => names.next() == Some(name),
-            false => names.any(|n| n == name),
-        };
-        if !named || needs.starts_with('=') || needs.starts_with(":=") {
-            continue;
-        }
-        inside = true;
-        let needs = needs.split(['#', ';']).next().unwrap_or("");
-        let recipe = found.get_or_insert(Recipe {
-            needs: vec![],
-            lines: vec![],
-        });
-        let words = needs.split_whitespace().filter(|w| *w != "|" && *w != "&&");
-        recipe
-            .needs
-            .extend(words.map(|w| w.trim_matches(['(', ')', ':']).to_string()));
-    }
-    found
-}
-
-/// A line of a recipe with the plain values of its variables: `$(COMPOSE) up` can start a database.
-fn resolved(line: &str, file: &str, just: bool) -> String {
-    let (open, close) = if just { ("{{", "}}") } else { ("$(", ")") };
-    let line = if just {
-        line.to_string()
-    } else {
-        line.replace("${", "$(").replace('}', ")")
-    };
-    let mut out = String::new();
-    let mut rest = line.as_str();
-    while let Some((before, after)) = rest.split_once(open)
-        && let Some((name, behind)) = after.split_once(close)
-    {
-        out.push_str(before);
-        let name = name.trim();
-        let value = file.lines().find_map(|l| {
-            let (key, value) = l.split_once('=')?;
-            let key = key.trim_end_matches([':', '?', '+', ' ', '\t']);
-            (key.trim_start_matches("export ").trim() == name && !l.starts_with([' ', '\t']))
-                .then(|| value.trim().trim_matches(['"', '\'']))
-        });
-        let value = value.filter(|v| !v.contains(open));
-        // The program itself: `$(MAKE) lint`, `$(GO) test`. Any other is only not known.
-        let known = || name.to_ascii_lowercase();
-        out.push_str(&value.map_or_else(known, str::to_string));
-        rest = behind;
-    }
-    (out + rest).replace("$$", "$")
-}
-
 struct Call<'a> {
     manager: &'a str,
     script: &'a str,
     folder: Option<&'a str>,
     /// The packages of the workspace that are meant. Empty for all of them.
     pick: Option<Vec<String>>,
+    if_present: bool,
+    /// Without `run`, it may be a program as well: `yarn jest`.
+    bare: bool,
 }
 
-/// `npm test`, `pnpm --dir web run lint`, `yarn lint`, also behind `npx c8` or `timeout 60`.
+/// `npm test`, `pnpm --dir web run lint`, `yarn lint`.
 fn script_call<'a>(words: &[&'a str]) -> Option<Call<'a>> {
     const ALL: &[&str] = &["-r", "--recursive", "--workspaces", "-ws"];
     const SOME: &[&str] = &["--filter", "-F", "--workspace", "-w"];
     const FOLDER: &[&str] = &["--prefix", "-C", "--dir", "--cwd"];
-    let managers = ["npm", "pnpm", "yarn", "bun"];
-    let at = words
-        .iter()
-        .position(|w| managers.contains(&tool_name(w)))?;
-    let manager = tool_name(words[at]);
+    let manager = tool_name(words.first()?);
+    if !MANAGERS.contains(&manager) {
+        return None;
+    }
+    let if_present = words.contains(&"--if-present");
     let mut folder = None;
     let mut run = false;
     let mut pick: Option<Vec<String>> = None;
-    let mut args = words[at + 1..].iter().copied();
+    let mut args = words[1..].iter().copied();
     while let Some(arg) = args.next() {
         let (option, value) = match arg.split_once('=') {
             Some((option, value)) => (option, Some(value)),
@@ -840,8 +1289,8 @@ fn script_call<'a>(words: &[&'a str]) -> Option<Call<'a>> {
             let name = value.or_else(|| args.next())?;
             pick.get_or_insert_default().push(name.to_string());
         } else if FOLDER.contains(&option) {
-            folder = value.or_else(|| args.next());
-        } else if arg.starts_with('-') {
+            folder = Some(value.or_else(|| args.next())?);
+        } else if arg.starts_with('-') || arg == "$()" {
         } else if !run && ["run", "run-script"].contains(&arg) {
             run = true;
         } else if !run && manager == "yarn" && arg == "workspace" {
@@ -854,14 +1303,11 @@ fn script_call<'a>(words: &[&'a str]) -> Option<Call<'a>> {
                 _ if run => arg,
                 // `bun test` is a test runner of its own.
                 "test" | "t" if manager != "bun" => "test",
+                "start" | "stop" | "restart" if manager == "npm" => arg,
                 // Without `run`, npm has no scripts of other names.
                 _ if manager == "npm" => return None,
-                "test" | "install" | "add" | "remove" | "exec" | "dlx" | "x" | "audit"
-                | "publish" | "pack" | "version" | "build"
-                    if manager == "bun" || arg != "build" =>
-                {
-                    return None;
-                }
+                "test" | "build" if manager == "bun" => return None,
+                _ if verdict::is_own_command(arg) => return None,
                 _ => arg,
             };
             return Some(Call {
@@ -869,6 +1315,8 @@ fn script_call<'a>(words: &[&'a str]) -> Option<Call<'a>> {
                 script,
                 folder,
                 pick,
+                if_present,
+                bare: !run && !["test", "start", "stop", "restart"].contains(&script),
             });
         }
     }

@@ -1,5 +1,8 @@
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::{CheckKind, Where};
-use preci_discover::{DiscoveredCheck, Note, Source, Why, discover};
+use preci_discover::{DiscoveredCheck, Note, Source, Why};
 use preci_testkit::fixture;
 
 fn by_name<'a>(checks: &'a [DiscoveredCheck], name: &str) -> &'a DiscoveredCheck {
@@ -859,21 +862,26 @@ fn package_scripts_are_read() {
         ),
         (&root, "run: npm run build", Some((Why::Publishes, None))),
         (&root, "run: npm run format:check", None),
-        (&root, "run: npm run unit", None),
+        // Nobody reads another language here, so the name of the file counts.
+        (&root, "run: npm run unit", Some((Why::Publishes, None))),
         (&root, "run: npm run types", None),
         (&root, "run: npm run e2e", Some((Why::EndToEnd, None))),
-        // Not found, so the name counts.
-        (&root, "run: npm run test:unit", None),
+        // Not found, so nobody knows what it would do.
+        (&root, "run: npm run test:unit", Some((Why::Unclear, None))),
         (&[], "run: npm run lint", None),
         (
             &[("web/package.json", "no json")],
             "run: cd web && npm run lint",
-            None,
+            Some((Why::Unclear, None)),
         ),
         // In another folder.
-        (&web, "run: npm run lint", None),
+        (&web, "run: npm run lint", Some((Why::Unclear, None))),
         (&web, "run: cd web && npm run lint", no_form),
-        (&web, "run: (cd web && npm ci) && npm run lint", None),
+        (
+            &web,
+            "run: (cd web && npm ci) && npm run lint",
+            Some((Why::Unclear, None)),
+        ),
         (&web, "run: npm --prefix web run lint", no_form),
         (
             &web,

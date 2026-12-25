@@ -1,8 +1,10 @@
 //! Review of the rule "a workflow step runs here only if every command in it is known": steps that
 //! get past it, and ordinary checks that it holds back. Nothing here is ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::discover;
 use preci_testkit::fixture;
 
 /// The steps that become checks of this computer. Each stands in a job of its own.

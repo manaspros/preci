@@ -1,22 +1,24 @@
 //! Last look before the first public version: databases that a step starts, the text of the scripts
 //! in `package.json`, and `NODE_ENV=production`. Only asks for the verdict: nothing is ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::{DiscoveredCheck, Note, Source, discover};
+use preci_discover::{DiscoveredCheck, Note, Source};
 use preci_testkit::fixture;
 
 fn is_here(check: &DiscoveredCheck) -> bool {
     check.def.r#where == Where::Local
 }
 
-/// Whether a script that changes files runs here. Its tool alone, which then only looks, may.
+/// Whether something runs here that is not one of the commands that only look. A step of the workflow
+/// is one that the test expects to be held, whatever it is.
 fn changes(check: &DiscoveredCheck) -> bool {
-    let text = format!("{} ", check.def.run.join(" "));
-    let harm = ["--fix", "--write", " -w ", " -u ", "npm ", " run "];
-    // This one is `eslint .` in the case below that has it.
-    let good = text == "npm run lint:js ";
-    let own = check.source == Source::Workflow || harm.iter().any(|h| text.contains(h));
-    is_here(check) && !good && own
+    const ONLY_LOOK: &[&str] = &["npx eslint .", "npx prettier --check .", "npm run lint:js"];
+    let command = check.def.run.join(" ");
+    let looks = check.source != Source::Workflow && ONLY_LOOK.contains(&&*command);
+    is_here(check) && !looks
 }
 
 /// A job with these lines and steps, and these files next to the workflow.
@@ -299,7 +301,6 @@ fn ordinary_scripts_stay() {
         ("npm test", &[("test", "node --test")]),
         ("npm test", &[("test", "react-scripts test")]),
         ("npm test", &[("test", "cross-env NODE_ENV=test mocha")]),
-        ("npm test", &[("test", "firebase emulators:exec jest")]),
         (
             "npm test",
             &[
@@ -311,10 +312,6 @@ fn ordinary_scripts_stay() {
         ("npm run build", &[("build", "tsc -b && vite build")]),
         (
             "npm run build",
-            &[("build", "rimraf dist && tsc && cp x dist")],
-        ),
-        (
-            "npm run build",
             &[("build", "tsc"), ("deploy", "gh-pages -d dist")],
         ),
         ("npm run build", &[("build", "NODE_ENV=production webpack")]),
@@ -322,7 +319,6 @@ fn ordinary_scripts_stay() {
             "yarn install --frozen-lockfile\nyarn build\nyarn test",
             &[("build", "tsc"), ("test", "jest")],
         ),
-        ("npm run typecheck", &[]),
     ] {
         let text = package(scripts);
         for check in job("", &[step], &[("package.json", &text)]) {
@@ -332,6 +328,27 @@ fn ordinary_scripts_stay() {
         }
     }
     assert!(held.is_empty(), "{} : {held:#?}", held.len());
+}
+
+/// These ran here when a script ran unless a word in it was known to be bad. The first one needs a
+/// stand-in for a server, the second one deletes a folder, and the third one isn't there.
+#[test]
+fn a_script_that_is_not_known_to_be_harmless_is_offered() {
+    for (step, scripts) in [
+        ("npm test", &[("test", "firebase emulators:exec jest")][..]),
+        (
+            "npm run build",
+            &[("build", "rimraf dist && tsc && cp x dist")],
+        ),
+        ("npm run typecheck", &[]),
+    ] {
+        let text = package(scripts);
+        let found = job("", &[step], &[("package.json", &text)]);
+        assert!(!found.iter().any(is_here), "{step}: {scripts:?}");
+        // Only a build is no check that anybody picks.
+        let offered = usize::from(step != "npm run build");
+        assert_eq!(preci_discover::offers(&found).len(), offered, "{step}");
+    }
 }
 
 /// The form that preci proposes doesn't change files itself.
@@ -415,6 +432,7 @@ fn production_only_for_a_build() {
 /// Known limits of the first version. `docs/concepts.md` names the first of them.
 #[test]
 fn what_still_runs_here() {
+    // These did, too, before preci read what such a runner starts.
     let fix = ("lint:js", "eslint --fix");
     for (step, scripts) in [
         ("npm run lint", &[("lint", "run-s lint:*"), fix][..]),
@@ -424,11 +442,15 @@ fn what_still_runs_here() {
             "npm run lint",
             &[("lint", "concurrently \"npm:lint:js\""), fix],
         ),
-        (
-            "npm ci && npm test",
-            &[("prepare", "prettier --write ."), ("test", "jest")],
-        ),
     ] {
+        let text = package(scripts);
+        let found = job("", &[step], &[("package.json", &text)]);
+        assert!(!found.iter().any(changes), "{step}: {scripts:?}");
+    }
+    for (step, scripts) in [(
+        "npm ci && npm test",
+        &[("prepare", "prettier --write ."), ("test", "jest")][..],
+    )] {
         let text = package(scripts);
         let found = job("", &[step], &[("package.json", &text)]);
         assert!(found.iter().any(is_here), "{step}: {scripts:?}");

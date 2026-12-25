@@ -22,6 +22,7 @@ mod gaps;
 mod needs;
 mod offers;
 mod package;
+mod recipes;
 mod scripts;
 mod shell;
 mod tidy;
@@ -36,7 +37,7 @@ use std::time::Duration;
 use preci_core::config::{CheckDef, CheckKind, ConfigError, Where, parse_config};
 use preci_core::git::Repo;
 
-pub use offers::{Offer, grouped, offers, pick};
+pub use offers::{Offer, grouped, offers, pick, refused};
 
 /// Where a discovered check came from. Variants are in precedence order, highest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,6 +89,24 @@ pub struct NotHere {
     pub check: Option<String>,
     /// Whether the step may check something. `false` only when all of it is known to check nothing.
     pub is_check: bool,
+    /// The scripts of the repo that it runs, each as `name: text`.
+    pub script: Vec<String>,
+    /// The secret, the setting or the service that hosted CI gives the step. The other tests of the
+    /// repo may need it, too.
+    pub setting: Option<String>,
+}
+
+impl NotHere {
+    pub fn new(why: Why, line: impl Into<String>) -> NotHere {
+        NotHere {
+            why,
+            line: line.into(),
+            check: None,
+            is_check: false,
+            script: vec![],
+            setting: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +130,8 @@ pub enum Why {
     EndToEnd,
     /// It repairs or formats the files that it should only look at.
     Rewrites,
+    /// It empties or deletes a database or the like.
+    Data,
     Unclear,
 }
 
@@ -132,6 +153,7 @@ impl Why {
             Why::RealUsers => "uses production or staging settings",
             Why::EndToEnd => "needs a browser or the running app",
             Why::Rewrites => "changes your files",
+            Why::Data => "deletes or resets data",
             Why::Unclear => "not clearly a check",
         }
     }
@@ -190,11 +212,36 @@ impl Why {
                 "need a browser or the running app",
             ),
             Why::Rewrites => ("changes your files", "change your files"),
+            Why::Data => ("deletes or resets data", "delete or reset data"),
             Why::Unclear => ("is not clearly a check", "are not clearly checks"),
         };
         match count {
             1 => format!("1 step {one}"),
             n => format!("{n} steps {more}"),
+        }
+    }
+
+    /// Whether running it could cost the user something. It isn't offered either.
+    pub fn does_harm(self) -> bool {
+        matches!(
+            self,
+            Why::Publishes
+                | Why::Installs
+                | Why::Settings
+                | Why::Outside
+                | Why::Repo
+                | Why::RealUsers
+                | Why::Data
+        )
+    }
+
+    /// Of several reasons the heaviest one counts.
+    pub(crate) fn weight(self) -> u8 {
+        match self {
+            _ if self.does_harm() => 4,
+            Why::Rewrites | Why::OnlyOnGitHub | Why::Shell | Why::Action | Why::ReleaseJob => 3,
+            Why::Services | Why::EndToEnd => 2,
+            _ => 1,
         }
     }
 
@@ -289,6 +336,18 @@ fn preci_yml(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
 
 // ---- helpers shared by the source modules ----------------------------------
 
+/// A script or a file with recipes that is bigger than this is not read.
+const MOST_BYTES: u64 = 512 * 1024;
+
+/// The text of a file that says what runs. `None` when nobody can say: it isn't there, it is too big
+/// or it is no UTF-8.
+pub(crate) fn text_of(root: &Path, rel: &str) -> Option<String> {
+    let path = root.join(rel);
+    let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MOST_BYTES);
+    let text = small.then(|| std::fs::read_to_string(&path).ok())??;
+    Some(text.trim_start_matches('\u{feff}').to_string())
+}
+
 /// Read `rel` under `root`; a missing file is `None`, any other failure is an error.
 pub(crate) fn read_optional(root: &Path, rel: &str) -> Result<Option<String>, DiscoverError> {
     match std::fs::read_to_string(root.join(rel)) {
@@ -358,6 +417,18 @@ pub(crate) fn without_names<'a>(words: &[&'a str]) -> Vec<&'a str> {
     kept.map(|i| words[i]).collect()
 }
 
+const LINTS: [&str; 9] = [
+    "lint",
+    "eslint",
+    "clippy",
+    "ruff",
+    "golangci-lint",
+    "flake8",
+    "rubocop",
+    "fmt",
+    "gofmt",
+];
+
 /// Guess what a check does from its name and command, using whole words only so that
 /// `latest` is not a test and `typecheck` is not a test.
 pub(crate) fn infer_kind(text: &str) -> CheckKind {
@@ -369,14 +440,14 @@ pub(crate) fn infer_kind(text: &str) -> CheckKind {
         .filter(|w| !w.is_empty())
         .collect();
     let has = |set: &[&str]| words.iter().any(|w| set.contains(w));
+    // In `Build the linter`, or `cargo build -p clippy-helper`, no linter runs.
+    let whole: Vec<&str> = lower.split([' ', ':', '/']).collect();
+    let builds = whole.contains(&"build") && !whole.iter().any(|w| LINTS.contains(w));
     if has(&["typecheck", "tsc", "mypy", "pyright"])
         || (has(&["type"]) && has(&["check", "checks"]))
     {
         CheckKind::Typecheck
-    } else if has(&[
-        "lint", "linter", "eslint", "clippy", "ruff", "golangci", "flake8", "rubocop", "fmt",
-        "gofmt",
-    ]) {
+    } else if !builds && (has(&LINTS) || has(&["linter", "golangci"])) {
         CheckKind::Lint
     } else if has(&[
         "test", "tests", "pytest", "vitest", "jest", "nextest", "mocha", "rspec", "spec",

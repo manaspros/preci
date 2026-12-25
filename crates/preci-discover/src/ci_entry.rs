@@ -36,7 +36,8 @@ fn judged(root: &Path, mut check: DiscoveredCheck) -> DiscoveredCheck {
         return check;
     }
     let command = check.def.run.join(" ");
-    let held = package::held_back(root, None, &command).or_else(|| {
+    let read = package::read(root, None, &command);
+    let held = read.held.clone().or_else(|| {
         // The name of the entry point says enough. A step has to be known.
         let judged = (check.name != "ci").then(|| verdict::judge(&command, None, false));
         judged.and_then(Result::err)
@@ -46,6 +47,7 @@ fn judged(root: &Path, mut check: DiscoveredCheck) -> DiscoveredCheck {
         // Hosted CI may not run it either, so nobody has to wait for it.
         check.note = Some(Note::NotHere(NotHere {
             is_check: false,
+            script: read.script.clone(),
             ..reason
         }));
     }
@@ -61,10 +63,6 @@ fn rails_steps(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     }
     let Some(text) = read_optional(root, FILE)? else {
         return Ok(vec![]);
-    };
-    let quoted = |line: &str| -> Vec<String> {
-        let texts = line.split('"').skip(1).step_by(2);
-        texts.map(str::to_string).collect()
     };
     let mut constants: Vec<(String, String)> = vec![];
     // How many `if`s the line stands in.
@@ -84,10 +82,21 @@ fn rails_steps(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
         {
             constants.push((format!("#{{{name}}}"), value.clone()));
         }
-        let texts = line.strip_prefix("step ").map(quoted).unwrap_or_default();
+        let rest = line
+            .strip_prefix("step")
+            .filter(|r| r.starts_with([' ', '(']));
+        let Some(rest) = rest else { continue };
+        let texts = quoted(rest);
+        // Something else than texts, such as a list of words that Ruby works out.
+        let only_texts = left_over(rest).chars().all(|c| " ,()".contains(c));
         let [title, command @ ..] = &texts[..] else {
+            steps.push(not_read(line));
             continue;
         };
+        if !only_texts {
+            steps.push(not_read(line));
+            continue;
+        }
         let mut command = command.join(" ");
         for (name, value) in &constants {
             command = command.replace(name, value);
@@ -111,16 +120,61 @@ fn rails_steps(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
         };
         if let Some(why) = why {
             check.def.r#where = Where::Remote;
-            check.note = Some(Note::NotHere(NotHere {
-                why,
-                line: command,
-                check: None,
-                is_check: false,
-            }));
+            check.note = Some(Note::NotHere(NotHere::new(why, command)));
         }
         steps.push(check);
     }
     Ok(steps)
+}
+
+/// The texts of a line of Ruby, in quotes of either kind.
+fn quoted(line: &str) -> Vec<String> {
+    parts(line).0
+}
+
+/// What stands between them.
+fn left_over(line: &str) -> String {
+    parts(line).1
+}
+
+fn parts(line: &str) -> (Vec<String>, String) {
+    let (mut texts, mut rest) = (vec![], String::new());
+    let mut now: Option<(char, String)> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match &mut now {
+            Some((quote, text)) if *quote == c => {
+                texts.push(std::mem::take(text));
+                now = None;
+            }
+            Some((quote, text)) => {
+                // `\"` is a quote in the text.
+                match (c, chars.clone().next()) {
+                    ('\\', Some(next)) if next == *quote => text.extend(chars.next()),
+                    _ => text.push(c),
+                }
+            }
+            None if c == '"' || c == '\'' => now = Some((c, String::new())),
+            None => rest.push(c),
+        }
+    }
+    if let Some((quote, _)) = now {
+        rest.push(quote);
+    }
+    (texts, rest)
+}
+
+/// A step that preci can't read.
+fn not_read(line: &str) -> DiscoveredCheck {
+    let mut def = make_def(vec![line.to_string()], true, CheckKind::Other);
+    def.r#where = Where::Remote;
+    DiscoveredCheck {
+        name: slugify(line),
+        def,
+        source: Source::CiEntry,
+        note: Some(Note::NotHere(NotHere::new(Why::Unclear, line))),
+        origin: "config/ci.rb".to_string(),
+    }
 }
 
 fn find(root: &Path) -> Result<Option<DiscoveredCheck>, DiscoverError> {

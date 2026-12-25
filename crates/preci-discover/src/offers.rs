@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use preci_core::config::{CheckKind, Where};
 
-use crate::{DiscoveredCheck, Note, Source, Why, argv, gaps, make_def, shell, slugify};
+use crate::{DiscoveredCheck, NotHere, Note, Source, Why, argv, gaps, make_def, shell, slugify};
 
 /// More steps than this that only hosted CI runs are one entry for each file.
 const MOST_STEPS: usize = 5;
@@ -24,6 +24,8 @@ pub struct Offer {
     pub why: Why,
     /// The part of it that is the reason.
     pub line: String,
+    /// All that it runs from the scripts of the repo, each as `name: text`.
+    pub script: Vec<String>,
 }
 
 /// The checks that a person can pick, tests and linters first.
@@ -57,11 +59,16 @@ fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
         return None;
     };
     let whole = check.def.run.join(" ");
+    // A secret or a setting that only GitHub gives the step: it can still run without.
+    let bare = reason.why == Why::OnlyOnGitHub
+        && !["${{", "GITHUB_", "RUNNER_"]
+            .iter()
+            .any(|v| whole.contains(v));
     let command = match &reason.check {
+        _ if reason.why.may_be_a_check() || bare => whole,
         // The step itself does more than check.
-        Some(part) if !reason.why.may_be_a_check() => part.clone(),
-        _ if reason.why.may_be_a_check() => whole,
-        _ => return None,
+        Some(part) => part.clone(),
+        None => return None,
     };
     // It has a value that nobody here knows, or nothing that looks like a check.
     if command.contains("${{") || shell::commands(&command).is_none() {
@@ -80,8 +87,20 @@ fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
         cwd: check.def.cwd.clone(),
         why: reason.why,
         line: reason.line.clone(),
+        script: reason.script.clone(),
     };
     Some((offer, order))
+}
+
+/// Why the check called `name` is no offer, when it is because it would do harm.
+pub fn refused<'a>(found: &'a [DiscoveredCheck], name: &str) -> Option<&'a NotHere> {
+    if offers(found).iter().any(|o| o.name == name) {
+        return None;
+    }
+    found.iter().find_map(|c| match &c.note {
+        Some(Note::NotHere(n)) if c.name == name && n.why.does_harm() => Some(n),
+        _ => None,
+    })
 }
 
 /// Makes the offer called `name` a check that runs here. `false` when there is none.

@@ -802,10 +802,8 @@ mod tests {
         check.def.r#where = Where::Remote;
         check.def.shell = true;
         check.note = Some(Note::NotHere(NotHere {
-            why,
-            line: run.lines().last().unwrap().into(),
-            check: None,
             is_check: why != Why::Publishes,
+            ..NotHere::new(why, run.lines().last().unwrap())
         }));
         check
     }

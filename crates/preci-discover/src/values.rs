@@ -58,11 +58,13 @@ pub(crate) fn real_key(name: &str, value: &str) -> bool {
         jwt session cookie auth nextauth authjs better app application encryption encrypt signing \
         sign hash salt csrf secret key base django flask laravel rails password pass hmac access \
         refresh private public test crypto iv next my user admin db database postgres mysql redis";
+    // The form says what it is, whatever words stand in it. Only what the service itself has in its
+    // documentation is none.
+    if STARTS.iter().any(|s| value.starts_with(s)) && value.len() >= 16 {
+        return !shown_as_an_example(value);
+    }
     if says_dummy(value) {
         return false;
-    }
-    if STARTS.iter().any(|s| value.starts_with(s)) && value.len() >= 16 {
-        return true;
     }
     let has = |test: fn(&char) -> bool| value.chars().any(|c| test(&c));
     let random = value.len() >= 16
@@ -74,6 +76,27 @@ pub(crate) fn real_key(name: &str, value: &str) -> bool {
     (random || long)
         && name.iter().any(|w| listed(SECRETS, w))
         && !name.iter().all(|w| listed(OWN, w))
+}
+
+/// `AKIAIOSFODNN7EXAMPLE`, `ghp_xxxxxxxxxxxxxxxx`, `sk-ant-dummy-key-for-tests`: a word that says it
+/// is no key stands apart in it or ends it.
+fn shown_as_an_example(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let apart = lower.split(['-', '_', '.']).skip(1);
+    let word = |w: &str| {
+        listed(
+            "example fake dummy placeholder changeme test tests testing sample insecure",
+            w,
+        )
+    };
+    lower.ends_with("example") || lower.contains("xxxx") || apart.into_iter().any(word)
+}
+
+/// Whether a variable holds a secret, by its name.
+pub(crate) fn is_a_secret(name: &str) -> bool {
+    const SECRETS: &str = "\
+        token secret secrets key pass password passphrase pat credential credentials apikey salt";
+    words_of(name).iter().any(|w| listed(SECRETS, w))
 }
 
 /// Whether the value itself says that it is none: `sk_test_dummy`, `AKIAIOSFODNN7EXAMPLE`.
@@ -121,6 +144,6 @@ pub(crate) fn only_helps(name: &str) -> bool {
         TURBO_TOKEN TURBO_TEAM TURBO_TEAMID TURBO_API TURBO_REMOTE_CACHE_SIGNATURE_KEY \
         NX_CLOUD_ACCESS_TOKEN NX_CLOUD_AUTH_TOKEN NX_CLOUD_ID CODECOV_TOKEN COVERALLS_REPO_TOKEN \
         COVERALLS_TOKEN CC_TEST_REPORTER_ID SCCACHE_BUCKET SCCACHE_REGION SCCACHE_ENDPOINT \
-        BUNDLEWATCH_GITHUB_TOKEN GITHUB_TOKEN GH_TOKEN";
-    listed(NAMES, name)
+        BUNDLEWATCH_GITHUB_TOKEN";
+    listed(NAMES, name) || name.starts_with("TURBO_") || name.starts_with("CODECOV_")
 }

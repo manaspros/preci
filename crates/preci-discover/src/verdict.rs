@@ -29,19 +29,22 @@ struct Step {
     compares: bool,
     /// How many folders below the root of the repo the command runs.
     depth: i32,
+    /// The caller reads each script that the command starts, so the name of one doesn't have to say
+    /// what it does.
+    read: bool,
+    /// How many programs start each other before this one.
+    deep: u8,
 }
+
+/// More programs than this that start each other are not followed.
+const MOST_DEEP: u8 = 20;
 
 /// `Ok` when the step may run here. `dir` is the folder that it starts in.
 pub(crate) fn judge(text: &str, dir: Option<&str>, job_writes: bool) -> Result<(), NotHere> {
     let mut worst: Option<NotHere> = None;
     let mut add = |why: Why, line: String| {
         if worst.as_ref().is_none_or(|w| rank(why) > rank(w.why)) {
-            worst = Some(NotHere {
-                why,
-                line,
-                check: None,
-                is_check: false,
-            });
+            worst = Some(NotHere::new(why, line));
         }
     };
     let mut check = None;
@@ -49,6 +52,8 @@ pub(crate) fn judge(text: &str, dir: Option<&str>, job_writes: bool) -> Result<(
         job_writes,
         compares: false,
         depth: 0,
+        read: false,
+        deep: 0,
     };
     if let Some(dir) = dir
         && let Err(why) = change_folder(dir, &mut step.depth)
@@ -103,9 +108,68 @@ pub(crate) fn judge(text: &str, dir: Option<&str>, job_writes: bool) -> Result<(
                     line.to_string(),
                 );
             }
+            for piece in pieces(text) {
+                let words: Vec<&str> = piece.split_whitespace().collect();
+                if let Err(why) = run(&words, step)
+                    && why.does_harm()
+                {
+                    add(why, piece.to_string());
+                }
+            }
         }
     }
     worst.map_or(Ok(()), |not_here| Err(NotHere { check, ..not_here }))
+}
+
+/// The parts of a text that no rule can read, each of which may be a command: those of a `case`, a
+/// function or a here document.
+pub(crate) fn pieces(text: &str) -> impl Iterator<Item = &str> {
+    let parts = text.split(['\n', ';', '&', '|', ')', '(', '`']);
+    parts.map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// The same rule for one command of a script of the repo, `depth` folders below its root. The caller
+/// reads the scripts that the command starts itself: those of the package managers and of the
+/// programs in [`READ`], and files for the shell.
+pub(crate) fn command(command: &Command, depth: usize, compares: bool) -> Result<(), Why> {
+    let mut step = Step {
+        job_writes: false,
+        compares,
+        depth: i32::try_from(depth).unwrap_or(i32::MAX),
+        read: true,
+        deep: 0,
+    };
+    let result = one(command, &mut step);
+    // An odd argument doesn't make a program publish that only looks at files.
+    let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+    let looks = innermost(without_keywords(&words))
+        .first()
+        .is_some_and(|w| listed(CHECK_TOOLS, program_name(w)));
+    match result {
+        Err(Why::Publishes | Why::Installs) if looks => Err(Why::Unclear),
+        result => result,
+    }
+}
+
+/// Whether the name of a script file says that it checks something.
+pub(crate) fn names_a_check_file(path: &str) -> Result<(), Why> {
+    owned(
+        path,
+        &[],
+        Step {
+            job_writes: false,
+            compares: false,
+            depth: i32::MAX / 2,
+            read: false,
+            deep: 0,
+        },
+    )
+}
+
+/// Whether a name says that data goes away: `db:reset`, `drop-database`.
+pub(crate) fn resets_data(name: &str) -> bool {
+    has(name, "reset drop wipe truncate purge fresh")
+        && (has(name, STORES) || has(name, "data schema tables"))
 }
 
 /// The same for the variables that the workflow sets for a step.
@@ -113,12 +177,12 @@ pub(crate) fn judge_env(env: &BTreeMap<String, String>) -> Result<(), NotHere> {
     env.iter().try_for_each(|(name, value)| {
         // What GitHub works out is not known here. That case has a rule of its own.
         let known = if value.contains("${{") { "" } else { value };
-        variable(name, known).map_err(|why| NotHere {
-            why,
-            line: format!("{name}: {value}"),
-            check: None,
-            is_check: false,
-        })
+        // The check gets the value exactly as it stands here, whatever characters it has.
+        let result = match only_odd(name, known) && !known.contains(['$', '`']) {
+            true => Ok(()),
+            false => variable(name, known),
+        };
+        result.map_err(|why| NotHere::new(why, format!("{name}: {value}")))
     })
 }
 
@@ -235,10 +299,15 @@ fn variable(name: &str, value: &str) -> Result<(), Why> {
     }
 }
 
-/// Whether nothing but its unusual value speaks against a variable that the project made up. A step
-/// that doesn't use it does the same without it.
-pub(crate) fn only_odd(name: &str, value: &str) -> bool {
-    known_variable(name, value).is_ok() && !plain_value(value)
+/// Whether nothing but unusual characters speaks against a variable: JSON, a `#` or a quote. An
+/// option or the name of a script is more than that.
+fn only_odd(name: &str, value: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || " _-.:,/=@+*?".contains(c);
+    let same: String = value
+        .chars()
+        .map(|c| if plain(c) { c } else { '_' })
+        .collect();
+    known_variable(name, value).is_ok() && !plain_value(value) && plain_value(&same)
 }
 
 fn known_variable(name: &str, value: &str) -> Result<(), Why> {
@@ -264,7 +333,11 @@ fn known_variable(name: &str, value: &str) -> Result<(), Why> {
     if starts_code(&upper) {
         return Err(Why::Unclear);
     }
-    real_users(&crate::values::without_denials(value))?;
+    match crate::values::is_a_secret(name) {
+        // A project's own secret often says what it is not for.
+        true => real_users(&crate::values::without_denials(value))?,
+        false => real_users(value)?,
+    }
     empties(name, value)?;
     let options = ["FLAGS", "OPTS", "OPTIONS", "ARGS"];
     if options.iter().any(|end| upper.ends_with(end)) {
@@ -347,7 +420,7 @@ fn other_computer(value: &str, named: bool) -> Result<(), Why> {
 
 /// Whether programs take the value of this variable for code, for a program to start, or for the
 /// place where they find one.
-fn starts_code(upper: &str) -> bool {
+pub(crate) fn starts_code(upper: &str) -> bool {
     const NAMES: &str = "\
         ENV BASH_ENV BASHOPTS SHELLOPTS IFS PS4 PATH PATHEXT SHELL COMSPEC EDITOR VISUAL PAGER \
         BROWSER HOME USERPROFILE PYTHONSTARTUP PYTHONHOME PERL5LIB PERL5OPT RUBYOPT RUBYLIB \
@@ -574,6 +647,10 @@ fn rewrites(name: &str, args: &[&str]) -> Option<Rewrites> {
 
 /// The command that only checks: `prettier --check .` for `prettier --write .`
 pub(crate) fn checking_form(words: &[&str]) -> Option<String> {
+    // Nobody writes such a command, and each word is compared with all others.
+    if words.len() > 500 {
+        return None;
+    }
     let mut all = words.iter().enumerate().filter_map(|(i, word)| {
         let name = tool_name(word);
         let name = name
@@ -1099,10 +1176,11 @@ pub(crate) fn production(text: &str, env: &BTreeMap<String, String>) -> Option<N
             .is_none_or(|w| exports || listed(HARMLESS, w) || *w == "cd");
         if (set || everywhere) && !glue && !builds(words) && !reads_source(words) {
             return Some(NotHere {
-                why: Why::RealUsers,
-                line: format!("NODE_ENV=production {}", words.join(" ")),
-                check: None,
                 is_check: true,
+                ..NotHere::new(
+                    Why::RealUsers,
+                    format!("NODE_ENV=production {}", words.join(" ")),
+                )
             });
         }
     }
@@ -1140,64 +1218,262 @@ pub(crate) fn without_keywords<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str
     words
 }
 
-/// Why a command in a script of the `package.json` keeps the script from running here. It only finds
-/// what surely changes files or publishes: most scripts start a program that no list knows.
-pub(crate) fn script_harm(words: &[&str]) -> Option<Why> {
-    // These only look, or work on something local.
-    const LOOKS: &str = "\
-        build check types typegen status diff synth lint validate ls package emulators:exec";
-    let (program, args) = started(words).split_first()?;
-    let name = tool_name(program);
-    let name = name
-        .split('@')
-        .next()
-        .filter(|n| !n.is_empty())
-        .unwrap_or(name);
-    if rewrites(name, args).is_some() {
-        return Some(Why::Rewrites);
-    }
+/// Why a text in a script of another language does harm, if a shell starts it. It may as well be
+/// prose, so only the programs that surely do count.
+pub(crate) fn surely_harmful(words: &[&str]) -> Option<Why> {
+    let words = innermost(without_keywords(words));
+    let (program, args) = words.split_first()?;
+    let name = program_name(program);
     let said = plain(args, &[]);
     let first = said.first().copied().unwrap_or("");
-    let sends = match name {
+    let says = |list: &str| said.iter().take(2).any(|w| listed(list, w));
+    let publishes = match name {
         _ if dry_run(args) => false,
-        _ if listed(PUBLISHERS, name) => !listed(LOOKS, first),
         "npm" | "pnpm" | "yarn" | "bun" | "cargo" | "poetry" | "uv" | "lerna" | "nx" => {
-            said.iter()
-                .take(2)
-                .any(|w| ["publish", "unpublish"].contains(w))
-                && !said.iter().take(1).any(|w| w.starts_with("run"))
+            says("publish unpublish") && !first.starts_with("run")
         }
         "git" | "docker" | "podman" | "helm" => first == "push",
-        // `gh signoff` marks the commit as checked.
         "gh" => {
-            let looks = |w: &&str| listed("view list status checks diff", w);
-            first == "signoff"
-                || (listed("release pr issue workflow", first) && !said.get(1).is_some_and(looks))
+            first == "signoff" || (listed("release pr", first) && says("create merge upload edit"))
+        }
+        "aws" | "gsutil" | "gcloud" | "kubectl" | "terraform" | "vercel" | "netlify"
+        | "wrangler" | "firebase" | "flyctl" | "heroku" | "serverless" | "sst" | "kamal"
+        | "cap" | "twine" => {
+            says("deploy apply destroy cp sync rm publish upload push delete rollout")
         }
         _ => false,
     };
-    sends.then_some(Why::Publishes)
+    publishes.then_some(Why::Publishes)
 }
 
-/// What `npx`, `pnpm exec` or `cross-env CI=1` starts.
-pub(crate) fn started<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
-    let rest = match words {
-        [
-            "npx" | "bunx" | "pnpx" | "cross-env" | "env" | "dotenv",
-            rest @ ..,
-        ]
-        | [
-            "npm" | "pnpm" | "yarn" | "bun",
-            "exec" | "x" | "dlx",
-            rest @ ..,
-        ] => rest,
-        ["yarn" | "pnpm" | "bun", tool, ..] if listed(CHECK_TOOLS, tool) => &words[1..],
-        _ => return words,
+/// What a launcher starts: a program with its arguments, or a text for the shell.
+pub(crate) enum Inner<'a, 'b> {
+    Words(&'a [&'b str]),
+    Text(&'b str),
+}
+
+/// The programs that run another one: `yarn x`, `pnpm --filter y exec`, `dotenv -e f --`, `sh -c`,
+/// `uv run --group g`. This takes off one of them, and is the only place that knows them. The `bool`
+/// says that the program may start in another folder.
+pub(crate) fn launched<'a, 'b>(words: &'a [&'b str]) -> Option<(Inner<'a, 'b>, bool)> {
+    let (program, args) = words.split_first()?;
+    let some = |rest: Option<&'a [&'b str]>| rest.map(|rest| (Inner::Words(rest), false));
+    // The package that is run: `npx -p x y`, `npx -c "x && y"`.
+    let package = |args: &'a [&'b str], moved: bool| {
+        if let Some(i) = args.iter().position(|a| *a == "-c" || *a == "--call")
+            && args[..i].iter().all(|a| a.starts_with('-'))
+        {
+            return Some((Inner::Text(args.get(i + 1)?), moved));
+        }
+        let rest = rest_from(args, &["-p", "--package", "--from", "--with", "--python"])?;
+        Some((Inner::Words(rest), moved))
     };
-    let start = rest
-        .iter()
-        .position(|w| !w.starts_with('-') && assignment(w).is_none());
-    start.map_or(words, |i| started(&rest[i..]))
+    let after_dashes =
+        |args: &'a [&'b str], valued: &[&str]| match args.iter().position(|a| *a == "--") {
+            Some(i) => Some(&args[i + 1..]).filter(|rest| !rest.is_empty()),
+            None => rest_from(args, valued),
+        };
+    const PROJECT: &[&str] = &[
+        "--with",
+        "--extra",
+        "--group",
+        "--python",
+        "-p",
+        "--only-group",
+        "--package",
+        "--env-file",
+        "--directory",
+        "--project",
+        "-e",
+        "--environment",
+    ];
+    match tool_name(program) {
+        "npx" | "bunx" | "pnpx" | "uvx" => package(args, false),
+        manager @ ("npm" | "pnpm" | "yarn" | "bun") => {
+            let valued = match manager {
+                "npm" => &MOVES[..],
+                _ => &MOVES[..MOVES.len() - 1],
+            };
+            let rest = rest_from(args, valued)?;
+            let moved = args[..args.len() - rest.len()]
+                .iter()
+                .any(|a| MOVES.contains(&a.split('=').next().unwrap_or(a)) || *a == "-r");
+            match rest {
+                ["exec" | "x" | "dlx", rest @ ..] => package(rest, moved),
+                ["workspace", _, "exec", rest @ ..] if manager == "yarn" => package(rest, true),
+                // `yarn workspace a b` is `yarn b` in that folder.
+                ["workspace", _, rest @ ..] if manager == "yarn" => {
+                    let own = rest.first().is_some_and(|w| !listed(MANAGERS_OWN, w));
+                    own.then_some((Inner::Words(rest), true))
+                }
+                // A script or a program. The caller has looked for the script.
+                [tool, ..] if manager != "npm" && !listed(MANAGERS_OWN, tool) => {
+                    Some((Inner::Words(rest), moved))
+                }
+                _ => None,
+            }
+        }
+        "cross-env" | "env" | "cross-env-shell" => {
+            let start = args
+                .iter()
+                .position(|w| !w.starts_with('-') && assignment(w).is_none())?;
+            let rest = &args[start..];
+            match (tool_name(program), rest) {
+                ("cross-env-shell", [text]) if text.contains(' ') => {
+                    Some((Inner::Text(text), false))
+                }
+                _ => some(Some(rest)),
+            }
+        }
+        "dotenv" | "dotenvx" | "env-cmd" | "doppler" | "infisical" | "op" => {
+            let valued = [
+                "-e",
+                "-f",
+                "-v",
+                "--file",
+                "--environments",
+                "-p",
+                "-c",
+                "--config",
+            ];
+            let rest = after_dashes(args, &valued)?;
+            match rest {
+                ["run", rest @ ..] => some(rest_from(rest, &valued)),
+                rest => some(Some(rest)),
+            }
+        }
+        "bash" | "sh" | "zsh" | "dash" => {
+            let flags = args
+                .iter()
+                .take_while(|a| a.starts_with(['-', '+']))
+                .count();
+            let runs = args[..flags]
+                .iter()
+                .any(|a| !a.starts_with("--") && a.contains('c'));
+            let text = args.get(flags).filter(|_| runs)?;
+            Some((Inner::Text(text), false))
+        }
+        "firebase" if args.contains(&"emulators:exec") => {
+            let text = args.last().filter(|t| **t != "emulators:exec")?;
+            Some((Inner::Text(text), false))
+        }
+        "cmd" if matches!(args, ["/c" | "/C", _, ..]) => some(Some(&args[1..])),
+        "uv" => match rest_from(args, PROJECT)? {
+            ["run", rest @ ..] => some(rest_from(rest, PROJECT)),
+            ["tool", "run", rest @ ..] => package(rest, false),
+            _ => None,
+        },
+        "poetry" | "pdm" | "pipenv" | "rye" | "hatch" => match rest_from(args, PROJECT)? {
+            ["run", rest @ ..] => some(rest_from(rest, PROJECT)),
+            _ => None,
+        },
+        "bundle" => match args {
+            ["exec", rest @ ..] => some(rest_from(rest, &[])),
+            _ => None,
+        },
+        "timeout" => {
+            let rest = rest_from(args, &["-k", "-s", "--signal", "--kill-after"])?;
+            some(rest_from(&rest[1..], &[]))
+        }
+        "nice" => some(rest_from(args, &["-n"])),
+        "xvfb-run" => some(rest_from(args, &["-s", "-n", "--server-args", "-e"])),
+        "time" | "nohup" | "exec" | "command" | "stdbuf" | "setsid" => some(rest_from(args, &[])),
+        "sudo" | "doas" => some(rest_from(args, &["-u", "-g"])),
+        "c8" | "nyc" => {
+            let valued = [
+                "-r",
+                "--reporter",
+                "-x",
+                "--exclude",
+                "-n",
+                "--include",
+                "-o",
+            ];
+            let rest = rest_from(args, &valued)?;
+            (!listed("report check-coverage merge", rest[0])).then_some((Inner::Words(rest), false))
+        }
+        "xargs" => some(rest_from(args, &["-n", "-P", "-I", "-L", "-d"])),
+        "coverage" if matches!(args, ["run", ..]) => some(
+            rest_from(&args[1..], &["-m"]).or(args
+                .iter()
+                .position(|a| *a == "-m")
+                .and_then(|i| args.get(i + 1..))),
+        ),
+        "python" | "python3" | "py" => {
+            let start = args
+                .iter()
+                .position(|a| *a == "-m" || !a.starts_with('-'))?;
+            match &args[start..] {
+                ["-m", rest @ ..] if !rest.is_empty() => some(Some(rest)),
+                ["manage.py" | "./manage.py", ..] => some(Some(&args[start..])),
+                _ => None,
+            }
+        }
+        "php" | "ruby" => {
+            let rest = rest_from(args, &["-d"])?;
+            let own =
+                listed("artisan bin/rails bin/rake", rest[0]) || rest[0].contains("vendor/bin/");
+            own.then_some((Inner::Words(rest), false))
+        }
+        _ => None,
+    }
+    .filter(|(inner, _)| !matches!(inner, Inner::Words([])))
+}
+
+/// The commands of a package manager itself, which can't name a script unless `run` stands before.
+const MANAGERS_OWN: &str = "\
+    add audit bin cache config create dedupe deploy dist-tag dlx exec fetch import info init install \
+    i link list login logout ls node npm outdated owner pack patch plugin prune publish rebuild \
+    remove rm root run run-script self-update set setup store t tag team test tst uninstall unlink \
+    unplug up update upgrade version versions why workspace workspaces x ci pm global";
+
+/// `yarn audit`, `pnpm add`: no script of that name runs.
+pub(crate) fn is_own_command(word: &str) -> bool {
+    listed(MANAGERS_OWN, word)
+}
+
+/// Whether a command only reads the source. `None` for one that only prepares or prints.
+pub(crate) fn source_only(words: &[&str]) -> Option<bool> {
+    match words {
+        [] => None,
+        [name, ..] if listed(HARMLESS, name) => None,
+        words => Some(reads_source(words) || reads_source(innermost(words))),
+    }
+}
+
+/// Options of the package managers that name another folder or package. The last one is only npm's.
+pub(crate) const MOVES: [&str; 8] = [
+    "--prefix",
+    "-C",
+    "--dir",
+    "--cwd",
+    "--filter",
+    "-F",
+    "--workspace",
+    "-w",
+];
+
+/// What is started in the end, behind all launchers. A text for the shell is not looked into.
+pub(crate) fn innermost<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str] {
+    for _ in 0..MOST_DEEP {
+        match launched(words) {
+            Some((Inner::Words(rest), _)) => words = without_keywords(rest),
+            _ => break,
+        }
+    }
+    words
+}
+
+/// `biome` of `@biomejs/biome@1`, and `jest` of `./node_modules/.bin/jest`.
+pub(crate) fn program_name(program: &str) -> &str {
+    let name = match program.starts_with('@') {
+        true => program.rsplit('/').next().unwrap_or(program),
+        false => tool_name(program),
+    };
+    name.split('@')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(name)
 }
 
 /// Whether the title that a person gave a step names a check: `Check install.sh`, but not
@@ -1287,13 +1563,29 @@ fn named(name: &str) -> Result<(), Why> {
     }
 }
 
+/// The rule for the name of a script that is started. When the caller reads the script, only a name
+/// that says what harm it does counts.
+fn called(name: &str, step: Step) -> Result<(), Why> {
+    if !step.read {
+        return named(name);
+    }
+    harmful(name)?;
+    match name.contains('$') {
+        true => Err(Why::Unclear),
+        false => Ok(()),
+    }
+}
+
 /// Each of these has to name a check, and there has to be one.
-fn every(names: &[&str]) -> Result<(), Why> {
+fn every(names: &[&str], step: Step) -> Result<(), Why> {
     if names.is_empty() {
         return Err(Why::Unclear);
     }
-    names.iter().try_for_each(|n| named(n))
+    names.iter().try_for_each(|n| called(n, step))
 }
+
+/// The programs whose tasks the caller of [`command`] reads.
+const READ: &str = "make gmake just task turbo lerna composer deno mise lefthook";
 
 /// Whether a path stays in the repo, seen from `depth` folders below its root.
 fn inside(path: &str, mut depth: i32) -> Result<(), Why> {
@@ -1325,7 +1617,17 @@ fn drive(path: &str) -> bool {
 /// The same for every path in an argument: `-o/x`, `--out=/x`, `a:/x`, `'w /x'`.
 fn paths(argument: &str, depth: i32) -> Result<(), Why> {
     let apart = |c: char| c.is_whitespace() || "=,;\"'()[]{}|<>@".contains(c);
+    let mut end = 0;
     for piece in argument.split(apart) {
+        let start = end;
+        end = start + piece.len();
+        let before = argument[..start].chars().next_back();
+        end += argument[end..].chars().next().map_or(0, char::len_utf8);
+        // `{src,test}/**/*.ts` starts in `src`.
+        let piece = match before {
+            Some('}') => piece.trim_start_matches('/'),
+            _ => piece,
+        };
         // An address is no path, but `file:///x` is.
         if piece.contains("://") && !piece.starts_with("file:") {
             continue;
@@ -1465,7 +1767,7 @@ const OPTIONS: &str = "\
     deny-warnings detect-leaks detectOpenHandles diff dir directory disable-warnings \
     display-warnings doc document-private-items doctest doctest-modules dry-run durations \
     each-feature engine-strict error-exitcode error-on-warnings eslint-config examples exclude \
-    exclude-task excludes exit exit-code exit-first exit-non-zero-on-fix expand explain ext \
+    exclude-task excludes exit exit-code exit-first exit-non-zero-on-fix expand fix-dry-run explain ext \
     extensions extra extras fail-fast fail-level fail-on fail-on-warning fail-under failed \
     failfast failfast-skip fatal-infos fatal-warnings feature-powerset features file files filter \
     find-links flake8 follow-imports forbid-only force-exclude forceExit forked form format \
@@ -1817,6 +2119,13 @@ fn look(words: &[&str], step: Step) -> Result<(), No> {
     let [program, args @ ..] = words else {
         return Err(No::Unknown(Why::Unclear));
     };
+    let step = Step {
+        deep: step.deep + 1,
+        ..step
+    };
+    if step.deep > MOST_DEEP {
+        return Err(No::Rule(Why::Unclear));
+    }
     let name = tool_name(program);
     let mut unknown = false;
     let own = known(program, name, args, step, &mut unknown).map_err(|why| match unknown {
@@ -1927,6 +2236,11 @@ fn known(
         None => Err(Why::Unclear),
     };
     let when = |good: bool, why: Why| if good { Ok(all) } else { Err(why) };
+    if step.read
+        && let Some(own) = known_inside(name, args, step)?
+    {
+        return Ok(own);
+    }
     match name {
         // Programs that run another one.
         "env" => {
@@ -2158,6 +2472,11 @@ fn known(
         "./configure" => Ok(all),
 
         "git" => git(args).map(|()| all),
+        "react-scripts" => when(["test", "build"].contains(&first), Why::Unclear),
+        // `push` changes the tables of a database.
+        "drizzle-kit" => Err(Why::Unclear),
+        // Starts stand-ins on this computer, and then the command behind it.
+        "firebase" if ["emulators:exec", "emulators:start"].contains(&first) => Err(Why::Unclear),
         "docker" | "podman" => match first {
             "push" | "login" => Err(Why::Publishes),
             _ if args.iter().any(|a| a.starts_with("--push")) => Err(Why::Publishes),
@@ -2174,7 +2493,8 @@ fn known(
             Why::Publishes,
         ),
         "gh" => match plain(args, &["-R", "--repo"]).as_slice() {
-            ["release", ..]
+            // `gh signoff` marks the commit as checked.
+            ["release" | "signoff", ..]
             | [
                 _,
                 "create" | "comment" | "merge" | "close" | "edit" | "review" | "run",
@@ -2259,7 +2579,7 @@ fn known(
             let mut said = plain(args, &["--base", "--head", "--parallel"]);
             said.retain(|w| !["run", "affected", "run-many"].contains(w));
             said.extend(values(args, "-t", &["--target", "--targets"]));
-            every(&said).map(|()| all)
+            every(&said, reads(name, step)).map(|()| all)
         }
         // They get what the project needs, and keep it in the project or in a cache.
         "composer" if first == "install" => Ok(all),
@@ -2277,7 +2597,7 @@ fn known(
         },
 
         _ if listed(CHECK_TOOLS, name) || listed(HARMLESS_IN_THE_REPO, name) => Ok(all),
-        _ if listed(TASK_RUNNERS, name) => tasks(name, args).map(|()| all),
+        _ if listed(TASK_RUNNERS, name) => tasks(name, args, step).map(|()| all),
         // Rails writes this step for every new app. It only touches the database of the tests.
         "rails" if first == "db:test:prepare" => {
             let words = plain(args, &[]);
@@ -2297,7 +2617,7 @@ fn known(
                 // What runs has to come next. Behind an option it could be its value.
                 "run" | "task" => match rest {
                     [inner, rest @ ..] if !inner.starts_with('-') => {
-                        named(inner)?;
+                        called(inner, reads(name, step))?;
                         script_arguments(rest)?;
                     }
                     _ if name == "cypress" => {}
@@ -2311,6 +2631,16 @@ fn known(
             Ok(all)
         }
         _ if listed(INSTALLERS, name) => Err(Why::Installs),
+        // These only look, or work on something local.
+        _ if step.read
+            && listed(PUBLISHERS, name)
+            && listed(
+                "build check types typegen status diff synth lint validate ls package",
+                first,
+            ) =>
+        {
+            Err(Why::Unclear)
+        }
         _ if listed(PUBLISHERS, name) => Err(Why::Publishes),
         _ if listed(SETTINGS, name) => Err(Why::Settings),
         _ if program.contains('/') => script(program, args),
@@ -2323,8 +2653,145 @@ fn known(
     }
 }
 
+/// Settings that are only for tests or an example: `.env.test`.
+fn settings_of_tests(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    has(name, "test tests testing ci example sample") && !file.contains('$')
+}
+
+/// The same for what stands in the scripts of a repo and seldom in a workflow. `None` for a program
+/// that has the same rule in both.
+fn known_inside(name: &str, args: &[&str], step: Step) -> Result<Option<usize>, Why> {
+    let all = args.len();
+    let first = plain(args, &[]).first().copied().unwrap_or("");
+    let when = |good: bool| {
+        if good {
+            Ok(Some(all))
+        } else {
+            Err(Why::Unclear)
+        }
+    };
+    match name {
+        "cross-env" | "cross-env-shell" | "dotenv" | "env-cmd" | "bash" | "sh" | "zsh" | "dash" => {
+            let words = [&[name], args].concat();
+            let Some((inner, _)) = launched(&words) else {
+                return Ok(None);
+            };
+            let own = match inner {
+                Inner::Words(rest) => all - rest.len(),
+                Inner::Text(_) => all - 1,
+            };
+            let settings = &args[..own];
+            if name.starts_with("cross-env") {
+                let known =
+                    |a: &&str| assignment(a).map_or(Err(Why::Unclear), |(n, v)| variable(n, v));
+                settings.iter().try_for_each(|a| known(a))?;
+            } else if name == "dotenv" || name == "env-cmd" {
+                let files = values(settings, "-e", &["--file"]);
+                let files = [files, values(settings, "-f", &[])].concat();
+                let options = settings
+                    .iter()
+                    .filter(|a| a.starts_with('-'))
+                    .all(|a| ["-e", "-f", "--file", "--"].contains(a));
+                if files.is_empty() || !options || !files.iter().all(|f| settings_of_tests(f)) {
+                    return Err(Why::Unclear);
+                }
+            } else {
+                let known = |a: &&str| {
+                    a.starts_with('-') && a[1..].chars().all(|c| "ceuxo".contains(c))
+                        || *a == "pipefail"
+                };
+                if !settings.iter().all(|a| known(&a)) {
+                    return Err(Why::Unclear);
+                }
+            }
+            match inner {
+                Inner::Words(rest) => tool(rest, step)?,
+                Inner::Text(text) => {
+                    let mut step = step;
+                    step.deep += 1;
+                    if step.deep > MOST_DEEP {
+                        return Err(Why::Unclear);
+                    }
+                    let commands = shell::commands(text).ok_or(Why::Unclear)?;
+                    let mut worst = Ok(());
+                    for command in &commands {
+                        if let Err(why) = one(command, &mut step)
+                            && worst.err().is_none_or(|w: Why| why.weight() > w.weight())
+                        {
+                            worst = Err(why);
+                        }
+                    }
+                    worst?;
+                }
+            }
+            // All of them are judged.
+            Ok(Some(0))
+        }
+        "run-s" | "run-p" | "npm-run-all" | "npm-run-all2" | "concurrently" => {
+            // The caller reads what they start.
+            let started = several(name, args).ok_or(Why::Unclear)?;
+            started.iter().try_for_each(|s| harmful(s))?;
+            Ok(Some(0))
+        }
+        "mise" => {
+            let rest = plain(args, &[]);
+            let names = rest.get(1..).unwrap_or_default();
+            if !listed("run r", first) || names.is_empty() {
+                return Err(Why::Unclear);
+            }
+            names.iter().try_for_each(|n| called(n, step))?;
+            Ok(Some(all))
+        }
+        "lefthook" => when(first == "run"),
+        // They write files that no person edits: the client in `node_modules`, the types of the
+        // bindings, the patches of the project's own packages.
+        "prisma" if first == "generate" => when(true),
+        "wrangler" if first == "types" => when(true),
+        "patch-package" => when(args.is_empty()),
+        "husky" => when(args.is_empty() || args == ["install"]),
+        "only-allow" => when(args.len() == 1),
+        _ => Ok(None),
+    }
+}
+
+/// What `run-s`, `npm-run-all` and `concurrently` start: patterns for scripts, or commands. `None`
+/// with an option that no rule knows.
+pub(crate) fn several<'b>(name: &str, args: &[&'b str]) -> Option<Vec<&'b str>> {
+    const ALL: &str = "\
+        -s -p -l -n -c --sequential --serial --parallel --print-label --print-name \
+        --continue-on-error --silent --race --aggregate-output";
+    const FLAGS: &str = "\
+        -k --kill-others --kill-others-on-fail -r --raw -g --group --no-color --timings";
+    const VALUED: &str = "\
+        -n --names -c --prefix-colors -p --prefix -s --success -m --max-processes --hide -i \
+        --name-separator -l --prefix-length";
+    let concurrently = name == "concurrently";
+    let mut out = vec![];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (option, value) = match arg.split_once('=') {
+            Some((option, _)) => (option, true),
+            None => (*arg, false),
+        };
+        match concurrently {
+            _ if !arg.starts_with('-') => out.push(*arg),
+            true if listed(FLAGS, arg) => {}
+            true if listed(VALUED, option) => {
+                if !value {
+                    args.next()?;
+                }
+            }
+            false if listed(ALL, arg) => {}
+            _ => return None,
+        }
+    }
+    // `{1}` is an argument that somebody gives.
+    (!out.iter().any(|t| t.contains('{'))).then_some(out)
+}
+
 /// `make lint test`, `./gradlew :app:check`
-fn tasks(name: &str, args: &[&str]) -> Result<(), Why> {
+fn tasks(name: &str, args: &[&str], step: Step) -> Result<(), Why> {
     let gradle = name.starts_with("gradle");
     let valued: &[&str] = match gradle {
         true => &["-x", "-p", "-P", "-b"],
@@ -2351,10 +2818,23 @@ fn tasks(name: &str, args: &[&str]) -> Result<(), Why> {
     if said.is_empty() && ["make", "gmake", "rake", "ninja"].contains(&name) {
         return Ok(());
     }
-    every(&said)
+    every(&said, reads(name, step))
 }
 
-fn cargo(args: &[&str], step: Step) -> Result<(), Why> {
+/// For the tasks of `name`: they are read only if it is one of [`READ`].
+fn reads(name: &str, step: Step) -> Step {
+    Step {
+        read: step.read && listed(READ, name),
+        ..step
+    }
+}
+
+fn cargo(args: &[&str], mut step: Step) -> Result<(), Why> {
+    step.deep += 1;
+    step.read = false;
+    if step.deep > MOST_DEEP {
+        return Err(Why::Unclear);
+    }
     let Some((command, rest)) = split(args, &[]) else {
         return Err(Why::Unclear);
     };
@@ -2398,12 +2878,12 @@ fn cargo(args: &[&str], step: Step) -> Result<(), Why> {
             let names = values(rest, "-p", &long);
             let xtask = names == ["xtask"];
             if !xtask {
-                every(&names)?;
+                every(&names, step)?;
             }
             let start = rest.iter().position(|a| *a == "--").map(|i| i + 1);
             let said = &rest[start.unwrap_or(rest.len())..];
             if xtask || !said.is_empty() {
-                every(said)?;
+                every(said, step)?;
             }
             let extra = plain(
                 &rest[..start.unwrap_or(rest.len())],
@@ -2417,7 +2897,7 @@ fn cargo(args: &[&str], step: Step) -> Result<(), Why> {
         }
         "xtask" => match step.job_writes {
             true => Err(Why::JobWrites),
-            false => every(rest),
+            false => every(rest, step),
         },
         "publish" if dry_run(rest) => Ok(()),
         "publish" | "yank" | "owner" | "login" | "release" => Err(Why::Publishes),
@@ -2495,7 +2975,11 @@ fn package(args: &[&str], step: Step) -> Result<usize, Why> {
     Ok(0)
 }
 
-fn js_packages(manager: &str, args: &[&str], step: Step) -> Result<usize, Why> {
+fn js_packages(manager: &str, args: &[&str], mut step: Step) -> Result<usize, Why> {
+    step.deep += 1;
+    if step.deep > MOST_DEEP {
+        return Err(Why::Unclear);
+    }
     let mut valued = vec![
         "--prefix",
         "-C",
@@ -2530,7 +3014,7 @@ fn js_packages(manager: &str, args: &[&str], step: Step) -> Result<usize, Why> {
         "audit" | "ls" | "list" | "outdated" | "why" => Ok(all),
         "run" | "run-script" => match split(rest, &valued) {
             Some((script, rest)) => {
-                named(script)?;
+                called(script, step)?;
                 arguments(script, rest, step)?;
                 script_arguments(rest)?;
                 Ok(all)
@@ -2562,7 +3046,16 @@ fn js_packages(manager: &str, args: &[&str], step: Step) -> Result<usize, Why> {
         "login" | "adduser" | "logout" | "token" | "config" | "set" => Err(Why::Settings),
         // `yarn lint` and `yarn eslint .`, a script or a program. npm has neither.
         name if manager != "npm" => {
-            tool_or_script(&[&[name], rest].concat(), step)?;
+            let words = [&[name], rest].concat();
+            match look(&words, step) {
+                // The caller reads the script, or says that there is none.
+                Err(No::Unknown(_)) if step.read => {
+                    called(name, step)?;
+                    script_arguments(rest)?;
+                    arguments(name, rest, step)?;
+                }
+                _ => tool_or_script(&words, step)?,
+            }
             Ok(all - rest.len() - 1)
         }
         _ => Err(Why::Unclear),
@@ -2607,6 +3100,10 @@ fn owned(path: &str, args: &[&str], step: Step) -> Result<(), Why> {
     args.iter().try_for_each(|a| harmful(a))?;
     if inside(path, step.depth).is_err() {
         return Err(Why::Unclear);
+    }
+    if step.read {
+        // The caller reads the file.
+        return args.iter().try_for_each(|a| named(a));
     }
     let file = path.rsplit('/').next().unwrap_or(path);
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
