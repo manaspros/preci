@@ -24,6 +24,7 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
   hosted CI, with the reason.
 - Runs checks in parallel and reuses a pass until something that it knows of has changed.
 - `paths` and `when` run only what a change needs. Good for monorepos.
+- `preci run --all` runs every check that can run here, and `--only` runs the checks you name, also when their `paths` didn't change.
 - `preci init` writes `.preci.yml`. A change to it counts once it is merged, and you approve new shared commands once per
   computer.
 - All runs of one user share a memory budget. A check that ran out of memory is never a pass.

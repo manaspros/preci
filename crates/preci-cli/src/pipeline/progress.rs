@@ -7,7 +7,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use preci_core::report::CheckStatus;
+use preci_core::report::{CheckStatus, SkipReason};
 use preci_runner::{CheckExecution, RunEvent};
 
 const FILE: &str = "progress.txt";
@@ -28,15 +28,18 @@ struct State {
     done: usize,
     running: BTreeMap<String, String>,
     waiting: BTreeMap<String, String>,
+    /// The checks on build hosts, until they have answered.
+    hosts: Vec<String>,
 }
 
 impl Progress {
-    /// `total`: the checks that will run.
-    pub(super) fn new(run_dir: &Path, total: usize) -> Progress {
+    /// `total`: the checks that will run here. `hosts`: those that build hosts run.
+    pub(super) fn new(run_dir: &Path, total: usize, hosts: Vec<String>) -> Progress {
         Progress {
             file: run_dir.join(FILE),
             state: Mutex::new(State {
                 total,
+                hosts,
                 ..State::default()
             }),
         }
@@ -57,13 +60,23 @@ impl Progress {
                 self.keep(done);
                 s.waiting.remove(&done.name);
                 s.running.remove(&done.name);
-                if !matches!(done.status, CheckStatus::Skipped(_)) {
+                // One that a failed check held back was to run, so it is done too.
+                if !matches!(done.status, CheckStatus::Skipped(why) if why != SkipReason::DependencyFailed)
+                {
                     s.done += 1;
                 }
             }
             RunEvent::Line(..) => return,
         }
         let _ = std::fs::write(&self.file, s.line());
+    }
+
+    pub(super) fn hosts_done(&self) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !s.hosts.is_empty() {
+            s.hosts.clear();
+            let _ = std::fs::write(&self.file, s.line());
+        }
     }
 
     /// The failure of `check` is not from this change.
@@ -126,6 +139,29 @@ pub(crate) fn finished(run_dir: &Path) -> Finished {
     finished
 }
 
+/// While it is held, the line of a run that waits for run `other` says so. Such a run has no
+/// checks of its own to count.
+pub(super) struct WaitsFor {
+    run_dir: PathBuf,
+}
+
+impl WaitsFor {
+    pub(super) fn run(run_dir: PathBuf, other: &str) -> WaitsFor {
+        let _ = std::fs::create_dir_all(&run_dir);
+        let line = format!("waits for run {other}, which checks the same commit");
+        let _ = std::fs::write(run_dir.join(FILE), line);
+        WaitsFor { run_dir }
+    }
+}
+
+impl Drop for WaitsFor {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.run_dir.join(FILE));
+        // Only if there is nothing else in it: it is not a run then.
+        let _ = std::fs::remove_dir(&self.run_dir);
+    }
+}
+
 /// The time of day in UTC, which needs no knowledge of time zones to read.
 fn clock() -> String {
     let now = time::OffsetDateTime::now_utc();
@@ -147,8 +183,34 @@ impl State {
         if !running.is_empty() {
             line.push_str(&format!(", running: {}", running.join(", ")));
         }
+        // They differ only in their place in line, and there can be dozens. `preci status` has them.
+        let mut for_memory = Vec::new();
         for (name, why) in &self.waiting {
-            line.push_str(&format!("; {name}: {why}"));
+            match why.starts_with("waiting for memory") {
+                true => for_memory.push(name.as_str()),
+                false => line.push_str(&format!("; {name}: {why}")),
+            }
+        }
+        match for_memory.len() {
+            0 => {}
+            // One line has room for what holds the memory.
+            1 => {
+                let name = for_memory[0];
+                line.push_str(&format!("; {name}: {}", self.waiting[name]));
+            }
+            n @ 2..=3 => line.push_str(&format!(
+                "; {n} waiting for memory: {}",
+                for_memory.join(", ")
+            )),
+            n => line.push_str(&format!("; {n} waiting for memory")),
+        }
+        let idle = self.running.is_empty() && self.waiting.is_empty();
+        if idle && self.done >= self.total {
+            if !self.hosts.is_empty() {
+                line.push_str(&format!(", on build hosts: {}", self.hosts.join(", ")));
+            } else if self.total > 0 {
+                line.push_str(", now: evals, second tries, base run, guard and saving");
+            }
         }
         line
     }
@@ -168,14 +230,15 @@ impl SignOfLife {
     pub(crate) fn of(run_dir: &Path, id: &str) -> SignOfLife {
         let (end, ended) = channel();
         let (dir, id) = (run_dir.to_path_buf(), id.to_string());
-        let started = Instant::now();
         let every = quiet();
+        let began = Instant::now();
+        let mut shown = Duration::ZERO;
         let thread = std::thread::spawn(move || {
             while matches!(ended.recv_timeout(every), Err(RecvTimeoutError::Timeout)) {
                 let how_far = line_of(&dir).map_or_else(String::new, |l| format!(": {l}"));
                 eprintln!(
                     "preci: run {id} is still going after {}s{how_far}",
-                    started.elapsed().as_secs()
+                    seconds(&mut shown, &dir, began).as_secs()
                 );
             }
         });
@@ -204,4 +267,137 @@ fn quiet() -> Duration {
         return Duration::from_millis(ms);
     }
     QUIET
+}
+
+/// How long the run in `run_dir` has been going, and never less than the wait for it that began at
+/// `began`, nor than what was `shown` before: a run may not have started yet, or start anew.
+fn seconds(shown: &mut Duration, run_dir: &Path, began: Instant) -> Duration {
+    let run = std::fs::metadata(run_dir.join("started"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok());
+    *shown = (*shown).max(began.elapsed()).max(run.unwrap_or_default());
+    *shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use preci_core::report::SkipReason;
+    use std::time::Instant;
+
+    fn waiting(n: u32) -> String {
+        let why = |i| format!("waiting for memory, number {i} in line, after `docs of preci`");
+        let state = State {
+            total: 34,
+            done: 8,
+            waiting: (1..=n).map(|i| (format!("t{i}"), why(i))).collect(),
+            ..State::default()
+        };
+        state.line()
+    }
+
+    /// An agent pays for each of these lines. `preci status` has the whole list.
+    #[test]
+    fn many_checks_that_wait_for_memory_are_a_number() {
+        assert_eq!(
+            waiting(1),
+            "8 of 34 checks done; t1: waiting for memory, number 1 in line, after `docs of preci`"
+        );
+        assert_eq!(
+            waiting(3),
+            "8 of 34 checks done; 3 waiting for memory: t1, t2, t3"
+        );
+        assert_eq!(waiting(18), "8 of 34 checks done; 18 waiting for memory");
+    }
+
+    #[test]
+    fn after_the_last_check_the_line_says_what_is_left() {
+        let line = |total, done| {
+            let state = State {
+                total,
+                done,
+                ..State::default()
+            };
+            state.line()
+        };
+        assert_eq!(
+            line(2, 2),
+            "2 of 2 checks done, now: evals, second tries, base run, guard and saving"
+        );
+        assert_eq!(line(2, 1), "1 of 2 checks done");
+        // Nothing runs here: a build host or evals do all of it.
+        assert_eq!(line(0, 0), "0 of 0 checks done");
+    }
+
+    /// `preci wait` starts later than the run does.
+    #[test]
+    fn the_seconds_are_those_of_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        started(dir.path(), 100);
+        let mut shown = Duration::ZERO;
+        let got = seconds(&mut shown, dir.path(), Instant::now());
+        assert!(got >= Duration::from_secs(100), "{got:?}");
+    }
+
+    /// No `started` file yet, as while a run waits for another one, or a run that begins later than
+    /// the wait for it.
+    #[test]
+    fn the_seconds_are_never_less_than_the_wait_and_never_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = Instant::now().checked_sub(Duration::from_secs(50)).unwrap();
+        let waited = Duration::from_secs(50);
+        assert!(seconds(&mut Duration::default(), dir.path(), began) >= waited);
+        started(dir.path(), 0);
+        assert!(seconds(&mut Duration::default(), dir.path(), began) >= waited);
+        let mut shown = Duration::from_secs(200);
+        assert!(seconds(&mut shown, dir.path(), began) >= Duration::from_secs(200));
+    }
+
+    fn started(dir: &Path, seconds_ago: u64) {
+        let file = std::fs::File::create(dir.join("started")).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(seconds_ago);
+        file.set_modified(at).unwrap();
+    }
+
+    fn finished(name: &str, status: CheckStatus) -> RunEvent {
+        RunEvent::Finished(preci_runner::CheckExecution {
+            name: name.into(),
+            status,
+            exit_code: None,
+            duration_ms: 0,
+            log_path: PathBuf::new(),
+            not_started: None,
+            resources: None,
+        })
+    }
+
+    #[test]
+    fn a_check_whose_dependency_failed_is_done_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::new(dir.path(), 2, Vec::new());
+        progress.hear(&finished("a", CheckStatus::Failed));
+        progress.hear(&finished(
+            "b",
+            CheckStatus::Skipped(SkipReason::DependencyFailed),
+        ));
+        let line = line_of(dir.path()).unwrap();
+        assert!(line.starts_with("2 of 2 checks done, now: "), "{line}");
+    }
+
+    #[test]
+    fn checks_that_still_run_on_build_hosts_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::new(dir.path(), 1, vec!["e2e".into(), "gpu".into()]);
+        progress.hear(&finished("a", CheckStatus::Passed));
+        assert_eq!(
+            line_of(dir.path()).unwrap(),
+            "1 of 1 checks done, on build hosts: e2e, gpu"
+        );
+        progress.hosts_done();
+        assert_eq!(
+            line_of(dir.path()).unwrap(),
+            "1 of 1 checks done, now: evals, second tries, base run, guard and saving"
+        );
+    }
 }

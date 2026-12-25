@@ -252,10 +252,20 @@ impl Backend for CliBackend {
         Ok(text)
     }
 
-    fn rerun(&self, check: Option<&str>, fresh: bool, tests: &[String]) -> Result<String, String> {
+    fn rerun(
+        &self,
+        check: Option<&str>,
+        all: bool,
+        fresh: bool,
+        tests: &[String],
+    ) -> Result<String, String> {
+        if all && check.is_some() {
+            return Err("preci: `all` runs every check and `check` runs just one, so pass one of the two. For every check, call preci_rerun with all=true.".to_string());
+        }
         let ctx = Ctx::open()?;
         let opts = PipelineOpts {
             only: check.map(|c| vec![c.to_string()]).unwrap_or_default(),
+            all,
             trigger: None,
             agent: true,
             run_id: None,

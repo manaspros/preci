@@ -529,6 +529,7 @@ pub(super) fn digest(
         on_no_resources: Default::default(),
         checks_change: None,
         partial: false,
+        checks_chosen: Default::default(),
         checks_notes: Vec::new(),
         worktree: None,
         tree: None,

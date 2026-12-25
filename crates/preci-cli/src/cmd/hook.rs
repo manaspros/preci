@@ -729,6 +729,7 @@ impl CliBackend {
         let run_id = new_run_id();
         let opts = PipelineOpts {
             only: Vec::new(),
+            all: false,
             trigger: Some(trigger),
             agent: out == OutputMode::Agent,
             run_id: Some(run_id.clone()),

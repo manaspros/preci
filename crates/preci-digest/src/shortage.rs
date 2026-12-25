@@ -141,10 +141,9 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
 }
 
 /// What a pass on the second try leaves open: the first one had failed.
-pub(crate) const RAN_AGAIN: &str =
-    "seemed to lack memory and ran again, alone and with fewer workers";
+pub(crate) const RAN_AGAIN: &str = "seemed to lack memory and ran again, alone";
 
-/// `used up to 4.2 GB, waited 12s for memory, passed on the second try with fewer workers`.
+/// `used up to 4.2 GB, waited 12s for memory, passed on the second try`.
 pub fn use_of(c: &CheckResult) -> Option<String> {
     let r = c.resources.as_ref()?;
     let mut parts = Vec::new();

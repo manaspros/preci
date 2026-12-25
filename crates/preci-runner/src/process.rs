@@ -139,12 +139,24 @@ pub(crate) fn spawn(
     }
     #[cfg(windows)]
     wrap.wrap(process_wrap::tokio::JobObject);
+    // Inside a check that an outer preci has lifted, the flag above does nothing, and the new job
+    // needs a limit of its own. Ask before the start: until the limit is set, the check is Normal.
+    #[cfg(windows)]
+    let limited = share.inside.is_some()
+        && crate::win32::priority_is_limited()
+            .unwrap_or_else(|| std::env::var_os(crate::budget::INSIDE).is_some());
     #[cfg(unix)]
     wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
     let child = wrap.spawn()?;
     // `wrap` (and with it our copies of the pipe's write end) is dropped here, so the reader
     // sees EOF once the whole tree has closed its output.
     drop(wrap);
+    #[cfg(windows)]
+    if let Some(job) =
+        (child.as_ref() as &dyn std::any::Any).downcast_ref::<process_wrap::tokio::JobObjectChild>()
+    {
+        crate::win32::hold_low(job.job_handle(), limited);
+    }
     #[cfg(unix)]
     let guard = child.id().and_then(|group| {
         if share.inside.is_some() {

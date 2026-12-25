@@ -97,6 +97,7 @@ fn report(checks: Vec<CheckResult>, guard: Vec<GuardFlag>) -> RunReport {
         shared_missing: None,
         checks_change: None,
         partial: false,
+        checks_chosen: Default::default(),
         checks_notes: Vec::new(),
         worktree: None,
         tree: None,
@@ -859,4 +860,62 @@ fn people_read_in_words_why_a_check_did_not_run() {
     let line = "- 5 checks run only in hosted CI: docs, a, b and 2 more";
     assert!(text.lines().any(|l| l == line), "{text}");
     assert_eq!(text.matches("hosted CI").count(), 1, "{text}");
+}
+
+/// The line about checks that `paths` left out takes only room that nothing else wants.
+#[test]
+fn the_note_about_paths_never_costs_a_failure() {
+    let left_out = |reason| check("web", CheckStatus::Skipped(reason), vec![]);
+    let (mut shown, mut dropped) = (false, false);
+    for n in 0..80 {
+        // The same header both times, and only one of the two has the note.
+        let render = |reason| {
+            let failures = (0..n)
+                .map(|i| new_fail("test", &format!("case {i}")))
+                .collect();
+            let failing = check("test", CheckStatus::Failed, failures);
+            render_agent(&report(vec![failing, left_out(reason)], vec![]))
+        };
+        let with = render(SkipReason::PathsUnaffected);
+        let without = render(SkipReason::Condition);
+        assert!(with.chars().count() <= preci_digest::MAX_CHARS, "{with}");
+        let rest: Vec<&str> = with.lines().filter(|l| !l.contains("left out")).collect();
+        assert_eq!(rest.join("\n"), without, "{n} failures: {with}");
+        match with.contains("1 check left out: its `paths` didn't change") {
+            true => shown = true,
+            false => dropped = true,
+        }
+    }
+    assert!(shown && dropped, "shown {shown}, dropped {dropped}");
+}
+
+/// The same for the line about what `--all` and `--only` skipped.
+#[test]
+fn the_line_about_skipped_checks_never_costs_a_failure() {
+    let (mut shown, mut dropped) = (false, false);
+    for n in 0..80 {
+        let render = |chosen| {
+            let failures = (0..n)
+                .map(|i| new_fail("test", &format!("case {i}")))
+                .collect();
+            let failing = check("test", CheckStatus::Failed, failures);
+            let skipped = CheckStatus::Skipped(SkipReason::Condition);
+            let mut report = report(vec![failing, check("web", skipped, vec![])], vec![]);
+            report.checks_chosen = chosen;
+            render_agent(&report)
+        };
+        let with = render(preci_core::report::Chosen::All);
+        let without = render(preci_core::report::Chosen::Changed);
+        assert!(with.chars().count() <= preci_digest::MAX_CHARS, "{with}");
+        let rest: Vec<&str> = with
+            .lines()
+            .filter(|l| !l.starts_with("skipped:"))
+            .collect();
+        assert_eq!(rest.join("\n"), without, "{n} failures: {with}");
+        match with.contains("skipped: web (its `when` is false)") {
+            true => shown = true,
+            false => dropped = true,
+        }
+    }
+    assert!(shown && dropped, "shown {shown}, dropped {dropped}");
 }
