@@ -7,7 +7,6 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use axum::body::{Body, Bytes};
@@ -46,32 +45,7 @@ pub fn git_path() -> PathBuf {
 }
 
 fn build_bin(name: &str) -> PathBuf {
-    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.args(["build", "-p", "preci-stubs", "--bin", name])
-        .arg("--message-format=json-render-diagnostics")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
-    if !cfg!(debug_assertions) {
-        cmd.arg("--release");
-    }
-    // As from a shell: see `preci_testkit::as_from_a_shell`.
-    for (var, _) in std::env::vars_os() {
-        let var_text = var.to_string_lossy();
-        if var_text.starts_with("CARGO_PKG_") || var_text.starts_with("CARGO_MANIFEST_") {
-            cmd.env_remove(var);
-        }
-    }
-    let out = cmd.output().expect("run cargo build");
-    assert!(
-        out.status.success(),
-        "building {name} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == name)
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("cargo reported no {name} executable"))
+    preci_testkit::tool_path("preci-stubs", name)
 }
 
 pub(crate) struct TestKey {
