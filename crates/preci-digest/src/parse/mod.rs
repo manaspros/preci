@@ -46,6 +46,7 @@ mod ruff;
 mod runners;
 mod sarif;
 mod text;
+mod thrown;
 mod tsc;
 mod unittest;
 

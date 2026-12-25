@@ -305,10 +305,13 @@ pub fn discover_detected(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverEr
 fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let once = || {
         shows::forget();
-        files::forget();
-        let found = search(repo.root.as_path(), with_config)?;
-        files::unread(repo)?;
-        Ok(found)
+        let found = search(repo.root.as_path(), with_config);
+        let found = found.and_then(|found| files::unread(repo).map(|()| found));
+        if found.is_err() {
+            // Others use what is remembered, and here something is missing in it.
+            shows::forget();
+        }
+        found
     };
     match once() {
         // Something may hold a file for a moment only.
@@ -436,7 +439,7 @@ pub(crate) fn read_optional(root: &Path, rel: &str) -> Result<Option<String>, Di
         Ok(bytes) => Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())),
         Err(source) => {
             // Some callers go on without it.
-            files::note(rel, source.kind().into());
+            files::note(rel, files::same(&source));
             Err(DiscoverError::Io {
                 path: rel.to_string(),
                 source,

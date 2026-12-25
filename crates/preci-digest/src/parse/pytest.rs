@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{Cx, Report, TestRun};
+use crate::facts::is_foreign;
 
 static SUMMARY_LINE: LazyLock<Regex> = LazyLock::new(|| {
     // The values of a parametrized test are in the brackets, and can hold spaces and ` - `.
@@ -24,6 +25,10 @@ static RULE: LazyLock<Regex> =
 /// `tests\test_text.py:5: AssertionError`
 static LOCATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\S+?\.py):(\d+): ").expect("valid regex"));
+
+/// Where Python can't read a file: `E     File "/w/tests/test_a.py", line 2`, above its `SyntaxError`.
+static UNREADABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^E\s+File "([^"<>]+)", line (\d+)$"#).expect("valid regex"));
 
 /// `tests/a.py::test_x PASSED  [ 50%]` with `-v`, and `PASSED tests/a.py::test_x` with `-rA`.
 static PASSED: LazyLock<Regex> = LazyLock::new(|| {
@@ -198,6 +203,36 @@ fn headers(nodeid: &str) -> [String; 4] {
     ]
 }
 
+/// What pytest says in its `E ` lines: the first, or for a file that Python can't read the last, which
+/// names the error below the piece of code.
+pub(super) fn explained<'a>(body: &[&'a str]) -> Option<&'a str> {
+    let said = |l: &&'a str| {
+        let said = l.strip_prefix('E').filter(|rest| rest.starts_with(' '))?;
+        Some(said.trim()).filter(|t| !t.is_empty())
+    };
+    let first = body.iter().position(|l| said(l).is_some())?;
+    if UNREADABLE.is_match(body[first]) {
+        return body.iter().rev().find_map(said);
+    }
+    said(&body[first])
+}
+
+/// The place in one's own code closest to the error. Python's and pytest's own come only when there is
+/// no other.
+pub(super) fn own_place(cx: &Cx, body: &[&str]) -> Option<(String, u32)> {
+    let places = |re: &Regex| -> Vec<(String, u32)> {
+        let found = body.iter().rev().filter_map(|l| re.captures(l));
+        found
+            .filter_map(|c| Some((c[1].to_string(), c[2].parse().ok()?)))
+            .collect()
+    };
+    let (unreadable, passed) = (places(&UNREADABLE), places(&LOCATION));
+    let mut all = unreadable.iter().chain(&passed);
+    let own = all.find(|(file, _)| !is_foreign(file));
+    let (file, line) = own.or(passed.first())?;
+    Some((cx.path(file), *line))
+}
+
 fn from_section(
     cx: &Cx,
     test_id: &str,
@@ -218,17 +253,12 @@ fn from_section(
         detail = s.body.join("\n");
         // The `E ` lines carry pytest's own explanation, untruncated (the summary line cuts long
         // assertion text with `...`).
-        if let Some(e) = s.body.iter().find_map(|l| {
-            l.strip_prefix('E')
-                .filter(|rest| rest.starts_with(' '))
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-        }) {
+        if let Some(e) = explained(&s.body) {
             message = e.to_string();
         }
-        if let Some(c) = s.body.iter().rev().find_map(|l| LOCATION.captures(l)) {
-            file = Some(cx.path(&c[1]));
-            line = c[2].parse().ok();
+        if let Some((at, n)) = own_place(cx, &s.body) {
+            file = Some(at);
+            line = Some(n);
         }
     }
     if message.trim().is_empty() {

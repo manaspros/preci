@@ -1,0 +1,22 @@
+
+ Exception during run: \work\js\mocha\d-syntax.test.js:3
+  const a = ;
+            ^
+
+SyntaxError: Unexpected token ';'
+    at wrapSafe (node:internal/modules/cjs/loader:1486:18)
+    at Module._compile (node:internal/modules/cjs/loader:1528:20)
+    at Object..js (node:internal/modules/cjs/loader:1706:10)
+    at Module.load (node:internal/modules/cjs/loader:1289:32)
+    at Function._load (node:internal/modules/cjs/loader:1108:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+    at cjsLoader (node:internal/modules/esm/translators:262:5)
+    at ModuleWrap.<anonymous> (node:internal/modules/esm/translators:196:7)
+    at ModuleJob.run (node:internal/modules/esm/module_job:271:25)
+    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:578:26)
+    at async formattedImport (\work\js\node_modules\mocha\lib\nodejs\esm-utils.cjs:11:14)
+    at async Object.requireModule [as requireOrImport] (\work\js\node_modules\mocha\lib\nodejs\esm-utils.cjs:106:30)
+    at async exports.loadFilesAsync (\work\js\node_modules\mocha\lib\nodejs\esm-utils.cjs:182:20)
+    at async singleRun (\work\js\node_modules\mocha\lib\cli\run-helpers.cjs:174:3)
+    at async exports.handler (\work\js\node_modules\mocha\lib\cli\run.cjs:143:5)

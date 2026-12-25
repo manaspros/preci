@@ -293,6 +293,7 @@ fn reader(root: &Path) -> Reader<'_> {
 /// Has to be called before files that may have changed are read again.
 pub(crate) fn forget() {
     CACHE.take();
+    files::forget();
 }
 
 struct Reader<'r> {
@@ -933,14 +934,7 @@ impl Reader<'_> {
                 break;
             }
             let share = folders.len().div_ceil(AT_ONCE);
-            let parts: Vec<(Walked, Vec<String>)> = std::thread::scope(|scope| {
-                let start = |part| scope.spawn(move || open_all(root, part));
-                let started: Vec<_> = folders.chunks(share).map(start).collect();
-                let ended = started.into_iter().map(|part| part.join());
-                ended
-                    .map(|p| p.unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                    .collect()
-            });
+            let parts = files::on_threads(folders.chunks(share), |part| open_all(root, part));
             folders = vec![];
             for (part, below) in parts {
                 out.packages.extend(part.packages);

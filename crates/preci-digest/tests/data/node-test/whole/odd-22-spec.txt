@@ -1,0 +1,288 @@
+
+\work\odd\test\a-string.test.js:1
+throw 'no shop today';
+^
+no shop today
+(Use `node --trace-uncaught ...` to show where the exception was thrown)
+
+Node.js v22.14.0
+✖ test\a-string.test.js (372.8271ms)
+\work\odd\test\b-reject.test.js:1
+const load = async () => { throw new TypeError('no answer from the shop'); };
+                                 ^
+
+TypeError: no answer from the shop
+    at load (\work\odd\test\b-reject.test.js:1:34)
+    at Object.<anonymous> (\work\odd\test\b-reject.test.js:2:1)
+    at Module._compile (node:internal/modules/cjs/loader:1554:14)
+    at Object..js (node:internal/modules/cjs/loader:1706:10)
+    at Module.load (node:internal/modules/cjs/loader:1289:32)
+    at Function._load (node:internal/modules/cjs/loader:1108:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:170:5)
+    at node:internal/main/run_main_module:36:49
+
+Node.js v22.14.0
+✖ test\b-reject.test.js (353.3392ms)
+node:assert:128
+  throw new AssertionError(obj);
+  ^
+
+AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+
+  {
+    a: 1,
++   b: 2
+-   b: 3
+  }
+
+    at Object.<anonymous> (\work\odd\test\c-assert.test.js:2:8)
+    at Module._compile (node:internal/modules/cjs/loader:1554:14)
+    at Object..js (node:internal/modules/cjs/loader:1706:10)
+    at Module.load (node:internal/modules/cjs/loader:1289:32)
+    at Function._load (node:internal/modules/cjs/loader:1108:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:170:5)
+    at node:internal/main/run_main_module:36:49 {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: { a: 1, b: 2 },
+  expected: { a: 1, b: 3 },
+  operator: 'deepStrictEqual'
+}
+
+Node.js v22.14.0
+✖ test\c-assert.test.js (413.2855ms)
+\work\odd\test\d-cause.test.js:3
+  throw new Error('config is broken', { cause });
+  ^
+
+Error: config is broken
+    at Object.<anonymous> (\work\odd\test\d-cause.test.js:3:9)
+    at Module._compile (node:internal/modules/cjs/loader:1554:14)
+    ... 6 lines matching cause stack trace ...
+    at node:internal/main/run_main_module:36:49 {
+  [cause]: Error: no key
+      at load (\work\odd\test\d-cause.test.js:1:28)
+      at Object.<anonymous> (\work\odd\test\d-cause.test.js:2:7)
+      at Module._compile (node:internal/modules/cjs/loader:1554:14)
+      at Object..js (node:internal/modules/cjs/loader:1706:10)
+      at Module.load (node:internal/modules/cjs/loader:1289:32)
+      at Function._load (node:internal/modules/cjs/loader:1108:12)
+      at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+      at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+      at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:170:5)
+      at node:internal/main/run_main_module:36:49
+}
+
+Node.js v22.14.0
+✖ test\d-cause.test.js (363.0743ms)
+node:internal/test_runner/harness:99
+      throw err;
+      ^
+
+Error: after the tests were named
+    at Object.<anonymous> (\work\odd\test\e-after.test.js:4:7)
+    at Module._compile (node:internal/modules/cjs/loader:1554:14)
+    at Object..js (node:internal/modules/cjs/loader:1706:10)
+    at Module.load (node:internal/modules/cjs/loader:1289:32)
+    at Function._load (node:internal/modules/cjs/loader:1108:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:170:5)
+    at node:internal/main/run_main_module:36:49
+
+Node.js v22.14.0
+✖ test\e-after.test.js (333.2366ms)
+✔ passes and is loud (1.1882ms)
+Error: only a warning
+    at nothing (src/none.js:1:1)
+✖ test\g-silent.test.js (351.0248ms)
+node:child_process:921
+    throw err;
+    ^
+
+Error: Command failed: C:\nodejs\node.exe -e throw new Error("inner")
+[eval]:1
+
+throw new Error("inner")
+
+^
+
+
+
+Error: inner
+
+    at [eval]:1:7
+
+    at runScriptInThisContext (node:internal/vm:209:10)
+
+    at node:internal/process/execution:449:12
+
+    at [eval]-wrapper:6:24
+
+    at runScriptInContext (node:internal/process/execution:447:60)
+
+    at evalFunction (node:internal/process/execution:87:30)
+
+    at evalScript (node:internal/process/execution:99:3)
+
+    at node:internal/main/eval_string:74:3
+
+
+
+Node.js v22.14.0
+
+
+    at genericNodeError (node:internal/errors:983:15)
+    at wrappedFn (node:internal/errors:537:14)
+    at checkExecSyncError (node:child_process:882:11)
+    at execFileSync (node:child_process:918:15)
+    at Object.<anonymous> (\work\odd\test\h-child.test.js:2:1)
+    at Module._compile (node:internal/modules/cjs/loader:1554:14)
+    at Object..js (node:internal/modules/cjs/loader:1706:10)
+    at Module.load (node:internal/modules/cjs/loader:1289:32)
+    at Function._load (node:internal/modules/cjs/loader:1108:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14) {
+  status: 1,
+  signal: null,
+  output: [
+    null,
+    Buffer(0) [Uint8Array] [],
+    Buffer(457) [Uint8Array] [
+       91, 101, 118,  97, 108,  93,  58,  49,  13,  10, 116, 104,
+      114, 111, 119,  32, 110, 101, 119,  32,  69, 114, 114, 111,
+      114,  40,  34, 105, 110, 110, 101, 114,  34,  41,  13,  10,
+       94,  13,  10,  13,  10,  69, 114, 114, 111, 114,  58,  32,
+      105, 110, 110, 101, 114,  13,  10,  32,  32,  32,  32,  97,
+      116,  32,  91, 101, 118,  97, 108,  93,  58,  49,  58,  55,
+       13,  10,  32,  32,  32,  32,  97, 116,  32, 114, 117, 110,
+       83,  99, 114, 105, 112, 116,  73, 110,  84, 104, 105, 115,
+       67, 111, 110, 116,
+      ... 357 more items
+    ]
+  ],
+  pid: 68080,
+  stdout: Buffer(0) [Uint8Array] [],
+  stderr: Buffer(457) [Uint8Array] [
+     91, 101, 118,  97, 108,  93,  58,  49,  13,  10, 116, 104,
+    114, 111, 119,  32, 110, 101, 119,  32,  69, 114, 114, 111,
+    114,  40,  34, 105, 110, 110, 101, 114,  34,  41,  13,  10,
+     94,  13,  10,  13,  10,  69, 114, 114, 111, 114,  58,  32,
+    105, 110, 110, 101, 114,  13,  10,  32,  32,  32,  32,  97,
+    116,  32,  91, 101, 118,  97, 108,  93,  58,  49,  58,  55,
+     13,  10,  32,  32,  32,  32,  97, 116,  32, 114, 117, 110,
+     83,  99, 114, 105, 112, 116,  73, 110,  84, 104, 105, 115,
+     67, 111, 110, 116,
+    ... 357 more items
+  ]
+}
+
+Node.js v22.14.0
+✖ test\h-child.test.js (427.0433ms)
+node:internal/modules/package_json_reader:268
+  throw new ERR_MODULE_NOT_FOUND(packageName, fileURLToPath(base), null);
+        ^
+
+Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'left-pad-that-is-not-there' imported from \work\odd\test\i-package.test.mjs
+    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:268:9)
+    at packageResolve (node:internal/modules/esm/resolve:768:81)
+    at moduleResolve (node:internal/modules/esm/resolve:854:18)
+    at defaultResolve (node:internal/modules/esm/resolve:984:11)
+    at ModuleLoader.defaultResolve (node:internal/modules/esm/loader:685:12)
+    at #cachedDefaultResolve (node:internal/modules/esm/loader:634:25)
+    at ModuleLoader.resolve (node:internal/modules/esm/loader:617:38)
+    at ModuleLoader.getModuleJobForImport (node:internal/modules/esm/loader:273:38)
+    at ModuleJob._link (node:internal/modules/esm/module_job:135:49) {
+  code: 'ERR_MODULE_NOT_FOUND'
+}
+
+Node.js v22.14.0
+✖ test\i-package.test.mjs (383.9419ms)
+\work\odd\test\j-lines.test.js:2
+throw e;
+^
+
+Error: first line of it
+second line of it
+    at Object.<anonymous> (\work\odd\test\j-lines.test.js:1:11)
+    at Module._compile (node:internal/modules/cjs/loader:1554:14)
+    at Object..js (node:internal/modules/cjs/loader:1706:10)
+    at Module.load (node:internal/modules/cjs/loader:1289:32)
+    at Function._load (node:internal/modules/cjs/loader:1108:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:170:5)
+    at node:internal/main/run_main_module:36:49
+
+Node.js v22.14.0
+✖ test\j-lines.test.js (292.2611ms)
+node:internal/fs/promises:638
+  return new FileHandle(await PromisePrototypeThen(
+                        ^
+
+Error: ENOENT: no such file or directory, open '\work\odd\no-such.json'
+    at async open (node:internal/fs/promises:638:25)
+    at async readFile (node:internal/fs/promises:1242:14)
+    at async file:///work/odd/test/k-await.test.mjs:2:1 {
+  errno: -4058,
+  code: 'ENOENT',
+  syscall: 'open',
+  path: '\\work\\odd\\no-such.json'
+}
+
+Node.js v22.14.0
+✖ test\k-await.test.mjs (355.6546ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 1
+ℹ fail 10
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 603.6534
+
+✖ failing tests:
+
+test at test\a-string.test.js:1:1
+✖ test\a-string.test.js (372.8271ms)
+  'test failed'
+
+test at test\b-reject.test.js:1:1
+✖ test\b-reject.test.js (353.3392ms)
+  'test failed'
+
+test at test\c-assert.test.js:1:1
+✖ test\c-assert.test.js (413.2855ms)
+  'test failed'
+
+test at test\d-cause.test.js:1:1
+✖ test\d-cause.test.js (363.0743ms)
+  'test failed'
+
+test at test\e-after.test.js:1:1
+✖ test\e-after.test.js (333.2366ms)
+  'test failed'
+
+test at test\g-silent.test.js:1:1
+✖ test\g-silent.test.js (351.0248ms)
+  'test failed'
+
+test at test\h-child.test.js:1:1
+✖ test\h-child.test.js (427.0433ms)
+  'test failed'
+
+test at test\i-package.test.mjs:1:1
+✖ test\i-package.test.mjs (383.9419ms)
+  'test failed'
+
+test at test\j-lines.test.js:1:1
+✖ test\j-lines.test.js (292.2611ms)
+  'test failed'
+
+test at test\k-await.test.mjs:1:1
+✖ test\k-await.test.mjs (355.6546ms)
+  'test failed'

@@ -1,0 +1,156 @@
+✔ adds (0.9045ms)
+loading the shop
+\work\app\test\b-throws.test.js:2
+throw new Error('this test fails')
+^
+
+Error: this test fails
+    at Object.<anonymous> (\work\app\test\b-throws.test.js:2:7)
+    at Module._compile (node:internal/modules/cjs/loader:1968:14)
+    at Object..js (node:internal/modules/cjs/loader:2108:10)
+    at Module.load (node:internal/modules/cjs/loader:1690:32)
+    at Module._load (node:internal/modules/cjs/loader:1480:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:173:5)
+    at node:internal/main/run_main_module:33:47
+
+Node.js v26.15.1
+✖ test\b-throws.test.js (184.8632ms)
+\work\app\src\config.js:2
+if (!process.env.SHOP_KEY) throw new Error('SHOP_KEY is not set');
+                           ^
+
+Error: SHOP_KEY is not set
+    at Object.<anonymous> (\work\app\src\config.js:2:34)
+    at Module._compile (node:internal/modules/cjs/loader:1968:14)
+    at Object..js (node:internal/modules/cjs/loader:2108:10)
+    at Module.load (node:internal/modules/cjs/loader:1690:32)
+    at Module._load (node:internal/modules/cjs/loader:1480:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.require (node:internal/modules/cjs/loader:1713:12)
+    at require (node:internal/modules/helpers:332:16)
+    at Object.<anonymous> (\work\app\test\c-deep.test.js:2:17)
+    at Module._compile (node:internal/modules/cjs/loader:1968:14)
+
+Node.js v26.15.1
+✖ test\c-deep.test.js (205.308ms)
+\work\app\test\d-syntax.test.js:3
+  const a = ;
+            ^
+
+SyntaxError: Unexpected token ';'
+    at wrapSafe (node:internal/modules/cjs/loader:1900:18)
+    at Module._compile (node:internal/modules/cjs/loader:1942:20)
+    at Object..js (node:internal/modules/cjs/loader:2108:10)
+    at Module.load (node:internal/modules/cjs/loader:1690:32)
+    at Module._load (node:internal/modules/cjs/loader:1480:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:173:5)
+    at node:internal/main/run_main_module:33:47
+
+Node.js v26.15.1
+✖ test\d-syntax.test.js (149.9716ms)
+node:internal/modules/cjs/loader:1607
+  throw err;
+  ^
+
+Error: Cannot find module '../src/shoop'
+Require stack:
+- \work\app\test\e-require.test.js
+    at Module._resolveFilename (node:internal/modules/cjs/loader:1603:15)
+    at wrapResolveFilename (node:internal/modules/cjs/loader:1145:27)
+    at defaultResolveImplForCJSLoading (node:internal/modules/cjs/loader:1169:10)
+    at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1196:12)
+    at Module._load (node:internal/modules/cjs/loader:1370:5)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.require (node:internal/modules/cjs/loader:1713:12)
+    at require (node:internal/modules/helpers:332:16)
+    at Object.<anonymous> (\work\app\test\e-require.test.js:2:14)
+    at Module._compile (node:internal/modules/cjs/loader:1968:14) {
+  code: 'MODULE_NOT_FOUND',
+  requireStack: [
+    '\\work\\app\\test\\e-require.test.js'
+  ]
+}
+
+Node.js v26.15.1
+✖ test\e-require.test.js (164.5509ms)
+node:internal/modules/esm/resolve:989
+    throw error;
+    ^
+
+Error [ERR_MODULE_NOT_FOUND]: Cannot find module '\work\app\src\shoop.js' imported from \work\app\test\f-import.test.mjs
+    at finalizeResolution (node:internal/modules/esm/resolve:241:11)
+    at moduleResolve (node:internal/modules/esm/resolve:846:10)
+    at defaultResolve (node:internal/modules/esm/resolve:973:11)
+    at #cachedDefaultResolve (node:internal/modules/esm/loader:758:20)
+    at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:778:38)
+    at ModuleLoader.resolveSync (node:internal/modules/esm/loader:816:56)
+    at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:655:27)
+    at ModuleJobSync.syncLink (node:internal/modules/esm/module_job:328:33)
+    at ModuleJobSync.link (node:internal/modules/esm/module_job:626:17)
+    at new ModuleJobSync (node:internal/modules/esm/module_job:616:26) {
+  code: 'ERR_MODULE_NOT_FOUND',
+  url: 'file:///work/app/src/shoop.js'
+}
+
+Node.js v26.15.1
+✖ test\f-import.test.mjs (197.5846ms)
+file:///work/app/test/g-export.test.mjs:2
+import { sub } from '../src/config.js';
+         ^^^
+SyntaxError: Named export 'sub' not found. The requested module '../src/config.js' is a CommonJS module, which may not support all module.exports as named exports.
+CommonJS modules can always be imported via the default export, for example using:
+
+import pkg from '../src/config.js';
+const { sub } = pkg;
+
+    at ModuleJobSync.instantiateSync (node:internal/modules/esm/module_job:635:19)
+    at node:internal/modules/esm/loader:375:11
+    at TracingChannel.traceSync (node:diagnostics_channel:557:14)
+    at ModuleLoader.importForEntryPoint (node:internal/modules/esm/loader:372:21)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:184:34)
+    at node:internal/main/run_main_module:33:47
+
+Node.js v26.15.1
+✖ test\g-export.test.mjs (195.4036ms)
+no database
+✖ test\h-exit.test.js (143.9079ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 1
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 334.8385
+
+✖ failing tests:
+
+test at test\b-throws.test.js:1:1
+✖ test\b-throws.test.js (184.8632ms)
+  'test failed'
+
+test at test\c-deep.test.js:1:1
+✖ test\c-deep.test.js (205.308ms)
+  'test failed'
+
+test at test\d-syntax.test.js:1:1
+✖ test\d-syntax.test.js (149.9716ms)
+  'test failed'
+
+test at test\e-require.test.js:1:1
+✖ test\e-require.test.js (164.5509ms)
+  'test failed'
+
+test at test\f-import.test.mjs:1:1
+✖ test\f-import.test.mjs (197.5846ms)
+  'test failed'
+
+test at test\g-export.test.mjs:1:1
+✖ test\g-export.test.mjs (195.4036ms)
+  'test failed'
+
+test at test\h-exit.test.js:1:1
+✖ test\h-exit.test.js (143.9079ms)
+  'test failed'

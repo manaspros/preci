@@ -24,6 +24,8 @@
   otherwise preci reads the output. For `go-test-json` it no longer writes go's JSON to that path.
 - When a test check's tests are no longer counted, though the base branch had a count, preci says so. It holds the push when
   the branch changed the check or committed a report that the check didn't write.
+- When a test file fails as a whole, the answer has the error that stopped it, with file and line: for `node --test`, and
+  for files that jest, vitest or pytest can't load.
 - A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
 
 ## 0.1.0

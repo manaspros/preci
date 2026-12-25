@@ -3,7 +3,7 @@
 mod common;
 
 use common::{CI, job, package};
-use preci_discover::{DiscoverError, discover};
+use preci_discover::{DiscoverError, discover, hosted, typed};
 use preci_testkit::{FixtureRepo, fixture, hold};
 
 /// What each case has is read on its way to a check that runs here.
@@ -77,6 +77,67 @@ fn a_locked_file_is_an_error_and_never_a_check_less() {
     ] {
         assert!(errors.contains(&path), "{path}: {errors:?}");
     }
+}
+
+/// The folders below the root are opened on other threads. What can't be read there counts as well,
+/// in each search of a process: the driver in this file is why the tests don't run unasked.
+#[test]
+fn a_locked_file_below_the_root_is_an_error_each_time() {
+    let mut files = cases().remove(0);
+    let driver = r#"{"dependencies": {"pg": "8"}}"#;
+    files[4] = ("apps/web/package.json", driver.into());
+    let fx = repo_with(&files);
+    let open = discover(&fx.repo).unwrap();
+    {
+        let _held = hold(&fx.dir.path().join("apps/web/package.json"));
+        for search in 1..=2 {
+            match discover(&fx.repo) {
+                Err(DiscoverError::Io { path, .. }) => assert_eq!(path, "apps/web/package.json"),
+                other => panic!("search {search}: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(discover(&fx.repo).unwrap(), open);
+}
+
+/// A command is started again only when nothing speaks against it, and here nobody knows.
+#[test]
+fn a_test_is_not_repeated_when_a_file_is_locked() {
+    let mut files = cases().remove(0);
+    files[4] = ("apps/web/package.json", "{}".into());
+    let fx = repo_with(&files);
+    let words = ["npm".to_string(), "test".to_string()];
+    let repeats = || typed::may_repeat(&fx.repo.root, &fx.repo.root, &words);
+    assert!(repeats());
+    let _held = hold(&fx.dir.path().join("apps/web/package.json"));
+    assert!(!repeats());
+}
+
+/// What was read without a locked file is not kept for the next question.
+#[test]
+fn half_an_answer_is_not_used_again() {
+    let mut files = cases().remove(0);
+    let deploys = package(&[("test", "vercel deploy --prod")]);
+    files[4] = ("apps/web/package.json", deploys);
+    files.push(("apps/api/package.json", package(&[("test", "jest")])));
+    let fx = repo_with(&files);
+    let ci = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run test --workspaces\n";
+    let keeps = || hosted::read(&fx.repo.root, "ci.yml", ci).unwrap().keep;
+    let deploys = || keeps().is_some_and(|keep| keep.contains("vercel deploy"));
+    let locked = || hold(&fx.dir.path().join("apps/web/package.json"));
+    {
+        let _held = locked();
+        assert!(discover(&fx.repo).is_err());
+    }
+    assert!(deploys(), "after a search: {:?}", keeps());
+    discover(&repo_with(&files).repo).unwrap();
+    {
+        // This one starts with nothing.
+        let _held = locked();
+        let keep = keeps().expect("nobody knows what it does");
+        assert!(keep.contains("apps/web/package.json"), "{keep}");
+    }
+    assert!(deploys(), "after the same question: {:?}", keeps());
 }
 
 /// The data of a database can be closed to everybody else.

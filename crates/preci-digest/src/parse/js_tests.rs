@@ -8,6 +8,7 @@ use preci_core::report::Failure;
 use regex::{Captures, Regex};
 
 use super::text::{block, wrap_up};
+use super::thrown::not_parsed;
 use super::{Cx, Report, TestRun};
 use crate::facts::own_frame;
 
@@ -162,6 +163,15 @@ fn is_vitest(line: &str) -> bool {
     has_word(line, "FAIL") && VITEST.is_match(line)
 }
 
+/// The place in a file that vite can't parse: `  File: /test/a.test.js:3:12`, from the root.
+static VITE_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*File: /?(\S+?):(\d+):\d+$").expect("valid regex"));
+
+fn vite_place(cx: &Cx, text: &str) -> Option<(String, u32)> {
+    let c = VITE_FILE.captures(text)?;
+    Some((cx.path(&c[1]), c[2].parse().ok()?))
+}
+
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     if !["FAIL", "PASS", "Tests", "✓", "√"]
         .iter()
@@ -255,10 +265,18 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
         // One message can stand under many names, and be long.
         if said.as_ref().is_none_or(|s| s.from != from) {
             let (text, last) = block(&lines, from, next_end[from]);
+            let (text, place) = match not_parsed(cx, &text) {
+                Some(thrown) => (thrown.text, thrown.place),
+                None => {
+                    let place = own_frame(&text).map(|(file, line)| (cx.path(&file), line));
+                    let place = place.or_else(|| vite_place(cx, &text));
+                    (text, place)
+                }
+            };
             said = Some(Said {
                 from,
                 last,
-                place: own_frame(&text).map(|(file, line)| (cx.path(&file), line)),
+                place,
                 failure: cx.failure(None, None, None, &text, None, None),
                 tests: 0,
             });
