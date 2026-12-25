@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
+  approvals stay. Each eval now needs an approval of its own.
+- preci leaves a `report.path` alone when it leads out of the repo, into a git folder or to a file that git tracks. The
+  check still runs, preci reads its output, and says which key to change.
+- A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
+
 ## 0.1.0
 
 The first release. preci runs your CI checks on your computer before `git push`. A push that fails there never reaches
