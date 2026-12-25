@@ -167,7 +167,7 @@ pub(super) fn not_a_check(
 }
 
 /// A file of the repo that a step may use and that can't be read now. The next question reads again.
-fn unread(root: &Path) -> Option<NotHere> {
+pub(super) fn unread(root: &Path) -> Option<NotHere> {
     if files::all_read() {
         return None;
     }

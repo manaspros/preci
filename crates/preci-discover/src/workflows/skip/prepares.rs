@@ -10,7 +10,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::super::hosted::unread;
 use super::words_of;
+use crate::files;
 
 /// What is known about one line of a step.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -349,9 +351,21 @@ fn from_elsewhere(said: &Value) -> Option<String> {
     })
 }
 
+/// The text of a file that an install reads. `None` when there is none, and `Err` when nobody can
+/// tell what it says.
+fn text_of(root: &Path, path: &str) -> Result<Option<String>, String> {
+    let bytes = files::bytes(root, path, None).map_err(|_| cannot_read(path))?;
+    let text = bytes.map(String::from_utf8).transpose();
+    text.map_err(|_| cannot_read(path))
+}
+
+fn cannot_read(path: &str) -> String {
+    format!("preci can't read `{path}`, which the install reads")
+}
+
 /// Why an install of Node.js packages in `dir` can use code of this repo: a package or a patch that
 /// isn't from a registry or, with `scripts`, a script that it starts by itself. There or in another
-/// package of the repo.
+/// package of the repo. What can't be read may be all of that.
 pub(super) fn own_code(root: &Path, dir: &str, scripts: bool) -> Option<String> {
     let elsewhere = |path: &str, said: &Value| {
         let what = from_elsewhere(said)?;
@@ -360,15 +374,16 @@ pub(super) fn own_code(root: &Path, dir: &str, scripts: bool) -> Option<String> 
         ))
     };
     let found = |path: &str| {
-        let text = std::fs::read_to_string(root.join(path)).ok()?;
+        let text = match text_of(root, path) {
+            Ok(text) => text?,
+            Err(why) => return Some(why),
+        };
         let folder = path.strip_suffix("package.json").unwrap_or_default();
         if scripts && root.join(folder).join("binding.gyp").exists() {
             return Some(format!("the install compiles `{folder}binding.gyp`"));
         }
         let Ok(package) = serde_json::from_str::<Value>(&text) else {
-            return Some(format!(
-                "preci can't read `{path}`, which the install reads"
-            ));
+            return Some(cannot_read(path));
         };
         if let Some(why) = elsewhere(path, &package) {
             return Some(why);
@@ -402,12 +417,13 @@ pub(super) fn own_code(root: &Path, dir: &str, scripts: bool) -> Option<String> 
         dir => format!("{dir}/"),
     };
     let settings = |path: String| {
-        let text = std::fs::read_to_string(root.join(&path)).ok()?;
+        let text = match text_of(root, &path) {
+            Ok(text) => text?,
+            Err(why) => return Some(why),
+        };
         match serde_norway::from_str::<Value>(&text) {
             Ok(said) => elsewhere(&path, &said),
-            Err(_) => Some(format!(
-                "preci can't read `{path}`, which the install reads"
-            )),
+            Err(_) => Some(cannot_read(&path)),
         }
     };
     let first = format!("{dir}package.json");
@@ -424,14 +440,19 @@ pub(super) fn own_code(root: &Path, dir: &str, scripts: bool) -> Option<String> 
         .or_else(|| {
             // Most repos have one package only, and then there is nothing to look for.
             let more = has_more(root, &first);
-            more.then(|| packages(root).iter().find_map(|path| found(path)))?
+            let found = more.then(|| packages(root).iter().find_map(|path| found(path)));
+            // A folder that can't be opened may have a package in it.
+            found?.or_else(|| Some(unread(root)?.line))
         })
 }
 
 /// Whether the package at `path`, or the one at the top, is a workspace with others of this repo.
 fn has_more(root: &Path, path: &str) -> bool {
     let workspace = |path: &str| {
-        let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
+        let Ok(text) = text_of(root, path) else {
+            return true;
+        };
+        let text = text.unwrap_or_default();
         serde_json::from_str::<Value>(&text)
             .map_or(!text.is_empty(), |p| !p["workspaces"].is_null())
     };
@@ -447,17 +468,18 @@ fn packages(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut next = vec![String::new()];
     while let Some(dir) = next.pop() {
-        for entry in std::fs::read_dir(root.join(&dir))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        let folder = dir.trim_end_matches('/');
+        for entry in files::entries(root, folder).0 {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
             let path = format!("{dir}{name}");
             // Not through a link: it could lead back.
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let is_dir = entry.file_type().map(|t| t.is_dir());
+            let is_dir = is_dir.unwrap_or_else(|e| {
+                files::note(folder, e);
+                false
+            });
             if is_dir && !["node_modules", ".git", "target"].contains(&name.as_str()) {
                 next.push(format!("{path}/"));
             } else if name == "package.json" {
