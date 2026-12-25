@@ -8,7 +8,8 @@ use std::path::Path;
 
 use crate::{shell, verdict};
 
-/// Programs, and the files that they install from. `*` stands for anything, at one end.
+/// Programs, and the files that they install from. `*` stands for anything, at one end, and `x/` for
+/// all in a folder of that name.
 const FAMILIES: &[(&str, &[&str])] = &[
     (
         "npm pnpm yarn bun npx pnpx bunx corepack node lerna rush",
@@ -27,6 +28,10 @@ const FAMILIES: &[(&str, &[&str])] = &[
             "bunfig.toml",
             ".nvmrc",
             ".node-version",
+            ".pnpmfile.cjs",
+            ".pnpmfile.mjs",
+            "patches/",
+            ".yarn/",
         ],
     ),
     (
@@ -62,6 +67,7 @@ const FAMILIES: &[(&str, &[&str])] = &[
             "Cargo.lock",
             "rust-toolchain",
             "rust-toolchain.toml",
+            ".cargo/",
         ],
     ),
     ("go", &["go.mod", "go.sum", "go.work", "go.work.sum"]),
@@ -167,7 +173,34 @@ pub(super) fn requirements(root: &Path, dir: &str, text: &str) -> Result<Vec<Str
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
         for line in text.replace("\r\n", "\n").replace("\\\n", " ").lines() {
             let line = line.split(" #").next().unwrap_or(line).trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             if !line.starts_with('-') {
+                // A folder, a file or an address, and not a name in a registry.
+                let name = line.split(" --hash").next().unwrap_or(line);
+                let name = name.split(';').next().unwrap_or(name);
+                if !super::prepares::is_requirement(name) {
+                    return Err(cannot(line));
+                }
+                continue;
+            }
+            if option(line).is_none() {
+                const FINE: [&str; 9] = [
+                    "-i",
+                    "--index-url",
+                    "--extra-index-url",
+                    "--pre",
+                    "--prefer-binary",
+                    "--only-binary",
+                    "--no-binary",
+                    "--require-hashes",
+                    "--trusted-host",
+                ];
+                let name = line.split([' ', '=']).next().unwrap_or(line);
+                if !FINE.contains(&name) {
+                    return Err(cannot(line));
+                }
                 continue;
             }
             let words: Vec<String> = line.split_whitespace().map(String::from).collect();
@@ -180,7 +213,7 @@ pub(super) fn requirements(root: &Path, dir: &str, text: &str) -> Result<Vec<Str
 
 /// Whether `word` is the option of pip for a file with requirements or constraints, and what is glued
 /// to it.
-fn option(word: &str) -> Option<&str> {
+pub(super) fn option(word: &str) -> Option<&str> {
     const LONG: [&str; 4] = [
         "--requirement",
         "--requirements",
@@ -240,7 +273,9 @@ fn joined(from: &str, file: &str) -> Option<String> {
 pub(super) fn of_action(name: &str, key: &str, value: &str) -> Vec<String> {
     match key {
         "bundler-cache" if value == "true" => of_program("bundle").collect(),
-        "run_install" if value != "false" => of_program("npm").collect(),
+        "run_install" if value == "true" => of_program("npm").collect(),
+        // It takes its own version from there when the workflow gives none.
+        _ if name.starts_with("golangci/") => of_program("go").collect(),
         _ if name.starts_with("pre-commit/") => of_program("pre-commit").collect(),
         _ => vec![],
     }
@@ -259,14 +294,17 @@ fn of_program(program: &str) -> impl Iterator<Item = String> + use<> {
 pub(super) fn first_changed<'a>(reads: &[String], changed: &'a [String]) -> Option<&'a String> {
     changed.iter().find(|path| {
         let name = path.rsplit('/').next().unwrap_or(path);
-        reads.iter().any(
-            |read| match (read.strip_prefix('*'), read.strip_suffix('*')) {
+        reads.iter().any(|read| {
+            if read.ends_with('/') {
+                return path.starts_with(read.as_str()) || path.contains(&format!("/{read}"));
+            }
+            match (read.strip_prefix('*'), read.strip_suffix('*')) {
                 (Some(end), _) => name.ends_with(end),
                 (_, Some(start)) => name.starts_with(start),
                 _ if read.contains('/') => path.ends_with(read.as_str()),
                 _ => name == read,
-            },
-        )
+            }
+        })
     })
 }
 

@@ -78,7 +78,9 @@ impl Ours {
             own,
             after,
         };
-        (ours.text() == condition).then_some(ours)
+        // With another mark in its own part it can be skipped for that one, too.
+        let mixed = ours.own.as_deref().is_some_and(super::uses_marks);
+        (!mixed && ours.text() == condition).then_some(ours)
     }
 
     /// Whether it is the one for `job` in `file`.

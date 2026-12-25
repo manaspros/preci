@@ -1079,8 +1079,9 @@ fn a_job_that_does_something_else_on_github_gets_no_mark() {
 /// `requirements/dev.txt` names another file, and that one changed.
 #[test]
 fn a_changed_file_that_another_requirements_file_names_needs_the_install() {
+    // With the conditions that preci wrote before the install was there.
     let with = |install: &str| {
-        CI.replace("RUNNER", runner()).replace(
+        prepared(&CI.replace("RUNNER", runner()), CHECKS).replace(
             "      - run: git --version\n",
             &format!("      - run: {install}\n      - run: git --version\n"),
         )
@@ -1125,9 +1126,11 @@ fn a_changed_file_that_another_requirements_file_names_needs_the_install() {
         "pip install -r https://example.com/r.txt",
         "cd x && pip install -r dev.txt",
     ] {
-        let w = World::with(CHECKS, &with(install));
+        let w = World::new();
+        w.on_main(&[(WORKFLOW, &with(install))]);
         let (skipped, said) = w.pushed();
         assert_eq!(skipped, ["ci.yml/test"], "{install}: {said}");
+        assert!(said.contains("ci.yml/lint` runs, because"), "{said}");
     }
 }
 
@@ -1208,4 +1211,85 @@ fn the_marks_never_fill_the_space_for_variables() {
     // Few and small ones stay.
     let (gone, _) = run(1000, 20, 300);
     assert!(gone.is_empty(), "{gone:?}");
+}
+
+/// A checkout on GitHub doesn't get either, and the check here saw them.
+#[test]
+fn a_commit_with_a_submodule_or_large_files_gets_no_mark() {
+    for (what, word) in [("submodule", "`sub`"), ("lfs", "assets/.gitattributes")] {
+        let w = World::new();
+        if what == "lfs" {
+            w.on_main(&[(
+                "assets/.gitattributes",
+                "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            )]);
+        }
+        fs::create_dir_all(w.fx.dir.path().join("sub")).unwrap();
+        w.fx.write("a.txt", "a");
+        w.git(&["add", "a.txt"]);
+        if what == "submodule" {
+            let id = w.git(&["rev-parse", "HEAD"]);
+            let entry = format!("160000,{id},sub");
+            w.git(&["update-index", "--add", "--cacheinfo", &entry]);
+        }
+        w.git(&["commit", "-q", "-m", "change"]);
+        let head = w.git(&["rev-parse", "HEAD"]);
+        let (ok, said) = w.push(&["origin", "feat"]);
+        assert!(ok && said.contains(word), "{what}: {said}");
+        assert_eq!(w.mark(&head), None, "{what}: {said}");
+        // The plan offers nothing that never works.
+        let mut cmd = preci_testkit::preci_command();
+        cmd.args(["hosted", "--agent"]);
+        let plan = all(&w.env(&mut cmd).output().unwrap());
+        assert!(
+            !plan.contains("skipped_after_a_pass_here\",\"versions") && plan.contains(word),
+            "{plan}"
+        );
+    }
+}
+
+/// The push and the pull request belong to the same workflow and commit. When GitHub looks only at the
+/// newest of the two runs, the skipped one could hide that the full one failed.
+#[test]
+fn the_run_of_a_push_is_skipped_only_without_an_open_pull_request() {
+    const PULLS: &str = "repos_acme_app_pulls_state_open_head_acme_feat_per_page_1";
+    let checks = CHECKS.replace("version: 1\n", "version: 1\nhosted_pull_requests: skip\n");
+    for (answer, checks, skips) in [
+        (Some("[]"), CHECKS, true),
+        (Some("[{\"number\": 7}]"), CHECKS, false),
+        // No answer is no yes.
+        (None, CHECKS, false),
+        (Some("{}"), CHECKS, false),
+        // Then the pull request is skipped, too, and nothing hides anything.
+        (Some("[{\"number\": 7}]"), checks.as_str(), true),
+    ] {
+        let w = World::with(checks, &CI.replace("RUNNER", runner()));
+        match answer {
+            Some(answer) => fs::write(w.gh.path().join(PULLS), answer).unwrap(),
+            None => fs::write(w.gh.path().join(format!("{PULLS}.err")), "HTTP 500").unwrap(),
+        }
+        let (skipped, said) = w.pushed();
+        assert_eq!(!skipped.is_empty(), skips, "{answer:?}: {said}");
+        assert!(skips || said.contains("pull request"), "{said}");
+    }
+}
+
+/// The three commands of the third review that a job was marked with.
+#[test]
+fn a_step_that_only_looks_like_glue_keeps_its_job() {
+    for step in [
+        "sha256sum -c sums.txt",
+        "ls dist/index.js",
+        "pip install packages/core",
+    ] {
+        let w = World::new();
+        let text = w.read(WORKFLOW).replace(
+            "      - run: git --version\n",
+            &format!("      - run: git --version\n      - run: {step}\n"),
+        );
+        w.on_main(&[(WORKFLOW, &text)]);
+        let (skipped, said) = w.pushed();
+        assert_eq!(skipped, ["ci.yml/test"], "{step}: {said}");
+        assert!(said.contains(step), "{said}");
+    }
 }

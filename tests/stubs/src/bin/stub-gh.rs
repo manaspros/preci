@@ -19,6 +19,8 @@ const LOGGED_OUT: &str = "You are not logged into any GitHub hosts. To log in, r
 /// a change takes that many milliseconds, and so does a question for `git/ref`. With a file `late`,
 /// `gh variable set` writes and then doesn't come back for that long.
 ///
+/// A branch has no open pull request, unless there is a file that says so.
+///
 /// `gh workflow enable` and `disable` change the state of the workflow in the canned list, unless
 /// there is a file `workflow_<verb>_<id>.err`.
 fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
@@ -62,9 +64,13 @@ fn canned(dir: &Path, words: &[&str]) -> Result<String, String> {
         let value = std::fs::read_to_string(dir.join(format!("{variable}.var"))).ok()?;
         Some(json!({"name": variable, "value": value}).to_string())
     };
+    let no_pulls = || {
+        path.contains("/pulls?state=open&head=")
+            .then(|| "[]".to_string())
+    };
     std::fs::read_to_string(dir.join(format!("{name}.{nth}")))
         .or_else(|_| std::fs::read_to_string(dir.join(&name)))
-        .or_else(|e| set().ok_or(e))
+        .or_else(|e| set().or_else(no_pulls).ok_or(e))
         .map_err(|_| format!("gh: Not Found (HTTP 404) {path}"))
 }
 

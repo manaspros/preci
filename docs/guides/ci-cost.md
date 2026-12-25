@@ -68,18 +68,35 @@ whose conditions are exactly the ones it would write, and names the others at th
 
 ### When a job is covered
 
-A job is covered when each of its steps that checks something runs here, too: the same command, in
-the same folder, with the same variables under `env:`. If one step isn't, the job keeps running and
-preci names the step.
+A job is covered when each of its commands is one of these:
+
+- **A check here does the same:** the same command, in the same folder, with the same variables under
+  `env:`.
+- **It only prepares the job,** and is on a short list with its arguments: an install from a registry or
+  with a lock file (`npm ci`, `pnpm install`, `yarn install --immutable`, `pip install -r` or with
+  names, `cargo install NAME`, `apt-get install`, `rustup default 1.80` and the like), `mkdir -p`, and
+  `echo` of plain text.
+
+If one command is neither, the job keeps running and preci names it. That includes commands that look
+harmless, such as `ls dist/index.js`, `sha256sum -c sums.txt` or `git --version`: they can fail on GitHub,
+and nothing here would notice. To cover such a step, add a check with the same command. An install that
+runs code of the repo itself isn't on the list either: `pip install ./lib`, or `npm ci` when a
+`package.json` of the repo has a `postinstall` or `prepare` script (`husky` is fine). The full list is in
+[`prepares.rs`](../../crates/preci-discover/src/workflows/skip/prepares.rs).
 
 What preci doesn't compare are the versions of the tools. `preci hosted` shows the version that a
-job asks for next to the one on your computer, such as `node-version 20 (here 22.1.0)`, and you decide
-whether that is close enough.
+job asks for next to the one on your computer, such as `node-version 20 (here 22.1.0)`, and the
+commands that install more tools, such as `rustup default 1.80`. You decide whether that is close
+enough. A version can also come from a file, such as `.nvmrc`, `.python-version`, `.ruby-version`,
+`global.json` or the `packageManager` in `package.json`, also when the workflow doesn't name it. A push
+that changes such a file runs the job.
 
 For a job on another system or processor than yours preci asks, because a failure that only that
 system has would then be found late. A yes is written into `.preci.yml`, with a number for the whole
-step, its runner (`runs-on`) and the tools that the job sets up. When one of these changes, such as
-`ubuntu-latest` to `macos-latest` or Node 20 to 12, the yes no longer counts, and preci asks again.
+step, its runner (`runs-on`) and all that prepares the job: the actions with their inputs, the commands
+from the short list, and what is in the version files. When one of these changes, such as
+`ubuntu-latest` to `macos-latest`, `rustup default 1.80` to `1.20`, or `.nvmrc` from 20 to 12, the yes no
+longer counts, and preci asks again.
 For a job that needed no yes, a new version of a tool is only shown:
 
 ```yaml
@@ -99,6 +116,10 @@ Files that git ignores are in no commit, but a check on your computer sees them.
 passes only because of such a file passes here, and GitHub would have failed. `preci verify` checks a
 clean copy of the commit.
 
+The same is true for packages that you installed earlier. When a colleague changed the lock file and you
+pulled that change without a new install, the checks here use the old packages, and GitHub would have
+installed the new ones. Install again after such a pull.
+
 ### What preci understands in a workflow
 
 A job can be skipped only when preci knows every key in it and at the top of its file. With any other
@@ -112,6 +133,7 @@ new feature of GitHub can never make a job disappear.
 | Job | `name`, `runs-on`, `needs`, `if`, `permissions`, `env`, `defaults.run`, `concurrency`, `cache-mode`, `outputs`, `timeout-minutes`, `continue-on-error`, `steps` |
 | Step | `name`, `id`, `if`, `run`, `uses`, `with`, `env`, `shell`, `working-directory`, `timeout-minutes`, `continue-on-error` |
 | `actions/checkout` | without inputs, or with `fetch-depth`, `fetch-tags`, `persist-credentials`, `clean`, `filter`, `show-progress`, `set-safe-directory`. With `ref`, `repository`, `path`, `submodules`, `lfs` or `sparse-checkout` the job runs |
+| `runs-on` | the names of GitHub's own runners, such as `ubuntu-latest`, `windows-2025` or `macos-15`. The name of a larger or self-hosted runner doesn't say what is on it, so its jobs run |
 | `actions/cache`, `actions/upload-artifact`, `swatinem/rust-cache` | where the files are and how long they stay |
 | Tools | `actions/setup-node`, `-python`, `-go`, `-java` and `-dotnet`, `dtolnay/rust-toolchain`, `pnpm/action-setup`, `oven-sh/setup-bun`, `denoland/setup-deno`, `astral-sh/setup-uv`, `ruby/setup-ruby`, `shivammathur/setup-php`, `erlef/setup-beam`, `extractions/setup-just`, `gradle/actions/setup-gradle`, `hashicorp/setup-terraform`, `bazel-contrib/setup-bazel`, each with its version and cache inputs, not with logins or other registries |
 | Checks | `golangci/golangci-lint-action`, `pre-commit/action` |
@@ -135,8 +157,10 @@ own:
    for the push and for the pull request. A branch that is behind has to be updated before the merge,
    and that is a new commit with a new check.
 2. **There is no such rule.** `preci hosted` asks you. By default GitHub runs each pull request in
-   full, and you save only the run for the push. If your workflow starts only for pull requests and on
-   the default branch, you save nothing. If you choose "Skip them too", you save the run for the pull request
+   full, and you save only the runs for pushes to a branch that has no open pull request yet. While one
+   is open, preci lets the runs of its pushes be: the push and the pull request start the same workflow
+   for the same commit, and a skipped run could hide that the full one failed. If your workflow starts
+   only for pull requests and on the default branch, you save nothing. If you choose "Skip them too", you save the run for the pull request
    as well, and `.preci.yml` gets the line `hosted_pull_requests: skip`. It counts once it is on the
    default branch. **The gap:** a pull request that is opened after the default branch moved is then
    shown as passed, although nobody tested it together with the new commits. It can be merged like
@@ -171,10 +195,15 @@ that. So preci removes its marks after three days, and earlier when all of them 
 - when you start a run again by hand
 - when files were not committed while the checks ran, or the checks didn't finish
 - when the push changes `.preci.yml` or the workflow
-- when the push changes a manifest or a lock file that a job installs from, such as `package.json`, or
-  a requirements file that another one names with `-r` or `-c`. preci doesn't repeat the install, so only
+- when the push changes a version file, or a manifest, lock file or patch that a job installs from, such
+  as `package.json`, or a requirements file that another one names with `-r` or `-c`. preci doesn't repeat the install, so only
   GitHub would notice that the two don't match. When preci can't follow such a file, the job always runs
-- when the job has a key, an action or an input that preci doesn't know
+- when the job has a key, an action, an input or a command that preci doesn't know
+- when another job waits for it and it writes a cache or an artifact, which that job could read
+- when the repo has a submodule, or a `.gitattributes` with a filter such as the one of Git LFS. A plain
+  checkout on GitHub doesn't get those files, and your computer has them
+- when the branch has an open pull request that GitHub runs in full, or GitHub doesn't say whether it has
+- when the `if:` of one job has the mark of another one in it. preci names the line
 - when a check passed only on a second try, or was skipped by a `when` that asks for more than the
   changed files
 - when another workflow starts after this one

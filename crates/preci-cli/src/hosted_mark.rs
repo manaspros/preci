@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::cmd::ci::gh::{Gh, GhError, size_of_variable};
+use crate::cmd::hosted::in_url;
 
 /// A push doesn't wait longer, for GitHub and for git together.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -477,6 +478,9 @@ fn look(
         Ok(changed) => changed,
         Err(why) => return all(why),
     };
+    if let Some(why) = not_whole(repo, "HEAD") {
+        return all(format!("{why}."));
+    }
     let there = workflow_files(repo, rev);
     let verdicts = skip::judge(
         &repo.root,
@@ -515,11 +519,22 @@ fn look(
     // pull request is opened, nobody has checked that merge. So that needs a yes of its own.
     let any_pull = skipped.iter().any(|v| v.pull_request);
     let said_so = config.hosted_pull_requests == PullRequests::Skip;
-    let (main, pulls) = std::thread::scope(|scope| {
+    // A push and a pull request can start the same workflow for the same commit.
+    let twice = !said_so && skipped.iter().any(|v| v.push && v.pull_request);
+    let (main, pulls, open) = std::thread::scope(|scope| {
+        let open: Vec<_> = branches
+            .iter()
+            .filter(|_| twice)
+            .map(|branch| scope.spawn(move || in_a_pull_request(gh, name.slug(), branch)))
+            .collect();
         let strict = (any_pull && !said_so).then(|| scope.spawn(|| wants_newest(gh, default)));
         let main = has_main(repo, gh, default, head);
         let strict = strict.is_some_and(|s| s.join().unwrap_or(false));
-        (main, any_pull && (said_so || strict))
+        let open = open.into_iter().find_map(|o| {
+            o.join()
+                .unwrap_or_else(|_| Some("GitHub gave no answer.".into()))
+        });
+        (main, any_pull && (said_so || strict), open)
     });
     if let Err(why) = main {
         return all(match time.is_over() {
@@ -527,11 +542,20 @@ fn look(
             false => why,
         });
     }
+    let open = open.filter(|_| !pulls);
+    // GitHub looks at the newest run of a workflow for a commit. If that is the one of the push, with
+    // its skipped jobs, it could hide that the full one of the pull request failed.
+    let hides = |v: &Verdict| open.is_some() && v.pull_request;
     let marked: Vec<&Verdict> = skipped
         .iter()
         .copied()
-        .filter(|v| v.push || pulls)
+        .filter(|v| (v.push && !hides(v)) || (v.pull_request && pulls))
         .collect();
+    if let (true, Some(why)) = (marked.is_empty(), &open) {
+        return all(format!(
+            "{why} While a pull request is open, preci lets the runs of its pushes be, because a skipped one could hide that the run of the pull request failed. To change that, run `preci hosted`."
+        ));
+    }
     if marked.is_empty() {
         return Err(Some(format!("preci: {PULLS_RUN}")));
     }
@@ -584,6 +608,65 @@ fn look(
         pulls,
         said,
     })
+}
+
+/// Why the push of `branch` is, or may be, one of an open pull request. `None`: there is none.
+fn in_a_pull_request(gh: &Gh, slug: &str, branch: &str) -> Option<String> {
+    let owner = slug.split('/').next().unwrap_or(slug);
+    let asked = gh.json(&format!(
+        "pulls?state=open&head={owner}:{}&per_page=1",
+        in_url(branch)
+    ));
+    match asked {
+        Ok(answer) => match answer.as_array() {
+            Some(pulls) if pulls.is_empty() => None,
+            Some(_) => Some(format!("`{branch}` has an open pull request.")),
+            None => Some(format!(
+                "GitHub did not say whether `{branch}` has an open pull request."
+            )),
+        },
+        Err(e) => Some(format!(
+            "preci can't tell whether `{branch}` has an open pull request: {}",
+            gh.explain(&e)
+        )),
+    }
+}
+
+/// Why a plain checkout of `rev` on GitHub has other files than one here. `None`: it has the same.
+pub(crate) fn not_whole(repo: &Repo, rev: &str) -> Option<String> {
+    let cannot = || Some(format!("git can't list the files of `{rev}`"));
+    let ask = |args: &[&str]| repo.command().args(args).output().ok();
+    let Some(files) = ask(&["ls-tree", "-r", "-z", "--full-tree", rev]) else {
+        return cannot();
+    };
+    if !files.status.success() {
+        return cannot();
+    }
+    let files = String::from_utf8_lossy(&files.stdout).into_owned();
+    // `160000 commit <id>\t<path>`
+    let module = files.split('\0').find(|line| line.starts_with("160000 "));
+    if let Some((_, path)) = module.and_then(|line| line.split_once('\t')) {
+        return Some(format!(
+            "the repo has the submodule `{path}`, and a plain checkout on GitHub doesn't get it"
+        ));
+    }
+    const ATTRIBUTES: &str = ":(top,glob)**/.gitattributes";
+    let Some(found) = ask(&["grep", "-l", "-e", "filter=", rev, "--", ATTRIBUTES]) else {
+        return cannot();
+    };
+    match found.status.code() {
+        // Nothing found.
+        Some(1) => None,
+        Some(0) => {
+            let found = String::from_utf8_lossy(&found.stdout).into_owned();
+            let file = found.lines().next().unwrap_or_default();
+            let file = file.split_once(':').map_or(file, |(_, file)| file);
+            Some(format!(
+                "`{file}` sets a filter such as the one of Git LFS, and a plain checkout on GitHub doesn't get the real files"
+            ))
+        }
+        _ => cannot(),
+    }
 }
 
 const PULLS_RUN: &str =

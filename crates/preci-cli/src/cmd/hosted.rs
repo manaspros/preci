@@ -862,7 +862,7 @@ fn ask(what: &str, yes: bool, again: &str) -> Outcome<bool> {
 }
 
 /// A branch name as one part of a URL.
-fn in_url(name: &str) -> String {
+pub(crate) fn in_url(name: &str) -> String {
     name.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {

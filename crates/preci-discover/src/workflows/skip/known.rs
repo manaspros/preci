@@ -9,6 +9,7 @@
 //! nothing about the checks ([`Rule::Any`], [`In::Free`]), such as the name of a step.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_norway::Value;
 
@@ -185,11 +186,7 @@ const ACTIONS: &[Action] = &[
         )],
     },
     Action {
-        names: &[
-            "actions/cache",
-            "actions/cache/restore",
-            "actions/cache/save",
-        ],
+        names: &["actions/cache"],
         inputs: &[(
             Free,
             "path key restore-keys upload-chunk-size enablecrossosarchive fail-on-cache-miss lookup-only save-always",
@@ -392,6 +389,146 @@ const ACTIONS: &[Action] = &[
     },
 ];
 
+/// Files that an action looks for by itself: its name, the program whose version is in them, the files,
+/// and the inputs that make it look nowhere.
+const BY_ITSELF: &[(&str, &str, &str, &str)] = &[
+    (
+        "actions/setup-python",
+        "python",
+        ".python-version",
+        "python-version python-version-file",
+    ),
+    (
+        "actions/setup-dotnet",
+        "dotnet",
+        // The program itself reads it, too, whatever the inputs say.
+        "global.json",
+        "",
+    ),
+    (
+        "dtolnay/rust-toolchain",
+        "rustc",
+        "rust-toolchain rust-toolchain.toml",
+        "",
+    ),
+    ("pnpm/action-setup", "pnpm", "package.json", ""),
+    (
+        "oven-sh/setup-bun",
+        "bun",
+        "package.json",
+        "bun-version bun-version-file",
+    ),
+    (
+        "astral-sh/setup-uv",
+        "uv",
+        "uv.toml pyproject.toml .python-version",
+        "",
+    ),
+    (
+        "ruby/setup-ruby",
+        "ruby",
+        // An input can also name one of them.
+        ".ruby-version .tool-versions mise.toml",
+        "",
+    ),
+    ("bazel-contrib/setup-bazel", "bazel", ".bazelversion", ""),
+    (
+        "shivammathur/setup-php",
+        "php",
+        ".php-version",
+        "php-version php-version-file",
+    ),
+];
+
+/// Actions that keep a cache without being asked.
+const STORES: &[&str] = &[
+    "actions/cache",
+    "actions/upload-artifact",
+    "swatinem/rust-cache",
+    "actions/setup-go",
+    "astral-sh/setup-uv",
+    "gradle/actions/setup-gradle",
+    "golangci/golangci-lint-action",
+    "pre-commit/action",
+];
+
+/// Whether `key: value` switches the cache of an action on or off.
+fn about_cache(key: &str, value: &str) -> Option<bool> {
+    let empty = value.is_empty() || value == "false";
+    match key {
+        "cache"
+        | "enable-cache"
+        | "package-manager-cache"
+        | "bundler-cache"
+        | "disk-cache"
+        | "external-cache"
+        | "repository-cache"
+        | "bazelisk-cache" => Some(!empty),
+        "cache-disabled" | "skip-cache" => Some(empty),
+        _ => None,
+    }
+}
+
+/// What is in the version file `path` of the repo, without the parts that say nothing about a version.
+/// Empty when there is no such file. `Err`: preci can't read it.
+fn content(root: &Path, path: &str) -> Result<String, String> {
+    let outside = path.starts_with(['/', '\\', '~']) || path.contains("..") || path.contains(':');
+    if outside {
+        return Err(format!("the version file `{path}` isn't in the repo"));
+    }
+    let text = match std::fs::read_to_string(root.join(path)) {
+        Ok(text) => text.replace("\r\n", "\n"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(_) => return Err(format!("preci can't read the version file `{path}`")),
+    };
+    let only = |good: &dyn Fn(&str) -> bool| {
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| good(l)).collect();
+        lines.join("\n")
+    };
+    Ok(match path.rsplit('/').next().unwrap_or(path) {
+        "package.json" => {
+            let all: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|_| format!("preci can't read the version file `{path}`"))?;
+            if !all["volta"]["extends"].is_null() {
+                return Err(format!("`{path}` takes its versions from another file"));
+            }
+            let keys = ["packageManager", "devEngines", "engines", "volta"];
+            let said = keys.iter().filter(|k| !all[**k].is_null());
+            let said = said.map(|key| match all[*key].as_str() {
+                Some(text) => format!("{key} {text}"),
+                None => format!("{key} {}", all[*key]),
+            });
+            said.collect::<Vec<_>>().join("\n")
+        }
+        "go.mod" => only(&|l| l.starts_with("go ") || l.starts_with("toolchain ")),
+        "pyproject.toml" | "uv.toml" => {
+            only(&|l| l.starts_with("required-version") || l.starts_with("requires-python"))
+        }
+        _ => text.trim().to_string(),
+    })
+}
+
+/// Whether `package.json` names npm as its package manager. Then `actions/setup-node` keeps a cache.
+fn npm(root: &Path) -> bool {
+    let said = content(root, "package.json").unwrap_or_default();
+    said.lines().any(|line| {
+        let about = line.starts_with("packageManager ") || line.starts_with("devEngines ");
+        about && (line.contains(" npm") || line.contains(" ^npm") || line.contains("\"npm"))
+    })
+}
+
+/// The line of a version file that people look for.
+fn brief(content: &str) -> &str {
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'));
+    let first = lines.clone().next().unwrap_or_default();
+    lines
+        .find(|l| l.contains(|c: char| c.is_ascii_digit()))
+        .unwrap_or(first)
+}
+
 /// A version that a job asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
@@ -409,6 +546,10 @@ pub(super) struct Prepares {
     pub versions: Vec<Version>,
     /// The files that it reads.
     pub reads: Vec<String>,
+    /// It leaves files in a cache or in an artifact.
+    pub stores: bool,
+    /// It installs the packages of Node.js of this repo.
+    pub scripts: bool,
 }
 
 /// The first thing at the top of the file `raw` that preci doesn't understand.
@@ -522,9 +663,10 @@ fn check(value: &Value, rule: &Rule, path: &str) -> Option<String> {
     }
 }
 
-/// `uses` with the inputs `with` and the variables `env`. `Err`: what preci doesn't understand about
-/// it.
+/// `uses` with the inputs `with` and the variables `env`, in the repo `root`. `Err`: what preci doesn't
+/// understand about it.
 pub(super) fn action(
+    root: &Path,
     uses: &str,
     with: &Value,
     env: &BTreeMap<String, String>,
@@ -538,6 +680,9 @@ pub(super) fn action(
     let mut out = Prepares::default();
     let mut tools: BTreeMap<String, String> = BTreeMap::new();
     let mut matters = known.inputs.iter().any(|(rule, _)| !matches!(rule, Free));
+    let mut switches = Vec::new();
+    // Also without any input.
+    out.reads.extend(reads::of_action(&name, "", ""));
     let given = match with {
         Value::Null => None,
         Value::Mapping(map) => Some(map),
@@ -555,6 +700,9 @@ pub(super) fn action(
                 "`{uses}` has the input `{key}`, and preci can't tell what that changes"
             ));
         };
+        // What only GitHub knows can be a yes.
+        let switch = plain(value).unwrap_or_default();
+        switches.extend(about_cache(&key, switch.trim()));
         if matches!(rule, Free) {
             continue;
         }
@@ -573,13 +721,22 @@ pub(super) fn action(
                 asked: format!("{key} {shown}"),
             }),
             File(program) => {
+                let path = value.trim_start_matches("./").to_string();
+                let said = content(root, &path)?;
                 out.versions.push(self::Version {
                     program,
-                    asked: format!("{key} {shown}"),
+                    asked: format!("{key} {shown}: {}", brief(&said)),
                 });
-                out.reads.push(value.trim_start_matches("./").to_string());
+                tools.insert(format!("in {path}"), said);
+                out.reads.push(path);
             }
             _ => {}
+        }
+        if key == "run_install" && !["", "false"].contains(&value.as_str()) {
+            if value != "true" {
+                return Err(format!("preci can't read the input `{key}` of `{uses}`"));
+            }
+            out.scripts = true;
         }
         out.reads.extend(reads::of_action(&name, &key, &value));
         tools.insert(key, value);
@@ -592,6 +749,37 @@ pub(super) fn action(
         });
         tools.insert("@".into(), at.into());
         matters = true;
+    }
+    // One cache that is on is enough.
+    out.stores = match switches.is_empty() {
+        true => STORES.contains(&name.as_str()) || (name == "actions/setup-node" && npm(root)),
+        false => switches.contains(&true),
+    };
+    for (_, program, files, not_with) in BY_ITSELF.iter().filter(|(n, ..)| *n == name) {
+        if not_with
+            .split_whitespace()
+            .any(|input| tools.get(input).is_some_and(|v| !v.is_empty()))
+        {
+            continue;
+        }
+        let dir = tools.get("working-directory").cloned().unwrap_or_default();
+        let dir = dir.trim_start_matches("./").trim_matches('/').to_string();
+        for file in files.split_whitespace() {
+            let path = match dir.as_str() {
+                "" | "." => file.to_string(),
+                dir => format!("{dir}/{file}"),
+            };
+            let said = content(root, &path)?;
+            if !said.is_empty() {
+                out.versions.push(self::Version {
+                    program,
+                    asked: format!("{path}: {}", brief(&said)),
+                });
+            }
+            tools.insert(format!("in {path}"), said);
+            // One in another folder can count as well, so the name is enough.
+            out.reads.push(file.to_string());
+        }
     }
     if matters {
         out.tools.push(name);
@@ -624,7 +812,7 @@ mod tests {
         let env = BTreeMap::from([("NODE".to_string(), "20".to_string())]);
         let ask = |with: &str| {
             let with: Value = serde_norway::from_str(with).unwrap();
-            action("actions/setup-node@v4", &with, &env)
+            action(Path::new("."), "actions/setup-node@v4", &with, &env)
         };
         let good = ask("{node-version: '${{ env.NODE }}.x', Cache: '${{ x }}'}").unwrap();
         assert_eq!(good.tools, ["actions/setup-node", "node-version=20.x"]);
@@ -638,6 +826,19 @@ mod tests {
             "[20]",
         ] {
             assert!(ask(with).is_err(), "{with}");
+        }
+    }
+
+    /// What is on the list is also taken, and the docs name what is on the list.
+    #[test]
+    fn every_action_on_the_list_counts() {
+        let checks = crate::workflows::WRAPPERS;
+        for name in ACTIONS.iter().flat_map(|a| a.names) {
+            let taken = crate::workflows::is_setup(name) || checks.iter().any(|(n, ..)| n == name);
+            assert!(taken, "{name}");
+        }
+        for name in BY_ITSELF.iter().map(|(name, ..)| name).chain(STORES) {
+            assert!(ACTIONS.iter().any(|a| a.names.contains(name)), "{name}");
         }
     }
 

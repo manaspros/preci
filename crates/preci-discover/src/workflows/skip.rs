@@ -27,6 +27,7 @@ use crate::{Why, shell, verdict};
 mod edit;
 mod known;
 mod ours;
+mod prepares;
 mod reads;
 
 pub use edit::{Changed, claim, skip_pull_requests, take_out};
@@ -117,6 +118,10 @@ pub struct HostedJob {
     pub on: Option<Computer>,
     /// Tool versions that the job asks for.
     pub versions: Vec<Version>,
+    /// The commands that put more tools there, such as `rustup default 1.80`.
+    pub prepares: Vec<String>,
+    /// What keeps it running whatever the checks here are.
+    pub kept: Option<Kept>,
     /// Why nothing here can stand in for it.
     never: Option<String>,
     /// It publishes, deploys or may write, so preci doesn't touch it.
@@ -137,6 +142,17 @@ pub struct HostedJob {
     leaves: bool,
     /// It looks at the jobs that it needs.
     reads_needs: bool,
+}
+
+/// Why GitHub always runs a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// It deploys, publishes or may write.
+    Acts,
+    /// preci doesn't know something in it.
+    Unknown,
+    /// Something else, such as a matrix.
+    Other,
 }
 
 /// A step that checks something.
@@ -194,6 +210,8 @@ fn is_hash(text: &str) -> bool {
 }
 
 pub type Plan = Vec<(String, Planned)>;
+
+const UNKNOWN: &str = "preci doesn't know";
 
 /// Read the workflow `text` called `file`. `root`: the repo, for the scripts that a step calls.
 pub fn read(root: &Path, file: &str, text: &str) -> Result<HostedFile, String> {
@@ -303,7 +321,8 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
     let mut reads = Vec::new();
     let mut leaves = raw.get("outputs").is_some_and(|o| !o.is_null());
     let mut versions = Vec::new();
-    // What every step can depend on: the runner, and the tools that some step puts there.
+    let mut prepares = Vec::new();
+    // What every step can depend on: the runner, and what the steps that check nothing put there.
     let mut around = vec![serde_norway::to_string(&raw["runs-on"]).unwrap_or_default()];
     let all = || {
         let raw = raw["steps"].as_sequence().into_iter().flatten();
@@ -316,9 +335,12 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         let mut env = outer.env.clone();
         env.extend(stringify_env(&step.env));
         if let Some(uses) = &step.uses {
-            leaves |= uses.to_lowercase().starts_with("actions/upload-artifact");
-            match known::action(uses, &raw["with"], &env) {
+            match known::action(root, uses, &raw["with"], &env) {
                 Ok(one) => {
+                    leaves |= one.stores;
+                    if one.scripts {
+                        not_known = not_known.or_else(|| prepares::own_scripts(root, ""));
+                    }
                     if !one.tools.is_empty() {
                         around.extend(one.tools);
                         around.extend(expression(step.condition.as_ref()));
@@ -334,11 +356,33 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         if let Some(text) = &step.run {
             reads.extend(reads::of_text(text));
             let dir = step.working_directory.as_ref().or(outer.dir.as_ref());
-            match reads::requirements(root, dir.map_or("", String::as_str), text) {
+            let dir = dir.map_or("", String::as_str);
+            match reads::requirements(root, dir, text) {
                 Ok(more) => reads.extend(more),
                 Err(why) => {
                     not_known.get_or_insert(why);
                 }
+            }
+            let mut lines = prepares::lines(text);
+            lines.retain(|line| {
+                let Some(one) = prepares::known(line) else {
+                    return false;
+                };
+                if one.scripts {
+                    not_known = not_known
+                        .take()
+                        .or_else(|| prepares::own_scripts(root, dir));
+                }
+                reads.extend(one.paths);
+                if one.shown {
+                    prepares.push(line.clone());
+                }
+                true
+            });
+            if !lines.is_empty() {
+                let shell = step.shell.as_ref().or(outer.shell.as_ref());
+                let when = expression(step.condition.as_ref());
+                around.push(canonical_hash(&(lines, dir, &env, shell, when)));
             }
         }
     }
@@ -360,7 +404,16 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
             }
         }
     }
+    // An action that isn't on the list could do anything, so it counts as one that acts. For people
+    // it is one that preci doesn't know.
+    let deploys = acts && !never.as_deref().is_some_and(|w| w.starts_with(UNKNOWN));
+    let mut kept = never.as_ref().map(|_| match (deploys, acts) {
+        (true, _) => Kept::Acts,
+        (false, true) => Kept::Unknown,
+        (false, false) => Kept::Other,
+    });
     if never.is_none() {
+        kept = Some(Kept::Other);
         never = if some(&job.strategy) {
             Some("it is a matrix, and GitHub names a skipped matrix job differently, so a required check would wait forever".into())
         } else if some(&job.services) {
@@ -368,10 +421,12 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         } else if some(&job.container) {
             Some("it runs in a `container:`".into())
         } else if not_known.is_some() {
+            kept = Some(Kept::Unknown);
             not_known
         } else if steps.is_empty() {
             Some("preci knows no check in it".into())
         } else {
+            kept = None;
             None
         };
     }
@@ -383,6 +438,8 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
         title: title.to_string(),
         on,
         versions,
+        prepares,
+        kept,
         never,
         acts,
         steps,
@@ -460,7 +517,7 @@ fn read_step(
         }
         if !is_setup(&name) {
             // It could send a coverage report, a message or a release.
-            return Err((true, format!("preci doesn't know what `{uses}` does")));
+            return Err((true, format!("{UNKNOWN} what `{uses}` does")));
         }
         return Ok(None);
     }
@@ -483,7 +540,7 @@ fn read_step(
         if !known.contains(&reason.why) {
             return Err((true, format!("`{}`: {}", reason.line, reason.why.text())));
         }
-    } else if verdict::surely_no_check(text) {
+    } else if prepares::only(text) {
         return Ok(None);
     }
     Ok(Some(Check {
@@ -520,39 +577,50 @@ fn says(
     format!("{} #{}", first_line(text).trim(), &all[..8])
 }
 
+/// The runners of GitHub, each list with what they are. A bigger one has the name that its owner gave
+/// it, and any image. See
+/// https://docs.github.com/en/actions/reference/runners/github-hosted-runners and
+/// https://docs.github.com/en/actions/reference/runners/larger-runners
+const RUNNERS: &[(Os, bool, &str)] = &[
+    (
+        Os::Linux,
+        false,
+        "ubuntu-latest ubuntu-26.04 ubuntu-24.04 ubuntu-22.04",
+    ),
+    (
+        Os::Linux,
+        true,
+        "ubuntu-26.04-arm ubuntu-24.04-arm ubuntu-22.04-arm",
+    ),
+    (
+        Os::Windows,
+        false,
+        "windows-latest windows-2025 windows-2025-vs2026 windows-2022",
+    ),
+    (Os::Windows, true, "windows-11-arm windows-11-vs2026-arm"),
+    (
+        Os::Macos,
+        true,
+        "macos-latest macos-26 macos-15 macos-latest-xlarge macos-26-xlarge macos-15-xlarge",
+    ),
+    (
+        Os::Macos,
+        false,
+        "macos-26-intel macos-15-intel macos-latest-large macos-26-large macos-15-large",
+    ),
+];
+
 fn system_of(runner: &str) -> Option<Os> {
-    [
-        ("ubuntu-", Os::Linux),
-        ("windows-", Os::Windows),
-        ("macos-", Os::Macos),
-    ]
-    .into_iter()
-    .find(|(start, _)| runner.starts_with(start))
-    .map(|(_, os)| os)
+    Computer::of_runner(runner).map(|c| c.os)
 }
 
 impl Computer {
-    /// What a runner of GitHub is, by its name. See
-    /// https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+    /// What a runner of GitHub is, by its name.
     fn of_runner(name: &str) -> Option<Computer> {
-        if name.contains("${{") {
-            return None;
-        }
-        let os = system_of(name)?;
-        let has = |part: &str| name.split('-').any(|p| p == part);
-        let version = name
-            .split('-')
-            .nth(1)
-            .and_then(|v| v.split('.').next()?.parse().ok());
-        let arm = match os {
-            // The first one with an Apple processor is `macos-14`.
-            Os::Macos => {
-                has("xlarge")
-                    || !(has("intel") || has("large") || version.is_some_and(|v: u32| v < 14))
-            }
-            _ => has("arm") || has("arm64"),
-        };
-        Some(Computer { os, arm })
+        let found = RUNNERS
+            .iter()
+            .find(|(.., names)| names.split_whitespace().any(|n| n == name));
+        found.map(|&(os, arm, _)| Computer { os, arm })
     }
 }
 
@@ -615,6 +683,13 @@ impl HostedFile {
     fn is_prepared(&self, job: &HostedJob) -> bool {
         let ours = job.ours.as_ref();
         ours.is_some_and(|o| o.is_for(&self.file, &job.id))
+    }
+
+    /// What keeps `job` running whatever the checks here are.
+    pub fn kept(&self, job: &HostedJob) -> Option<Kept> {
+        let unknown = self.unknown.as_ref().map(|_| Kept::Unknown);
+        let never = self.never.as_ref().map(|_| Kept::Other);
+        job.kept.or(unknown).or(never)
     }
 
     /// What happens to each job, in the order of the file, when the checks of `config` run on
@@ -750,7 +825,7 @@ impl HostedFile {
             }
         }
         let Some(on) = job.on else {
-            return Planned::Runs("preci can't tell which system its runner has".into());
+            return Planned::Runs("preci can't tell which system its runner has, because its name isn't one of GitHub's".into());
         };
         let mut checks = BTreeSet::new();
         let (mut elsewhere, mut changed) = (Vec::new(), Vec::new());
@@ -863,7 +938,7 @@ impl Check {
         for line in lines {
             // Not one line of a loop or of a longer command.
             words_of(line)?;
-            if !verdict::surely_no_check(line) {
+            if prepares::known(line).is_none() {
                 out.insert(find(line)?);
             }
         }
@@ -1021,6 +1096,16 @@ pub fn judge(root: &Path, files: &[(String, String)], now: &Now) -> Vec<Verdict>
                     .or_insert(format!("{me} asks for its mark, too"));
             }
             let Some(odd) = &job.odd else { continue };
+            // Where people find it.
+            let mut lines = files
+                .iter()
+                .filter(|(name, _)| *name == file.file)
+                .flat_map(|(_, text)| text.lines());
+            let line = lines.position(|l| ours::in_line(l).as_ref() == Some(odd));
+            let me = match line {
+                Some(at) => format!("{me} (line {})", at + 1),
+                None => me,
+            };
             let odd = odd.to_lowercase();
             let named: Vec<&String> = known.iter().filter(|t| odd.contains(*t)).collect();
             if named.is_empty() || named.len() != odd.matches("vars").count() {

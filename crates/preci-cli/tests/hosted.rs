@@ -987,3 +987,22 @@ fn no_run_on_the_default_branch_is_ever_dropped() {
     let line = "  group: ci.yml-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }} # added by preci hosted\n  cancel-in-progress: true # added by preci hosted\n";
     assert!(text.contains(line), "{text}");
 }
+
+/// What a command puts there is a tool, too.
+#[test]
+fn the_plan_shows_the_commands_that_prepare_a_job() {
+    let w = world_to_skip();
+    let text = CHECKS.replace("ubuntu-latest", runner()).replace(
+        "      - run: npm test\n",
+        "      - uses: actions/setup-node@v4\n        with: {node-version-file: .nvmrc}\n      - run: npm install -g typescript@3\n      - run: npm test\n",
+    );
+    w.workflows(&[("CI", "ci.yml", &text)]);
+    w.fx.write(".nvmrc", "18.1.2\n");
+    let said = all(&w.person(&["hosted"], "no"));
+    let line = said.lines().find(|l| l.contains("ci.yml/test")).unwrap();
+    assert!(line.contains("skipped"), "{said}");
+    assert!(
+        line.contains("npm install -g typescript@3") && line.contains("18.1.2"),
+        "{said}"
+    );
+}

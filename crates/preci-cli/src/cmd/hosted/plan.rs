@@ -28,6 +28,8 @@ struct Line {
     file: String,
     job: String,
     versions: Vec<Version>,
+    /// The commands that put more tools there.
+    prepares: Vec<String>,
     planned: Planned,
 }
 
@@ -238,7 +240,7 @@ fn for_agent(
             Planned::RunsAfter => ("runs", vec![], Some("nothing here stands in for it".to_string())),
             Planned::Runs(why) => ("runs", vec![], Some(clean_name(why))),
         };
-        json!({"file": line.file, "job": line.job, "result": result, "checks": checks, "why": why, "versions": in_words(&line.versions, &versions)})
+        json!({"file": line.file, "job": line.job, "result": result, "checks": checks, "why": why, "versions": in_words(&line.versions, &versions), "prepares": line.prepares})
     }).collect();
     let mut person_must = Vec::new();
     if !claims_of(change).is_empty() {
@@ -330,6 +332,7 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
         .filter_map(|(file, text)| hosted::read(&repo.root, file, text).ok())
         .collect();
     let filter = format!("    branches: [{default}] # added by preci hosted");
+    let not_whole = crate::hosted_mark::not_whole(repo, "HEAD");
     for (file, text) in texts {
         // From the file as people wrote it, so that a job which was copied or renamed gets the
         // condition of its own.
@@ -353,18 +356,21 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
                 "`{}` starts after this workflow and looks at how it ended",
                 clean_name(&follower.name)
             )),
-            (None, None) => twin.map(|other| {
-                format!(
-                    "only the case of its file name tells it from {}",
-                    clean_name(other)
-                )
-            }),
+            (None, None) => twin
+                .map(|other| {
+                    format!(
+                        "only the case of its file name tells it from {}",
+                        clean_name(other)
+                    )
+                })
+                .or_else(|| not_whole.clone()),
         };
         if let Some(why) = stays {
             out.lines.extend(read.jobs.iter().map(|job| Line {
                 file: file.clone(),
                 job: job.id.clone(),
                 versions: vec![],
+                prepares: vec![],
                 planned: Planned::Runs(why.clone()),
             }));
             continue;
@@ -406,10 +412,11 @@ fn make(repo: &Repo, texts: &[(String, String)], config: &Config, default: &str)
             }
         }
         for (id, planned) in done.plan {
-            let versions = read.jobs.iter().find(|j| j.id == id);
+            let about = read.jobs.iter().find(|j| j.id == id);
             out.lines.push(Line {
                 file: file.clone(),
-                versions: versions.map(|j| j.versions.clone()).unwrap_or_default(),
+                versions: about.map(|j| j.versions.clone()).unwrap_or_default(),
+                prepares: about.map(|j| j.prepares.clone()).unwrap_or_default(),
                 job: id,
                 planned,
             });
@@ -572,7 +579,7 @@ fn about_pulls(with: &Change, slug: Option<&str>, default: &str) {
         )
     );
     println!(
-        "Skipping them saves the run of {} for each pull request.",
+        "Skipping them saves the run of {} for each pull request, and for each push to its branch.",
         count_of(with.pulls.len(), "job")
     );
     for file in &with.only_pulls {
@@ -594,26 +601,22 @@ fn print_plan(change: &Change, here: &BTreeMap<&'static str, String>) {
             }
             Planned::Skipped { checks, .. } => {
                 let checks: Vec<&str> = checks.iter().map(String::as_str).collect();
-                let versions = match line.versions.is_empty() {
-                    true => String::new(),
-                    false => format!(
-                        "; it asks for {}",
-                        in_words(&line.versions, here).join(", ")
-                    ),
-                };
                 println!(
-                    "  skipped  {name} (checked here by {}{versions})",
-                    checks.join(", ")
+                    "  skipped  {name} (checked here by {}{})",
+                    checks.join(", "),
+                    tools_of(line, here)
                 );
             }
             Planned::OtherSystem { on, .. } => {
                 println!(
-                    "  runs     {name}: it is for {}, you decide below",
-                    name_of(*on)
+                    "  runs     {name}: it is for {}, you decide below{}",
+                    name_of(*on),
+                    tools_of(line, here)
                 );
             }
             Planned::Changed { .. } => println!(
-                "  runs     {name}: a step, its computer or its tools changed after somebody said that a check here stands in for it, you decide below"
+                "  runs     {name}: a step, its computer or its tools changed after somebody said that a check here stands in for it, you decide below{}",
+                tools_of(line, here)
             ),
             Planned::RunsAfter => println!("  runs     {name}: nothing here stands in for it"),
             Planned::Runs(why) => println!("  runs     {name}: {}", clean_name(why)),
@@ -633,6 +636,20 @@ fn print_plan(change: &Change, here: &BTreeMap<&'static str, String>) {
             count_of(change.lines.len(), "job")
         );
     }
+}
+
+/// `; it asks for node-version 20 (here 22.1.0); it first runs rustup default 1.80`
+fn tools_of(line: &Line, here: &BTreeMap<&'static str, String>) -> String {
+    let mut out = String::new();
+    if !line.versions.is_empty() {
+        let versions = in_words(&line.versions, here).join(", ");
+        out.push_str(&format!("; it asks for {versions}"));
+    }
+    if !line.prepares.is_empty() {
+        let prepares: Vec<String> = line.prepares.iter().map(|p| clean_name(p)).collect();
+        out.push_str(&format!("; it first runs `{}`", prepares.join("`, `")));
+    }
+    out
 }
 
 /// `text` without what a terminal would act on, each line for itself.
@@ -661,7 +678,7 @@ fn explain(change: &Change, default: &str, pulls: Pulls) {
             println!(
                 "{}",
                 match pulls {
-                    Pulls::Run => "GitHub runs every pull request in full.".to_string(),
+                    Pulls::Run => "GitHub runs every pull request in full. While one is open, it also runs the pushes to its branch in full, because a skipped run could hide that the full one failed.".to_string(),
                     Pulls::Chosen => format!(
                         "GitHub skips them for a pull request, too. One that is opened after `{default}` moved may not be tested with it."
                     ),

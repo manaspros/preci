@@ -806,3 +806,518 @@ fn files_that_differ_only_in_case_get_no_mark() {
     assert_eq!(marked(["ci.yml", "b.yml"]), 4);
     assert_eq!(marked(["ci.yml", "CI.yml"]), 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Commands, version files and what a job leaves behind
+
+/// `CI` with `step` in place of the install of the job `test`.
+fn with_step(step: &str) -> String {
+    CI.replace("      - run: npm ci\n", step)
+}
+
+fn with_run(run: &str) -> String {
+    with_step(&format!("      - run: '{}'\n", run.replace('\'', "''")))
+}
+
+/// The same as [`plan`], in a repo with these files.
+fn plan_in(files: &[(&str, &str)], text: &str, config: &Config) -> (BTreeSet<String>, String) {
+    let fx = preci_testkit::fixture("empty");
+    for (file, content) in files {
+        fx.write(file, content);
+    }
+    let file = skip::read(fx.dir.path(), "ci.yml", text).unwrap();
+    let mut yes = BTreeSet::new();
+    let mut why = String::new();
+    for (id, planned) in file.plan(config, Os::Linux, "main") {
+        match planned {
+            Planned::Skipped { .. } => drop(yes.insert(id)),
+            other => why.push_str(&format!("{id}: {other:?}\n")),
+        }
+    }
+    (yes, why)
+}
+
+/// What a push gets that changes `changed`: the jobs with a mark, and why the others have none.
+fn marked(text: &str, changed: &[&str]) -> (BTreeSet<String>, String) {
+    let changed: Vec<String> = changed.iter().map(|c| c.to_string()).collect();
+    let now = skip::Now {
+        config: &both(),
+        here: Os::Linux.into(),
+        default: "main",
+        fails: &|_| None,
+        changed: &changed,
+        there: &[],
+    };
+    let files = [("ci.yml".to_string(), text.to_string())];
+    let all = skip::judge(Path::new("."), &files, &now);
+    let yes = all.iter().filter(|v| v.runs.is_none());
+    let why = all.iter().filter_map(|v| v.runs.clone());
+    (
+        yes.map(|v| v.job.clone()).collect(),
+        why.collect::<Vec<_>>().join("\n"),
+    )
+}
+
+/// `text` as `preci hosted` writes it.
+fn prepared(text: &str) -> String {
+    let file = read(text);
+    let plan = file.plan(&both(), Os::Linux, "main");
+    file.edit(text, &plan, "main").unwrap()
+}
+
+/// A command can fail by its arguments. Only a few are known not to depend on this repo.
+#[test]
+fn a_command_that_can_fail_needs_a_check_here() {
+    for run in [
+        "sha256sum -c sums.txt",
+        "shasum -a 256 -c sums.txt",
+        "sort -c words.txt",
+        "ls dist/index.js",
+        "cat dist/x",
+        "readlink -e x",
+        "pip install packages/core",
+        "pip install lib/",
+        "pip install .",
+        "pip install -e packages/core",
+        "pip install core-1.0-py3-none-any.whl",
+        "pip install --find-links wheels core",
+        "uv pip install -e packages/core",
+        "uv sync",
+        "npm link ./web",
+        "npm install",
+        "npm install -g ./web",
+        "npm install -g acme/web",
+        "npm install -g web.tgz",
+        "npm ci --prefix web",
+        "yarn install",
+        "cargo install --path=backend",
+        "cargo install --path backend",
+        "go install ./...",
+        "go install tool",
+        "rustup toolchain link mine target/x",
+        "sudo apt-get install -y ./x.deb",
+        "sudo cp a b",
+        "mkdir dist",
+        "echo \"MODE=1\" >> $GITHUB_ENV",
+        "echo \"::add-path::bin\"",
+        "npm ci || true",
+        "npm ci; ls dist",
+        "npm ci && ls dist",
+        "git --version",
+        "node --version",
+    ] {
+        let text = with_run(run);
+        let (yes, why) = plan(&text, &both(), Os::Linux);
+        assert!(!yes.contains("test"), "{run}");
+        let first = run.split([' ', ';']).next().unwrap();
+        assert!(why.contains(first), "{run}: {why}");
+        // In one step with the check, too.
+        let block = CI.replace(
+            "- run: npm test",
+            &format!("- run: |\n          npm test\n          {run}"),
+        );
+        assert!(
+            !plan(&block, &both(), Os::Linux).0.contains("test"),
+            "{run}"
+        );
+    }
+    // With a check for it, it is covered.
+    let more = config("  test:\n    run: [npm, test]\n  built:\n    run: [ls, dist/index.js]\n");
+    let (yes, why) = plan(&with_run("ls dist/index.js"), &more, Os::Linux);
+    assert!(yes.contains("test"), "{why}");
+}
+
+#[test]
+fn an_install_from_a_registry_needs_no_check() {
+    for run in [
+        "npm ci",
+        "npm ci --no-audit --ignore-scripts",
+        "npm install -g typescript@3 @scope/tool",
+        "corepack enable",
+        "pnpm install --frozen-lockfile",
+        "yarn install --immutable",
+        "bun install --frozen-lockfile",
+        "pip install --upgrade pip",
+        "python -m pip install django==3.2 'black[d]'",
+        "uv pip install --system ruff",
+        "cargo install cargo-nextest --locked --version 0.9.1",
+        "go install honnef.co/go/tools/cmd/staticcheck@latest",
+        "go mod download",
+        "rustup default 1.80",
+        "rustup component add clippy rustfmt",
+        "sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev g++",
+        "mkdir -p out/logs",
+        "echo Hello there",
+    ] {
+        let (yes, why) = plan(&with_run(run), &both(), Os::Linux);
+        assert!(yes.contains("test"), "{run}: {why}");
+    }
+    let lines = with_step(
+        "      - run: |\n          # the tools\n          sudo apt-get install -y \\\n            libssl-dev\n          mkdir -p out\n",
+    );
+    let (yes, why) = plan(&lines, &both(), Os::Linux);
+    assert!(yes.contains("test"), "{why}");
+}
+
+/// An install runs scripts of the repo itself, and a push can break them.
+#[test]
+fn an_install_that_runs_code_of_this_repo_is_no_install_from_a_registry() {
+    let root = |scripts: &str| format!("{{\"scripts\": {{{scripts}}}}}");
+    let script = "\"postinstall\": \"node build.js\"";
+    let web = r#"{"workspaces": ["web"]}"#;
+    let npm = with_run("npm ci");
+    let pip = with_run("pip install -r requirements.txt");
+    type Case<'a> = (&'a str, &'a str, Vec<(&'a str, String)>, bool);
+    let cases: Vec<Case> = vec![
+        (
+            "no script",
+            &npm,
+            vec![("package.json", root("\"build\": \"x\""))],
+            true,
+        ),
+        (
+            "a script",
+            &npm,
+            vec![("package.json", root(script))],
+            false,
+        ),
+        (
+            "husky",
+            &npm,
+            vec![("package.json", root("\"prepare\": \"husky\""))],
+            true,
+        ),
+        (
+            "a script of a workspace",
+            &npm,
+            vec![
+                ("package.json", web.into()),
+                ("web/package.json", root(script)),
+            ],
+            false,
+        ),
+        (
+            "a workspace without one",
+            &npm,
+            vec![("package.json", web.into()), ("web/package.json", root(""))],
+            true,
+        ),
+        (
+            "something to compile",
+            &npm,
+            vec![("package.json", root("")), ("binding.gyp", "{}".into())],
+            false,
+        ),
+        (
+            "a name",
+            &pip,
+            vec![(
+                "requirements.txt",
+                "flask>=2 # web\nx[y]==1; python_version > '3'\n".into(),
+            )],
+            true,
+        ),
+        (
+            "a folder",
+            &pip,
+            vec![("requirements.txt", "./packages/core\n".into())],
+            false,
+        ),
+        (
+            "a folder without a dot",
+            &pip,
+            vec![("requirements.txt", "packages/core\n".into())],
+            false,
+        ),
+        (
+            "itself",
+            &pip,
+            vec![("requirements.txt", "-e .\n".into())],
+            false,
+        ),
+        (
+            "a file",
+            &pip,
+            vec![("requirements.txt", "core @ file:///x\n".into())],
+            false,
+        ),
+    ];
+    for (what, text, files, skips) in cases {
+        let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (*f, t.as_str())).collect();
+        let (yes, why) = plan_in(&files, text, &both());
+        assert_eq!(yes.contains("test"), skips, "{what}: {why}");
+    }
+    let quiet = with_run("npm ci --ignore-scripts");
+    let files = root(script);
+    let (yes, why) = plan_in(&[("package.json", &files)], &quiet, &both());
+    assert!(yes.contains("test"), "{why}");
+}
+
+/// The hash of a yes also has what puts the tools there, and the content of version files.
+#[test]
+fn a_claim_is_about_what_prepares_the_job() {
+    let node = "      - uses: actions/setup-node@v4\n        with: {node-version-file: .nvmrc}\n      - run: npm ci\n";
+    let python = "      - uses: actions/setup-python@v5\n      - run: npm ci\n";
+    let pnpm = "      - uses: pnpm/action-setup@v4\n      - run: npm ci\n";
+    let rust = |version: &str| with_run(&format!("rustup default {version}"));
+    let own = |env: &str| with_step(&format!("      - run: npm ci\n        env: {{{env}}}\n"));
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let pm = |v: &str, more: &str| format!("{{\"packageManager\": \"pnpm@{v}\"{more}}}");
+    let (pm9, pm8, pm9more) = (
+        pm("9.0.0", ""),
+        pm("8.0.0", ""),
+        pm("9.0.0", ", \"dependencies\": {}"),
+    );
+    let f9 = [("package.json", pm9.as_str())];
+    let f8 = [("package.json", pm8.as_str())];
+    let f9more = [("package.json", pm9more.as_str())];
+    type Case<'a> = (&'a str, String, Files<'a>, String, Files<'a>, bool);
+    let cases: Vec<Case> = vec![
+        ("the same", rust("1.80"), &[], rust("1.80"), &[], true),
+        ("a command", rust("1.80"), &[], rust("1.20"), &[], false),
+        ("its variables", own("A: 1"), &[], own("A: 2"), &[], false),
+        (
+            "a named file",
+            with_step(node),
+            &[(".nvmrc", "20\n")],
+            with_step(node),
+            &[(".nvmrc", "8\n")],
+            false,
+        ),
+        (
+            "its line ends",
+            with_step(node),
+            &[(".nvmrc", "20\n")],
+            with_step(node),
+            &[(".nvmrc", "20\r\n")],
+            true,
+        ),
+        (
+            "a default file",
+            with_step(python),
+            &[(".python-version", "3.12")],
+            with_step(python),
+            &[(".python-version", "3.7")],
+            false,
+        ),
+        (
+            "a new default file",
+            with_step(python),
+            &[],
+            with_step(python),
+            &[(".python-version", "3.7")],
+            false,
+        ),
+        (
+            "the package manager",
+            with_step(pnpm),
+            &f9,
+            with_step(pnpm),
+            &f8,
+            false,
+        ),
+        (
+            "something else in that file",
+            with_step(pnpm),
+            &f9,
+            with_step(pnpm),
+            &f9more,
+            true,
+        ),
+    ];
+    for (what, before, files, after, new, counts) in cases {
+        let ask = |text: &str, files: Files, checks: &Config| {
+            let fx = preci_testkit::fixture("empty");
+            for (file, content) in files {
+                fx.write(file, content);
+            }
+            let file = skip::read(fx.dir.path(), "ci.yml", text).unwrap();
+            let plan = file.plan(checks, Os::Windows, "main");
+            plan.into_iter().find(|(id, _)| id == "test").unwrap().1
+        };
+        let step = match ask(&before, files, &both()) {
+            Planned::OtherSystem { claims, .. } => claims[0].step.clone(),
+            other => panic!("{what}: {other:?}"),
+        };
+        let said = config(&format!(
+            "  test:\n    run: [npm, test]\n    replaces: [\"{step}\"]\n"
+        ));
+        let now = ask(&after, new, &said);
+        assert_eq!(
+            matches!(now, Planned::Skipped { .. }),
+            counts,
+            "{what}: {now:?}"
+        );
+    }
+}
+
+/// Nobody has to name these files: the action looks for them.
+#[test]
+fn a_version_file_that_an_action_reads_by_itself_needs_github() {
+    for (uses, file) in [
+        ("ruby/setup-ruby@v1", ".ruby-version"),
+        ("ruby/setup-ruby@v1", ".tool-versions"),
+        ("actions/setup-python@v5", ".python-version"),
+        ("oven-sh/setup-bun@v2", "package.json"),
+        ("pnpm/action-setup@v4", "package.json"),
+        ("actions/setup-dotnet@v4", "global.json"),
+        ("astral-sh/setup-uv@v6", "uv.toml"),
+        ("astral-sh/setup-uv@v6", "pyproject.toml"),
+        ("astral-sh/setup-uv@v6", ".python-version"),
+        ("shivammathur/setup-php@v2", ".php-version"),
+        ("bazel-contrib/setup-bazel@0.15.0", ".bazelversion"),
+    ] {
+        let text = prepared(&with_step(&format!("      - uses: {uses}\n")));
+        assert!(marked(&text, &["src/a.txt"]).0.contains("test"), "{uses}");
+        let (yes, why) = marked(&text, &[file]);
+        assert!(
+            !yes.contains("test") && why.contains(file),
+            "{uses} {file}: {why}"
+        );
+    }
+}
+
+/// The same for an action that is a check itself.
+#[test]
+fn a_file_that_a_checking_action_reads_by_itself_needs_github() {
+    let text = CI.replace(
+        "- run: npm run lint",
+        "- uses: golangci/golangci-lint-action@v8",
+    );
+    let file = read(&text);
+    let checks = config("  lint:\n    run: [golangci-lint, run]\n");
+    let plan = file.plan(&checks, Os::Linux, "main");
+    let text = file.edit(&text, &plan, "main").unwrap();
+    for (file, skips) in [("src/a.txt", true), ("go.mod", false)] {
+        let changed = [file.to_string()];
+        let now = skip::Now {
+            config: &checks,
+            here: Os::Linux.into(),
+            default: "main",
+            fails: &|_| None,
+            changed: &changed,
+            there: &[],
+        };
+        let files = [("ci.yml".to_string(), text.clone())];
+        let all = skip::judge(Path::new("."), &files, &now);
+        let lint = all.iter().find(|v| v.job == "lint").unwrap();
+        assert_eq!(lint.runs.is_none(), skips, "{file}: {:?}", lint.runs);
+    }
+}
+
+/// `npm ci` applies these.
+#[test]
+fn a_changed_patch_or_hook_of_an_install_needs_github() {
+    let text = prepared(CI);
+    assert!(marked(&text, &["src/patches.ts"]).0.contains("test"));
+    for file in [
+        "patches/react.patch",
+        "web/patches/react.patch",
+        ".pnpmfile.cjs",
+        ".yarn/plugins/x.cjs",
+    ] {
+        let (yes, why) = marked(&text, &[file]);
+        assert!(!yes.contains("test") && why.contains(file), "{file}: {why}");
+    }
+}
+
+/// A later job would take the files of an older commit from the cache, and be green.
+#[test]
+fn a_job_that_hands_something_on_keeps_running() {
+    let after = |step: &str| {
+        with_step(step).replace(
+            "  lint:\n    runs-on",
+            "  lint:\n    needs: test\n    runs-on",
+        )
+    };
+    let cache = |uses: &str| {
+        format!(
+            "      - uses: {uses}\n        with:\n          path: dist\n          key: dist-${{{{ github.sha }}}}\n"
+        )
+    };
+    for step in [
+        cache("actions/cache@v4"),
+        cache("actions/upload-artifact@v4").replace("          key: dist-${{ github.sha }}\n", ""),
+        "      - uses: swatinem/rust-cache@v2\n".into(),
+        "      - uses: actions/setup-node@v4\n        with: {cache: npm}\n".into(),
+    ] {
+        let (yes, why) = plan(&after(&step), &both(), Os::Linux);
+        assert!(
+            !yes.contains("test") && why.contains("lint"),
+            "{step}: {why}"
+        );
+        // Nobody waits for it.
+        let (yes, why) = plan(&with_step(&step), &both(), Os::Linux);
+        assert!(yes.contains("test"), "{step}: {why}");
+    }
+    // By itself for npm, and one cache that is on is enough.
+    let node = after("      - uses: actions/setup-node@v5\n");
+    let bazel = after(
+        "      - uses: bazel-contrib/setup-bazel@0.15.0\n        with: {bazelisk-cache: true, disk-cache: false}\n",
+    );
+    for (text, manager, runs) in [
+        (&node, "npm@10.1.0", true),
+        (&node, "pnpm@9.0.0", false),
+        (&bazel, "npm@10.1.0", true),
+    ] {
+        let package = format!("{{\"packageManager\": \"{manager}\"}}");
+        let (yes, why) = plan_in(&[("package.json", &package)], text, &both());
+        assert_eq!(!yes.contains("test"), runs, "{manager}: {why}");
+    }
+    let (yes, why) = plan(&after("      - run: npm ci\n"), &both(), Os::Linux);
+    assert!(yes.contains("test"), "{why}");
+}
+
+/// A badly resolved merge can leave the condition of one job inside the one of another.
+#[test]
+fn a_mark_inside_the_own_part_of_a_condition_is_never_set() {
+    let text = prepared(CI);
+    let of = |job: &str| {
+        let end = format!(":ci.yml/{job};");
+        let line = text.lines().find(|l| l.contains(&end)).unwrap();
+        let inner = line.trim().strip_prefix("if: ${{ ").unwrap();
+        inner.split(" }}").next().unwrap().to_string()
+    };
+    let (test, lint) = (of("test"), of("lint"));
+    let mixed = text.replacen(
+        &format!("${{{{ {test} }}}}"),
+        &format!("${{{{ ({lint}) && ({test}) }}}}"),
+        1,
+    );
+    assert_ne!(mixed, text);
+    let (yes, why) = marked(&mixed, &["package.json"]);
+    assert!(yes.is_empty(), "{yes:?}");
+    let line = mixed
+        .lines()
+        .position(|l| l.contains(&format!("({lint}) && (")))
+        .unwrap()
+        + 1;
+    assert!(why.contains(&format!("line {line}")), "{line}: {why}");
+}
+
+/// A bigger runner has the name that its owner gave it, and any image.
+#[test]
+fn only_the_names_that_github_gives_say_what_a_runner_is() {
+    for name in [
+        "windows-my-gpu-pool",
+        "ubuntu-gpu",
+        "ubuntu-latest-8-cores",
+        "macos-ours",
+        "ubuntu-slim",
+    ] {
+        let text = CI.replace("ubuntu-latest", name);
+        for here in [Os::Linux, Os::Windows, Os::Macos] {
+            let (yes, why) = plan(&text, &both(), here);
+            assert!(yes.is_empty() && why.contains("runner"), "{name}: {why}");
+        }
+    }
+    for (name, here) in [
+        ("ubuntu-24.04", Os::Linux),
+        ("windows-2025", Os::Windows),
+        ("macos-15", Os::Macos),
+        ("macos-latest-xlarge", Os::Macos),
+    ] {
+        let text = CI.replace("ubuntu-latest", name);
+        assert!(!plan(&text, &both(), here).0.is_empty(), "{name}");
+    }
+}
