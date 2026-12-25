@@ -58,7 +58,9 @@ const DRIVERS: &str = "\
     @firebase/firestore firebase firebase-admin @azure/cosmos google-cloud-firestore google-cloud-datastore \
     google-cloud-spanner azure-cosmos pynamodb cloud.google.com/go/firestore cloud.google.com/go/datastore \
     cloud.google.com/go/spanner github.com/aws/aws-sdk-go-v2/service/dynamodb aws-sdk-dynamodb firestore \
-    kreait/firebase-php google/cloud-firestore dynamoid";
+    kreait/firebase-php google/cloud-firestore dynamoid \
+    rethinkdb surrealdb snowflake-sdk aws-sdk supabase google-cloud-bigquery snowflake-connector-python \
+    redshift-connector boto3 psycopg2cffi";
 
 /// They also have the packages that others bring along: `@acme/orm` with its `pg`.
 const LOCKS: &str = "\

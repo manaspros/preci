@@ -479,8 +479,6 @@ fn reads_needs(job: &Value) -> bool {
     }
 }
 
-/// The check in a step, if it has one. `Err`: whether the step does something for others, and why
-/// nothing here can stand in for it.
 /// Whether a step runs only when something failed. What the condition says about the event or the
 /// branch doesn't count: a mark holds for every one of them.
 fn only_after_a_failure(step: &Step) -> bool {
@@ -489,6 +487,8 @@ fn only_after_a_failure(step: &Step) -> bool {
         && !text.is_some_and(|t| t.contains('.'))
 }
 
+/// The check in a step, if it has one. `Err`: whether the step does something for others, and why
+/// nothing here can stand in for it.
 fn read_step(
     root: &Path,
     step: &Step,
