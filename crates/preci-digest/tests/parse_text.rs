@@ -336,3 +336,13 @@ fn the_tests_that_passed_are_known_by_name() {
         assert_eq!(first.seen(&id, None, first), Seen::Failed, "{rel}: {id}");
     }
 }
+
+/// Without a section of its own, a failure is where the summary names it. So preci has no need to add
+/// it to the log once more.
+#[test]
+fn a_pytest_failure_that_only_the_summary_has_is_at_that_line() {
+    let p = read("pytest/summary.txt", CheckKind::Test, "/work/pytest");
+    assert_eq!(p.failures.len(), 1);
+    assert_eq!(p.failures[0].message, "assert 1 == 2");
+    assert_eq!(p.failures[0].log_lines, Some((9, 9)));
+}

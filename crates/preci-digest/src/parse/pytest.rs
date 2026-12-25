@@ -79,13 +79,13 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
 
     let mut summaries = Vec::new();
     let mut in_summary = false;
-    for l in &lines {
+    for (i, l) in lines.iter().enumerate() {
         if let Some(c) = rule(l) {
             in_summary = c[1].starts_with("short test summary");
             continue;
         }
         if in_summary && let Some((name, said)) = summary(l) {
-            summaries.push((name.replace('\\', "/"), said.map(str::to_string)));
+            summaries.push((name.replace('\\', "/"), said, i as u64 + 1));
         }
     }
 
@@ -100,7 +100,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     for s in &sections {
         by_header.entry(s.header).or_default().push(s);
     }
-    for (nodeid, summary_msg) in &summaries {
+    for (nodeid, summary_msg, at) in &summaries {
         // The header has no file, and two files can have a test of the same name.
         let names = (!by_header.is_empty()).then(|| headers(nodeid));
         let found: Vec<&Section> = names
@@ -112,13 +112,10 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
             .collect();
         let named = || found.iter().copied();
         let section = named().find(|s| s.is_in(nodeid)).or_else(|| named().next());
-        failures.push(from_section(
-            cx,
-            nodeid,
-            Some(nodeid.as_str()),
-            summary_msg.as_deref(),
-            section,
-        ));
+        let mut failure = from_section(cx, nodeid, Some(nodeid), *summary_msg, section);
+        // Without a section, the summary is all that pytest says about it.
+        failure.log_lines = failure.log_lines.or(Some((*at, *at)));
+        failures.push(failure);
     }
 
     let passed: HashSet<String> = lines
@@ -136,7 +133,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     tests.extend(
         summaries
             .iter()
-            .map(|(nodeid, _)| run(nodeid.clone(), true)),
+            .map(|(nodeid, ..)| run(nodeid.clone(), true)),
     );
     Report {
         failures,

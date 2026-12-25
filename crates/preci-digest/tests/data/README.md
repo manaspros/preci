@@ -84,6 +84,7 @@ Small files of one failed, one skipped and two or three passed tests, to see whi
 | --- | --- |
 | `unittest/verbose.txt` | `python -m unittest -v` (Python 3.12.9) |
 | `pytest/verbose.txt` | `python -m pytest -v` (8.4.2) |
+| `pytest/summary.txt` | `python -m pytest --tb=no` (9.2.0) |
 | `gotest/verbose.txt` | `go test -v ./...` |
 | `jest/vitest-verbose.txt` | `vitest run --reporter=verbose` (5.1.2) |
 | `jest/jest-verbose.txt` | `jest --verbose` |
