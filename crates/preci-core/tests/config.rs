@@ -238,11 +238,11 @@ fn paths_that_preci_writes_stay_in_the_repo() {
     .unwrap();
     for cwd in ["..", "/tmp", "a/../..", "C:x"] {
         let err = refusal(&check(&format!("    cwd: '{cwd}'\n")), cwd);
-        assert!(err.contains("`cwd`"), "{cwd}: {err}");
+        assert!(err.contains("`cwd: "), "{cwd}: {err}");
     }
     let err = refusal(
         &check("    kind: eval\n    eval: { tool: cases, output: ../x, budget: { tokens: 5 } }\n"),
         "eval",
     );
-    assert!(err.contains("`eval.output`"), "{err}");
+    assert!(err.contains("`eval.output: "), "{err}");
 }
