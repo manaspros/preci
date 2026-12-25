@@ -31,7 +31,7 @@ pub fn fix(args: FixArgs) -> i32 {
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     if !preci_agents::settings::load_default().fix {
         return fail("`preci fix` is off. Turn it on with `preci add fix`.");
@@ -64,7 +64,7 @@ pub fn fix(args: FixArgs) -> i32 {
                 // Both together stay within what an agent gets to read.
                 let said = fixed.said.text(Some(FIX_CHARS));
                 let room = preci_digest::MAX_CHARS.saturating_sub(said.chars().count() + 1);
-                let digest = preci_digest::render_agent_within(&outcome.report, room);
+                let digest = preci_digest::render_agent_with_logs_within(&outcome.report, room);
                 println!("{said}{digest}");
             } else {
                 let digest = render(&outcome.report, mode, &outcome.notes, use_color());

@@ -1,0 +1,74 @@
+
+> test
+> jest
+
+FAIL test/shop.test.js (7.751 s)
+  ● shop › multiplies the price
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 750
+    Received: 253
+
+      42 |  it('adds 39',()=>{expect(39+1).toBe(40)})
+      43 |  it('multiplies the price',()=>{
+    > 44 |   expect(price(250,3)).toBe(750)
+         |                        ^
+      45 |  })
+      46 |  it('reads the user name',()=>{
+      47 |   expect(user({profile:{name:'ana'}})).toBe('ana')
+
+      at Object.toBe (test/shop.test.js:44:24)
+
+  ● shop › reads the user name
+
+    TypeError: Cannot read properties of undefined (reading 'name')
+
+      1 | exports.price=(c,q)=>c+q
+    > 2 | exports.user=u=>u.profil.name
+        |                          ^
+      3 | exports.cart=()=>({items:[{id:1,qty:2},{id:2,qty:9}],total:350,currency:'USD'})
+      4 |
+
+      at name (src/shop.js:2:26)
+      at Object.user (test/shop.test.js:47:10)
+
+  ● shop › builds the cart
+
+    expect(received).toEqual(expected) // deep equality
+
+    - Expected  - 2
+    + Received  + 2
+
+      Object {
+    -   "currency": "EUR",
+    +   "currency": "USD",
+        "items": Array [
+          Object {
+            "id": 1,
+            "qty": 2,
+          },
+          Object {
+            "id": 2,
+    -       "qty": 1,
+    +       "qty": 9,
+          },
+        ],
+        "total": 350,
+      }
+
+      48 |  })
+      49 |  it('builds the cart',()=>{
+    > 50 |   expect(cart()).toEqual({items:[{id:1,qty:2},{id:2,qty:1}],total:350,currency:'EUR'})
+         |                  ^
+      51 |  })
+      52 | })
+      53 |
+
+      at Object.toEqual (test/shop.test.js:50:18)
+
+Test Suites: 1 failed, 1 total
+Tests:       3 failed, 40 passed, 43 total
+Snapshots:   0 total
+Time:        8.388 s
+Ran all test suites.

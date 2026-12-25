@@ -6,15 +6,17 @@
 //! Debug builds only: approving, polling and the wait for a push are shortened by test hooks.
 #![cfg(debug_assertions)]
 
+mod failing_git;
 #[path = "../../preci-client/tests/support/mod.rs"]
 mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use failing_git::FailingGit;
 use preci_attest::dsse::Envelope;
 use preci_attest::keys::{PublicKey, SecretKey};
 use preci_attest::statement::{Outcome, RunResult, RunStatement, open_run};
@@ -2212,4 +2214,794 @@ fn without_a_base_nothing_is_signed() {
     let said = c.verify(0, &[]);
     assert!(said.contains("could not be read from `origin`"), "{said}");
     assert!(org.submitted().is_empty());
+}
+
+// ---- what can't be read ---------------------------------------------------------------------
+
+const LOCKED_OBJECT: &str = "error: unable to open loose object 5a87f6b2: Permission denied";
+const LOCKED_REFS: &str = "fatal: couldn't read .git/packed-refs: Permission denied";
+
+/// What git 2.46 answers to `question` while an object, a ref, `packed-refs`, `HEAD` or the index is
+/// locked, or an object is missing. Each answer once.
+fn when_it_cannot_read(question: &[String]) -> Vec<(i32, String)> {
+    let has = |word: &str| question.iter().any(|a| a == word);
+    let object = |then: &str| format!("{LOCKED_OBJECT}\n{then}");
+    match question[0].as_str() {
+        "rev-parse" if has("--show-toplevel") || has("--is-bare-repository") => vec![(
+            128,
+            "fatal: not a git repository (or any of the parent directories): .git".into(),
+        )],
+        "rev-parse" if has("--verify") => vec![
+            // A ref or its commit: nothing at all.
+            (1, String::new()),
+            (1, LOCKED_OBJECT.into()),
+            (128, LOCKED_REFS.into()),
+        ],
+        "symbolic-ref" => vec![(128, "fatal: No such ref: HEAD".into())],
+        "for-each-ref" => vec![
+            (
+                0,
+                "warning: ignoring broken ref refs/remotes/origin/main".into(),
+            ),
+            (129, object("error: no such commit HEAD")),
+        ],
+        "show" => vec![(
+            128,
+            object("fatal: path '.preci.yml' exists on disk, but not in 'origin/main'"),
+        )],
+        "diff" => vec![
+            (0, LOCKED_OBJECT.into()),
+            (
+                128,
+                "fatal: .git/index: index file open failed: Permission denied".into(),
+            ),
+        ],
+        _ => vec![(128, object("fatal: not a tree object"))],
+    }
+}
+
+/// Everybody who decides about a push.
+const HOOKS: [&str; 9] = [
+    "git", "claude", "codex", "copilot", "cursor", "grok", "droid", "devin", "qwen",
+];
+
+impl Clone {
+    /// The command for one of [`HOOKS`] before `git push`, or `preci <who>`, and its stdin.
+    fn asked(&self, who: &str) -> (Command, String) {
+        use serde_json::json;
+        let event = match who {
+            "git" => "pre-push",
+            "cursor" => "before-shell-execution",
+            _ => "pre-tool-use",
+        };
+        let mut cmd = match who {
+            "verify" => self.preci(&["verify", "--no-submit"]),
+            "run" => self.preci(&["run"]),
+            _ => self.preci(&["hook", who, event]),
+        };
+        let (dir, input) = (self.path(), json!({"command": "git push"}));
+        cmd.env("DEVIN_PROJECT_DIR", dir);
+        let payload = match who {
+            "verify" | "run" => return (cmd, String::new()),
+            "git" => {
+                let (head, zero) = (self.head(), "0".repeat(40));
+                return (
+                    cmd,
+                    format!("refs/heads/feature {head} refs/heads/feature {zero}\n"),
+                );
+            }
+            "cursor" => json!({"command": "git push", "cwd": "", "workspace_roots": [dir]}),
+            "grok" => json!({"hookEventName": "PreToolUse", "toolName": "bash",
+                             "toolInput": input, "cwd": dir}),
+            "droid" => json!({"tool_name": "Execute", "tool_input": input, "cwd": dir}),
+            "devin" => json!({"tool_name": "exec", "tool_input": input}),
+            "qwen" => json!({"tool_name": "run_shell_command", "tool_input": input, "cwd": dir}),
+            _ => json!({"tool_name": "Bash", "tool_input": input, "cwd": dir}),
+        };
+        (cmd, payload.to_string())
+    }
+
+    /// Whether the push of `who` goes ahead, or the command ends green, and what it says.
+    fn passes(&self, who: &str, set: impl FnOnce(&mut Command)) -> (bool, String) {
+        let (mut cmd, input) = self.asked(who);
+        set(&mut cmd);
+        passed(start(cmd, &input))
+    }
+}
+
+fn start(mut cmd: Command, input: &str) -> Child {
+    let piped = cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = piped.stderr(Stdio::piped()).spawn().unwrap();
+    // One that ends without reading it is fine.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child
+}
+
+/// Several agents want exit code 0 and `deny` in the answer.
+fn passed(run: Child) -> (bool, String) {
+    let out = run.wait_with_output().unwrap();
+    let denied = String::from_utf8_lossy(&out.stdout).contains("\"deny\"");
+    (out.status.code() == Some(0) && !denied, text(&out))
+}
+
+/// Lets the git calls of `who` fail one at a time, in each way that git has for it, and gives those
+/// after which it passed, and how many were tried. Usually only the first call of each kind;
+/// `PRECI_SWEEP=all` takes every one. Starting programs is slow on Windows, so each hook takes a
+/// quarter of them there: with another `turn` it is another one.
+fn sweep(c: &Clone, who: &str, turn: usize) -> (Vec<String>, usize) {
+    let run = |at: usize, answer: (i32, &str)| {
+        let git = FailingGit::new(at, answer);
+        let (mut cmd, input) = c.asked(who);
+        git.put_on_path(&mut cmd);
+        (git, start(cmd, &input))
+    };
+    let (git, clean) = run(0, (0, ""));
+    clean.wait_with_output().unwrap();
+    let every = std::env::var_os("PRECI_SWEEP").is_some_and(|v| v == "all");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tries = Vec::new();
+    for (i, question) in git.questions().into_iter().enumerate() {
+        // Without the ids and names in it.
+        let words = question
+            .iter()
+            .filter(|a| !a.contains(['/', '.']) && a.len() < 40);
+        let kind: Vec<String> = words.take(4).cloned().collect();
+        if seen.insert(kind) || every {
+            for answer in when_it_cannot_read(&question) {
+                tries.push((i + 1, answer, question.join(" ")));
+            }
+        }
+    }
+    let found = tries.len();
+    if cfg!(windows) && !every {
+        tries = tries.into_iter().skip(turn % 4).step_by(4).collect();
+    }
+    let mut wrong = Vec::new();
+    // Most of them end early, so a few at once don't wait for each other.
+    for some in tries.chunks(4) {
+        let runs: Vec<_> = some
+            .iter()
+            .map(|(at, (code, said), question)| (at, code, question, run(*at, (*code, said))))
+            .collect();
+        for (at, code, question, (_git, child)) in runs {
+            let (passes, said) = passed(child);
+            let what = format!("call {at}, `git {question}` ends {code}");
+            // Without a run there is one line that ends with the next command.
+            if ["verify", "run"].contains(&who) && said.starts_with("preci: ") {
+                // Runs at the same time also say that one waits for another.
+                let waits = ["waiting for ", "so this run takes its result"];
+                let error = said
+                    .lines()
+                    .filter(|line| !waits.iter().any(|wait| line.contains(wait)));
+                has_one_next_step(&what, &error.collect::<Vec<_>>().join("\n"));
+            }
+            if passes {
+                wrong.push(format!("{what}: {said}"));
+            }
+        }
+    }
+    (wrong, found)
+}
+
+/// The check fails here, so to pass is wrong whatever happened.
+#[track_caller]
+fn never_passes(c: &Clone, who: &str, turn: usize) {
+    let (passes, said) = c.passes(who, |_| {});
+    assert!(!passes, "{who}: {said}");
+    let started = Instant::now();
+    let (wrong, tries) = sweep(c, who, turn);
+    println!("{who}: {tries} ways to fail in {:?}", started.elapsed());
+    assert!(tries > 15, "{who}: only {tries}");
+    assert!(wrong.is_empty(), "{who}: {wrong:#?}");
+}
+
+fn org_repo_with_a_red_check() -> (Org, Clone) {
+    let (org, c) = Org::with(&enforced(&check("test", 1)));
+    c.push();
+    (org, c)
+}
+
+/// The approved check fails. The branch brings a config of its own, by which everything passes.
+fn repo_with_a_red_check() -> Clone {
+    let c = Clone::new(&format!(
+        "version: 1\nmode: block\nchecks:\n{}",
+        check("test", 1)
+    ));
+    c.write(
+        ".preci.yml",
+        &format!("version: 1\nmode: warn\nchecks:\n{}", check("test", 0)),
+    );
+    c.commit();
+    c
+}
+
+#[test]
+fn gits_hook_never_lets_go_after_a_git_call_that_failed() {
+    never_passes(&repo_with_a_red_check(), "git", 0);
+}
+
+#[test]
+fn gits_hook_never_lets_go_in_an_org_repo_after_a_git_call_that_failed() {
+    let (_org, c) = org_repo_with_a_red_check();
+    never_passes(&c, "git", 1);
+}
+
+#[test]
+fn the_hook_of_claude_code_never_lets_go_after_a_git_call_that_failed() {
+    never_passes(&repo_with_a_red_check(), "claude", 2);
+}
+
+#[test]
+fn the_hook_of_claude_code_never_lets_go_in_an_org_repo_after_a_git_call_that_failed() {
+    let (_org, c) = org_repo_with_a_red_check();
+    never_passes(&c, "claude", 3);
+}
+
+#[test]
+fn verify_is_never_green_after_a_git_call_that_failed() {
+    let (_org, c) = org_repo_with_a_red_check();
+    never_passes(&c, "verify", 0);
+}
+
+#[test]
+fn run_is_never_green_after_a_git_call_that_failed() {
+    let (_org, c) = org_repo_with_a_red_check();
+    never_passes(&c, "run", 1);
+}
+
+#[test]
+fn the_hooks_of_codex_copilot_and_cursor_never_let_go_after_a_git_call_that_failed() {
+    let c = repo_with_a_red_check();
+    for (turn, who) in ["codex", "copilot", "cursor"].into_iter().enumerate() {
+        never_passes(&c, who, turn);
+    }
+}
+
+#[test]
+fn the_hooks_of_the_other_agents_never_let_go_after_a_git_call_that_failed() {
+    let c = repo_with_a_red_check();
+    for (turn, who) in ["grok", "droid", "devin", "qwen"].into_iter().enumerate() {
+        never_passes(&c, who, turn);
+    }
+}
+
+/// The real git, with files that nobody can read.
+#[test]
+fn a_locked_or_missing_file_of_git_never_makes_a_push_pass() {
+    let (_org, c) = org_repo_with_a_red_check();
+    let git_dir = c.path().join(".git");
+    let object = |rev: &str| {
+        let id = git(c.path(), &["rev-parse", rev]);
+        git_dir.join("objects").join(&id[..2]).join(&id[2..])
+    };
+    let files = [
+        object("origin/main^{tree}"),
+        object("origin/main:.preci.yml"),
+        object("origin/main"),
+        object("HEAD"),
+        git_dir.join("refs/remotes/origin/main"),
+        git_dir.join("refs/heads/feature"),
+        git_dir.join("HEAD"),
+        git_dir.join("index"),
+    ];
+    // The command is made first: that asks git, too.
+    let held_by = |all: &[&str], what: &str, break_it: &dyn Fn() -> Option<preci_testkit::Held>| {
+        let asked: Vec<_> = all.iter().map(|who| (who, c.asked(who))).collect();
+        let _held = break_it();
+        for (who, (cmd, input)) in asked {
+            let (passes, said) = passed(start(cmd, &input));
+            assert!(!passes, "{who}, {what}: {said}");
+            assert!(!said.contains("not blocking"), "{who}, {what}: {said}");
+        }
+    };
+    let some = ["git", "claude", "verify"];
+    let lock = |file: &Path| Some(preci_testkit::hold(file));
+    held_by(&HOOKS, "locked tree", &|| lock(&files[0]));
+    for file in &files {
+        let what = file.strip_prefix(&git_dir).unwrap().display();
+        held_by(&some, &format!("locked {what}"), &|| lock(file));
+    }
+    let away = git_dir.join("away");
+    held_by(&some, "missing tree", &|| {
+        std::fs::rename(&files[0], &away).unwrap();
+        None
+    });
+    std::fs::rename(&away, &files[0]).unwrap();
+    git(c.path(), &["pack-refs", "--all"]);
+    let packed = git_dir.join("packed-refs");
+    held_by(&some, "locked packed-refs", &|| lock(&packed));
+}
+
+/// A virus scanner lets go again after a moment, so the second try has the answer.
+#[test]
+fn a_git_call_that_fails_only_once_holds_nothing() {
+    let c = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+    let passes = |git: &FailingGit| {
+        std::fs::write(git.0.path().join("once"), "").unwrap();
+        c.passes("claude", |cmd| git.put_on_path(cmd))
+    };
+    let clean = FailingGit::new(0, (0, ""));
+    assert!(passes(&clean).0);
+    let questions = clean.questions();
+    let about_the_branch = |q: &Vec<String>| q.iter().any(|a| a.contains("origin/main"));
+    let the_files = |q: &Vec<String>| q[0] == "ls-tree";
+    for at in [
+        questions.iter().position(about_the_branch),
+        questions.iter().position(the_files),
+    ] {
+        let at = at.unwrap();
+        let git = FailingGit::new(at + 1, (128, LOCKED_REFS));
+        let (passes, said) = passes(&git);
+        assert!(passes, "{:?}: {said}", questions[at]);
+        assert!(!said.contains("nothing was checked"), "{said}");
+        assert_eq!(git.questions()[at], git.questions()[at + 1], "asked again");
+    }
+}
+
+/// What a held push says: one reason, one next step, and for a person how to push all the same.
+#[test]
+fn a_push_without_a_result_says_why_and_what_to_do() {
+    let c = repo_with_a_red_check();
+    let id = git(c.path(), &["rev-parse", "origin/main^{tree}"]);
+    let object = c.path().join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let _held = preci_testkit::hold(&object);
+    let (_, person) = c.passes("git", |_| {});
+    assert!(
+        person.starts_with("preci: nothing could be checked, so this was blocked."),
+        "{person}"
+    );
+    assert_eq!(person.matches(&id).count(), 1, "{person}");
+    assert!(!person.contains("Run that command yourself"), "{person}");
+    assert!(person.contains("run `preci doctor`"), "{person}");
+    assert!(person.contains("run `git push --no-verify`"), "{person}");
+    let (_, agent) = c.passes("git", |cmd| {
+        cmd.env("CLAUDECODE", "1");
+    });
+    let (_, hook) = c.passes("claude", |_| {});
+    for said in [agent, hook] {
+        assert!(said.contains("so this was blocked"), "{said}");
+        assert!(!said.contains("--no-verify"), "{said}");
+    }
+}
+
+/// The approved config lets failing checks through, so an error holds nothing either. The push says
+/// first that nothing was checked. A config that is only here decides nothing.
+#[test]
+fn an_error_passes_only_where_the_approved_config_lets_failures_through() {
+    let red = |mode: &str| format!("version: 1\nmode: {mode}\nchecks:\n{}", check("test", 1));
+    // The index is needed for the changed files, so after it is known which checks count.
+    let without_index = |c: &Clone, who: &str| {
+        let _held = preci_testkit::hold(&c.path().join(".git/index"));
+        c.passes(who, |_| {})
+    };
+    let c = Clone::new(&red("warn"));
+    let (passes, said) = without_index(&c, "git");
+    assert!(passes, "{said}");
+    assert!(said.starts_with("preci: nothing was checked."), "{said}");
+    let (passes, said) = without_index(&c, "claude");
+    assert!(passes, "{said}");
+    assert!(
+        said.contains("\"additionalContext\":\"preci: nothing was checked."),
+        "{said}"
+    );
+    assert!(!without_index(&c, "verify").0);
+
+    let c = Clone::new(&red("block"));
+    c.write(".preci.yml", &red("warn"));
+    for commit in [false, true] {
+        if commit {
+            c.commit();
+        }
+        for who in ["git", "claude"] {
+            let (passes, said) = without_index(&c, who);
+            assert!(!passes, "{who}: {said}");
+        }
+    }
+}
+
+/// A saved policy is not known to be the newest, so `warn` in it is not enough.
+#[test]
+fn an_old_policy_that_warns_does_not_let_an_error_through() {
+    let policy = |mode: &str| {
+        format!(
+            "stage: enforce\nmode: {mode}\nchecks:\n{}",
+            check("test", 1)
+        )
+    };
+    let (mut org, c) = Org::with(&policy("warn"));
+    c.write("new.txt", "only the clean copy needs this");
+    c.commit();
+    c.push();
+    let id = git(c.path(), &["rev-parse", "HEAD:new.txt"]);
+    let object = c.path().join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let locked = |c: &Clone| {
+        let _held = preci_testkit::hold(&object);
+        c.passes("claude", |_| {})
+    };
+    let (passes, said) = locked(&c);
+    assert!(passes, "{said}");
+    assert!(said.contains("preci: nothing was checked."), "{said}");
+    org.fake.stop();
+    let (passes, said) = locked(&c);
+    assert!(!passes, "{said}");
+}
+
+/// The files that preci only searches for checks belong to other tools.
+#[test]
+fn a_repo_that_does_not_use_preci_is_never_held_by_what_it_searches() {
+    let bare = repo_without_preci;
+    let latin = b"# caf\xe9\nhello:\n\techo hello\n";
+    let as_before = |c: &Clone| {
+        for who in ["git", "claude"] {
+            assert_eq!(c.passes(who, |_| {}), (true, String::new()), "{who}");
+        }
+        let (passes, said) = c.passes("run", |_| {});
+        assert!(!said.contains("could not read"), "{passes}: {said}");
+    };
+    let c = bare();
+    std::fs::write(c.path().join("Makefile"), latin).unwrap();
+    as_before(&c);
+    let c = bare();
+    std::fs::create_dir(c.path().join("Makefile")).unwrap();
+    as_before(&c);
+    let c = bare();
+    std::fs::create_dir_all(c.path().join(".github/workflows")).unwrap();
+    std::fs::write(
+        c.path().join(".github/workflows/ci.yml"),
+        b"# caf\xe9\non: push\njobs: {}\n",
+    )
+    .unwrap();
+    as_before(&c);
+
+    // Not known is still said.
+    let c = bare();
+    c.write("Makefile", "ci:\n\techo hello\n");
+    let _held = preci_testkit::hold(&c.path().join("Makefile"));
+    for who in ["git", "claude"] {
+        let (passes, said) = c.passes(who, |_| {});
+        assert!(passes, "{who}: {said}");
+        assert!(said.contains("nothing was checked"), "{who}: {said}");
+        assert!(said.contains("Makefile"), "{who}: {said}");
+    }
+    assert!(!c.passes("run", |_| {}).0);
+}
+
+/// preci has no name for such a repo, and neither has the server.
+#[test]
+fn a_remote_that_preci_has_no_name_for_holds_nothing() {
+    let org = Org::new();
+    org.release(1, &enforced(&check("test", 0)));
+    let c = Clone::new(&org.block());
+    let odd = "https://git.acme.com:8443/acme/app.git";
+    git(c.path(), &["remote", "set-url", "origin", odd]);
+    for who in ["git", "claude"] {
+        let (passes, said) = c.passes(who, |_| {});
+        assert!(passes, "{who}: {said}");
+        assert!(said.contains("nothing was checked"), "{who}: {said}");
+        assert!(said.contains("git remote -v"), "{who}: {said}");
+    }
+    let said = c.verify(1, &[]);
+    assert!(said.contains("doesn't know which checks count"), "{said}");
+    assert!(org.submitted().is_empty());
+}
+
+/// It had a policy, which can say more than the repo's own checks.
+#[test]
+fn half_a_saved_policy_holds_the_push_also_with_checks_of_its_own() {
+    let org = Org::new();
+    org.release(1, &enforced(&check("policy", 1)));
+    let c = Clone::new(&format!("{}checks:\n{}", org.block(), check("own", 0)));
+    c.approved();
+    c.push();
+    c.verify(1, &[]);
+    let file = saved_policy(&c);
+    let whole = std::fs::read(&file).unwrap();
+    // Another account's folder, with the same half file and no login.
+    let nobody = tempfile::tempdir().unwrap();
+    let copy = nobody.path().join("preci/bundles");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(
+        copy.join(file.file_name().unwrap()),
+        &whole[..whole.len() / 2],
+    )
+    .unwrap();
+    for who in ["git", "claude", "verify", "run"] {
+        let (passes, said) = c.passes(who, |cmd| {
+            cmd.env("PRECI_CONFIG_DIR", nobody.path());
+        });
+        assert!(!passes, "{who}: {said}");
+        assert!(said.contains("can't be read"), "{who}: {said}");
+        assert!(said.contains("Run `preci login`"), "{who}: {said}");
+    }
+    // The command that the text names when there is a login.
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    c.preci(&["doctor"]).output().unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), whole);
+}
+
+/// Such a repo doesn't use preci.
+fn repo_without_preci() -> Clone {
+    let c = Clone::new("version: 1\n");
+    git(c.path(), &["rm", "-q", ".preci.yml"]);
+    git(c.path(), &["commit", "-q", "-m", "no preci here"]);
+    git(c.path(), &["push", "-q", "origin", "HEAD:main"]);
+    c
+}
+
+/// It is what `preci doctor` and the docs ask for.
+#[test]
+fn git_2_30_is_enough() {
+    let old = || {
+        let git = FailingGit::new(0, (0, ""));
+        std::fs::write(git.0.path().join("like-2.30"), "").unwrap();
+        git
+    };
+    let with_old = |c: &Clone, who: &str| {
+        let git = old();
+        let answer = c.passes(who, |cmd| git.put_on_path(cmd));
+        // There it is the name of a program that git starts.
+        for at in 1..=git.questions().len() {
+            let call = std::fs::read_to_string(git.0.path().join(format!("call-{at}"))).unwrap();
+            assert!(!call.contains("core.fsmonitor=false"), "{call}");
+        }
+        answer
+    };
+    let c = repo_without_preci();
+    let red = repo_with_a_red_check();
+    let green = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+    for who in ["git", "claude"] {
+        assert_eq!(with_old(&c, who), (true, String::new()), "{who}");
+        let (passes, said) = with_old(&red, who);
+        assert!(!passes && said.contains("test"), "{who}: {said}");
+        assert!(!said.contains("nothing could be checked"), "{who}: {said}");
+        let (passes, said) = with_old(&green, who);
+        assert!(passes, "{who}: {said}");
+        assert!(!said.contains("nothing was checked"), "{who}: {said}");
+    }
+    // From a subfolder, also of a linked worktree: all of them have one place for the runs.
+    let runs = || std::fs::read_dir(green.path().join(".git/preci/runs")).map_or(0, |d| d.count());
+    let place = tempfile::tempdir().unwrap();
+    let linked = place.path().join("linked");
+    let args = [
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+    ];
+    git(green.path(), &args);
+    for root in [green.path(), &linked] {
+        let sub = root.join("some/folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let before = runs();
+        let git = old();
+        let mut cmd = green.preci(&["run"]);
+        git.put_on_path(cmd.current_dir(&sub));
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        assert!(runs() > before, "{}: {}", sub.display(), text(&out));
+        assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+    }
+}
+
+/// git works without them, and says so next to each answer.
+#[test]
+fn a_broken_helper_file_of_git_holds_nothing() {
+    let dead_alternates = |c: &Clone| {
+        c.write(".git/objects/info/alternates", "/no/such/folder/objects\n");
+    };
+    let cut_graph = |c: &Clone| {
+        git(c.path(), &["commit-graph", "write", "--reachable"]);
+        let graph = c.path().join(".git/objects/info/commit-graph");
+        let start = std::fs::read(&graph).unwrap()[..100].to_vec();
+        std::fs::remove_file(&graph).unwrap();
+        std::fs::write(&graph, start).unwrap();
+    };
+    let breaks: [&dyn Fn(&Clone); 2] = [&dead_alternates, &cut_graph];
+    for (i, break_it) in breaks.into_iter().enumerate() {
+        let c = repo_without_preci();
+        let red = repo_with_a_red_check();
+        let green = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+        for c in [&c, &red, &green] {
+            break_it(c);
+        }
+        for who in ["git", "claude"] {
+            assert_eq!(c.passes(who, |_| {}), (true, String::new()), "{i} {who}");
+            let (passes, said) = red.passes(who, |_| {});
+            assert!(!passes && said.contains("test"), "{i} {who}: {said}");
+            assert!(!said.contains("nothing could be"), "{i} {who}: {said}");
+            let (passes, said) = green.passes(who, |_| {});
+            assert!(passes, "{i} {who}: {said}");
+            assert!(!said.contains("nothing was checked"), "{i} {who}: {said}");
+        }
+        // What is really missing is still missed.
+        let id = git(red.path(), &["rev-parse", "origin/main^{tree}"]);
+        let object = red.path().join(".git/objects");
+        std::fs::remove_file(object.join(&id[..2]).join(&id[2..])).unwrap();
+        for who in ["git", "claude", "verify"] {
+            let (passes, said) = red.passes(who, |_| {});
+            assert!(!passes, "{i} {who}: {said}");
+        }
+    }
+}
+
+/// One reason and one command. For a person, git's own way around the hook is no second one.
+#[track_caller]
+fn has_one_next_step(what: &str, said: &str) {
+    let own: Vec<&str> = said
+        .lines()
+        .filter(|line| !line.contains("git push --no-verify"))
+        .collect();
+    assert_eq!(own.len(), 1, "{what}: {said}");
+    assert!(!own[0].contains(".."), "{what}: {said}");
+    let commands = own[0].matches("un `").count();
+    assert_eq!(commands, 1, "{what}: {said}");
+    let last = own[0].rsplit(". ").next().unwrap();
+    assert!(last.contains("un `"), "{what}: {said}");
+}
+
+/// Which files the commit would have, only that program knows.
+#[test]
+fn a_filter_whose_program_is_missing_is_named() {
+    let c = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+    git(c.path(), &["config", "filter.strip.clean", "no-such-strip"]);
+    c.write(".gitattributes", "*.txt filter=strip\n");
+    c.write("feature.txt", "two\n");
+    for who in ["git", "claude"] {
+        let (passes, said) = c.passes(who, |_| {});
+        assert!(!passes, "{who}: {said}");
+        assert!(said.contains("the filter `no-such-strip`"), "{who}: {said}");
+        has_one_next_step(who, &said);
+    }
+}
+
+#[test]
+fn what_is_locked_gives_one_next_step() {
+    let (_org, org) = org_repo_with_a_red_check();
+    // Only the checks of its own come from the file.
+    let own = repo_with_a_red_check();
+    let mut without_a_run = 0;
+    for (c, file) in [
+        (&org, ".git/index"),
+        (&org, ".git/HEAD"),
+        (&own, ".preci.yml"),
+    ] {
+        for who in ["git", "claude", "verify", "run"] {
+            let (cmd, input) = c.asked(who);
+            let _held = preci_testkit::hold(&c.path().join(file));
+            let (passes, said) = passed(start(cmd, &input));
+            assert!(!passes, "{who}, {file}: {said}");
+            println!("{who}, {file}: {said}");
+            // `verify` checks a clean copy, which doesn't need the index. A push is checked with the
+            // approved config, which doesn't need the file.
+            if said.starts_with("preci: ") {
+                has_one_next_step(&format!("{who}, {file}"), &said);
+                without_a_run += 1;
+            }
+        }
+    }
+    assert!(without_a_run > 6, "{without_a_run}");
+}
+
+/// Two histories without a common commit, and a git that also writes a trace.
+#[test]
+fn a_trace_of_git_is_no_error() {
+    let c = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
+    git(c.path(), &["checkout", "-q", "--orphan", "alone"]);
+    c.commit();
+    let (passes, said) = c.passes("run", |cmd| {
+        cmd.env("GIT_TRACE", "1");
+    });
+    assert!(passes, "{said}");
+}
+
+/// The branch is there, but the commit that it names is not: nobody knows what its `.preci.yml`
+/// says.
+#[test]
+fn a_default_branch_that_cannot_be_read_is_not_a_missing_one() {
+    let (_org, c) = Org::with(&enforced(&check("test", 1)));
+    c.push();
+    std::fs::write(
+        c.path().join(".git/refs/remotes/origin/main"),
+        format!("{}\n", "12".repeat(20)),
+    )
+    .unwrap();
+    let said = c.verify(1, &[]);
+    assert!(said.contains("could not tell which checks count"), "{said}");
+    let said = c.hook(2);
+    assert!(said.contains("nothing could be checked"), "{said}");
+}
+
+/// The org's saved policy on this computer.
+fn saved_policy(c: &Clone) -> PathBuf {
+    let config = c.preci(&[]);
+    let (_, dir) = config
+        .get_envs()
+        .find(|(name, _)| *name == "PRECI_CONFIG_DIR")
+        .unwrap();
+    let folder = Path::new(dir.unwrap()).join("preci/bundles");
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap()
+}
+
+#[test]
+fn a_saved_policy_that_cannot_be_read_holds_the_push() {
+    let (mut org, c) = Org::with(&enforced(&check("test", 0)));
+    c.push();
+    let file = saved_policy(&c);
+    let whole = std::fs::read(&file).unwrap();
+    // Half replaced: the server still has it.
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    c.verify(0, &[]);
+    org.only();
+
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    org.fake.stop();
+    let said = c.verify(1, &[]);
+    assert!(
+        said.contains("doesn't know which checks count here"),
+        "{said}"
+    );
+    assert!(said.contains("can't be read"), "{said}");
+    assert!(said.trim_end().ends_with("run `preci doctor`."), "{said}");
+    let said = c.hook(2);
+    assert!(said.contains("can't be read"), "{said}");
+}
+
+/// Somebody without a login, or with a server that is down, must be able to push. Nothing says that
+/// it passed.
+#[test]
+fn without_any_policy_a_push_goes_ahead_and_says_that_nothing_was_checked() {
+    let mut org = Org::new();
+    org.release(1, &enforced(&check("test", 0)));
+    let c = Clone::new(&org.block());
+    c.push();
+    let nobody = tempfile::tempdir().unwrap();
+    let no_login = |cmd: &mut Command| {
+        cmd.env("PRECI_CONFIG_DIR", nobody.path());
+    };
+    let verify = |set: &dyn Fn(&mut Command)| {
+        let mut cmd = c.preci(&["verify"]);
+        set(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        text(&out)
+    };
+    let said = c.hook_with(0, no_login);
+    assert!(said.contains("nothing was checked"), "{said}");
+    assert!(said.contains("Run `preci login`"), "{said}");
+    let said = verify(&no_login);
+    assert!(
+        said.contains("doesn't know which checks count here"),
+        "{said}"
+    );
+    assert!(said.trim_end().ends_with("Run `preci login`."), "{said}");
+
+    org.fake.stop();
+    let said = c.hook(0);
+    assert!(said.contains("nothing was checked"), "{said}");
+    assert!(said.contains("could not be reached"), "{said}");
+    assert!(verify(&|_| {}).contains("could not be reached"));
+    let out = c.preci(&["run", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let said = text(&c.preci(&["doctor"]).output().unwrap());
+    assert!(!said.contains("no checks were found"), "{said}");
+    assert!(
+        said.contains("there is no org policy that says which"),
+        "{said}"
+    );
+    assert!(c.outbox().is_empty());
+    assert!(org.submitted().is_empty());
+}
+
+/// There is no org and there are no checks: that is known, so nothing changes here.
+#[test]
+fn a_repo_without_org_and_checks_is_as_before() {
+    let c = Clone::new("version: 1\n");
+    let said = c.verify(0, &[]);
+    assert!(said.contains("no checks to run here"), "{said}");
+    assert_eq!(c.hook(0), "");
 }

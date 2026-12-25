@@ -370,8 +370,9 @@ impl Host {
             .unwrap_or_default();
         let mut digest = preci_digest::render_for_sending(report);
         cut(&mut digest, DIGEST_CHARS);
+        let sent = preci_digest::for_sending(report);
+        let failures = sent.checks.into_iter().flat_map(|c| c.failures);
         // The detail can quote lines of code.
-        let failures = report.checks.iter().flat_map(|c| c.failures.clone());
         let failures = failures.map(|f| Failure { detail: None, ..f });
         Ok(Ok(Answer {
             envelope,

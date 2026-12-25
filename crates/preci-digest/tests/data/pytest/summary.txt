@@ -1,0 +1,10 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.9, pytest-9.2.0, pluggy-1.7.0
+rootdir: /work/pytest
+collected 2 items
+
+test_shop.py .F                                                          [100%]
+
+=========================== short test summary info ===========================
+FAILED test_shop.py::test_price - assert 1 == 2
+========================= 1 failed, 1 passed in 0.11s =========================

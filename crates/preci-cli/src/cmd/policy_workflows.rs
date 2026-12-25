@@ -59,7 +59,7 @@ pub fn workflows(args: WorkflowsArgs) -> i32 {
     let repo = match super::open_repo() {
         Ok(Some(repo)) => repo,
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     let hosted = match hosted_list(&repo.root) {
         Ok(hosted) => hosted,

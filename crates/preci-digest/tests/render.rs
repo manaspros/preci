@@ -171,6 +171,7 @@ The push is held.
 test  ✗ NEW  auth › rejects expired token   src/auth/login.test.ts:58
         expected 401, received 200
 lint  ✗ 3× no-unused-vars  src/api/user.ts:12,19,33
+        'x' is defined but never used
 test  ✗ BASE-FAILING  billing › rounds cents  (also fails on main)
 more: preci search \"expired token\" --run r_8f2c   |  preci log r_8f2c test --lines 400-460";
 

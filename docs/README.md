@@ -17,6 +17,7 @@ CI run, and your coding agent gets a few lines that say what to fix.
 ## Coding agents
 
 - [What each agent gets](agents/compare.md): the differences on one page, and what to do for any other agent
+- [Saying yes to new commands](agents/saying-yes.md): how a person agrees, in Claude Code or in a terminal
 - [Claude Code](agents/claude-code.md): checks before each push, and a short report when one fails
 - [Codex](agents/codex.md): the same for Codex, and the step only you can do
 - [Copilot CLI (beta)](agents/copilot.md): built from GitHub's documentation, not tried in a real session

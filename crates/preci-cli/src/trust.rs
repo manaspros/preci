@@ -19,7 +19,7 @@
 //! `<config dir>/preci/trusted-commands.json` holds every approved set under the hash of its
 //! content. An entry whose content does not match its hash counts for nothing. The file is not
 //! tamper-proof: whoever can write it can also recompute a hash. What it keeps out is an agent
-//! that goes through preci, because approving needs a person at a terminal.
+//! that goes through preci, because approving needs a person (see [`crate::cmd::approve`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ use preci_core::repo_name::RepoName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::given::Via;
 use crate::resolve::Resolved;
 
 /// Commands of the approved config that need a person's consent.
@@ -283,7 +284,8 @@ pub(crate) fn quoted(text: &str) -> String {
     if !text.is_empty() && text.chars().all(safe) {
         text.to_string()
     } else {
-        format!("{text:?}")
+        // Some that only look blank are still in there.
+        crate::given::harmless(&format!("{text:?}"))
     }
 }
 
@@ -414,7 +416,9 @@ pub struct PendingSet {
     /// See [`Source::shared`].
     pub shared: Option<RepoName>,
     /// For each command, whether an earlier approval already had it.
-    known: Vec<bool>,
+    pub(crate) known: Vec<bool>,
+    /// What the newest approval had and nothing asked now is.
+    pub(crate) gone: Vec<Command>,
 }
 
 impl PendingSet {
@@ -475,7 +479,7 @@ impl Pending {
             }
         }
         text.push_str(
-            "Agents can't approve them. A person has to run this in a terminal: preci approve policy",
+            "An agent can't approve them, a person has to say yes. In Claude Code, call the MCP tool preci_waiting: they are asked there. Everywhere else, they run this in a terminal: preci approve policy",
         );
         text
     }
@@ -503,12 +507,15 @@ struct Entry {
     /// again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
+    /// How the person said yes. Older approvals don't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<Via>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum How {
-    /// A person typed the code.
+    /// A person said yes.
     Person,
     /// What the checkout had when preci first saw a repo without an org.
     Baseline,
@@ -546,6 +553,33 @@ enum Standing {
     Pending(PendingSet, Option<Vec<Command>>),
 }
 
+/// The entries whose content fits their hash.
+fn valid(entries: Option<&BTreeMap<String, Value>>) -> Vec<Entry> {
+    let entries = entries.into_iter().flatten();
+    entries
+        .filter_map(|(hash, value)| {
+            let entry: Entry = serde_json::from_value(value.clone()).ok()?;
+            (canonical_hash(&entry.commands) == *hash).then_some(entry)
+        })
+        .collect()
+}
+
+/// When, how many commands and how, for each approval that counts in `repo`.
+pub(crate) fn given(repo: &Repo, shared: Option<&RepoName>) -> Vec<(String, usize, Via)> {
+    let Ok(Saved::Found(file)) = trust_file().map(|path| read_json::<TrustFile>(&path)) else {
+        return Vec::new();
+    };
+    let keys = [
+        Some(key_of(repo, None)),
+        shared.map(|s| key_of(repo, Some(s))),
+    ];
+    keys.into_iter()
+        .flatten()
+        .flat_map(|key| valid(file.repos.get(&key)))
+        .filter_map(|entry| Some((entry.at, entry.commands.len(), entry.via?)))
+        .collect()
+}
+
 fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     let commands = &source.commands;
     // Nothing to ask about, as with shared checks that only switch one off.
@@ -577,14 +611,10 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     if first && in_own(commands) {
         return Ok(Standing::FirstSight);
     }
-    let valid: Vec<Vec<Command>> = entries
-        .into_iter()
-        .flatten()
-        .filter_map(|(hash, value)| {
-            let entry: Entry = serde_json::from_value(value.clone()).ok()?;
-            (canonical_hash(&entry.commands) == *hash).then_some(entry.commands)
-        })
-        .collect();
+    let valid = valid(entries);
+    let newest = valid.iter().max_by_key(|e| e.at.clone());
+    let newest = newest.map_or_else(Vec::new, |e| e.commands.clone());
+    let valid: Vec<Vec<Command>> = valid.into_iter().map(|e| e.commands).collect();
     // One set has to have them all: a person saw those together.
     let asked: Vec<&Command> = commands.iter().collect();
     let own_has = match always || first {
@@ -611,11 +641,14 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         add_missing(&mut seen, set);
     }
     let known = with(&seen);
+    let still = |old: &Command| asked.iter().any(|new| old.covers(new));
+    let gone = newest.into_iter().filter(|old| !still(old)).collect();
     let set = PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
         shared: source.shared.clone(),
         known,
+        gone,
     };
     Ok(Standing::Pending(set, first.then(|| own.to_vec())))
 }
@@ -637,14 +670,21 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool, note: bool) -> Result<Opt
             Standing::Pending(set, baseline) => {
                 waiting.sets.push(set);
                 if let Some(own) = baseline.filter(|_| about_to_run) {
-                    let commit = crate::resolve::main_commits(repo).1;
-                    let _ = record(repo, None, own, How::Baseline, commit);
+                    let commit = crate::resolve::main_commits(repo)?.1;
+                    let _ = record(repo, None, own, How::Baseline, commit, None);
                 }
             }
             Standing::FirstSight if about_to_run => {
                 // Without a place to write, the next run sees this repo for the first time again.
-                let commit = crate::resolve::main_commits(repo).0;
-                let _ = record(repo, None, source.commands.clone(), How::Baseline, commit);
+                let commit = crate::resolve::main_commits(repo)?.0;
+                let _ = record(
+                    repo,
+                    None,
+                    source.commands.clone(),
+                    How::Baseline,
+                    commit,
+                    None,
+                );
             }
             Standing::Approved | Standing::FirstSight => {}
         }
@@ -668,7 +708,7 @@ fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
         .iter()
         .find(|s| s.shared.is_none() && matches!(s.own, Own::AtFirst(_)))
         .filter(|_| r.broken.is_none());
-    let note = own.zip(crate::resolve::main_commits(repo).0);
+    let note = own.zip(crate::resolve::main_commits(repo)?.0);
     let noted = |file: &TrustFile| {
         let Some((source, commit)) = &note else {
             return true;
@@ -693,16 +733,18 @@ fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
         // With a mistake in its file, the checks here are another one's, not that commit's.
         && crate::resolve::reads_whole(repo, commit)
         && let Some(sets) = file.repos.get_mut(&key)
-        && newest(repo, sets).is_some_and(|last| crate::resolve::contains(repo, commit, &last))
+        && let Some(last) = newest(repo, sets)?
+        && crate::resolve::contains(repo, commit, &last)?
     {
         let hash = canonical_hash(&source.commands);
         let before = sets.get(&hash).cloned();
         let before = before.and_then(|set| serde_json::from_value::<Entry>(set).ok());
         let entry = Entry {
             commands: source.commands.clone(),
-            how: before.map_or(How::Baseline, |set| set.how),
+            how: before.as_ref().map_or(How::Baseline, |set| set.how),
             at: now_text(),
             commit: Some(commit.clone()),
+            via: before.and_then(|set| set.via),
         };
         sets.insert(hash, serde_json::to_value(entry)?);
     }
@@ -785,7 +827,11 @@ fn earlier(
         return Ok(None);
     };
     let key = repo_key(repo);
-    let Some(commit) = file.repos.get(&key).and_then(|sets| newest(repo, sets)) else {
+    let commit = match file.repos.get(&key) {
+        Some(sets) => newest(repo, sets)?,
+        None => None,
+    };
+    let Some(commit) = commit else {
         return Ok(None);
     };
     let now = crate::shared::now();
@@ -827,36 +873,43 @@ fn earlier(
 
 /// The commit of the set whose commit comes last on the default branch. `None` when a set can't be
 /// read, or when their commits don't all lie on one line of its history.
-fn newest(repo: &Repo, sets: &BTreeMap<String, Value>) -> Option<String> {
+fn newest(repo: &Repo, sets: &BTreeMap<String, Value>) -> Result<Option<String>> {
     let entries = sets.iter().map(|(hash, value)| {
         let entry: Entry = serde_json::from_value(value.clone()).ok()?;
         (canonical_hash(&entry.commands) == *hash).then_some(entry)
     });
-    let entries: Vec<Entry> = entries.collect::<Option<_>>()?;
+    let Some(entries) = entries.collect::<Option<Vec<Entry>>>() else {
+        return Ok(None);
+    };
     // A set from before commits were noted: it holds, until a person has approved since.
     let approved = |e: &&Entry| e.how == How::Person && e.commit.is_some();
     let since = entries.iter().filter(approved).map(|e| &e.at).max();
     let lost = |e: &Entry| e.commit.is_none() && since.is_none_or(|since| e.at >= *since);
     if entries.iter().any(lost) {
-        return None;
+        return Ok(None);
     }
     let mut newest: Option<&String> = None;
     for commit in entries.iter().filter_map(|e| e.commit.as_ref()) {
         if !crate::resolve::is_on_main(repo, commit) {
-            return None;
+            return Ok(None);
         }
         newest = match newest {
-            Some(last) if crate::resolve::contains(repo, commit, last) => Some(commit),
-            Some(last) if !crate::resolve::contains(repo, last, commit) => return None,
+            Some(last) if crate::resolve::contains(repo, commit, last)? => Some(commit),
+            Some(last) if !crate::resolve::contains(repo, last, commit)? => return Ok(None),
             Some(last) => Some(last),
             None => Some(commit),
         };
     }
     // Comparable in pairs, in any order.
-    let newest = newest?;
-    let mut all = entries.iter().filter_map(|e| e.commit.as_ref());
-    all.all(|c| crate::resolve::contains(repo, newest, c))
-        .then(|| newest.clone())
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+    for commit in entries.iter().filter_map(|e| e.commit.as_ref()) {
+        if !crate::resolve::contains(repo, newest, commit)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(newest.clone()))
 }
 
 fn note_waiting(path: &Path, key: String, now: i64) -> Result<()> {
@@ -900,13 +953,14 @@ pub fn unapproved(repo: &Repo, r: &Resolved) -> Result<Vec<Vec<String>>> {
 }
 
 /// Remember `commands` as approved in this repo, or for a central repo. Only `preci approve policy` may pass
-/// [`How::Person`], after the person typed the code.
+/// [`How::Person`], after the person said yes.
 pub(crate) fn record(
     repo: &Repo,
     shared: Option<&RepoName>,
     commands: Vec<Command>,
     how: How,
     commit: Option<String>,
+    via: Option<Via>,
 ) -> Result<()> {
     let path = trust_file()?;
     let failed = |e: std::io::Error| {
@@ -936,11 +990,13 @@ pub(crate) fn record(
     if how == How::Person
         && let Some(new) = &commit
         && shared.is_none()
-        && crate::resolve::main_commits(repo).0.as_ref() == Some(new)
+        && crate::resolve::main_commits(repo)?.0.as_ref() == Some(new)
     {
         sets.retain(|_, set| {
             set["commit"].as_str().is_none_or(|c| {
-                crate::resolve::contains(repo, new, c) || crate::resolve::contains(repo, c, new)
+                // Unknown keeps the set, which holds more, not less.
+                crate::resolve::contains(repo, new, c).unwrap_or(true)
+                    || crate::resolve::contains(repo, c, new).unwrap_or(true)
             })
         });
     }
@@ -949,7 +1005,7 @@ pub(crate) fn record(
     // Approving the same commands while an older commit is what is known doesn't move the set back.
     let before = sets.get(&hash).and_then(|v| v["commit"].as_str());
     let commit = match (before, commit) {
-        (Some(before), Some(new)) if crate::resolve::contains(repo, before, &new) => {
+        (Some(before), Some(new)) if crate::resolve::contains(repo, before, &new)? => {
             Some(before.to_string())
         }
         (_, new) => new,
@@ -959,6 +1015,7 @@ pub(crate) fn record(
         how,
         at,
         commit,
+        via,
     };
     sets.insert(hash, serde_json::to_value(entry)?);
     if how == How::Person && shared.is_none() {
@@ -1221,6 +1278,7 @@ mod tests {
             from: "x".into(),
             shared: None,
             known: vec![false],
+            gone: Vec::new(),
         };
         let text = Pending { sets: vec![set] }.message();
         assert!(text.contains("$0.009") && text.contains("r.json"), "{text}");
@@ -1250,6 +1308,7 @@ mod tests {
                 from: "x".into(),
                 shared: None,
                 known,
+                gone: Vec::new(),
             }],
         };
         let text = p.message();

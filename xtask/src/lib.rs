@@ -113,8 +113,8 @@ A guard block wins over a failed check, and a failed check wins over a time limi
 Other commands exit 0 when they worked and 1 when they did not. `preci ci` also exits 3 when there is no result yet.
 
 The hooks preci installs have their own codes. The Claude Code and Codex hooks exit 2 to block
-the agent. The git `pre-push` hook exits 1 to block the push. All of them exit 0 when preci itself
-breaks, and print `preci: internal error, not blocking (see preci doctor)`.
+the agent. The git `pre-push` hook exits 1 to block the push. They do the same when preci itself breaks
+before a push. At the end of a turn an error blocks nothing.
 
 ## Environment variables
 
@@ -172,7 +172,7 @@ settings. Set `mode: warn` if a failure should not stop a push.
 preci compares the file with the one on the newest commit of your default branch.
 If your branch or working copy changed it, `preci run` uses your copy and marks the run `modified`. A push is checked with the
 file on the default branch. The test guard also flags the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
-approves it with `preci approve`.
+approves it.
 
 ```yaml
 version: 1

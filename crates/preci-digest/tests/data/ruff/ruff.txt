@@ -1,0 +1,19 @@
+a.py:1:8: F401 [*] `os` imported but unused
+  |
+1 | import os
+  |        ^^ F401
+2 | X = 1
+3 | print(y)
+  |
+  = help: Remove unused import: `os`
+
+a.py:3:7: F821 Undefined name `y`
+  |
+1 | import os
+2 | X = 1
+3 | print(y)
+  |       ^ F821
+  |
+
+Found 2 errors.
+[*] 1 fixable with the `--fix` option.

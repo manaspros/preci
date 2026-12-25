@@ -13,7 +13,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The newest commit of the remote's default branch, asked of the remote. The commit is fetched if
 /// it isn't here yet, and no ref of the user moves. The error says what to do.
 pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
-    let default = crate::main_branch::known(repo).branch.unwrap_or_default();
+    let known = crate::main_branch::known(repo)
+        .map_err(|e| format!("{}. Run `preci doctor`.", e.in_short()))?;
+    let default = known.branch.unwrap_or_default();
     let (remote, _) = default
         .split_once('/')
         .ok_or("this repo has no default branch from a remote. Get it with `git fetch`.")?;

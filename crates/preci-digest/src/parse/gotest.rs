@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Cx, Report};
+use super::{Cx, Report, TestRun};
 
 /// `calc_test.go:7: message`, the prefix `t.Errorf` and friends put on output lines.
 static LOCATION: LazyLock<Regex> =
@@ -21,6 +21,7 @@ static COMPILER: LazyLock<Regex> =
 struct Entry {
     output: String,
     failed: bool,
+    passed: bool,
     /// Passed, failed or skipped.
     ended: bool,
     /// The build that a package failed for. Its output comes under this name.
@@ -86,6 +87,7 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
                     let build = v.get("FailedBuild").and_then(Value::as_str);
                     e.build = build.map(str::to_string);
                 } else {
+                    e.passed = true;
                     // Only failures are reported; do not keep output of passing tests.
                     e.output = String::new();
                 }
@@ -140,8 +142,19 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
     }
 
     let mut failures = Vec::new();
+    let mut tests = Vec::new();
     for key in order {
         let e = &entries[&key];
+        if let (package, Some(name)) = &key
+            && (e.failed || e.passed)
+        {
+            tests.push(TestRun {
+                suite: package.clone(),
+                name: name.clone(),
+                failed: e.failed.then(|| format!("{package}.{name}")),
+                ..TestRun::default()
+            });
+        }
         if !e.failed {
             continue;
         }
@@ -170,6 +183,8 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
     Some(Report {
         failures,
         tests_run: Some(tests_run),
+        tests,
+        ..Report::default()
     })
 }
 

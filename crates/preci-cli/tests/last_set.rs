@@ -4,10 +4,13 @@
 //! `PRECI_TEST_APPROVE_CODE` stands in for the person. Only debug builds know it.
 #![cfg(debug_assertions)]
 
+mod failing_git;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use failing_git::FailingGit;
 use preci_testkit::{fake_tool_path, preci_command, sandboxed};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -638,5 +641,80 @@ impl World {
         self.write(".preci.yml", yml);
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", "repair"]);
+    }
+}
+
+/// The approved set fails here and newer checks wait, while the branch's own file would pass. An
+/// error of git must not read as "nothing waits", so both hooks hold the push whichever call fails.
+#[test]
+fn no_git_call_that_fails_lets_a_push_go_while_newer_checks_wait() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, "")));
+    w.approve();
+    w.merged(&(check("lint", 0, "") + &unseen("new")));
+    w.write(
+        ".preci.yml",
+        &format!("version: 1\nchecks:\n{}", check("lint", 0, "")),
+    );
+    w.git(&["commit", "-q", "-a", "-m", "fewer checks here"]);
+    w.holds();
+    assert_eq!(w.ran(), ["lint", "unit"]);
+    let head = w.rev("HEAD");
+    let refs = format!(
+        "refs/heads/work {head} refs/heads/work {}\n",
+        "0".repeat(40)
+    );
+    for hook in [["claude", "pre-tool-use"], ["git", "pre-push"]] {
+        let push = |git: &FailingGit| {
+            let mut cmd = w.preci();
+            git.put_on_path(&mut cmd);
+            let input = match hook[0] {
+                "git" => refs.clone(),
+                _ => json!({
+                    "tool_name": "Bash", "tool_input": {"command": "git push"},
+                    "cwd": w.path().to_string_lossy(),
+                })
+                .to_string(),
+            };
+            let mut child = cmd
+                .args(["hook"])
+                .args(hook)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(input.as_bytes()).unwrap();
+            drop(pipe);
+            child.wait_with_output().unwrap()
+        };
+        let clean = FailingGit::new(0, (0, ""));
+        let out = push(&clean);
+        assert!(!out.status.success(), "{hook:?}: {}", text(&out));
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut wrong = Vec::new();
+        // Up to the change that is pushed: what follows is the run of the approved set, which the
+        // sweeps in `verify.rs` cover, and each of its calls takes a whole run.
+        let calls = clean.questions().into_iter().enumerate();
+        for (at, question) in calls.take_while(|(_, q)| q[0] != "diff-tree") {
+            // Where the push goes, which is asked after the run.
+            if question[0] == "remote" || question.get(1).is_some_and(|a| a.starts_with("--get")) {
+                continue;
+            }
+            // Without the ids and names in it: the first call of each kind.
+            let words = question
+                .iter()
+                .filter(|a| !a.contains(['/', '.']) && a.len() < 40);
+            if !kinds.insert(words.take(4).cloned().collect::<Vec<_>>()) {
+                continue;
+            }
+            let out = push(&FailingGit::new(at + 1, (128, "fatal: unable to read")));
+            if out.status.success() {
+                wrong.push(format!("`git {}`: {}", question.join(" "), text(&out)));
+            }
+        }
+        assert!(kinds.len() > 8, "{hook:?}: only {kinds:?}");
+        assert!(wrong.is_empty(), "{hook:?}: {wrong:#?}");
     }
 }

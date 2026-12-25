@@ -12,6 +12,9 @@ static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !log.contains("): error TS") {
+        return Report::default();
+    }
     let mut failures = Vec::new();
     // (code, file, line, message, detail lines, first log line, last log line)
     let mut open: Option<Open> = None;
@@ -46,7 +49,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     }
     Report {
         failures,
-        tests_run: None,
+        ..Report::default()
     }
 }
 

@@ -38,13 +38,13 @@ what and why:
 preci explain r_1a2b3c4d
 ```
 
-Undo the change. If it is right as it is, a **person** runs `preci approve r_1a2b3c4d` in a terminal. An
-agent can't do that. See [Test guard](concepts.md#test-guard).
+Undo the change. If it is right as it is, a **person** has to [say yes](agents/saying-yes.md): in Claude Code
+in the session, everywhere else with `preci approve r_1a2b3c4d` in a terminal. See [Test guard](concepts.md#test-guard).
 
 ### `nothing ran, because a person has not approved these commands on this computer yet`
 
 The commands come from shared checks, an org's policy, or a change to `.preci.yml` or a workflow that somebody merged. Nobody at this
-computer has seen them yet. Run this in a terminal:
+computer has seen them yet. In Claude Code, tell your agent to have you asked. Everywhere else, run this in a terminal:
 
 ```sh
 preci approve policy
@@ -52,7 +52,7 @@ preci approve policy
 
 It lists the commands. If you trust them, type the code that it shows, then push again.
 
-An agent gets `needs a human at a terminal` and has to ask you. If you get it yourself, a variable that
+An agent gets `needs a person's yes`, and the message says how it can have you asked. If you get it yourself, a variable that
 coding agents set, such as `AGENT`, is set in your terminal. The message names it. Open a terminal that no
 agent started, or unset the variable there.
 
@@ -81,9 +81,12 @@ shows, then push again.
 
 ### `nothing could be checked, so this was blocked`
 
-preci can't read your checks. The rest of the message says why: mostly a mistake in
-[`.preci.yml`](#something-is-wrong-in-preciyml) or a folder that
+The checks have no result, so nobody knows whether the push is right. The rest of the message says why:
+mostly a mistake in [`.preci.yml`](#something-is-wrong-in-preciyml) or a folder that
 [git doesn't trust](#git-refuses-to-use-this-repo-because-another-user-owns-the-folder).
+
+If git can't read one of its files, another program may have had it open. Push again. If it stays, run the git
+command in the message yourself, or `git fsck`.
 
 ## The push went ahead, but was not checked
 
@@ -99,12 +102,11 @@ programs and run `preci run`. If the push is held, the report says why. The tabl
 
 ### `internal error, not blocking (see preci doctor)`
 
-preci itself broke, or the program that the hook calls is gone. It never
-holds a push for its own mistakes. Run `preci doctor`. The cause is in `preci/hook-errors.log` in the repo's
-git folder.
+Before a push, this means that the program that the hook calls is gone, for example after a new Node
+version. Put the hook back with `preci add git-hook`.
 
-If the program has moved, for example after a new Node version, put the hook back with
-`preci add git-hook`.
+At the end of an agent's turn it means that preci itself broke. Nothing was pushed. Run `preci doctor`. The
+cause is in `preci/hook-errors.log` in the repo's git folder.
 
 ### `not checked: over 25 minutes`
 
@@ -300,7 +302,7 @@ git ls-remote https://github.com/acme/ci-checks
 ### `The history of <repo> is not the one this computer knows`
 
 Someone rewrote the central repo, or another repo has taken its name. preci keeps the old version. Ask the
-people who own it. If the new one is right, a person runs `preci approve policy`.
+people who own it. If the new one is right, a person [says yes](agents/saying-yes.md).
 
 ## Signoff
 
@@ -335,6 +337,12 @@ preci hosted
 | `so preci does not read hosted runs` | `preci add ci` |
 
 ## Org server
+
+### `doesn't know which checks count here`
+
+The repo belongs to an org, has no checks of its own, and there is no policy to look in. Nothing was checked.
+The rest of the line says why. `preci verify` ends with 1. A push goes ahead when you aren't logged in or the server
+doesn't answer, because hosted CI still runs. It is blocked when something on your computer can't be read.
 
 ### `, so hosted CI will run the checks`
 

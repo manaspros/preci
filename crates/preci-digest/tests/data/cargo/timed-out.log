@@ -1,0 +1,44 @@
+     Running tests\resources.rs (target\debug\deps\resources-19da0f812fa9317f.exe)
+
+running 18 tests
+test a_commit_is_never_held ... ok
+test a_killed_agent_leaves_no_check_behind ... ok
+test a_long_run_goes_on_and_the_agent_learns_how_to_wait ... ok
+test a_limit_of_the_repo_itself_blocks ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.39s
+
+     Running tests\review_ci_fix.rs (target\debug\deps\review_ci_fix-9e2d70454c2ce94c.exe)
+
+running 15 tests
+test a_login_without_single_sign_on_ends_a_wait_at_once ... ok
+test a_failed_suite_without_a_listed_run_is_not_called_unfinished ... ok
+test a_commit_that_never_gets_a_run_has_another_way_on_than_to_wait_again ... ok
+test a_mark_of_other_files_that_an_old_workflow_skipped_for_is_no_pass ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.85s
+
+     Running tests\review_f.rs (target\debug\deps\review_f-83acd2b46253dd68.exe)
+
+running 4 tests
+test f_time_of_setup_inputs ... ignored, a measurement: run it by name with --nocapture
+test f4_a_leftover_index_lock_does_not_stop_verified_runs ... ok
+test f1_what_a_check_built_in_a_package_folder_is_gone ... ok
+test f1_a_package_that_setup_no_longer_installs_is_gone ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 26.33s
+
+     Running tests\review_fix.rs (target\debug\deps\review_fix-a1110d470c3e999c.exe)
+
+running 29 tests
+test a_fix_for_another_system_does_not_run ... ok
+test a_damaged_copy_of_the_index_is_not_put_in_place ... ok
+test a_command_approved_as_a_fix_is_not_approved_as_a_check ... ok
+test a_file_that_the_fix_makes_git_ignore_is_not_called_deleted ... ok
+test a_damaged_copy_of_a_file_is_not_put_in_place ... ok
+test a_fix_that_fails_half_way_is_said_and_can_be_undone ... ok
+test a_fix_that_only_moves_the_branch_is_not_called_nothing ... ok
+test a_fix_that_rewrites_what_a_test_expects_is_not_green ... ok
+test a_fix_repairs_what_failed_here_and_not_in_another_worktree ... ok
+test a_fix_that_edits_what_the_guard_protects_is_blocked ... ok
+preci: killed after the 1500s timeout. Raise `timeout` for this check in .preci.yml if it needs longer.

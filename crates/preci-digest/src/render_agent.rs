@@ -6,14 +6,20 @@
 //! test  ✗ NEW  auth › rejects expired token   src/auth/login.test.ts:58
 //!         expected 401, received 200
 //! lint  ✗ 3× no-unused-vars  src/api/user.ts:12,19,33
+//!         'x' is defined but never used
 //! test  ✗ BASE-FAILING  billing › rounds cents  (also fails on main)
 //! more: preci search "expired token" --run r_8f2c   |  preci log r_8f2c test --lines 400-460
 //! ```
 //!
 //! Failures are ordered guard → NEW → untagged → BASE-FAILING → FLAKY, then by check order.
-//! When the budget runs out, whole failures are dropped from the end of that order.
+//! First each failure gets its name, place and message. What is left of the budget goes to the
+//! values and the code of each, one line at a time. When not even the names fit, whole failures are
+//! dropped from the end of that order, but each file keeps one before another has two.
+//!
+//! With the logs at hand ([`render_agent_with_logs`]), a check whose output preci can't read is
+//! shown by the end of that output, and one that says it shorter itself is quoted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use preci_core::config::CheckKind;
 use preci_core::report::{
@@ -21,13 +27,22 @@ use preci_core::report::{
     Novelty, OffCheck, RunReport, SkipReason, count_of,
 };
 
-use crate::budget::{MAX_CHARS, clip};
+use crate::budget::{MAX_CHARS, clip, clip_middle};
 use crate::command;
+use crate::facts::facts;
+use crate::fallback::{is_unread, says_error, window_of};
+use crate::output::{self, Output};
 
 const MAX_GUARD_FLAGS: usize = 3;
 const MAX_GUARD_CHARS: usize = 320;
 const MAX_APPROVED_CHARS: usize = 110;
 const MAX_TITLE_CHARS: usize = 100;
+/// A message while others still need room, and when there is room.
+const MAX_SHORT_MESSAGE_CHARS: usize = 110;
+const MAX_MESSAGE_CHARS: usize = 400;
+const MAX_FACT_CHARS: usize = 200;
+/// Different messages shown for one lint rule in one file.
+const MAX_LINT_MESSAGES: usize = 4;
 const MAX_PATH_CHARS: usize = 60;
 const MAX_CHECK_CHARS: usize = 24;
 const MAX_BASE_CHARS: usize = 40;
@@ -62,15 +77,20 @@ pub(crate) fn novelty_rank(n: Novelty) -> u8 {
 }
 
 /// One failure (or one merged group of lint failures), ready to print.
-struct Unit {
+struct Unit<'a> {
     rank: u8,
-    check: String,
+    check: &'a str,
+    file: Option<&'a str>,
     /// The check name as shown in the left column (clipped).
     label: String,
     /// What follows `✗ ` on the first line.
     body: String,
     /// Extra lines under the first one.
     extra: Vec<String>,
+    /// The message in full, when the first of `extra` is a short form of it.
+    full: Option<String>,
+    /// More lines, for when there is room.
+    more: More<'a>,
     /// How many failures this unit stands for.
     count: usize,
     query: String,
@@ -79,6 +99,30 @@ struct Unit {
     not_started: bool,
     /// Memory or disk space ran out. The log has little to say about that.
     short: bool,
+}
+
+/// What a unit can say beyond its first lines.
+enum More<'a> {
+    Nothing,
+    /// Read only for a unit that is shown: there can be thousands.
+    Of(&'a Failure),
+    Lines(Vec<String>),
+    Quote(&'a Quote),
+}
+
+/// A check's own output, in place of what preci read from it.
+struct Quote {
+    rank: u8,
+    /// How the failures in it are labelled.
+    tags: String,
+    lines: Vec<(u64, String)>,
+    /// Positions in `lines`, the most important first.
+    order: Vec<usize>,
+    /// `lines` is all that the check printed.
+    whole: bool,
+    timed_out: bool,
+    /// Of a check that timed out: how long it ran and in which test program, when cargo says.
+    late: String,
 }
 
 /// Lint failures of one rule in one file, merged into a single line.
@@ -91,6 +135,8 @@ struct LintGroup {
     lines: Vec<u32>,
     with_line: usize,
     count: usize,
+    /// The first few different messages, each with its line.
+    messages: Vec<(Option<u32>, String)>,
 }
 
 fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
@@ -104,19 +150,358 @@ pub fn render_agent(report: &RunReport) -> String {
     render_agent_within(report, MAX_CHARS)
 }
 
-/// [`render_agent`] for a copy that leaves this computer. The names of eval cases, and the reason in
-/// words, can quote prompts.
-pub fn render_for_sending(report: &RunReport) -> String {
+/// [`render_agent`] for this computer, which has the logs of the run.
+pub fn render_agent_with_logs(report: &RunReport) -> String {
+    render_agent_with_logs_within(report, MAX_CHARS)
+}
+
+/// [`render_agent_with_logs`] in at most `max` characters.
+pub fn render_agent_with_logs_within(report: &RunReport, max: usize) -> String {
+    let mut quotes: HashMap<&str, Quote> = HashMap::new();
+    let mut remarks: Vec<String> = Vec::new();
+    // Checks that could be quoted, if that is shorter.
+    let mut short: Vec<(&CheckResult, Output)> = Vec::new();
+    for c in &report.checks {
+        let failed = matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut);
+        if !failed || c.eval.is_some() || c.not_started.is_some() || c.not_checked().is_some() {
+            continue;
+        }
+        let Some(printed) = output::read(&c.log_path) else {
+            continue;
+        };
+        // With a failure that was read, a timeout is one line under the list.
+        let listed = c.status == CheckStatus::TimedOut && !c.failures.iter().all(is_unread);
+        if !listed && open_failures(c).all(is_unread) {
+            quotes.insert(&c.name, Quote::of(c, printed, &report.id.0));
+            continue;
+        }
+        if listed {
+            let name = clip(&c.name, MAX_CHECK_CHARS);
+            let after = after_timeout(c, output::still_running(&c.log_path).as_ref());
+            remarks.insert(0, format!("⚠ {name}: timed out{after}"));
+        }
+        if let Some(n) = printed.counted.filter(|n| *n > c.failures.len()) {
+            remarks.push(format!(
+                "⚠ {}: the tool counts {n} failures, preci could read {}. All of them: {}",
+                clip(&c.name, MAX_CHECK_CHARS),
+                c.failures.len(),
+                command::log(&report.id.0, &c.name, None)
+            ));
+        }
+        if let Some(said) = output::unread_error(&printed, &c.failures) {
+            let name = clip(&c.name, MAX_CHECK_CHARS);
+            let said = clip_middle(said.trim(), MAX_FACT_CHARS);
+            remarks.push(format!("⚠ {name} also printed: {said}"));
+        }
+        if !listed && printed.whole && has_all(&printed, c) {
+            short.push((c, printed));
+        }
+    }
+    let read = layout(report, max, &quotes, &remarks);
+    let better: Vec<(&str, Quote)> = short
+        .into_iter()
+        .map(|(c, printed)| (c.name.as_str(), Quote::of(c, printed, &report.id.0)))
+        .filter(|(name, quote)| {
+            let size: usize = quote.lines.iter().map(|(_, l)| 1 + l.chars().count()).sum();
+            read.cut.contains(name) || read.sizes.get(name).is_some_and(|s| size <= *s)
+        })
+        .collect();
+    let (text, cut) = (read.text, read.cut.len());
+    if better.is_empty() {
+        return text;
+    }
+    quotes.extend(better);
+    let quoted = layout(report, max, &quotes, &remarks);
+    // The quote of one check must not push out what another one found.
+    if quoted.cut.len() > cut {
+        return text;
+    }
+    quoted.text
+}
+
+/// Whether the tool printed what its failures are about. With a reporter that preci asked for, it
+/// may have printed only where the report is.
+fn has_all(printed: &Output, c: &CheckResult) -> bool {
+    let text = printed.text();
+    let slashed = text.replace('\\', "/");
+    !c.failures.is_empty()
+        && c.failures.iter().all(|f| {
+            let name = f.test_id.as_deref().and_then(|id| {
+                id.rsplit([':', '/', '›'])
+                    .next()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+            });
+            let start: String = f.message.chars().take(40).collect();
+            let place = f.file.as_deref().and_then(|p| p.rsplit('/').next());
+            text.contains(start.trim())
+                && name.is_none_or(|n| {
+                    // Go prints a test without the package that its report puts before it.
+                    let own = n.rsplit('.').next().filter(|own| !own.is_empty());
+                    text.contains(n)
+                        || own.is_some_and(|n| text.contains(n))
+                        || n == "not formatted"
+                })
+                && place.is_none_or(|p| slashed.contains(p))
+        })
+}
+
+impl Quote {
+    fn of(c: &CheckResult, printed: Output, run: &str) -> Quote {
+        let mut lines = printed.lines;
+        let printed_lines = lines.len();
+        let mut found: BTreeSet<u64> = BTreeSet::new();
+        // An error far above the end. The lines after it say more than those before.
+        let first = lines.first().map_or(0, |(n, _)| *n);
+        for f in open_failures(c).filter(|f| is_unread(f)) {
+            for (n, text) in window_of(f) {
+                if n < first && !text.trim().is_empty() {
+                    lines.push((n, text.to_string()));
+                }
+                found.insert(n);
+            }
+        }
+        // Go's lines are not in the order of its log.
+        if lines.len() > printed_lines {
+            lines.sort_by_key(|(n, _)| *n);
+        }
+        paths_from_repo(&mut lines, c);
+        let timed_out = c.status == CheckStatus::TimedOut;
+        let mut late = String::new();
+        // Where it hung is all there is to go by only when no failure was read from anywhere.
+        let running = output::still_running(&c.log_path).filter(|_| timed_out);
+        if let Some(running) = &running {
+            late = after_timeout(c, Some(running));
+        }
+        if let Some(running) = running.filter(|_| c.failures.iter().all(is_unread)) {
+            // What passed says nothing about where it hangs. What says error stays.
+            let mut left_out = Vec::new();
+            lines.retain(|(n, l)| {
+                let passed = l.starts_with("test ") && l.ends_with(" ... ok")
+                    || l.starts_with("test result: ok.");
+                let kept = !passed && (*n >= running.line || says_error(l));
+                if !kept {
+                    left_out.push(*n);
+                }
+                kept
+            });
+            if let (Some(from), Some(to)) = (left_out.iter().min(), left_out.iter().max()) {
+                let what = count_of(left_out.len(), "line");
+                let read = command::log(run, &c.name, Some((*from, *to)));
+                late.push_str(&format!(", {what} left out ({read})"));
+            }
+        }
+        let count = lines.len();
+        let end = count.saturating_sub(12);
+        let mut order: Vec<usize> = (end..count).rev().collect();
+        order.extend((0..end).rev().filter(|i| found.contains(&lines[*i].0)));
+        order.extend((0..end).rev().filter(|i| !found.contains(&lines[*i].0)));
+        Quote {
+            rank: open_failures(c)
+                .map(|f| novelty_rank(f.novelty))
+                .min()
+                .unwrap_or(novelty_rank(Novelty::Unknown)),
+            tags: tags_of(c),
+            lines,
+            order,
+            whole: printed.whole,
+            timed_out,
+            late,
+        }
+    }
+
+    /// All of it on the line of the check, when it is one line.
+    fn one_line(&self) -> Option<String> {
+        let [(_, line)] = &self.lines[..] else {
+            return None;
+        };
+        let line = line.trim();
+        if !self.whole || self.timed_out || self.tags.contains(' ') {
+            return None;
+        }
+        Some(match self.tags.as_str() {
+            "" => line.to_string(),
+            tag => format!("{tag}  {line}"),
+        })
+    }
+
+    /// What is above the quoted lines.
+    fn title(&self, all: bool) -> String {
+        let late = match self.timed_out {
+            true => format!("timed out{}, ", self.late),
+            false => String::new(),
+        };
+        let what = if all {
+            "its output"
+        } else {
+            "the end of its output"
+        };
+        match self.tags.is_empty() {
+            true => format!("{late}{what}:"),
+            false => format!("{late}{}, {what}:", self.tags),
+        }
+    }
+}
+
+/// `after 25m in tests/a.rs, 3 test programs passed before`, as far as cargo says.
+fn after_timeout(c: &CheckResult, running: Option<&output::Running>) -> String {
+    let mut after = format!(" after {}", about(c.duration_ms));
+    let Some(running) = running else {
+        return after;
+    };
+    let program = clip_path(&running.program, MAX_PATH_CHARS);
+    after.push_str(&format!(" in {program}"));
+    if running.passed > 0 {
+        let programs = count_of(running.passed, "test program");
+        after.push_str(&format!(", {programs} passed before"));
+    }
+    after
+}
+
+/// `25m` or `40s`.
+fn about(ms: u64) -> String {
+    match (ms + 500) / 1000 {
+        s @ 0..60 => format!("{s}s"),
+        s => format!("{}m", (s + 30) / 60),
+    }
+}
+
+/// A tool that ran in a folder of the repo names its files from there. The reader starts at the root
+/// of the repo, so they get the path that preci found for them.
+fn paths_from_repo(lines: &mut [(u64, String)], c: &CheckResult) {
+    let files: BTreeSet<&str> = open_failures(c).filter_map(|f| f.file.as_deref()).collect();
+    for file in files.into_iter().filter(|f| f.contains('/')) {
+        // `packages/a/src/x.ts` as `src/x.ts` or `x.ts`, the longest that the tool wrote.
+        let short = file.match_indices('/').map(|(at, _)| &file[at + 1..]);
+        let in_path = |c: char| c.is_alphanumeric() || "/\\_-.@".contains(c);
+        let find = |line: &str, name: &str| {
+            line.replace('\\', "/")
+                .match_indices(name)
+                .map(|(at, _)| at)
+                .find(|&at| {
+                    !line[..at].ends_with(in_path)
+                        && !line[at + name.len()..]
+                            .starts_with(|c: char| c.is_alphanumeric() || "/\\_-".contains(c))
+                })
+        };
+        if lines
+            .iter()
+            .any(|(_, l)| l.replace('\\', "/").contains(file))
+        {
+            continue;
+        }
+        let Some(name) = short
+            .into_iter()
+            .find(|name| lines.iter().any(|(_, l)| find(l, name).is_some()))
+        else {
+            continue;
+        };
+        for (_, line) in lines.iter_mut() {
+            if let Some(at) = find(line, name) {
+                line.replace_range(at..at + name.len(), file);
+            }
+        }
+    }
+}
+
+/// `NEW`, or with more than one label each with its tests: `NEW adds; BASE-FAILING rounds cents`.
+fn tags_of(c: &CheckResult) -> String {
+    let mut by: BTreeMap<u8, (&'static str, Vec<&str>)> = BTreeMap::new();
+    for f in open_failures(c) {
+        let name = f.test_id.as_deref().unwrap_or(first_line(&f.message));
+        let entry = by.entry(novelty_rank(f.novelty));
+        entry
+            .or_insert((tag(f.novelty).trim(), Vec::new()))
+            .1
+            .push(name);
+    }
+    if by.len() == 1 {
+        return by
+            .into_values()
+            .next()
+            .map_or(String::new(), |(t, _)| t.to_string());
+    }
+    let parts: Vec<String> = by
+        .into_values()
+        .map(|(tag, mut names)| {
+            names.dedup();
+            let more = match names.len() {
+                0..=3 => String::new(),
+                n => format!(" and {} more", n - 3),
+            };
+            let names: Vec<String> = names.iter().take(3).map(|n| clip(n, 60)).collect();
+            let tag = if tag.is_empty() { "not known" } else { tag };
+            format!("{tag} {}{more}", names.join(", "))
+        })
+        .collect();
+    parts.join("; ")
+}
+
+/// What of `report` may leave this computer. The names of eval cases, and the reason in words, can
+/// quote prompts. Of a failure it has the first line only: values can be anything. A linter quotes
+/// names from the code, so whatever a lint check says is not in it: of its findings the rule and the
+/// place are left, also when preci couldn't read them.
+pub fn for_sending(report: &RunReport) -> RunReport {
     let mut report = report.clone();
     for eval in report.checks.iter_mut().filter_map(|c| c.eval.as_mut()) {
         eval.worst.clear();
         eval.why.clear();
     }
-    render_agent(&report)
+    for f in report.checks.iter_mut().flat_map(|c| &mut c.failures) {
+        // Under the place of a compiler error is a line of code.
+        let detail = compiler_block(f).map(|(at, _)| format!("--> {at}"));
+        if f.kind == CheckKind::Lint {
+            f.message = match f.test_id {
+                Some(_) => String::new(),
+                None => "a finding without a rule".to_string(),
+            };
+        }
+        f.detail = detail;
+    }
+    report
+}
+
+/// [`render_agent`] for [`for_sending`].
+pub fn render_for_sending(report: &RunReport) -> String {
+    render_agent(&for_sending(report))
 }
 
 /// [`render_agent`] in at most `max` characters, for a caller that adds its own lines.
 pub fn render_agent_within(report: &RunReport, max: usize) -> String {
+    let mut quotes = HashMap::new();
+    for c in &report.checks {
+        let mut open = open_failures(c).peekable();
+        if open.peek().is_some() && open.all(is_unread) {
+            // Without the log, what the failures have of it.
+            let lines = open_failures(c).flat_map(window_of);
+            let lines: BTreeMap<u64, &str> = lines.collect();
+            let lines = lines.into_iter().map(|(n, l)| (n, l.to_string())).collect();
+            let printed = Output {
+                lines,
+                whole: false,
+                counted: None,
+            };
+            quotes.insert(c.name.as_str(), Quote::of(c, printed, &report.id.0));
+        }
+    }
+    layout(report, max, &quotes, &[]).text
+}
+
+struct Laid<'a> {
+    text: String,
+    /// How many characters each check takes below its header, with the last line when it is the only
+    /// one that says something.
+    sizes: HashMap<&'a str, usize>,
+    /// Checks of which something was left out.
+    cut: HashSet<&'a str>,
+}
+
+fn layout<'a>(
+    report: &'a RunReport,
+    max: usize,
+    quotes: &'a HashMap<&'a str, Quote>,
+    said: &[String],
+) -> Laid<'a> {
     let id = report.id.0.as_str();
     let checks = report.checks_summary();
     let failed = report
@@ -133,11 +518,15 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
 
     let remarks = remark_lines(report);
     let mut not_run = not_run_lines(report);
+    not_run.splice(0..0, said.iter().cloned());
 
     let mut units: Vec<Unit> = report
         .checks
         .iter()
-        .flat_map(|c| units_for(c, report))
+        .flat_map(|c| match quotes.get(c.name.as_str()) {
+            Some(quote) => vec![quote_unit(c, quote)],
+            None => units_for(c, report),
+        })
         .collect();
 
     let left = skipped_line(report);
@@ -151,7 +540,11 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         && not_run.is_empty()
     {
         let one = format!("preci {ok} {checks} (run {id}, {secs}s)");
-        return with_room(one, left, max);
+        return Laid {
+            text: with_room(one, left, max),
+            sizes: HashMap::new(),
+            cut: HashSet::new(),
+        };
     }
     // Stable: within a rank, checks keep their order.
     units.sort_by_key(|u| u.rank);
@@ -206,27 +599,22 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         advised = true;
     }
 
-    // Render every unit once, with the label column decided by its neighbour in the sorted order.
     let width = units
         .iter()
         .map(|u| u.label.chars().count() + 1)
         .max()
         .unwrap_or(0)
         .max(6);
-    let mut texts: Vec<String> = Vec::with_capacity(units.len());
-    for (i, u) in units.iter().enumerate() {
-        let same = i > 0 && units[i - 1].check == u.check;
-        let label = if same { "" } else { u.label.as_str() };
-        let mut text = format!("{label:<width$}✗ {}", u.body);
-        for e in &u.extra {
-            text.push('\n');
-            text.push_str(&format!("{:<w$}{e}", "", w = width + 2));
-        }
-        texts.push(text);
-    }
+    let indent = width + 2;
+    // A unit without its label, which is as wide in every case.
+    let size = |u: &Unit| {
+        let extra: usize = u.extra.iter().map(|e| 1 + indent + e.chars().count()).sum();
+        indent + u.body.chars().count() + extra
+    };
 
-    // Keep as many whole failures as fit, dropping from the end. One backwards pass over the
-    // character counts; the output is built once.
+    // Keep as many whole failures as fit, dropping from the end of `order`. One backwards pass over
+    // the character counts; the output is built once.
+    let order = keeping_order(&units);
     let n = units.len();
     let head_len = header.chars().count()
         + changed.as_ref().map_or(0, |c| 1 + c.chars().count())
@@ -236,7 +624,10 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
             .sum::<usize>()
         + not_run.iter().map(|l| 1 + l.chars().count()).sum::<usize>()
         + guard.as_ref().map_or(0, |g| 1 + g.chars().count());
-    let (mut head_len, last) = (head_len, footer_line(report, &units, 0, n).chars().count());
+    let (mut head_len, last) = (
+        head_len,
+        footer_line(report, &units, &order, 0, n).chars().count(),
+    );
     // Only with everything at its longest: the list of what is off goes first.
     while head_len + 2 + last > max
         && let Some(line) = not_run.pop()
@@ -247,55 +638,273 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
     let spare = max.saturating_sub(head_len + 2 + last);
     let remarks = fit(remarks, spare);
     let head_len = head_len + remarks.iter().map(|r| 1 + r.chars().count()).sum::<usize>();
-    let mut used: usize = texts.iter().map(|t| 1 + t.chars().count()).sum();
+    let mut used: usize = units.iter().map(|u| 1 + size(u)).sum();
     let mut dropped = 0usize;
     let mut keep = n;
     loop {
-        let footer = footer_line(report, &units, keep, dropped);
-        // head + units + "\n" + footer
-        if head_len + used + 1 + footer.chars().count() <= max || keep == 0 {
+        // head + units + "\n" + footer. The footer is made only when it could fit.
+        let fits = head_len + used < max && {
+            let footer = footer_line(report, &units, &order, keep, dropped);
+            head_len + used + 1 + footer.chars().count() <= max
+        };
+        if fits || keep == 0 {
             break;
         }
         keep -= 1;
-        used -= 1 + texts[keep].chars().count();
-        dropped += units[keep].count;
+        let last = &units[order[keep]];
+        used -= 1 + size(last);
+        dropped += last.count;
+    }
+    let mut footer = footer_line(report, &units, &order, keep, dropped);
+    let mut kept: Vec<usize> = order[..keep].to_vec();
+    kept.sort_unstable();
+
+    // One check, and all it printed: then its name goes into the first line, and there is nothing
+    // more to read. Unless preci knows a command that repairs it.
+    let only_quote = match &units[..] {
+        [
+            Unit {
+                more: More::Quote(q),
+                ..
+            },
+        ] if q.whole && keep == 1 && remarks.is_empty() && fix_command(report).is_none() => {
+            let size: usize = q.lines.iter().map(|(_, l)| 1 + l.chars().count()).sum();
+            (head_len + used + size + 40 <= max).then_some(*q)
+        }
+        _ => None,
+    };
+    let mut header = header;
+    if let Some(quote) = only_quote {
+        if quote.one_line().is_none() {
+            let title = quote.title(true);
+            // A second line of the head is a sentence that stays whole: the decision about the push.
+            let gap = if header.contains('\n') { "\n" } else { ". " };
+            header.push_str(&format!("{gap}{}: {title}", units[0].label));
+        }
+        footer.clear();
     }
 
-    let mut out = String::with_capacity(used + head_len + 200);
-    out.push_str(&header);
-    if let Some(c) = &changed {
+    let spare = max.saturating_sub(head_len + used + 1 + footer.chars().count());
+    let shown = fill(&mut units, &kept, indent, spare);
+
+    let mut sizes: HashMap<&str, usize> = HashMap::new();
+    let mut cut: HashSet<&str> = HashSet::new();
+    let mut out = header;
+    let mut add = |line: &str| {
         out.push('\n');
-        out.push_str(c);
-    }
+        out.push_str(line);
+    };
+    changed.iter().for_each(|c| add(c));
     // Approved flags are part of the guard section, which comes first. They are counted in
     // `head_len` above, so they take budget before any failure does.
-    for a in &approved {
-        out.push('\n');
-        out.push_str(a);
+    approved.iter().for_each(|a| add(a));
+    guard.iter().for_each(|g| add(g));
+    for (at, &i) in kept.iter().enumerate() {
+        let u = &units[i];
+        let mut text = String::new();
+        let one_line = match &u.more {
+            More::Quote(q) if shown[at].complete => q.one_line(),
+            _ => None,
+        };
+        if let Some(line) = &one_line {
+            text = format!("{:<width$}✗ {line}", u.label);
+        } else if only_quote.is_none() {
+            let same = at > 0 && units[kept[at - 1]].check == u.check;
+            let label = if same { "" } else { u.label.as_str() };
+            let body = match &u.more {
+                More::Quote(q) => q.title(q.whole && shown[at].complete),
+                _ => u.body.clone(),
+            };
+            text = format!("{label:<width$}✗ {body}");
+        }
+        // Under the title of a list, and under all that is quoted.
+        let quoted = matches!(u.more, More::Quote(_));
+        if !quoted {
+            for e in &u.extra {
+                text.push_str(&format!("\n{:<indent$}{e}", ""));
+            }
+        }
+        for line in shown[at].lines.iter().filter(|_| one_line.is_none()) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            match u.more {
+                More::Quote(_) => text.push_str(line),
+                _ => text.push_str(&format!("{:<indent$}{line}", "")),
+            }
+        }
+        if quoted {
+            for e in &u.extra {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("{:<indent$}{e}", ""));
+            }
+        }
+        *sizes.entry(u.check).or_default() += 1 + text.chars().count();
+        if !shown[at].complete {
+            cut.insert(u.check);
+        }
+        add(&text);
     }
-    if let Some(g) = &guard {
-        out.push('\n');
-        out.push_str(g);
-    }
-    for t in texts.iter().take(keep) {
-        out.push('\n');
-        out.push_str(t);
-    }
+    cut.extend(order[keep..].iter().map(|i| units[*i].check));
     for r in remarks.iter().chain(&not_run) {
-        out.push('\n');
-        out.push_str(r);
+        add(r);
     }
-    let footer = footer_line(report, &units, keep, dropped);
     // Only in room that nothing else wants.
-    let taken = out.chars().count() + 1 + footer.chars().count();
+    let under = match footer.is_empty() {
+        true => 0,
+        false => 1 + footer.chars().count(),
+    };
+    let taken = out.chars().count() + under;
     if let Some(line) = left.filter(|line| taken + 1 + line.chars().count() <= max) {
         out.push('\n');
         out.push_str(&line);
     }
-    out.push('\n');
-    out.push_str(&footer);
-    // The header, guard line and footer are all bounded, so this only guards against surprises.
-    clip(&out, max)
+    if !footer.is_empty() {
+        out.push('\n');
+        out.push_str(&footer);
+    }
+    if sizes.len() == 1 && cut.is_empty() {
+        for size in sizes.values_mut() {
+            *size += 1 + footer.chars().count();
+        }
+    }
+    Laid {
+        // The header, guard line and footer are all bounded, so this only guards against surprises.
+        text: clip(&out, max),
+        sizes,
+        cut,
+    }
+}
+
+/// The units in the order in which they get room: by rank, and within one the first failure of each
+/// file, then the second of each. One broken helper can fail every test of a file, and the failures
+/// of another file would not be seen for it.
+fn keeping_order(units: &[Unit]) -> Vec<usize> {
+    let mut seen: HashMap<(u8, &str, &str), usize> = HashMap::new();
+    let mut order: Vec<(u8, usize, usize)> = units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let nth = match u.file {
+                Some(file) => {
+                    let n = seen.entry((u.rank, u.check, file)).or_default();
+                    *n += 1;
+                    *n - 1
+                }
+                None => 0,
+            };
+            (u.rank, nth, i)
+        })
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// The lines a unit got beside its first ones.
+struct Shown {
+    lines: Vec<String>,
+    /// There was room for all of them.
+    complete: bool,
+}
+
+/// Shares `spare` characters between the units: the messages in full first, then line by line.
+fn fill(units: &mut [Unit], kept: &[usize], indent: usize, mut spare: usize) -> Vec<Shown> {
+    for &i in kept {
+        let u = &mut units[i];
+        let Some(full) = u.full.take() else { continue };
+        let longer = full.chars().count() - u.extra[0].chars().count();
+        if longer <= spare {
+            spare -= longer;
+            u.extra[0] = full;
+        }
+    }
+    struct Open<'q> {
+        lines: Vec<String>,
+        quote: Option<&'q Quote>,
+        taken: usize,
+        closed: bool,
+    }
+    let mut open: Vec<Open> = kept
+        .iter()
+        .map(|&i| {
+            let (lines, quote) = match &units[i].more {
+                More::Nothing => (Vec::new(), None),
+                More::Of(f) => (facts(f), None),
+                More::Lines(lines) => (lines.clone(), None),
+                More::Quote(q) => (Vec::new(), Some(*q)),
+            };
+            let lines = lines
+                .iter()
+                .map(|l| clip_middle(l, MAX_FACT_CHARS))
+                .collect();
+            Open {
+                lines,
+                quote,
+                taken: 0,
+                closed: false,
+            }
+        })
+        .collect();
+    loop {
+        let mut any = false;
+        for o in open.iter_mut().filter(|o| !o.closed) {
+            // The lines of a log are worth less each.
+            let (turns, total) = o.quote.map_or((1, o.lines.len()), |q| (4, q.order.len()));
+            for _ in 0..turns {
+                let cost = match o.quote {
+                    _ if o.taken == total => None,
+                    // 2 for the mark of a gap.
+                    Some(q) => {
+                        let line = q.order[o.taken];
+                        let gap = !(q.order[..o.taken].contains(&(line + 1)) || o.taken == 0);
+                        Some(1 + q.lines[line].1.chars().count() + 2 * usize::from(gap))
+                    }
+                    None => Some(1 + indent + o.lines[o.taken].chars().count()),
+                };
+                match cost.filter(|c| *c <= spare) {
+                    Some(cost) => {
+                        spare -= cost;
+                        o.taken += 1;
+                        any = true;
+                    }
+                    None => {
+                        o.closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    open.into_iter()
+        .map(|mut o| {
+            let Some(q) = o.quote else {
+                let complete = o.taken == o.lines.len();
+                o.lines.truncate(o.taken);
+                return Shown {
+                    lines: o.lines,
+                    complete,
+                };
+            };
+            let mut taken = q.order[..o.taken].to_vec();
+            taken.sort_unstable();
+            let mut lines = Vec::new();
+            for (n, &i) in taken.iter().enumerate() {
+                if n > 0 && taken[n - 1] + 1 != i {
+                    lines.push("…".to_string());
+                }
+                lines.push(q.lines[i].1.clone());
+            }
+            Shown {
+                lines,
+                complete: o.taken == q.order.len(),
+            }
+        })
+        .collect()
 }
 
 /// What was skipped: after `--all` or `--only` each check with its reason, else how many `paths`
@@ -458,10 +1067,20 @@ fn unit_command(u: &Unit, id: &str) -> String {
     } else if u.short {
         format!("preci explain {id}")
     } else if u.not_started {
-        command::rerun(&u.check)
+        command::rerun(u.check)
     } else {
-        command::log(id, &u.check, u.log_lines)
+        command::log(id, u.check, u.log_lines)
     }
+}
+
+/// Whether a passed check has failures from a run before the one that passed.
+pub(crate) fn passed_on_a_second_try(c: &CheckResult) -> bool {
+    let excused = |f: &Failure| {
+        f.test_id
+            .as_ref()
+            .is_some_and(|id| c.quarantined.contains(id))
+    };
+    c.status == CheckStatus::Passed && !c.failures.iter().all(excused)
 }
 
 /// `quarantined, passing check`, `eval that could not tell` and a pass on the second try: what a
@@ -488,6 +1107,11 @@ fn remark_lines(report: &RunReport) -> Vec<String> {
                 c.quarantined.len(),
                 plural(c.quarantined.len(), "failure", "failures"),
                 clip(first, MAX_TITLE_CHARS),
+            ));
+        }
+        if passed_on_a_second_try(c) {
+            lines.push(format!(
+                "{name} ✓ passed on a second try: what follows failed only in the first"
             ));
         }
         if let Some((tag, what)) = c.eval.as_ref().and_then(eval_reservation) {
@@ -651,21 +1275,33 @@ pub(crate) fn fix_command(report: &RunReport) -> Option<String> {
     }
 }
 
-fn footer_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) -> String {
-    let more = more_line(report, units, keep, dropped);
+fn footer_line(
+    report: &RunReport,
+    units: &[Unit],
+    order: &[usize],
+    keep: usize,
+    dropped: usize,
+) -> String {
+    let more = more_line(report, units, order, keep, dropped);
     match fix_command(report) {
         Some(fix) => format!("next: {fix}   |  {more}"),
         None => more,
     }
 }
 
-fn more_line(report: &RunReport, units: &[Unit], keep: usize, dropped: usize) -> String {
+fn more_line(
+    report: &RunReport,
+    units: &[Unit],
+    order: &[usize],
+    keep: usize,
+    dropped: usize,
+) -> String {
     let id = report.id.0.as_str();
-    if keep < units.len() {
+    if let Some(&first) = order.get(keep) {
         let noun = plural(dropped, "failure", "failures");
         return format!(
             "… {dropped} more {noun}: {}",
-            unit_command(&units[keep], id)
+            unit_command(&units[first], id)
         );
     }
     match units.first() {
@@ -839,15 +1475,86 @@ fn search_query(f: &Failure) -> String {
     clip(&command::search_words(&words.join(" ")), 40)
 }
 
-fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
+/// A check shown by its own output.
+fn quote_unit<'a>(c: &'a CheckResult, quote: &'a Quote) -> Unit<'a> {
     let label = clip(&c.name, MAX_CHECK_CHARS);
-    let mut units: Vec<Unit> = Vec::new();
+    // `preci log` prints 200 lines at most, and the end is what counts.
+    let last = quote.lines.last().map_or(1, |(n, _)| *n);
+    Unit {
+        rank: quote.rank,
+        check: &c.name,
+        file: None,
+        label,
+        // The longer of the two.
+        body: quote.title(false),
+        extra: about_the_run(c),
+        full: None,
+        more: More::Quote(quote),
+        count: 1,
+        query: String::new(),
+        log_lines: Some((last.saturating_sub(199).max(1), last)),
+        not_started: false,
+        short: false,
+    }
+}
+
+/// More failures of one check than this never fit into an answer: each takes a line.
+const MAX_UNITS: usize = 2000;
+
+/// For a check with very many failures, which of them can get room, by the rule of
+/// [`keeping_order`]. `None` when all can.
+fn first_to_show(c: &CheckResult) -> Option<Vec<bool>> {
+    if c.failures.len() <= MAX_UNITS {
+        return None;
+    }
+    let mut seen: HashMap<(u8, &str), usize> = HashMap::new();
+    let mut order: Vec<(u8, usize, usize)> = Vec::new();
+    for (at, f) in open_failures(c).enumerate() {
+        let rank = novelty_rank(f.novelty);
+        let nth = f.file.as_deref().map_or(0, |file| {
+            let n = seen.entry((rank, file)).or_default();
+            *n += 1;
+            *n - 1
+        });
+        order.push((rank, nth, at));
+    }
+    let mut first = vec![false; order.len()];
+    order.sort_unstable();
+    for (_, _, at) in order.iter().take(MAX_UNITS) {
+        first[*at] = true;
+    }
+    Some(first)
+}
+
+/// A failure that is only counted.
+fn counted_unit<'a>(c: &'a CheckResult, f: &'a Failure) -> Unit<'a> {
+    Unit {
+        rank: novelty_rank(f.novelty),
+        check: &c.name,
+        file: f.file.as_deref(),
+        label: String::new(),
+        body: String::new(),
+        extra: Vec::new(),
+        full: None,
+        more: More::Nothing,
+        count: 1,
+        query: String::new(),
+        log_lines: f.log_lines,
+        not_started: false,
+        short: false,
+    }
+}
+
+fn units_for<'a>(c: &'a CheckResult, report: &RunReport) -> Vec<Unit<'a>> {
+    let label = clip(&c.name, MAX_CHECK_CHARS);
+    let mut units: Vec<Unit<'a>> = Vec::new();
     // Lint failures with the same rule in the same file become one unit.
     let mut merged: Vec<LintGroup> = Vec::new();
     let mut index: HashMap<(String, Option<String>, u8), usize> = HashMap::new();
-    for f in open_failures(c) {
+    let first = first_to_show(c);
+    for (at, f) in open_failures(c).enumerate() {
         // A compiler error shows its own line of source, so it is not merged with others.
-        if f.kind == CheckKind::Lint && compiler_block(f).is_none() {
+        if f.kind == CheckKind::Lint && compiler_block(f).is_none() && !is_unread(f) {
             let rule = f
                 .test_id
                 .clone()
@@ -864,11 +1571,20 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
                         lines: Vec::new(),
                         with_line: 0,
                         count: 0,
+                        messages: Vec::new(),
                     });
                     merged.len() - 1
                 });
             let g = &mut merged[slot];
             g.count += 1;
+            let said = first_line(&f.message);
+            if g.messages.len() < MAX_LINT_MESSAGES
+                && !said.is_empty()
+                && said != g.rule
+                && !g.messages.iter().any(|(_, m)| m == said)
+            {
+                g.messages.push((f.line, said.to_string()));
+            }
             if let Some(l) = f.line {
                 g.with_line += 1;
                 if g.lines.len() < MAX_LINES_LISTED {
@@ -877,7 +1593,10 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
             }
             continue;
         }
-        units.push(failure_unit(c, &label, f, report));
+        units.push(match first.as_ref().is_none_or(|first| first[at]) {
+            true => failure_unit(c, &label, f, report),
+            false => counted_unit(c, f),
+        });
     }
     for g in merged {
         let mut body = tag(g.novelty).to_string();
@@ -899,10 +1618,22 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
         }
         units.push(Unit {
             rank: g.rank,
-            check: c.name.clone(),
+            check: &c.name,
+            file: None,
             label: label.clone(),
             body,
             extra: Vec::new(),
+            full: None,
+            more: More::Lines(match &g.messages[..] {
+                [(_, said)] => vec![said.clone()],
+                many => many
+                    .iter()
+                    .map(|(line, said)| match line {
+                        Some(line) => format!("{line}: {said}"),
+                        None => said.clone(),
+                    })
+                    .collect(),
+            }),
             count: g.count,
             query: clip(&command::search_words(&g.rule), 40),
             log_lines: None,
@@ -920,10 +1651,13 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
         extra.extend(crate::shortage::advice(c, report));
         units.push(Unit {
             rank: novelty_rank(Novelty::Unknown),
-            check: c.name.clone(),
+            check: &c.name,
+            file: None,
             label,
             body: clip(&crate::shortage::what(short), MAX_SHORTAGE_CHARS),
             extra,
+            full: None,
+            more: More::Nothing,
             count: 1,
             query: String::new(),
             log_lines: None,
@@ -940,10 +1674,13 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
         };
         units.push(Unit {
             rank: novelty_rank(novelty),
-            check: c.name.clone(),
+            check: &c.name,
+            file: None,
             label,
             body: clip(&format!("{lead}: {}", why.reason), MAX_NOT_STARTED_CHARS),
             extra: vec![clip(&format!("{}.", why.fix), MAX_NOT_STARTED_CHARS)],
+            full: None,
+            more: More::Nothing,
             count: 1,
             query: String::new(),
             log_lines: None,
@@ -955,7 +1692,8 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
         let worst = eval.worst.first();
         units.push(Unit {
             rank: novelty_rank(Novelty::New),
-            check: c.name.clone(),
+            check: &c.name,
+            file: None,
             label,
             body: clip(&format!("{tag}{}", eval_finding(eval)), MAX_EVAL_CHARS),
             extra: worst
@@ -967,6 +1705,8 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
                 })
                 .into_iter()
                 .collect(),
+            full: None,
+            more: More::Nothing,
             count: 1,
             query: String::new(),
             log_lines: None,
@@ -985,10 +1725,13 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
         if let Some(body) = body {
             units.push(Unit {
                 rank: novelty_rank(Novelty::Unknown),
-                check: c.name.clone(),
+                check: &c.name,
+                file: None,
                 label,
                 body,
                 extra: Vec::new(),
+                full: None,
+                more: More::Nothing,
                 count: 1,
                 query: clip(&command::search_words(&c.name), 40),
                 log_lines: None,
@@ -997,23 +1740,34 @@ fn units_for(c: &CheckResult, report: &RunReport) -> Vec<Unit> {
             });
         }
     }
-    if let (Some(hint), Some(first)) = (crate::shortage::hint(c), units.first_mut()) {
-        first.extra.push(clip(hint, MAX_SHORTAGE_CHARS));
-    }
-    if let (Some(host), Some(first)) = (&c.ran_on, units.first_mut()) {
-        let host = clip(host, MAX_HOST_CHARS);
-        first.extra.push(format!("on the build host {host}"));
+    if let Some(first) = units.first_mut() {
+        first.extra.extend(about_the_run(c));
     }
     units
 }
 
-fn failure_unit(c: &CheckResult, label: &str, f: &Failure, report: &RunReport) -> Unit {
+/// What preci knows about how the check ran, whether its failures are listed or quoted.
+fn about_the_run(c: &CheckResult) -> Vec<String> {
+    let hint = crate::shortage::hint(c).map(|hint| clip(hint, MAX_SHORTAGE_CHARS));
+    let host = c.ran_on.as_ref();
+    let host = host.map(|host| format!("on the build host {}", clip(host, MAX_HOST_CHARS)));
+    hint.into_iter().chain(host).collect()
+}
+
+fn failure_unit<'a>(
+    c: &'a CheckResult,
+    label: &str,
+    f: &'a Failure,
+    report: &RunReport,
+) -> Unit<'a> {
     let title = match &f.test_id {
         Some(id) => id.clone(),
         None => first_line(&f.message).to_string(),
     };
     let mut body = format!("{}{}", tag(f.novelty), clip(&title, MAX_TITLE_CHARS));
     let mut extra = Vec::new();
+    let mut full = None;
+    let mut more = More::Nothing;
     match f.novelty {
         Novelty::BaseFailing => {
             body.push_str(&format!("  (also fails on {})", base_name(report)));
@@ -1032,17 +1786,28 @@ fn failure_unit(c: &CheckResult, label: &str, f: &Failure, report: &RunReport) -
             if f.test_id.is_some() {
                 let msg = first_line(&f.message);
                 if !msg.is_empty() {
-                    extra.push(clip(msg, MAX_TITLE_CHARS + 10));
+                    let short = clip_middle(msg, MAX_SHORT_MESSAGE_CHARS);
+                    full = extra
+                        .is_empty()
+                        .then(|| clip_middle(msg, MAX_MESSAGE_CHARS))
+                        .filter(|m| *m != short);
+                    extra.push(short);
                 }
+            }
+            if block.is_none() {
+                more = More::Of(f);
             }
         }
     }
     Unit {
         rank: novelty_rank(f.novelty),
-        check: c.name.clone(),
+        check: &c.name,
+        file: f.file.as_deref(),
         label: label.to_string(),
         body,
         extra,
+        full,
+        more,
         count: 1,
         query: search_query(f),
         log_lines: f.log_lines,

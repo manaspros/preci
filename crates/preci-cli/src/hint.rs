@@ -6,6 +6,8 @@
 
 use std::fmt::Display;
 
+use preci_core::git::with_next_step;
+
 pub(crate) const WRITABLE: &str = "Check that the folder is writable, then run `preci doctor`";
 
 /// A converter for `map_err`: `what` names the step that failed, `hint` is the next command.
@@ -14,7 +16,11 @@ pub(crate) fn hinted<E: Display>(
     hint: &'static str,
 ) -> impl FnOnce(E) -> anyhow::Error {
     let what = what.into();
-    move |cause| anyhow::anyhow!("{what}: {cause:#}. {hint}")
+    move |cause| {
+        // The cause can name a better command itself.
+        let text = with_next_step(&format!("{what}: {cause:#}"), hint);
+        anyhow::anyhow!("{}", text.trim_end_matches('.'))
+    }
 }
 
 #[cfg(test)]

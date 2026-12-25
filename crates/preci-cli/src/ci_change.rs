@@ -89,8 +89,8 @@ fn is_central(repo: &Repo, base: &str) -> bool {
 
 /// An error when the push would replace a good `.preci.yml` with one that can't be read.
 pub(crate) fn no_mistake(repo: &Repo) -> anyhow::Result<()> {
-    if crate::resolve::has_approved(repo)
-        && let Some(text) = repo.show("HEAD", REPO_CONFIG)?
+    if crate::resolve::has_approved(repo)?
+        && let Some(text) = crate::resolve::config_at(repo, Some("HEAD"))?
     {
         parse_config(&text)?;
     }
@@ -160,7 +160,7 @@ impl Change {
                 "`{branch}` has no .preci.yml yet, so the one of this push was used; it counts for everyone once its pull request is merged"
             ));
         }
-        crate::resolve::has_approved(repo).then(|| {
+        crate::resolve::has_approved(repo).ok()?.then(|| {
             format!(
                 "this push also changes CI files ({}): the checks that ran are the approved ones from `{branch}`, without that change, which counts once its pull request is merged; to send it on its own, run `preci propose`",
                 self.files()

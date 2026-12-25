@@ -29,7 +29,7 @@ use serde_norway::Value;
 use crate::condition::{Runs, runs};
 use crate::{
     DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
-    package, slugify, verdict,
+    package, read_optional, slugify, verdict,
 };
 
 pub mod hosted;
@@ -208,21 +208,25 @@ impl Outer {
 
 pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let dir = root.join(".github").join("workflows");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    if !dir.is_dir() && !dir.is_symlink() {
         return Ok(vec![]);
+    }
+    let unreadable = |source| DiscoverError::Io {
+        path: ".github/workflows".to_string(),
+        source,
     };
+    let entries = std::fs::read_dir(&dir).map_err(unreadable)?;
+    let entries: Vec<_> = entries.collect::<Result<_, _>>().map_err(unreadable)?;
     let names = entries
-        .filter_map(Result::ok)
+        .into_iter()
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"));
     let mut files = BTreeMap::new();
     for file in names {
-        let text =
-            std::fs::read_to_string(dir.join(&file)).map_err(|source| DiscoverError::Io {
-                path: format!(".github/workflows/{file}"),
-                source,
-            })?;
+        let Some(text) = read_optional(root, &format!(".github/workflows/{file}"))? else {
+            continue;
+        };
         files.insert(file, text);
     }
     of_files(root, &files)

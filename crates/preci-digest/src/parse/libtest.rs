@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Cx, Report, to_u32};
+use super::{Cx, Report, TestRun, to_u32};
 
 /// `thread 'tests::adds' (68696) panicked at src\lib.rs:15:9:`; the thread id is newer rustc.
 static PANIC: LazyLock<Regex> =
@@ -16,6 +16,7 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
     let text = std::str::from_utf8(body).ok()?;
     let mut failures = Vec::new();
     let mut tests_run: u32 = 0;
+    let mut tests = Vec::new();
     let mut saw_event = false;
 
     for line in text.lines() {
@@ -33,12 +34,23 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
         if kind != "test" {
             continue;
         }
+        let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+        let mut ran = |failed: bool| {
+            tests.push(TestRun {
+                name: name.to_string(),
+                failed: failed.then(|| name.to_string()),
+                ..TestRun::default()
+            });
+        };
         match v.get("event").and_then(Value::as_str) {
-            Some("ok") => tests_run += 1,
+            Some("ok") => {
+                tests_run += 1;
+                ran(false);
+            }
             // `timeout` is no result: it says after a minute that the test is still running.
             Some("failed") => {
                 tests_run += 1;
-                let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+                ran(true);
                 let stdout = v.get("stdout").and_then(Value::as_str).unwrap_or("");
                 failures.push(failure(cx, name, stdout));
             }
@@ -48,6 +60,8 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
     saw_event.then_some(Report {
         failures,
         tests_run: Some(tests_run),
+        tests,
+        ..Report::default()
     })
 }
 

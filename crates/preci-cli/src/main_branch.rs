@@ -20,7 +20,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use preci_client::state::{Saved, read_json};
-use preci_core::git::{Repo, is_object_id};
+use preci_core::git::{self, Repo, is_object_id};
 use preci_core::hash::canonical_hash;
 use preci_core::lock::LockFile;
 use preci_core::paths::PreciPaths;
@@ -172,18 +172,23 @@ struct Remotes {
 }
 
 impl Remotes {
+    /// For where no addresses, when git can't give them, only mean that nobody is asked.
     fn of(repo: &Repo) -> Remotes {
-        let mut ask = repo.command();
-        ask.args(["config", "-z", "--get-regexp"]);
-        let out = ask
-            .arg(r"^(remote\..*\.(push)?url|url\..*\.(push)?insteadof)$")
-            .output();
-        let text = out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+        Remotes::read(repo).unwrap_or_else(|_| Remotes::from(""))
+    }
+
+    fn read(repo: &Repo) -> git::Result<Remotes> {
+        let pattern = r"^(remote\..*\.(push)?url|url\..*\.(push)?insteadof)$";
+        let text = repo.git_if_any(&["config", "-z", "--get-regexp", pattern])?;
+        Ok(Remotes::from(&text.unwrap_or_default()))
+    }
+
+    fn from(text: &str) -> Remotes {
         let mut found = Remotes {
             urls: BTreeMap::new(),
             instead: Vec::new(),
         };
-        for entry in text.unwrap_or_default().split('\0') {
+        for entry in text.split('\0') {
             let Some((key, value)) = entry.split_once('\n') else {
                 continue;
             };
@@ -692,9 +697,9 @@ pub(crate) fn look_patiently(repo: &Repo) {
 // ---- what is known -----------------------------------------------------------------------------
 
 /// The default branch by the last look, without asking anyone.
-pub(crate) fn known(repo: &Repo) -> Known {
+pub(crate) fn known(repo: &Repo) -> git::Result<Known> {
     let state = load(&dir_of(repo));
-    let own = repo.default_branch().ok().flatten();
+    let own = repo.default_branch()?;
     let mut known = Known {
         branch: own.clone(),
         own: own.clone(),
@@ -703,9 +708,9 @@ pub(crate) fn known(repo: &Repo) -> Known {
         renamed: false,
     };
     let Some(own) = own.filter(|_| !state.branch.is_empty()) else {
-        return known;
+        return Ok(known);
     };
-    if let Ok(here) = Here::with(own, Remotes::of(repo), &state)
+    if let Ok(here) = Here::with(own, Remotes::read(repo)?, &state)
         && here.is_in(&state)
     {
         let name = here.branch.split_once('/').map(|(_, name)| name);
@@ -714,7 +719,7 @@ pub(crate) fn known(repo: &Repo) -> Known {
         known.tip = state.tip;
         known.local = state.local;
     }
-    known
+    Ok(known)
 }
 
 /// What a result has to say about the default branch: that it could not be asked, and that it has

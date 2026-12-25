@@ -82,7 +82,7 @@ the repo gets the shared checks:
 - preci reads the default branch of the central repo with your own git access. It looks at a run, at
   most every five minutes.
 - The first time, preci shows which repo it is and which commands it would run. A person agrees once
-  per computer, in a terminal, with `preci approve policy`. That holds for all repos that share these checks. New
+  per computer, [in Claude Code or in a terminal](../agents/saying-yes.md). That holds for all repos that share these checks. New
   commands are asked about again. Until then
   [nothing runs](../concepts.md#new-commands).
 - Without a network, or without access, the last copy is used, and the run says how old it is. If
@@ -155,8 +155,8 @@ system, so read the rules first: [Stop paying twice](../guides/ci-cost.md#stop-p
 
 1. [Install preci](install.md).
 2. Run `preci` in each repo. The git hook is per repo.
-3. With shared checks: once the change that adds them is merged, pull it, run `preci approve policy` in one of the repos,
-   read the commands, and type the code. The other repos with the same shared checks need no second approval.
+3. With shared checks: once the change that adds them is merged, pull it and let your agent run the checks in one of the
+   repos. Read the commands that it shows and [say yes](../agents/saying-yes.md). The other repos with the same shared checks need no second approval.
 
 Someone who does nothing pushes as before. Then only your hosted workflow checks the push. It doesn't know the shared
 checks, so keep the ones that matter in the workflow, too.

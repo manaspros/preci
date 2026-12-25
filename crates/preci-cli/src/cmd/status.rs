@@ -264,7 +264,7 @@ pub fn status(args: StatusArgs) -> i32 {
     // The repo is optional: status also works outside one.
     let repo = match super::open_repo() {
         Ok(r) => r,
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     let (settings, settings_problem) = preci_agents::settings::load_default_checked();
     let mut problem: Option<String> = None;
@@ -354,6 +354,11 @@ pub fn status(args: StatusArgs) -> i32 {
         }),
     };
 
+    let approvals = repo.as_ref().map_or_else(Vec::new, |repo| {
+        let shared = crate::resolve::shared_of(repo).ok().flatten();
+        crate::given::all(repo, shared.as_ref())
+    });
+
     if args.json {
         let parts_json: Vec<_> = parts
             .iter()
@@ -388,6 +393,10 @@ pub fn status(args: StatusArgs) -> i32 {
                 "on_default_branch": s.waits_for.is_none(), "last": s.last})),
             "hosted_off": hosted_off.as_ref().map(super::hosted::Off::names).unwrap_or_default(),
             "waiting_for_approval": waiting,
+            "approvals": approvals
+                .iter()
+                .map(|g| json!({"at": g.at, "what": g.what, "how": g.how}))
+                .collect::<Vec<_>>(),
             "last_run": last_json,
             "running_now": here_now()
                 .iter()
@@ -459,6 +468,16 @@ pub fn status(args: StatusArgs) -> i32 {
         println!(
             "  approval: a person has to approve {} from the policy or .preci.yml. {until}",
             count_of(waiting, "command")
+        );
+    }
+    const SHOWN: usize = 3;
+    for given in approvals.iter().take(SHOWN) {
+        println!("  {given}");
+    }
+    if approvals.len() > SHOWN {
+        println!(
+            "  {} more. Run `preci status --json` to see all.",
+            count_of(approvals.len() - SHOWN, "older approval")
         );
     }
     if let Some(p) = &settings_problem {

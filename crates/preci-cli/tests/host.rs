@@ -631,7 +631,7 @@ fn agent_cannot_trust() {
         let out = cmd.output().unwrap();
         let said = text(&out);
         assert_eq!(out.status.code(), Some(1), "{said}");
-        assert!(said.contains("needs a human at a terminal"), "{said}");
+        assert!(said.contains("needs a person's yes"), "{said}");
         assert!(said.contains("preci host trust http"), "{said}");
         assert!(!said.contains("approve"), "{said}");
     };
@@ -720,6 +720,27 @@ fn the_report_of_a_host_has_no_line_of_code() {
     let sent = done.body["report"].to_string();
     assert!(sent.contains("mismatched types"), "{sent}");
     assert!(!sent.contains("4711-secret-line"), "{sent}");
+}
+
+/// preci can't read this linter. What it says still isn't sent.
+#[test]
+fn the_report_of_a_host_has_no_words_of_a_linter() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log.txt");
+    std::fs::write(&log, "bad thing: error in secretName\n").unwrap();
+    let w = World::new(|_| {
+        check(
+            "bad",
+            &format!("--stdout-file, {}, --exit, \"1\"", quoted(&log)),
+        )
+        .replace("where: host", "kind: lint, where: host")
+    });
+    w.trusted(&[]);
+    let _host = w.start_host();
+    let done = w.ask(&["bad"]);
+    done.is("done");
+    let sent = done.body["report"].to_string();
+    assert!(!sent.contains("secretName"), "{sent}");
 }
 
 /// A host runs for weeks. A policy that was released a moment ago counts for its next job.

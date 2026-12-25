@@ -49,6 +49,8 @@
 
 ## `preci approve` is a terminal barrier, not tamper-proof
 
+Since 2026-12-25 there is a second way: see "A person says yes inside Claude Code".
+
 - Date: 2026-12-21
 - Decision: `preci approve` requires stdin and stdout to be terminals, shows a random five-word code on the controlling terminal (`/dev/tty`, `CONOUT$`) and reads the answer from it (`CONIN$`). The approval file `<state>/approvals/<input_hash>.json` is plain JSON, keyed by a hash of the check inputs plus the content of every changed file, and is not tamper-proof against a local user. Approved flags stay in the stored report as `approved` (audit trail) and do not count toward the exit code.
 - Reason: design spec §7.3 says the override "isn't tamper-proof against a determined local user, and doesn't need to be". The goal is to stop an agent working through a tool channel. Org setups rely on a server-side approval instead.
@@ -1250,7 +1252,7 @@
 - Limit: packages that were installed here before a pull changed the lock file are older than the ones GitHub installs. preci doesn't notice that.
 - Decision: a check that stands in for a hosted job runs with `CI=true`, and that is part of its cache key.
 - Decision: `--undo` removes a line only when it is what preci would write, with nothing behind it, and when nobody added a key to a block that preci made. Otherwise it changes nothing and names the lines.
-- Decision: a mark is about one look. Before each new look, and before every push of a commit that didn't pass, the hook deletes the variable of the commit. When that fails, or a write got no answer in time, it says so with the `gh variable delete` command, and the next push of the commit deletes it again. A push with `--no-verify` doesn't ask preci, so an earlier mark counts there. The commit did pass.
+- Decision: a mark is about one look. Before each new look, and before every push of a commit that didn't pass, the hook deletes the variable of the commit. When that fails after a pass, or a write got no answer in time, it says so with the `gh variable delete` command, and the next push of the commit deletes it again. Without a pass the push is held (see "A push goes ahead only for a reason that is known"). A push with `--no-verify` doesn't ask preci, so an earlier mark counts there. The commit did pass.
 - Limit: a write that arrives at GitHub after the time was up can make it skip jobs of that push. They are jobs whose checks passed here, but the look at the default branch was over by then.
 - Decision: no mark when two workflow files differ only in the case of their names, because GitHub compares without regard to it.
 - Decision: a workflow counts as a follower when its `workflow_run` names the workflow, or the path of its file. GitHub uses the path for a workflow without `name:` ([workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#name)). The followers on the default branch count as well, because GitHub starts them only from there.
@@ -1343,3 +1345,62 @@
 - Limit: with the file of approvals deleted, a branch from before a check can push with the older baseline and the line that newer checks wait.
 - Exit test: `tests/e2e/local.rs`, the renamed check: `preci run` exits 1 and not 2, because the approved set runs and its shared `lint` fails. Part 3: the push after the merge of `add-audit` goes ahead instead of being held, `audit` does not run, the answer says that newer checks wait, and the commit gets no mark.
 - Affects: `trust.rs`, `resolve.rs`, `signoff/mod.rs`, `docs/concepts.md`.
+
+## A person says yes inside Claude Code
+
+- Date: 2026-12-25
+- Problem: `preci approve` sent people from their agent to a terminal, to type a command that the agent could have started.
+- Decision: the agent starts the question and never answers it. The MCP server has two tools. `preci_waiting` returns the whole text. `preci_approve` takes that text as an argument, so the permission window of Claude Code shows it, and preci compares it with its own. Then preci asks with an MCP elicitation where no is selected. Both answers have to be yes.
+- Why two windows: the window of an elicitation shows only 3 lines of its message, whatever the size of the terminal (Claude Code 2.1.358). The permission window shows the arguments whole, but yes is selected there and its answer never reaches preci. So the first is the one to read, and the second is a yes that nobody gives by pressing Enter once too often.
+- The mark `anthropic/requiresUserInteraction` makes Claude Code ask for every call. Tried on Windows with 2.1.358 and the real preci in the modes `default`, `acceptEdits`, `plan` and `bypassPermissions`: both windows came, also with hooks that watch every event. `dontAsk` and `claude -p` refused the call. In `bypassPermissions` it also asked with hooks that allow and answer everything. Not tried: `auto`, which needs a check on Anthropic's server. The changelog first names the mark in 2.1.246, so older versions use the terminal.
+- What fits: what doesn't fit into the terminal is only seen by scrolling up. A part therefore has at most 12 lines of 72 columns, for a terminal of 24 by 80. More comes in up to 5 parts, each with both windows. A single command that is longer goes to the terminal way. A smaller terminal is not covered. Tried at 24 by 80: 15 commands came in 3 parts and each was whole on the screen.
+- Decision: a yes counts only from a program in the table `HARNESSES`, which started the server itself, with no other agent above it. Another client is one more entry, after somebody tried it. Not the variable `AI_AGENT`: anybody can set it.
+- Decision: a hook for `Elicitation` or `ElicitationResult` can answer for the person, and an agent can add one in the middle of a session. Its matcher says nothing, because preci's server can have another name. preci reads the settings and plugins before it asks and after the answer. A hook that was there is named in the first window and in the record. One that appears later makes the answer void. Many people have such hooks only to watch, so refusing always would shut them out.
+- Decision: a yes in under 2 seconds is asked about once more. A no counts for the session: asked again only with `again`, and never after three. A no in the first window doesn't reach preci, so it can't be counted.
+- Decision: what waits is read again after the yes and has to have the same hash. The text ends with a short code of that hash, because hidden secrets don't show a change. The second window has the code too, with the number of commands and as many of them as fit.
+- Decision: the person reads what the agent sends, so preci takes only its own text, character for character. Only `\r\n` for `\n` and one more line end are the same. It takes no argument but `what`, `text` and `again`, each of its own type. A review found that 40 blank lines, or one more argument with a forged end, pushed the commands off the screen (Claude Code 2.1.358).
+- Decision: what a person agrees to is shown as it is, in both windows and at a terminal. preci hides only a word that has the whole shape of a known key (its start, length and letters), of which it shows the first four characters and the length, the password in `user:password@host` of a URL, and the full lines of a private key. It never guesses from names. Two reviews found commands hidden behind `X_TOKEN=`, `--token`, `--password-command=` and `detect-secrets==`, and longer lists of names only moved the hole. A config is in the repo, where everyone can read it, so hiding protects little there. Logs and digests hide as before.
+- Decision: what a person agreed to so far counts for the whole text as it was cut. Another cut starts at the first part. Before anything is approved, preci checks that each command was in a part with a yes.
+- Decision: a no counts for each command or finding in the question, whatever it is asked about with next, also in a new run.
+- Decision: a slow `PermissionRequest` hook can change the first window while it is open (tried with 2.1.358). When the person says yes it shows what preci gets, but they may have read something else before. Such a hook is named in the second window and in the record, and one that appears while the person is asked makes the answer void. A `PreToolUse` hook changes the text before the window opens, so it is only in the record. A matcher that is a plain list of other tools doesn't count.
+- Limit: the second window has 3 rows, so with a longer list it can't show every command. Making the parts so small that it could was tried: two commands for each, and 11 commands went to a terminal. Many people have hooks for every event, so that was no help to them.
+- Decision: a word like a key is shown whole when a file in the repo or a program on the `PATH` has that name.
+- Limit: a package of a registry can have a name with the whole shape of a key. The person then sees only its start and length.
+- Decision: the record says where the yes was given, with the version and the hooks. `preci status` lists it and the next run names it once, to the agent and to the person apart. An agent isn't told of one from a terminal, so that a good push stays silent.
+- Threat model: this stops an agent that uses its tools as they are, not one that sets out to deceive. A copy of a program named `claude`, started so that nobody is above it, can answer itself. At a terminal the same agent can make a pseudo-terminal and type the code. Neither is tamper-proof, and the approval file never was.
+- Not here: `preci host trust`. It allows whatever an org's policy will say in future, on a machine that others use, and the person compares keys. That is worth a terminal.
+- Limit: a mod or a hook in the frontmatter of a skill or an agent isn't looked at. A wrapper that starts Claude Code's server for it is refused.
+- Affects: `cmd/in_harness.rs`, `cmd/question.rs`, `cmd/secrets.rs`, `cmd/answering_hooks.rs`, `given.rs`, `preci_mcp::Person`.
+
+## A push goes ahead only for a reason that is known
+
+- Date: 2026-12-25
+- This changes "Git pre-push hook never blocks on preci's own failures", and the sentence "Every other failure inside preci still fails open" in "A `.preci.yml` that preci cannot use blocks the push". Both now hold only for hooks that decide about no push, such as Stop.
+- Problem: a hook let a push go after any error it had no name for. One failed git call out of about 150 was enough, for example while a virus scanner had a file of git open. Each repaired place left others.
+- Decision: one function (`may_push`) answers for git's pre-push hook and the hooks of all agents. A push goes ahead only when
+  - the checks that count ran and passed, or are proven not needed for the changed files;
+  - the repo doesn't use preci, and that is sure: no `.preci.yml` on the default branch or in the working copy, no organization and no approved set. Checks that preci finds there still hold a push when they fail, an error doesn't;
+  - an exception in this file applies: the repo never had a policy and the server is out of reach, only CI files change, `HEAD` is not pushed, the computer lacked memory, the 25 minutes are over and nothing has failed, only old lint errors are left, and so on.
+- Decision: everything else holds it, also a panic and a hook that hangs. After 25 minutes it has to be known which checks the central rules require. The message has one reason and the next command. After an error that a person may not be able to repair, it also has git's `--no-verify`, but only for a person. An agent isn't told.
+- Decision: `mode: warn` or `async` lets a push go after an error, and the first thing said is that nothing was checked. That counts only when the mode comes from the approved config, read whole in this push. The working copy, a saved older policy or an old copy of shared checks is not enough. It is no pass and leaves no mark, and `preci verify` ends with 1.
+- Decision: a remote that preci has no name for, such as one with a port of its own, holds no push: the server can't have a policy for it. The hook says that nothing was checked, and `preci verify` ends with 1.
+- Decision: files that preci only searches for checks (a Makefile, workflows) hold no push. Text that is not UTF-8 is read loosely, and a folder with such a name is no file.
+- Decision: what fails to be read is read once more after a quarter of a second. After that the first error decides: nothing is looked at again to get another answer.
+- Decision: a push whose commit didn't pass here is held while GitHub may have an old mark of it, or preci can't tell: GitHub would skip jobs that fail. This also holds for `mode: warn`. The message has the `gh variable delete` command. A commit that is surely not in this repo has no mark from here and can't be pushed, so nothing is asked about it. git says the same about one whose pack it can't open, so preci checks that every pack can be read.
+- Decision: a complaint of git next to exit code 0 makes a list and an empty answer unusable, but no full commit id. A damaged commit-graph and a missing alternates folder don't count: git says so next to every answer, answers without them, and complains again when an object is really missing.
+- Decision: when the program of a filter in `.gitattributes` is missing, the push is held and the message names the program. Only that program knows which files the commit would have.
+- Decision: preci works with git 2.30, so it uses nothing that came later. `rev-parse` prints an unknown option back and ends with 0, and an empty `core.fsmonitor` is the only value that turns it off in every version.
+- As before: when the `preci` program itself is gone, the hook script lets the push go. Nobody can ask preci then.
+- Reason: "not blocking" protected people from preci's mistakes, but it also made every such mistake look like a pass. A push that is held for no good reason costs a minute. One that goes out unchecked without anybody knowing costs the trust in all the others.
+- Affects: `may_push`, `Goes` and `Verdict` in `crates/preci-agents/src/claude/hook.rs`, `cmd/hook.rs`, `cmd/hook/agents.rs`, `Resolved::basis`, `preci_core::git`, `preci_core::retry`.
+
+## Not known is not "none"
+
+- Date: 2026-12-25
+- Problem: when one git call failed, preci took the default branch, `.preci.yml` on it or the address of the remote for missing. An org repo then had "no checks to run here", and `preci verify` ended with 0. A policy that could not be had ended the same way.
+- Decision: while preci finds out which checks count, "there is none" needs a clear answer: git's silent exit code 1, or an empty list of files. Everything else is an error. `preci run` and `preci verify` end with 1 and say what could not be read.
+- Decision: something here can't be read (git, a saved policy, a login file, the workflows folder) = the push is held. preci reads it once more after a short pause first.
+- Decision: the server can't be reached or nobody is logged in, and this computer never had a policy = the push goes ahead unverified. Somebody without a login must be able to push, and hosted CI still runs. The hook says that nothing was checked, why, and the next command. No run, no mark and no signed result come from it. A server without a released policy counts the same.
+- Decision: a policy that the server offers and that is refused, such as one with a wrong signature, holds the push when there is no saved one and the repo has no checks of its own.
+- Decision: with checks of its own, or with a saved policy, the repo is checked with those, as before. A saved policy that can't be read, and can't be fetched again, holds the push also with checks of its own.
+- Affects: `preci_core::git`, `RepoName::read_of_remote`, `preci_client::Current::never_had`, `resolve.rs`, the hooks.

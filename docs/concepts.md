@@ -191,7 +191,7 @@ repo and writes none of its files to a working folder.
 The shared checks run on your computer as you. preci shows them and asks a person once, before the
 first run and when a command is new. If the history of the central repo no longer contains the version
 you use, someone rewrote it or another repo took its name. preci then keeps the old version until a
-person agrees with `preci approve policy`.
+person [agrees](agents/saying-yes.md).
 
 An [org server](getting-started/org-self-host.md) is optional. If a repo names one, its signed policy
 counts instead of `shared`, and preci says so.
@@ -270,14 +270,31 @@ The digest is the short report your agent gets. It is at most about 400 tokens. 
 warnings, then new failures, then failures without a label, then failures that also happen on base,
 then flaky tests. Its last line says how to get more.
 
+For each new failure, and each without a label, it has the file and line, the message, the expected and
+the received value, and the first line in your own code, as far as the tool says them. Of a
+`BASE-FAILING` or `FLAKY` one it has only the name. When there is no room for every failure, it says how many are missing and
+the command that shows them. `preci log` has each message and diff in full, also when the tool wrote
+them to a report instead of printing them.
+
+If the tool said it shorter itself, the digest quotes the tool. For a tool that preci doesn't know, it
+shows the end of the output.
+
 - `NEW`: caused by your change, as far as preci knows. The check or the test passed on base, or
   there is no base to compare with.
-- No label: preci has not seen how base does, so the failure may be older than your change.
+- No label: preci has not seen how the test does on base, or that run didn't say so by the test's
+  name. The failure may be older than your change.
 - `BASE-FAILING`: the same failure was seen on the base branch. The label alone doesn't let a push
   through: the line `The push goes ahead.` or `The push is held.` says what happens. See
   [Old failures](#old-failures).
 - `FLAKY`: the test has both passed and failed on the same inputs. preci reruns failed tests to
-  find this out. [What that means for the push](guides/flaky-tests.md)
+  find this out. It runs only those tests again when the check, or its package.json script, is one
+  command of a tool that can pick them: vitest, jest, mocha, `node --test`, pytest, unittest,
+  `go test` or `cargo test`. Otherwise the whole check runs again, also when the tool didn't find one
+  of the tests, with `shell: true`, or when a name or path has characters that a shell could take for
+  a command. With vitest, jest, mocha and `node --test`, one such name is still picked by its
+  words. A check that passes on the second try says so, and nothing of it is `NEW`. A test that
+  has failed in three runs on the same files, and never passed, is not tried again.
+  [What that means for the push](guides/flaky-tests.md)
 
 `could not start` means a program the check needs is not installed, or its folder does not exist.
 It says nothing about your code. The check still counts as not passed, so in `mode: block` the push
@@ -469,11 +486,10 @@ out of the commit. `preci explain
 
 ## Approving a guard finding
 
-An approval is only needed when the guard blocks. A person runs `preci approve <run>` in a terminal and types back a code that preci shows there.
-The approval covers only that exact state of the repo.
+An approval is only needed when the guard blocks. In Claude Code a person says yes in the session. Everywhere else they run
+`preci approve <run>` in a terminal and type back a code. The approval covers only that exact state of the repo.
 
-This stops an agent that runs commands without a terminal. The approval file is not tamper-proof
-against a local user who writes it by hand.
+[Saying yes](agents/saying-yes.md) shows both ways, and what they don't stop.
 
 ## Flaky history
 
@@ -528,7 +544,8 @@ then skips the job again. Push a fix, and the new commit is checked as always.
   hook (`preci add git-hook`) sees all of these.
 - The git hook checks your working tree as it is, including uncommitted changes.
 - `git push --no-verify` skips the git hook.
-- Hooks fail open: if preci itself breaks, the push goes ahead.
+- An error is no pass: if git can't answer, or preci itself breaks, the push is blocked. With `mode: warn`
+  or `async` it goes ahead and says that nothing was checked.
 - A push waits at most 25 minutes for its checks. See [Long runs](#long-runs).
 - Checks run directly on your machine, not in a sandbox.
 - A local pass says nothing about other operating systems.

@@ -52,7 +52,7 @@ const RULES: [(GuardRule, &str, &str); 6] = [
 ];
 
 /// What an approval is, and what it is not (design spec §7.3).
-const APPROVAL_NOTE: &str = "An approval works because a person at a terminal types back a code that preci shows only on that terminal; an agent running commands has no terminal to read it from. That terminal check is the barrier, not the approval file: someone who can write to preci's folder inside .git could forge one, so this stops an agent, not a determined local user. It covers only the exact state of the repo you approved; any further change cancels it.";
+const APPROVAL_NOTE: &str = "A person gives an approval, never an agent. In Claude Code, the agent calls the MCP tool preci_approve and Claude Code asks the person. At a terminal, the person types back a code that preci shows only there. That question is the barrier, not the approval file: someone who can write to preci's folder inside .git could forge one, so this stops an agent that uses its tools as they are, not one that sets out to deceive, and not a determined local user. `preci status` shows how each approval was given. It covers only the exact state of the repo you approved; any further change cancels it.";
 
 const SETUP: &str = "`setup` installs the packages in the clean copy that `preci verify` runs in. A signed run installs again for every commit with other files, because no list says for certain what `setup` reads, and packages of another commit could hide that this one is broken. The download caches of the tools stay in use. Next: preci verify";
 

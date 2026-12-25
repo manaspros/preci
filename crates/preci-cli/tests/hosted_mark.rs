@@ -1,10 +1,13 @@
 //! A push that was checked here makes GitHub skip exactly the jobs whose checks passed. Real
 //! pushes, to a local bare repo, and only the stub `gh`.
 
+mod failing_git;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use failing_git::FailingGit;
 use preci_testkit::{FixtureRepo, fixture};
 use serde_json::json;
 
@@ -231,6 +234,39 @@ impl World {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(payload.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        (out.status.code(), all(&out))
+    }
+
+    /// What git's hook or the one of Claude Code says about a push of `head`, with this `git`.
+    fn hook(&self, who: &str, head: &str, git: &FailingGit) -> (Option<i32>, String) {
+        use std::io::Write;
+        let mut cmd = preci_testkit::preci_command();
+        let input = match who {
+            "git" => {
+                cmd.args(["hook", "git", "pre-push", "origin"]);
+                let zero = "0".repeat(40);
+                format!("refs/heads/feat {head} refs/heads/feat {zero}\n")
+            }
+            _ => {
+                cmd.args(["hook", "claude", "pre-tool-use"]);
+                json!({"tool_name": "Bash", "cwd": self.fx.dir.path(),
+                    "tool_input": {"command": "git push origin feat"}})
+                .to_string()
+            }
+        };
+        self.env(&mut cmd);
+        git.put_on_path(&mut cmd);
+        let piped = std::process::Stdio::piped;
+        let mut child = cmd
+            .stdin(piped())
+            .stdout(piped())
+            .stderr(piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
         drop(stdin);
         let out = child.wait_with_output().unwrap();
         (out.status.code(), all(&out))
@@ -1026,6 +1062,107 @@ fn an_old_mark_that_stays_is_named() {
         )),
         "{said}"
     );
+}
+
+impl FailingGit {
+    /// Every call that has `text` in it ends with `answer`.
+    fn on(text: &str, answer: (i32, &str)) -> FailingGit {
+        let git = FailingGit::new(0, answer);
+        std::fs::write(git.0.path().join("fail-on"), text).unwrap();
+        git
+    }
+}
+
+/// The checks passed, the push didn't arrive, and now they fail. `mode: warn` lets such a push go, but
+/// GitHub must not skip what fails.
+fn marked_and_now_red() -> (World, String) {
+    let checks = CHECKS
+        .replace("version: 1\n", "version: 1\nmode: warn\n")
+        .replace("[git, --version]", "[bash, -c, \"test ! -e .git/broken\"]");
+    let w = World::with(&checks, &CI.replace("RUNNER", runner()));
+    let head = w.marked_but_not_there();
+    w.fx.write(".git/broken", "");
+    w.preci(&["run", "--fresh"]);
+    (w, head)
+}
+
+#[test]
+fn an_old_mark_that_nobody_can_look_for_holds_the_push() {
+    let (w, head) = marked_and_now_red();
+    let git = FailingGit::on(".github/workflows/", (128, "fatal: Permission denied"));
+    for who in ["git", "claude"] {
+        if who == "claude" {
+            w.preci(&["remove", "git-hook"]);
+        }
+        let (code, said) = w.hook(who, &head, &git);
+        assert_ne!(code, Some(0), "{who}: {said}");
+        assert!(said.contains("GitHub"), "{who}: {said}");
+        assert!(said.contains("Permission denied"), "{who}: {said}");
+        assert!(!said.contains(".."), "{who}: {said}");
+        assert!(w.mark(&head).is_some(), "{who}");
+    }
+    // Once more is enough when it was only for a moment, and then the mark is gone.
+    let git = FailingGit::new(0, (0, ""));
+    let (code, said) = w.hook("claude", &head, &git);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(w.mark(&head), None, "{said}");
+}
+
+/// git says the same about a commit that isn't there and about one whose pack is locked.
+#[test]
+fn only_a_commit_that_is_surely_not_here_has_no_old_mark() {
+    use std::io::Write;
+    let w = World::new();
+    // Of another branch: about those of this one there are earlier questions.
+    w.git(&["checkout", "-q", "-b", "side"]);
+    let commit = w.commit("a.txt", "a");
+    w.git(&["checkout", "-q", "-"]);
+    let git = FailingGit::new(0, (0, ""));
+    let (code, said) = w.hook("git", &"1".repeat(40), &git);
+    assert_eq!(code, Some(0), "{said}");
+
+    let objects = w.fx.dir.path().join(".git/objects");
+    let mut pack = preci_testkit::sandboxed("git");
+    let mut pack = w
+        .env(pack.args(["pack-objects", "-q", ".git/objects/pack/pack"]))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = pack.stdin.take().unwrap();
+    stdin.write_all(format!("{commit}\n").as_bytes()).unwrap();
+    drop(stdin);
+    assert!(pack.wait().unwrap().success());
+    fs::remove_file(objects.join(&commit[..2]).join(&commit[2..])).unwrap();
+    let packs = fs::read_dir(objects.join("pack")).unwrap().flatten();
+    let files: Vec<_> = packs.map(|f| f.path()).collect();
+    let of = |end: &str| {
+        files
+            .iter()
+            .find(|f| f.extension().is_some_and(|e| e == end))
+    };
+    for end in ["idx", "pack"] {
+        let _held = preci_testkit::hold(of(end).unwrap());
+        let (code, said) = w.hook("git", &commit, &git);
+        assert_eq!(code, Some(1), "{end}: {said}");
+        assert!(said.contains("an old mark"), "{end}: {said}");
+    }
+    let (code, said) = w.hook("git", &commit, &git);
+    assert_eq!(code, Some(0), "{said}");
+}
+
+#[test]
+fn an_old_mark_that_stays_holds_a_push_that_did_not_pass() {
+    let (w, head) = marked_and_now_red();
+    fs::write(w.gh.path().join("variable_delete.err"), "HTTP 502: no").unwrap();
+    let (ok, said) = w.push(&["origin", "feat"]);
+    assert!(!ok, "{said}");
+    let next = format!("gh variable delete PRECI_PASSED_{head} -R acme/app");
+    assert!(said.contains(&next), "{said}");
+    fs::remove_file(w.gh.path().join("variable_delete.err")).unwrap();
+    let (ok, said) = w.push(&["origin", "feat"]);
+    assert!(ok, "{said}");
+    assert_eq!(w.mark(&head), None, "{said}");
 }
 
 /// `gh` had sent the mark when the time was up.

@@ -69,7 +69,7 @@ Local CI for coding agents: run your checks before you push.
 * `history` — Show how one test has done across runs
 * `status` — Show what is wired where and how the last run went
 * `explain` — Explain a run, a check or a guard rule in plain language
-* `approve` — Let a person approve a run's guard flags (needs a terminal)
+* `approve` — Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting
 * `init` — Detect this repo's checks and save them as `.preci.yml`
 * `setup` — Choose what preci sets up (the same as running `preci` with no command)
 * `doctor` — Check the install and fix what is wrong
@@ -274,7 +274,7 @@ Explain a run, a check or a guard rule in plain language
 
 ## `preci approve`
 
-Let a person approve a run's guard flags (needs a terminal)
+Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting
 
 **Usage:** `preci approve <RUN>`
 
@@ -613,8 +613,8 @@ A guard block wins over a failed check, and a failed check wins over a time limi
 Other commands exit 0 when they worked and 1 when they did not. `preci ci` also exits 3 when there is no result yet.
 
 The hooks preci installs have their own codes. The Claude Code and Codex hooks exit 2 to block
-the agent. The git `pre-push` hook exits 1 to block the push. All of them exit 0 when preci itself
-breaks, and print `preci: internal error, not blocking (see preci doctor)`.
+the agent. The git `pre-push` hook exits 1 to block the push. They do the same when preci itself breaks
+before a push. At the end of a turn an error blocks nothing.
 
 ## Environment variables
 

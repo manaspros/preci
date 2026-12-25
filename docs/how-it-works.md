@@ -37,8 +37,8 @@ stranger's pull request: if you check it out and run `preci run`, its commands r
 | [shared checks](concepts.md#shared-checks) or an org's policy | yes, before the first run and for each new command |
 | a `shared` or `org.server` address that only the default branch names | yes, before preci contacts it |
 
-Until then the new command doesn't run, and the approved ones [go on without it](concepts.md#new-commands). A person agrees with `preci approve policy` in a terminal and types
-back a code. An agent can't.
+Until then the new command doesn't run, and the approved ones [go on without it](concepts.md#new-commands). A person [says
+yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't.
 
 ## What it writes
 
@@ -90,10 +90,11 @@ What the org server gets and keeps is in [SECURITY.md](../SECURITY.md#what-leave
 
 ## When preci itself breaks
 
-It lets the push through and says `preci: internal error, not blocking (see preci doctor)`. A tool that
-saves you time must not lock you out.
+The push is blocked, and the message says why and what to run next. preci never says that all is well when it
+doesn't know. You can still push from your own terminal: the message has the command. Only when the `preci`
+program itself is gone does the push go ahead.
 
-When the checks take longer than 25 minutes in a hook, the push goes ahead too, unless one has failed by then or
+When the checks take longer than 25 minutes in a hook, the push goes ahead, unless one has failed by then or
 the shared rules require one that isn't finished. preci names what was not checked.
 
 ## Next

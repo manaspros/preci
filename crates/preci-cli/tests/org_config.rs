@@ -593,7 +593,7 @@ fn approval_needs_a_terminal_and_code() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         text(&out).trim_end(),
-        "preci approve needs a human at a terminal — ask the user to run: preci approve policy"
+        "preci approve needs a person's yes. In Claude Code, call the MCP tool preci_waiting, then preci_approve: the person is asked there. If those tools are missing, `preci add claude` connects them, after the person agreed to that. Everywhere else, a person runs this in a terminal of their own: preci approve policy"
     );
     assert_asks(&c, "--exit 0");
 
@@ -621,7 +621,7 @@ fn agent_cannot_approve() {
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{name}: {}", text(&out));
         let said = text(&out);
-        assert!(said.contains("needs a human"), "{said}");
+        assert!(said.contains("needs a person's yes"), "{said}");
         assert!(said.contains(&format!("{name} is set")), "{said}");
         assert!(
             said.trim_end().ends_with(": preci approve policy"),

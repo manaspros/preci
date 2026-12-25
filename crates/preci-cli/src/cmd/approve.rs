@@ -2,20 +2,29 @@
 //! `preci approve policy`: a person accepts the commands of the org policy or of a changed base
 //! `.preci.yml` (see [`crate::trust`]).
 //!
-//! Only a human at a terminal can do this. preci checks that both stdin and stdout are
-//! terminals, then talks to the controlling terminal directly (`/dev/tty` on Unix, `CONOUT$` and
+//! Only a person can do this, in one of two ways. Inside Claude Code the MCP tool `preci_approve` asks
+//! them ([`super::in_harness`]). This command asks at a terminal: preci checks that both stdin and
+//! stdout are terminals, then talks to the controlling terminal directly (`/dev/tty` on Unix, `CONOUT$` and
 //! `CONIN$` on Windows): the random five-word code is written there and the answer is read from
 //! there, so the code never goes through a pipe an agent could have captured. A match writes
 //! `<state>/approvals/<input_hash>.json`, and the next run with the same inputs reports those
 //! flags as `⚠ approved by human` instead of blocking.
 //!
-//! Threat model: the terminal plus the typed code is the whole barrier. It stops an agent that
-//! runs commands through a tool channel (no terminal, nothing to read the code from). It does
-//! not stop a local user, or an agent with its own pseudo-terminal, who can also write the
+//! Threat model of the terminal: the terminal plus the typed code is the whole barrier. It stops an
+//! agent that runs commands through a tool channel (no terminal, nothing to read the code from). It
+//! does not stop a local user, or an agent with its own pseudo-terminal, who can also write the
 //! approval file by hand; the file is not tamper-proof (design spec §7.3, DECISIONS.md).
 //!
+//! Threat model of the harness: the answer comes over a pipe, so the barrier is who holds the other
+//! end. It stops an agent that calls the tool and says yes in words, a script of the agent that talks
+//! to `preci mcp` and answers itself, a second agent that the first one starts, another text than
+//! preci's, and an `Elicitation` hook that the agent adds (named in the text, or not approved). It
+//! does not stop a program that is called `claude`, was started so that nobody is above it, and lies
+//! about itself. That is about as much work as a pseudo-terminal, and both ways leave the same trace:
+//! how each approval was given is recorded, `preci status` lists it, and the next run names it.
+//!
 //! The run is validated before the terminal check, so a typo in the run id gets its own
-//! message instead of the "needs a human" one.
+//! message instead of the "needs a person" one.
 //!
 //! Test hook (debug builds only, R7): when `PRECI_TEST_APPROVE_CODE` is set, the terminal check
 //! is skipped, that value is used as the code, and it is also used as the typed answer. Release
@@ -24,10 +33,13 @@
 use std::io::{BufRead, IsTerminal, Write};
 
 use clap::Args;
-use preci_core::report::{GuardFlag, GuardRule};
+use preci_core::git::Repo;
+use preci_core::report::GuardRule;
 
+use super::question::{POLICY, Question, of_run};
 use super::store::{Store, fail};
-use crate::approvals::{parse_rule, rule_name};
+use crate::approvals::parse_rule;
+use crate::given::Via;
 
 #[derive(Args, Debug)]
 pub struct ApproveArgs {
@@ -48,196 +60,91 @@ const WORDS: [&str; 64] = [
     "winter", "yarrow", "zephyr", "ripple", "ginger", "marble",
 ];
 
-/// What `preci approve` is given to approve commands instead of a run.
-const POLICY: &str = "policy";
-
 pub fn approve(args: ApproveArgs) -> i32 {
     if args.run == POLICY {
         return approve_policy();
     }
-    let (run, rule) = match split_spec(&args.run) {
-        Ok(parts) => parts,
+    // Look for the run first, so each mistake gets its own message.
+    if let Err(message) = split_spec(&args.run) {
+        return fail(message);
+    }
+    let repo = match repo_here() {
+        Ok(repo) => repo,
+        Err(code) => return code,
+    };
+    let store = match Store::of(&repo) {
+        Ok(store) => store,
         Err(message) => return fail(message),
     };
-
-    // Validate the run first, so each mistake gets its own message.
-    let store = match Store::open(false) {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-    let report = match store.report(Some(&run)) {
-        Ok(r) => r,
-        Err(code) => return code,
-    };
-    let flags: Vec<GuardFlag> = report
-        .guard
-        .iter()
-        .filter(|f| rule.is_none_or(|r| f.rule == r))
-        .cloned()
-        .collect();
-    if flags.is_empty() {
-        return fail(match rule {
-            Some(r) => format!(
-                "run {run} has no `{}` guard flag, so there is nothing to approve. Run `preci explain {run}` to see what it flagged.",
-                rule_name(r)
-            ),
-            None => format!(
-                "run {run} has no guard flags, so there is nothing to approve. Run `preci digest {run}` to see how it went."
-            ),
-        });
-    }
-    let Some(input_hash) = store
-        .meta(&run)
-        .and_then(|m| m.get("input_hash")?.as_str().map(String::from))
-    else {
-        return fail(format!(
-            "run {run} did not record its inputs, so an approval cannot be tied to it. Run `preci run` to make a fresh run, then approve that one."
-        ));
-    };
-
-    if let Err(code) = person_agrees(&Asks::approve(&args.run), &|code| {
-        prompt_text(&run, &flags, code)
-    }) {
-        return code;
-    }
-    match crate::approvals::save(&store.paths, &input_hash, &run, &flags) {
-        Ok(_) => {
-            println!(
-                "approved {} flag{} for run {run}. Run `preci run` to check.",
-                flags.len(),
-                if flags.len() == 1 { "" } else { "s" }
-            );
-            0
-        }
-        Err(e) => fail(format!("{e:#}. Run `preci doctor`.")),
+    match of_run(&args.run, &store) {
+        Ok(question) => agree(&repo, question, &args.run),
+        Err(message) => fail(message),
     }
 }
 
-/// Approve the commands that wait in this repo.
+/// Approve what waits in this repo.
 fn approve_policy() -> i32 {
     // An agent that got itself a terminal still says who it is.
     if agent_started_this() {
         return Asks::approve(POLICY).refuse();
     }
-    let repo = match super::open_repo() {
-        Ok(Some(r)) => r,
-        Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
-    };
-    let allowed = match approve_addresses(&repo) {
-        Ok(allowed) => allowed,
+    let repo = match repo_here() {
+        Ok(repo) => repo,
         Err(code) => return code,
     };
-    let replaced = match approve_replaced(&repo) {
-        Ok(replaced) => replaced,
-        Err(code) => return code,
-    };
-    let waiting = crate::resolve::resolve(&repo).and_then(|r| crate::trust::pending(&repo, &r));
-    let waiting = match waiting {
-        Ok(Some(waiting)) => waiting,
-        Ok(None) if replaced || allowed => {
-            println!("No other commands are waiting for approval. Run `preci run` to check.");
-            return 0;
-        }
-        Ok(None) => {
-            println!(
-                "no commands are waiting for approval in this repo. Run `preci run` to check."
-            );
-            return 0;
-        }
-        Err(e) => return fail(format!("{e:#}")),
-    };
-    // Of what is shown now, also when the default branch moves while the person reads.
-    let commit = crate::resolve::main_commits(&repo).0;
-    let prompt = |code: &str| {
-        let mut text = String::new();
-        for set in &waiting.sets {
-            text.push_str(&format!(
-                "These commands come from {} and would run on this computer:\n",
-                set.from
-            ));
-            for line in set.list() {
-                text.push_str(&format!("  - {line}\n"));
+    let mut asked = false;
+    loop {
+        match Question::of_policy(&repo) {
+            Ok(Some(question)) => {
+                // An address or another history of the shared checks comes first. Commands can wait too.
+                let more = !matches!(question, Question::Commands(..));
+                let code = agree(&repo, question, POLICY);
+                if code != 0 || !more {
+                    return code;
+                }
+                asked = true;
             }
-            text.push_str(&match &set.shared {
-                None => "Approving covers exactly these, in this repo. If they change, preci asks again.\n".to_string(),
-                Some(name) => format!(
-                    "Approving covers exactly these, in every repo on this computer that shares the checks of {}. If they change, preci asks again.\n",
-                    crate::shared::shown(name)
-                ),
-            });
+            Ok(None) => {
+                println!(
+                    "{} commands are waiting for approval{}. Run `preci run` to check.",
+                    if asked { "No other" } else { "no" },
+                    if asked { "" } else { " in this repo" }
+                );
+                return 0;
+            }
+            Err(e) => return fail(format!("{e:#}")),
         }
-        text.push_str(&format!("To approve, type this code: {code}"));
-        text
-    };
-    if let Err(code) = person_agrees(&Asks::approve(POLICY), &prompt) {
+    }
+}
+
+fn repo_here() -> Result<Repo, i32> {
+    match super::open_repo() {
+        Ok(Some(repo)) => Ok(repo),
+        Ok(None) => Err(fail(super::NOT_A_REPO.trim_start_matches("preci: "))),
+        Err(e) => Err(fail(super::with_doctor(&e))),
+    }
+}
+
+/// Ask at the terminal. What was shown is what is recorded, even if it changed meanwhile.
+fn agree(repo: &Repo, question: Question, spec: &str) -> i32 {
+    let body = question.body(repo);
+    let text = [
+        vec![question.title()],
+        body.into_iter().flat_map(|piece| piece.lines).collect(),
+        question.covers(),
+    ];
+    let text = text.concat().join("\n");
+    let prompt = |code: &str| format!("{text}\nTo approve, type this code: {code}");
+    if let Err(code) = person_agrees(&Asks::approve(spec), &prompt) {
         return code;
     }
-    // What was shown is what is recorded, even if the policy changed meanwhile.
-    let n = waiting.count();
-    for set in waiting.sets {
-        let how = crate::trust::How::Person;
-        let commit = commit.clone().filter(|_| set.shared.is_none());
-        let shared = set.shared.as_ref();
-        if let Err(e) = crate::trust::record(&repo, shared, set.commands, how, commit) {
-            return fail(format!("{e:#}."));
+    match question.agree(repo, Via::default()) {
+        Ok(said) => {
+            println!("{said}");
+            0
         }
+        Err(e) => fail(format!("{e:#}")),
     }
-    println!(
-        "approved {} for this repo. Run `preci run` to check.",
-        preci_core::report::count_of(n, "command")
-    );
-    0
-}
-
-/// Ask before preci contacts shared checks or a server that only the default branch names.
-fn approve_addresses(repo: &preci_core::git::Repo) -> Result<bool, i32> {
-    let held = crate::resolve::held_addresses(repo).map_err(|e| fail(format!("{e:#}.")))?;
-    if held.is_empty() {
-        return Ok(false);
-    }
-    let lines: String = held
-        .iter()
-        .map(|held| format!("  {}\n", held.asks()))
-        .collect();
-    person_agrees(&Asks::approve(POLICY), &|code| {
-        format!(
-            "The default branch names addresses that preci has not contacted from here:\n{lines}preci would fetch their checks and, for a server, send it results. To allow that, type this code: {code}"
-        )
-    })?;
-    for held in held {
-        let (shared, server) = match &held {
-            crate::contacts::Held::Shared { new, .. } => (Some(new), None),
-            crate::contacts::Held::Server { new, .. } => (None, Some(new.as_str())),
-        };
-        crate::contacts::record(repo, shared, server).map_err(|e| fail(format!("{e:#}.")))?;
-    }
-    Ok(true)
-}
-
-/// Ask about a central repo whose history is another one than before. Its new version counts only
-/// after a person said so, also when its commands are the same: it can turn checks off.
-fn approve_replaced(repo: &preci_core::git::Repo) -> Result<bool, i32> {
-    let Ok(Some(name)) = crate::resolve::shared_of(repo) else {
-        return Ok(false);
-    };
-    crate::shared::current_now(&name, repo);
-    let Some(change) = crate::shared::replaced(&name) else {
-        return Ok(false);
-    };
-    let shown = crate::shared::shown(&name);
-    person_agrees(&Asks::approve(POLICY), &|code| {
-        format!(
-            "The history of {shown} is not the one this computer knows. Someone rewrote it, or another owner now has that name. Look at the repo before you go on.\n  in use: {}\n  now:    {}\nTo use the new version, type this code: {code}",
-            change.from, change.to
-        )
-    })?;
-    crate::shared::accept(&name, &change.to).map_err(|e| fail(format!("{e:#}")))?;
-    println!(
-        "the shared checks of {shown} are now those of {}.",
-        change.to
-    );
-    Ok(true)
 }
 
 /// An environment variable of a coding agent is set, also where `CI` is.
@@ -265,6 +172,8 @@ pub(super) fn person_agrees(asks: &Asks, prompt: &dyn Fn(&str) -> String) -> Res
     )))
 }
 
+const APPROVE: &str = "preci approve";
+
 /// The command that needs a person, for the messages that say so.
 pub(super) struct Asks<'a> {
     pub command: &'a str,
@@ -280,35 +189,41 @@ impl std::fmt::Display for Asks<'_> {
 impl<'a> Asks<'a> {
     fn approve(spec: &'a str) -> Self {
         Asks {
-            command: "preci approve",
+            command: APPROVE,
             spec,
         }
+    }
+
+    /// How an agent gets the person asked without sending them to a terminal.
+    fn for_agents(&self) -> String {
+        if self.command != APPROVE {
+            return " An agent can't give it: ask the user to run it.".into();
+        }
+        let what = match self.spec {
+            POLICY => String::new(),
+            spec => format!(" with what=\"{spec}\""),
+        };
+        format!(
+            " In Claude Code, call the MCP tool preci_waiting{what}, then preci_approve: the person is asked there. If those tools are missing, `preci add claude` connects them, after the person agreed to that."
+        )
     }
 
     pub fn refuse(&self) -> i32 {
         match preci_core::agent::variable_now() {
             // It can also be a person who has the variable set for another reason.
             Some(name) => eprintln!(
-                "{} needs a human at a terminal, and {name} is set, so a coding agent may have started this. An agent has to ask the user. If you are the user, open a terminal that no agent started, or unset {name} in yours, and run there: {self}",
-                self.command
+                "{} needs a person's yes, and {name} is set, so a coding agent may have started this.{} If you are the person, open a terminal that no agent started, or unset {name} in yours, and run there: {self}",
+                self.command,
+                self.for_agents()
             ),
             None => eprintln!(
-                "{} needs a human at a terminal — ask the user to run: {self}",
-                self.command
+                "{} needs a person's yes.{} Everywhere else, a person runs this in a terminal of their own: {self}",
+                self.command,
+                self.for_agents()
             ),
         }
         1
     }
-}
-
-fn prompt_text(run: &str, flags: &[GuardFlag], code: &str) -> String {
-    let mut text = format!("Guard flags in run {run}:\n");
-    for f in flags {
-        text.push_str(&format!("  - {} {}\n", rule_name(f.rule), f.message));
-    }
-    text.push_str("Approving lets these through for exactly this state of the repo; any further change cancels it.\n");
-    text.push_str(&format!("To approve, type this code: {code}"));
-    text
 }
 
 /// Show the code on the controlling terminal and read the answer from it. `Ok` says whether the
@@ -353,7 +268,7 @@ fn open_tty() -> std::io::Result<TtyIo> {
 }
 
 /// `r_1a2b3c4d` or `r_1a2b3c4d:skip-marker-added`.
-fn split_spec(spec: &str) -> Result<(String, Option<GuardRule>), String> {
+pub(super) fn split_spec(spec: &str) -> Result<(String, Option<GuardRule>), String> {
     let (run, rule) = match spec.split_once(':') {
         Some((run, rule)) => (run, Some(rule)),
         None => (spec, None),

@@ -174,7 +174,8 @@ preci run
 `preci login --device-code`. A build host uses `preci login --enroll-token <token>`, with a token
 an admin creates for it.
 
-The first time the org's commands arrive, preci asks a person to approve them in a terminal:
+The first time the org's commands arrive, a person has to approve them. In Claude Code they are
+[asked in the session](../agents/saying-yes.md). Everywhere else they run this in a terminal:
 
 ```sh
 preci approve policy
@@ -486,11 +487,13 @@ The server gets hashes, outcomes, durations, tool versions and fingerprints, not
 source files. It also gets the digest of each verified run: the summary preci prints, at most 1600
 characters. For a failure that has the test's name and the start of its message, such as
 `AssertionError: assert {'card': '4711'} == {'card': '4712'}`, so test data can be in it. Whoever
-has the server's database can read it. The server keeps it with the result, with no time limit, and
+has the server's database can read it. Of a lint check the server gets the rule and the place, never
+the words of the linter. The server keeps it with the result, with no time limit, and
 it is in your backups.
 
 A [build host](../build-hosts.md#what-the-host-sends-and-keeps) also sends up to 20 failures of a job,
-each with its file, line and first message, but no lines of code and no log. The server deletes these,
+each with its file, line and first message, but no lines of code and no log. Of a lint check there is
+no message. The server deletes these,
 and the digest of that job, 30 days after the job finished.
 
 ## Next

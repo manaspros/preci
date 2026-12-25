@@ -28,11 +28,13 @@ mod workflows;
 pub use workflows::{hosted, skip};
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use preci_core::config::{CheckDef, CheckKind, ConfigError, Where, parse_config};
 use preci_core::git::Repo;
+use preci_core::retry::again;
 
 /// Where a discovered check came from. Variants are in precedence order, highest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -278,8 +280,15 @@ fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, D
 }
 
 fn preci_yml(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
-    let Some(text) = read_optional(root, ".preci.yml")? else {
-        return Ok(vec![]);
+    let text = match std::fs::read_to_string(root.join(".preci.yml")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(source) => {
+            return Err(DiscoverError::Io {
+                path: ".preci.yml".to_string(),
+                source,
+            });
+        }
     };
     let config = parse_config(&text)?;
     Ok(config
@@ -297,13 +306,17 @@ fn preci_yml(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
 
 // ---- helpers shared by the source modules ----------------------------------
 
-/// Read `rel` under `root`; a missing file is `None`, any other failure is an error.
+/// Read `rel` under `root`. `None` when it is missing, or a folder. Any other failure is an error,
+/// but text that is not UTF-8 is none: these files belong to other tools.
 pub(crate) fn read_optional(root: &Path, rel: &str) -> Result<Option<String>, DiscoverError> {
-    match std::fs::read_to_string(root.join(rel)) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        // A directory (or similar) where we expected a file: treat as absent.
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(None),
+    let path = root.join(rel);
+    let read = again(|| match std::fs::read(&path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => Ok(None),
+        Err(_) if path.is_dir() => Ok(None),
+        read => read.map(Some),
+    });
+    match read {
+        Ok(bytes) => Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())),
         Err(source) => Err(DiscoverError::Io {
             path: rel.to_string(),
             source,

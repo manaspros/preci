@@ -107,11 +107,8 @@ async fn nothing_uncommitted(ask: &HostAsk<'_>) -> Result<(), HostFailure> {
         return Ok(());
     }
     let mut cmd = ask.repo.command();
-    cmd.args(["-c", "core.fsmonitor=false"]).args([
-        "status",
-        "--porcelain",
-        "--untracked-files=normal",
-    ]);
+    cmd.args(["-c", "core.fsmonitor="])
+        .args(["status", "--porcelain", "--untracked-files=normal"]);
     let changed = local_git(cmd, "look for uncommitted changes").await?;
     let head = ask.repo.head().unwrap_or_default();
     if changed.is_empty() && head == ask.commit {
