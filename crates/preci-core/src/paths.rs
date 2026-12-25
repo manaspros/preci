@@ -140,18 +140,12 @@ pub fn is_script(file: &Path) -> bool {
 /// `path` relative to `root`, with `/`, when it is an absolute path in it. Slashes, the `\\?\`
 /// prefix, the case of letters, and links on the way to either do not matter.
 pub fn strip_root(path: &str, root: &Path) -> Option<String> {
+    if let Some(rest) = strip_root_as_written(path, root) {
+        return Some(rest);
+    }
     let path = slashed(path);
     if !is_absolute(&path) {
         return None;
-    }
-    let below = |path: &str, root: &str| {
-        let root = root.trim_end_matches('/');
-        let head = path.get(..root.len())?;
-        let rest = path[root.len()..].strip_prefix('/')?;
-        head.eq_ignore_ascii_case(root).then(|| rest.to_string())
-    };
-    if let Some(rest) = below(&path, &slashed(&root.to_string_lossy())) {
-        return Some(rest);
     }
     // Looking at a network path could contact any server a log names.
     if path.starts_with("//") {
@@ -160,6 +154,23 @@ pub fn strip_root(path: &str, root: &Path) -> Option<String> {
     let real = |p: &Path| Some(slashed(&p.canonicalize().ok()?.to_string_lossy()));
     let root = real(root)?;
     below(&path, &root).or_else(|| below(&real(Path::new(&path))?, &root))
+}
+
+/// [`strip_root`] without a look at the disk, so it doesn't see through links.
+pub fn strip_root_as_written(path: &str, root: &Path) -> Option<String> {
+    if !is_absolute(path) {
+        return None;
+    }
+    let path = slashed(path);
+    let root = is_absolute(&path).then(|| slashed(&root.to_string_lossy()))?;
+    below(&path, &root)
+}
+
+fn below(path: &str, root: &str) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    let head = path.get(..root.len())?;
+    let rest = path[root.len()..].strip_prefix('/')?;
+    head.eq_ignore_ascii_case(root).then(|| rest.to_string())
 }
 
 /// `/` separators and no `\\?\` prefix.

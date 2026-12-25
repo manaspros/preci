@@ -574,7 +574,10 @@ fn parse_falls_back_to_text_when_report_is_unreadable() {
 
 #[test]
 fn parse_with_nothing_to_go_on_is_empty_and_unstructured() {
-    let log = data("tsc/tsc.txt");
+    // Output of a tool that preci knows is read without a parser too, see `parse_text.rs`.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::write(&log, "checking the site\nit broke at line 14\n").unwrap();
     let input = ParseInput {
         check: "t",
         kind: CheckKind::Other,
@@ -846,7 +849,7 @@ fn golangci_without_columns_and_with_two_findings() {
 
 #[test]
 fn long_details_are_capped() {
-    let big = "x".repeat(10_000);
+    let big = format!("{}the end", "x".repeat(40_000));
     let xml = format!(
         r#"<testsuite><testcase classname="a.b" name="t"><failure message="m">{big}</failure></testcase></testsuite>"#
     );
@@ -860,7 +863,9 @@ fn long_details_are_capped() {
         log: &log,
     };
     let p = parse(&input);
-    assert!(p.failures[0].detail.as_deref().unwrap().chars().count() <= 4001);
+    let detail = p.failures[0].detail.as_deref().unwrap();
+    assert!(detail.chars().count() <= 16_000);
+    assert!(detail.ends_with("the end"));
 }
 
 // ---- review fixes: scale, malformed input, Windows paths ----------------------------------

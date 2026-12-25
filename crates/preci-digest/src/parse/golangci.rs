@@ -12,6 +12,9 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !log.contains(".go:") {
+        return Report::default();
+    }
     let mut failures = Vec::new();
     let mut open: Option<Open> = None;
 
@@ -45,7 +48,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     }
     Report {
         failures,
-        tests_run: None,
+        ..Report::default()
     }
 }
 

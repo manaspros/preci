@@ -1,0 +1,10 @@
+
+\work\eslint\src\a.js
+  2:7  error  'unused' is assigned a value but never used  no-unused-vars
+
+\work\eslint\src\b.js
+  1:16  error  'missing' is not defined  no-undef
+  2:9   error  Empty block statement     no-empty
+
+✖ 3 problems (3 errors, 0 warnings)
+

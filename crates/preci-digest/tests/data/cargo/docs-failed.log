@@ -1,0 +1,88 @@
+    Blocking waiting for file lock on package cache
+   Compiling ring v0.17.14
+   Compiling rustls v0.23.49
+   Compiling rustls-webpki v0.103.17
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling ureq v3.6.0
+   Compiling preci-llm v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-llm)
+   Compiling preci-client v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-client)
+   Compiling preci-stubs v0.1.0 (C:\Users\manas\orca\projects\preci\tests\stubs)
+   Compiling preci-cli v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-cli)
+   Compiling xtask v0.1.0 (C:\Users\manas\orca\projects\preci\xtask)
+    Finished `dev` profile [unoptimized] target(s) in 1m 46s
+     Running `target/docs-check\debug\xtask.exe docs --check --check-commands`
+docs: generated files are up to date
+   Compiling ring v0.17.14
+   Compiling rustls v0.23.49
+   Compiling rustls-webpki v0.103.17
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling ureq v3.6.0
+   Compiling preci-client v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-client)
+   Compiling preci-llm v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-llm)
+   Compiling preci-cli v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-cli)
+     Running unittests src\lib.rs (target\debug\deps\xtask-370a019241ebe09c.exe)
+
+running 12 tests
+test commands::tests::commands_are_found_in_blocks_and_in_text ... ok
+test commands::tests::a_marker_without_a_block_is_an_error ... ok
+test commands::tests::markers_become_steps_in_order ... ok
+test commands::tests::the_server_marker_is_read ... ok
+test tests::the_new_pages_name_every_key_and_endpoint ... ok
+test tests::check_fails_while_the_docs_are_missing ... ok
+test tests::the_output_is_the_same_on_every_machine ... ok
+test tests::the_reference_covers_commands_fields_tools_and_exit_codes ... ok
+test tests::drift_in_the_policy_and_api_pages_fails_the_check ... ok
+test tests::write_then_check_passes_and_drift_fails ... ok
+test commands::tests::docs_commands_exist ... FAILED
+   Compiling ring v0.17.14
+   Compiling rustls v0.23.49
+   Compiling rustls-webpki v0.103.17
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling ureq v3.6.0
+   Compiling preci-llm v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-llm)
+   Compiling preci-client v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-client)
+   Compiling preci-cli v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-cli)
+    Finished `dev` profile [unoptimized] target(s) in 51.66s
+test commands::tests::the_team_and_self_host_guides_run has been running for over 60 seconds
+   Compiling ring v0.17.14
+   Compiling rustls-webpki v0.103.17
+   Compiling rustls v0.23.49
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling tokio-rustls v0.26.6
+   Compiling ureq v3.6.0
+   Compiling tokio-postgres-rustls v0.14.0
+   Compiling preci-llm v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-llm)
+   Compiling preci-server v0.1.0 (C:\Users\manas\orca\projects\preci\crates\preci-server)
+    Finished `dev` profile [unoptimized] target(s) in 46.06s
+test commands::tests::the_team_and_self_host_guides_run ... ok
+
+failures:
+
+---- commands::tests::docs_commands_exist stdout ----
+
+thread 'commands::tests::docs_commands_exist' (45656) panicked at xtask\src\commands.rs:675:9:
+not commands:
+C:/Users/manas/orca/projects/preci/xtask/../CONTRIBUTING.md:34: preci run --all
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    commands::tests::docs_commands_exist
+
+test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 129.75s
+
+error: test failed, to rerun pass `-p xtask --lib`
+     Running unittests src\main.rs (target\debug\deps\xtask-a92759cb3a5ce76e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests xtask
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `-p xtask --lib`

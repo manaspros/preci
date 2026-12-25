@@ -89,6 +89,21 @@ impl History {
         })
     }
 
+    /// How often `fp` passed and failed with exactly this input.
+    pub fn at_input(&self, fp: &str, input_hash: &str) -> Result<Summary> {
+        let (passes, failures): (u32, u32) = self.conn.query_row(
+            "SELECT COALESCE(SUM(outcome = 1), 0), COALESCE(SUM(outcome = 0), 0)
+             FROM history WHERE fingerprint = ?1 AND input_hash = ?2",
+            params![fp, input_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Summary {
+            passes,
+            failures,
+            flaky: passes > 0 && failures > 0,
+        })
+    }
+
     /// Flaky if the same input hash has both outcomes; BaseFailing if the fingerprint failed at
     /// `base_commit`; New if it is only known to have passed there, or if there is no base to
     /// compare with; Unknown if nobody asked the base.

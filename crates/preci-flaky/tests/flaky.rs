@@ -58,6 +58,19 @@ fn flaky_when_both_outcomes() {
     assert_eq!(h.classify("fp1", "in1", None).unwrap(), Novelty::Flaky);
 }
 
+/// Only runs of exactly this code count.
+#[test]
+fn outcomes_at_one_input() {
+    let (_d, h) = open();
+    h.record("fp", "in1", "c1", false).unwrap();
+    h.record("fp", "in1", "c2", false).unwrap();
+    h.record("fp", "in2", "c1", true).unwrap();
+    h.record("other", "in1", "c1", true).unwrap();
+    let s = h.at_input("fp", "in1").unwrap();
+    assert_eq!((s.passes, s.failures, s.flaky), (0, 2, false));
+    assert_eq!(h.at_input("fp", "in3").unwrap().failures, 0);
+}
+
 #[test]
 fn base_failing() {
     let (_d, h) = open();

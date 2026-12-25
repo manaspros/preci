@@ -29,6 +29,28 @@ fn git(repo: &Repo) -> Command {
     cmd
 }
 
+/// Whether `commit` has the file `path`, seen from the root of the repo.
+pub fn has_file(repo: &Repo, commit: &str, path: &str) -> Result<bool> {
+    let out = git(repo)
+        .args(["ls-tree", "--full-tree", "--name-only", commit, "--"])
+        .arg(path)
+        .output()
+        .context("could not start git")?;
+    if !out.status.success() {
+        bail!("git could not read {commit}");
+    }
+    Ok(!out.stdout.is_empty())
+}
+
+/// Whether git tracks the file `path` in the checkout, seen from the root of the repo.
+pub fn is_tracked(repo: &Repo, path: &str) -> bool {
+    let out = git(repo)
+        .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--"])
+        .arg(path)
+        .output();
+    out.is_ok_and(|o| o.status.success())
+}
+
 impl BaseWorktree {
     /// Check out `base` into `<tmp_root>/<name>`, exactly as it was committed: no hook runs and no
     /// setting hides a file. `node_modules` of the main checkout is linked in, since it is ignored
@@ -226,6 +248,17 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with("worktree "))
             .count()
+    }
+
+    #[test]
+    fn has_file_asks_the_commit_and_not_the_folder() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        assert!(has_file(&repo, "HEAD", "a.txt").unwrap());
+        assert!(!has_file(&repo, "HEAD", "b.txt").unwrap());
+        assert!(has_file(&repo, "no-such-commit", "a.txt").is_err());
+        assert!(is_tracked(&repo, "a.txt") && !is_tracked(&repo, "b.txt"));
+        assert!(!is_tracked(&repo, "[a].txt"));
     }
 
     #[test]

@@ -1,0 +1,144 @@
+
+
+  shop
+    ✔ adds 0
+    ✔ adds 1
+    ✔ adds 2
+    ✔ adds 3
+    ✔ adds 4
+    ✔ adds 5
+    ✔ adds 6
+    ✔ adds 7
+    ✔ adds 8
+    ✔ adds 9
+    ✔ adds 10
+    ✔ adds 11
+    ✔ adds 12
+    ✔ adds 13
+    ✔ adds 14
+    ✔ adds 15
+    ✔ adds 16
+    ✔ adds 17
+    ✔ adds 18
+    ✔ adds 19
+    ✔ adds 20
+    ✔ adds 21
+    ✔ adds 22
+    ✔ adds 23
+    ✔ adds 24
+    ✔ adds 25
+    ✔ adds 26
+    ✔ adds 27
+    ✔ adds 28
+    ✔ adds 29
+    ✔ adds 30
+    ✔ adds 31
+    ✔ adds 32
+    ✔ adds 33
+    ✔ adds 34
+    ✔ adds 35
+    ✔ adds 36
+    ✔ adds 37
+    ✔ adds 38
+    ✔ adds 39
+    1) multiplies the price
+    2) reads the user name
+    3) builds the cart
+
+
+  40 passing (30ms)
+  3 failing
+
+  1) shop
+       multiplies the price:
+
+      AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+253 !== 750
+
+      + expected - actual
+
+      -253
+      +750
+      
+      at Context.<anonymous> (file:///work/mocha/test/shop.test.js:45:10)
+      at callFn (file:///work/node_modules/mocha/lib/runnable.js:360:23)
+      at Test.run (file:///work/node_modules/mocha/lib/runnable.js:348:7)
+      at Runner.runTest (file:///work/node_modules/mocha/lib/runner.js:809:10)
+      at file:///work/node_modules/mocha/lib/runner.js:949:12
+      at next (file:///work/node_modules/mocha/lib/runner.js:724:14)
+      at file:///work/node_modules/mocha/lib/runner.js:734:7
+      at next (file:///work/node_modules/mocha/lib/runner.js:595:14)
+      at Immediate._onImmediate (file:///work/node_modules/mocha/lib/runner.js:702:5)
+      at process.processImmediate (node:internal/timers:491:21)
+
+  2) shop
+       reads the user name:
+     TypeError: Cannot read properties of undefined (reading 'name')
+      at user (file:///work/mocha/src/shop.js:2:42)
+      at Context.<anonymous> (file:///work/mocha/test/shop.test.js:48:16)
+      at callFn (file:///work/node_modules/mocha/lib/runnable.js:360:23)
+      at Test.run (file:///work/node_modules/mocha/lib/runnable.js:348:7)
+      at Runner.runTest (file:///work/node_modules/mocha/lib/runner.js:809:10)
+      at file:///work/node_modules/mocha/lib/runner.js:949:12
+      at next (file:///work/node_modules/mocha/lib/runner.js:724:14)
+      at file:///work/node_modules/mocha/lib/runner.js:734:7
+      at next (file:///work/node_modules/mocha/lib/runner.js:595:14)
+      at Immediate._onImmediate (file:///work/node_modules/mocha/lib/runner.js:702:5)
+      at process.processImmediate (node:internal/timers:491:21)
+
+  3) shop
+       builds the cart:
+
+      AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+
+  {
++   currency: 'USD',
+-   currency: 'EUR',
+    items: [
+      {
+        id: 1,
+        qty: 2
+      },
+      {
+        id: 2,
++       qty: 9
+-       qty: 1
+      }
+    ],
+    total: 350
+  }
+
+      + expected - actual
+
+       {
+      -  "currency": "USD"
+      +  "currency": "EUR"
+         "items": [
+           {
+             "id": 1
+             "qty": 2
+           }
+           {
+             "id": 2
+      -      "qty": 9
+      +      "qty": 1
+           }
+         ]
+         "total": 350
+       }
+      
+      at Context.<anonymous> (file:///work/mocha/test/shop.test.js:51:10)
+      at callFn (file:///work/node_modules/mocha/lib/runnable.js:360:23)
+      at Test.run (file:///work/node_modules/mocha/lib/runnable.js:348:7)
+      at Runner.runTest (file:///work/node_modules/mocha/lib/runner.js:809:10)
+      at file:///work/node_modules/mocha/lib/runner.js:949:12
+      at next (file:///work/node_modules/mocha/lib/runner.js:724:14)
+      at file:///work/node_modules/mocha/lib/runner.js:734:7
+      at next (file:///work/node_modules/mocha/lib/runner.js:595:14)
+      at Immediate._onImmediate (file:///work/node_modules/mocha/lib/runner.js:702:5)
+      at process.processImmediate (node:internal/timers:491:21)
+
+
+

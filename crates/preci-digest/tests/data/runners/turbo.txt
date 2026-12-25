@@ -1,0 +1,89 @@
+ WARNING  No locally installed `turbo` found in your repository. Using globally installed version (2.11.17). Using a specified version in your repository will result in more predictable behavior.
+
+   • turbo 2.11.17
+   • Packages in scope: @m/api, @m/core, @m/ui
+   • Running test in 3 packages
+   • Remote caching disabled
+
+@m/api:test: cache miss, executing 206f7c8d7faa3223
+@m/ui:test: cache miss, executing b605287ff784bffb
+@m/core:test: cache miss, executing ffe8f798a48aaeb0
+@m/ui:test: 
+@m/ui:test: > @m/ui@1.0.0 test
+@m/ui:test: > vitest run
+@m/ui:test: 
+@m/api:test: 
+@m/api:test: > @m/api@1.0.0 test
+@m/api:test: > vitest run
+@m/api:test: 
+@m/core:test: 
+@m/core:test: > @m/core@1.0.0 test
+@m/core:test: > vitest run
+@m/core:test: 
+@m/ui:test: 
+@m/ui:test:  RUN  v5.1.2 /work/turbo/packages/ui
+@m/ui:test: 
+@m/core:test: 
+@m/core:test:  RUN  v5.1.2 /work/turbo/packages/core
+@m/core:test: 
+@m/ui:test:  ✓ i.test.js (1 test) 5ms
+@m/ui:test: 
+@m/ui:test:  Test Files  1 passed (1)
+@m/ui:test:       Tests  1 passed (1)
+@m/ui:test:    Start at  15:36:50
+@m/ui:test:    Duration  1.98s (import 56%, transform 23%, worker 13%, tests 7%, environment 1%)
+@m/ui:test: 
+@m/core:test:  ✓ i.test.js (1 test) 6ms
+@m/core:test: 
+@m/core:test:  Test Files  1 passed (1)
+@m/core:test:       Tests  1 passed (1)
+@m/core:test:    Start at  15:36:52
+@m/core:test:    Duration  2.99s (import 55%, transform 25%, worker 14%, tests 6%, environment 1%)
+@m/core:test: 
+@m/api:test: 
+@m/api:test:  RUN  v5.1.2 /work/turbo/packages/api
+@m/api:test: 
+@m/api:test:  ❯ i.test.js (1 test | 1 failed) 16ms
+@m/api:test:    × v is one in api 13ms
+@m/api:test: 
+@m/api:test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+@m/api:test: 
+@m/api:test:  FAIL  i.test.js > v is one in api
+@m/api:test: AssertionError: expected 42 to be 1 // Object.is equality
+@m/api:test: 
+@m/api:test: 
+@m/api:test: - Expected
+@m/api:test: + Received
+@m/api:test: 
+@m/api:test: - 1
+@m/api:test: + 42
+@m/api:test: 
+@m/api:test:  ❯ i.test.js:3:39
+@m/api:test:       1| import {it,expect} from 'vitest'
+@m/api:test:       2| import {v} from './src/i.js'
+@m/api:test:       3| it('v is one in api',()=>{expect(v()).toBe(1)})
+@m/api:test:        |                                       ^
+@m/api:test:       4|
+@m/api:test: 
+@m/api:test: ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+@m/api:test: 
+@m/api:test:  Test Files  1 failed (1)
+@m/api:test:       Tests  1 failed (1)
+@m/api:test:    Start at  15:36:55
+@m/api:test:    Duration  2.62s (worker 63%, import 25%, transform 8%, tests 4%)
+@m/api:test: 
+@m/api:test: npm error Lifecycle script `test` failed with error:
+@m/api:test: npm error code 1
+@m/api:test: npm error path \work\turbo\packages\api
+@m/api:test: npm error workspace @m/api@1.0.0
+@m/api:test: npm error location \work\turbo\packages\api
+@m/api:test: npm error command failed
+@m/api:test: npm error command C:\WINDOWS\system32\cmd.exe /d /s /c vitest run
+@m/api#test:  ERROR  command (\work\turbo\packages\api) C:\Program Files\nodejs\node.exe C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js run test exited (1)
+
+ Tasks:    2 successful, 3 total
+Cached:    0 cached, 3 total
+  Time:    16.043s 
+Failed:    @m/api#test
+
+ ERROR  run failed: command  exited (1)

@@ -15,6 +15,9 @@ static CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.*?)\s+\[([\w-]+)\]$").expect("valid regex"));
 
 pub(super) fn parse(cx: &Cx, log: &str) -> Report {
+    if !log.contains(": error: ") {
+        return Report::default();
+    }
     let mut failures = Vec::new();
     let mut open: Option<Open> = None;
 
@@ -60,7 +63,7 @@ pub(super) fn parse(cx: &Cx, log: &str) -> Report {
     }
     Report {
         failures,
-        tests_run: None,
+        ..Report::default()
     }
 }
 
