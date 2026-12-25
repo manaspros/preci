@@ -128,13 +128,15 @@ async fn a_killed_preci_leaves_no_check_behind() {
         .spawn()
         .unwrap();
     let beats = || std::fs::metadata(beat(dir.path())).map_or(0, |m| m.len());
-    for _ in 0..600 {
-        if beats() > 0 {
-            break;
-        }
+    // At low priority on a busy machine the start can take minutes, so there is no time limit here.
+    // A check that never starts ends by its own, and that preci with it.
+    while beats() == 0 {
+        assert!(
+            preci.try_wait().unwrap().is_none(),
+            "the check never started"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(beats() > 0, "the check never started");
     preci.kill().unwrap();
     preci.wait().unwrap();
     std::thread::sleep(Duration::from_secs(2));
@@ -547,34 +549,69 @@ async fn checks_run_with_a_low_priority() {
     assert_eq!(room.text("run/t.log").trim(), "10");
 }
 
-/// A program outside of the check asks. Beside other builds the check itself can get nothing done
-/// before preci lifts it.
+/// Puts this PowerShell into a job with a normal priority limit, which is what a preci outside
+/// does to a check that it lifts, and then runs the test binary in it.
+#[cfg(windows)]
+const IN_A_NORMAL_JOB: &str = r#"
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Job {
+    [StructLayout(LayoutKind.Sequential)] struct Basic {
+        public long a, b; public uint Flags; public UIntPtr c, d; public uint e; public UIntPtr f;
+        public uint Priority, g; }
+    [StructLayout(LayoutKind.Sequential)] struct Extended {
+        public Basic B; public ulong a, b, c, d, e, f; public UIntPtr g, h, i, j; }
+    [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr a, string n);
+    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr j, int c, ref Extended i, int n);
+    [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    public static bool Enter() {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        var info = new Extended();
+        info.B.Flags = 0x20; info.B.Priority = 0x20;
+        return SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(info))
+            && AssignProcessToJobObject(job, GetCurrentProcess());
+    }
+}
+'@
+if (-not [Job]::Enter()) { exit 9 }
+& $env:PRECI_TEST_EXE --exact $env:PRECI_TEST_NAME --nocapture
+exit $LASTEXITCODE
+"#;
+
+/// preci inside a check that the outer preci has lifted: its own checks still start low, and are
+/// lifted when they get nothing done themselves.
 #[cfg(windows)]
 #[tokio::test]
-async fn checks_run_with_a_low_priority() {
-    let room = Room::new(None);
-    let ready = room.file("ready");
-    // Nothing else on this computer has the name.
-    let name = format!("preci-low-{}", std::process::id());
-    let copy = room.file(&format!("{name}.exe"));
-    preci_testkit::install_program(fake_tool_path(), &copy);
-    let ask = format!(
-        "Set-Content '{}' x; while (-not ($p = Get-Process {name} -ErrorAction Ignore)) {{ Start-Sleep -Milliseconds 20 }}; $p.PriorityClass",
-        ready.display()
-    );
-    let asks = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ask])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    while !ready.exists() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+async fn a_check_in_a_lifted_job_is_lifted_after_its_own_wait() {
+    let name = "a_check_in_a_lifted_job_is_lifted_after_its_own_wait";
+    if std::env::var_os("PRECI_TEST_EXE").is_none() {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", IN_A_NORMAL_JOB])
+            .env("PRECI_TEST_EXE", std::env::current_exe().unwrap())
+            .env("PRECI_TEST_NAME", name)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
     }
-    let check = def(&[&copy.to_string_lossy(), "--sleep-ms", "5000"]);
-    let (done, _) = room.run(vec![("t", check)]).await;
+    let room = Room::new(None);
+    // It waits, so it gets next to no processor time: after 10 to 20 seconds preci lifts it, and
+    // only then does it end. That it starts below normal is read from its job, in win32.rs.
+    let asks = def(&[
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "while ((Get-Process -Id $PID).PriorityClass -ne 'Normal') { Start-Sleep 1 }",
+    ]);
+    let (done, _) = room.run(vec![("t", asks)]).await;
     assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
-    let told = asks.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&told.stdout).trim(), "BelowNormal");
 }
 
 /// Another process holds the folder and hangs. A check starts all the same.

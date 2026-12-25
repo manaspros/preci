@@ -17,6 +17,7 @@ CI run, and your coding agent gets a few lines that say what to fix.
 ## Coding agents
 
 - [What each agent gets](agents/compare.md): the differences on one page, and what to do for any other agent
+- [Saying yes to new commands](agents/saying-yes.md): how a person agrees, in Claude Code or in a terminal
 - [Claude Code](agents/claude-code.md): checks before each push, and a short report when one fails
 - [Codex](agents/codex.md): the same for Codex, and the step only you can do
 - [Copilot CLI (beta)](agents/copilot.md): built from GitHub's documentation, not tried in a real session
@@ -31,6 +32,7 @@ CI run, and your coding agent gets a few lines that say what to fix.
 - [Use it with GitHub Actions](guides/github-actions.md): which workflow steps run here, and how to read a hosted failure
 - [Choose your checks](guides/checks.md): add, change, order and turn off checks in `.preci.yml`
 - [Set up a team](getting-started/team.md): the same checks for everyone and for many repos, without a server
+- [What a repo with preci looks like](guides/example-repo.md): two files to copy, from this repo and for a web app
 - [Monorepo](guides/monorepo.md): run only what a change touches
 - [Slow checks](guides/slow-tests.md): shorter waits before a push
 - [Flaky tests](guides/flaky-tests.md): tell a flaky test from a real failure

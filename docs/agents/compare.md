@@ -17,6 +17,7 @@ terminal, Factory Droid, Devin and Qwen Code see [any other agent](any-agent.md)
 | Tells the agent about warnings | yes | yes | yes | no, only the terminal | no |
 | Its own builds and tests [share the memory budget](../concepts.md#your-own-commands) | with `preci --` | with `preci add memory` | with `preci --` | with `preci --` | with `preci --` |
 | [Search tools](../reference/mcp.md) | with `preci add mcp` | included | included | included | included |
+| You [say yes](saying-yes.md) to new commands | in a terminal | in the session | in a terminal | in a terminal | in a terminal |
 | Beta, not tried in a real session | | | | yes | yes |
 
 ## Which one do I take?

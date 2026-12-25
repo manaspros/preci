@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use preci_mcp::{Backend, Cancel, MAX_OUTPUT_CHARS, serve};
+use preci_mcp::{Backend, Cancel, MAX_OUTPUT_CHARS, Person, serve};
 use serde_json::{Value, json};
 
 struct Fake;
@@ -74,11 +74,35 @@ impl Backend for Fake {
     fn log(&self, run: &str, check: &str, from: u64, to: u64) -> Result<String, String> {
         Ok(format!("{run}/{check}:{from}-{to}"))
     }
-    fn rerun(&self, check: Option<&str>, _fresh: bool, tests: &[String]) -> Result<String, String> {
+    fn rerun(
+        &self,
+        check: Option<&str>,
+        _all: bool,
+        _fresh: bool,
+        tests: &[String],
+    ) -> Result<String, String> {
         Ok(format!("rerun {check:?} {tests:?}"))
     }
     fn history(&self, test: &str) -> Result<String, String> {
         Err(format!("no history for {test}"))
+    }
+    fn waiting(&self, what: &str, _person: &dyn Person) -> Result<String, String> {
+        Ok(format!("{what} waits"))
+    }
+    fn approve(
+        &self,
+        _what: &str,
+        _text: &str,
+        _again: bool,
+        person: &dyn Person,
+    ) -> Result<String, String> {
+        let client = person.client().ok_or("nobody said hello")?;
+        let answer = person.ask("Really?", "Approve?").answer;
+        let (name, version) = (client.name, client.version);
+        Ok(format!(
+            "{name} {version} {} {answer:?}",
+            client.shows_forms
+        ))
     }
 }
 
@@ -121,7 +145,7 @@ fn text_of(resp: &Value) -> String {
 }
 
 #[test]
-fn lists_seven_tools() {
+fn lists_its_tools() {
     let out = round_trip(&[
         initialize(),
         initialized(),
@@ -138,13 +162,15 @@ fn lists_seven_tools() {
     assert_eq!(
         names,
         [
+            "preci_approve",
             "preci_digest",
             "preci_history",
             "preci_log",
             "preci_rerun",
             "preci_search",
             "preci_status",
-            "preci_wait"
+            "preci_wait",
+            "preci_waiting"
         ]
     );
     for t in tools {
@@ -392,4 +418,86 @@ fn eof_alone_ends_a_slow_wait_and_queued_requests_are_still_answered() {
     assert_eq!(ids, [&json!(1), &json!(2), &json!(3)]);
     assert_eq!(text_of(&lines[1]), "cancelled");
     assert_eq!(text_of(&lines[2]), "digest of latest");
+}
+
+/// A client that answers the server's questions in its own order.
+#[test]
+fn a_question_goes_to_the_client_and_its_answer_comes_back() {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let out = Shared::default();
+    let out2 = out.clone();
+    let server = std::thread::spawn(move || {
+        serve(&Fake, std::io::BufReader::new(Feed(rx, Vec::new())), out2).unwrap();
+    });
+    let send = |v: Value| tx.send(format!("{v}\n").into_bytes()).unwrap();
+    let mut hello = initialize();
+    hello["params"]["capabilities"] = json!({"elicitation": {}});
+    send(hello);
+    send(call(
+        2,
+        "preci_approve",
+        json!({"what":"policy","text":"t"}),
+    ));
+    let question = || {
+        let lines = out.lines();
+        lines
+            .into_iter()
+            .find(|l| l["method"] == "elicitation/create")
+    };
+    wait_until("nobody was asked", || question().is_some());
+    let question = question().unwrap();
+    assert_eq!(question["params"]["message"], "Really?");
+    let field = &question["params"]["requestedSchema"]["properties"]["approve"];
+    assert_eq!(
+        (&field["default"], &field["enum"][0]),
+        (&json!("no"), &json!("no"))
+    );
+
+    let yes = json!({"action":"accept","content":{"approve":"yes"}});
+    // An answer to something else is none.
+    for id in [json!("preci-question-9"), json!(1), json!(null)] {
+        send(json!({"jsonrpc":"2.0","id":id,"result":yes}));
+    }
+    send(json!({"jsonrpc":"2.0","id":3,"method":"ping"}));
+    wait_until("no ping", || out.lines().iter().any(|l| l["id"] == 3));
+    assert!(!out.lines().iter().any(|l| l["id"] == 2));
+    send(json!({"jsonrpc":"2.0","id":question["id"],"result":yes}));
+    wait_until("no result", || out.lines().iter().any(|l| l["id"] == 2));
+    // A second answer comes too late for anything.
+    send(json!({"jsonrpc":"2.0","id":question["id"],"result":yes}));
+    // A client that goes away leaves no yes.
+    send(call(
+        4,
+        "preci_approve",
+        json!({"what":"policy","text":"t"}),
+    ));
+    wait_until("not asked again", || {
+        let lines = out.lines();
+        lines
+            .iter()
+            .filter(|l| l["method"] == "elicitation/create")
+            .count()
+            == 2
+    });
+    drop(tx);
+    server.join().unwrap();
+    let lines = out.lines();
+    let text = |id: u64| text_of(lines.iter().find(|l| l["id"] == id).unwrap());
+    assert_eq!(text(2), "test 0 true Yes");
+    assert_eq!(text(4), "test 0 true Silence");
+}
+
+#[test]
+fn the_tool_that_approves_always_needs_the_person() {
+    let out = round_trip(&[
+        initialize(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        call(3, "preci_waiting", json!({})),
+    ]);
+    let tools = out[1]["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        let mark = &tool["_meta"]["anthropic/requiresUserInteraction"];
+        assert_eq!(*mark == true, tool["name"] == "preci_approve", "{tool}");
+    }
+    assert_eq!(text_of(&out[2]), "policy waits");
 }

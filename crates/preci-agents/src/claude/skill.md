@@ -28,6 +28,12 @@ Exit code 3 with `not enough memory` means that there is no result: neither a pa
 
 Start servers and watchers (`npm run dev`) without preci: they never end, so they would hold memory that your tests need. A command in the background ends with the shell that started it; put `nohup` in front if it has to go on.
 
+## When a person has to say yes
+
+New commands of shared checks, of an org or from a pull, and a guard finding that blocks, need the user's yes. You can't give it, and don't send the user to a terminal for it: call the MCP tool `preci_waiting` (with `what` set to the run id for a guard finding), then `preci_approve` with the text that it returned, unchanged. The user is asked right here. After a no, leave it, unless the user tells you to ask again.
+
+If the user is asked in your session about something they didn't expect, tell them what it is for. If those tools are missing, or preci says that it can't ask here, give the user the one line that it names.
+
 ## Getting more detail
 
 - The last line of the digest says how to get more. Use the `preci_search` MCP tool to search the full logs of the run, or use the terminal: `preci search <text>` finds lines in the logs, and `preci log <run> <check> --lines 1-50` shows part of one check's log.

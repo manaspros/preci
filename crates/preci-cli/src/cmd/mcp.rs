@@ -10,7 +10,7 @@ use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_core::report::{CheckStatus, Novelty, RunReport};
 use preci_index::{Index, SearchQuery};
-use preci_mcp::{Backend, Cancel};
+use preci_mcp::{Backend, Cancel, Person};
 
 use crate::pipeline::{PipelineError, PipelineOpts, run_pipeline_full};
 
@@ -26,7 +26,7 @@ const HISTORY_RUNS: usize = 50;
 /// Start the server on this process's stdin and stdout. Returns the exit code.
 pub fn run() -> i32 {
     let stdin = std::io::BufReader::new(std::io::stdin());
-    match preci_mcp::serve(&CliBackend, stdin, std::io::stdout()) {
+    match preci_mcp::serve(&CliBackend::default(), stdin, std::io::stdout()) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!(
@@ -39,7 +39,10 @@ pub fn run() -> i32 {
 
 /// Backend over the repo around the current directory. The repo is looked up per call, so the
 /// server can start (and explain itself) outside a repo.
-pub struct CliBackend;
+#[derive(Default)]
+pub struct CliBackend {
+    asked: super::in_harness::Session,
+}
 
 struct Ctx {
     repo: Repo,
@@ -252,10 +255,20 @@ impl Backend for CliBackend {
         Ok(text)
     }
 
-    fn rerun(&self, check: Option<&str>, fresh: bool, tests: &[String]) -> Result<String, String> {
+    fn rerun(
+        &self,
+        check: Option<&str>,
+        all: bool,
+        fresh: bool,
+        tests: &[String],
+    ) -> Result<String, String> {
+        if all && check.is_some() {
+            return Err("preci: `all` runs every check and `check` runs just one, so pass one of the two. For every check, call preci_rerun with all=true.".to_string());
+        }
         let ctx = Ctx::open()?;
         let opts = PipelineOpts {
             only: check.map(|c| vec![c.to_string()]).unwrap_or_default(),
+            all,
             trigger: None,
             agent: true,
             run_id: None,
@@ -277,6 +290,20 @@ impl Backend for CliBackend {
             );
         }
         Ok(text)
+    }
+
+    fn waiting(&self, what: &str, person: &dyn Person) -> Result<String, String> {
+        super::in_harness::waiting(&Ctx::open()?.repo, what, person, &self.asked)
+    }
+
+    fn approve(
+        &self,
+        what: &str,
+        text: &str,
+        again: bool,
+        person: &dyn Person,
+    ) -> Result<String, String> {
+        super::in_harness::approve(&Ctx::open()?.repo, what, text, again, person, &self.asked)
     }
 
     fn offers_ci(&self) -> bool {

@@ -458,7 +458,11 @@ fn another_history_under_the_same_name_waits_for_a_person() {
     let said = notes(&out);
     assert!(said.contains("does not continue"), "{said}");
     assert!(said.contains("preci approve policy"), "{said}");
-    w.approved();
+    let asked = w.approved();
+    assert!(asked.contains("Use the new history of the shared checks"), "{asked}");
+    assert!(asked.contains(", by \""), "{asked}");
+    let status = text(&w.preci().arg("status").output().unwrap());
+    assert!(status.contains("the new history of "), "{status}");
     let out = w.run();
     assert!(!notes(&out).contains("does not continue"), "{}", text(&out));
     assert_eq!(names(&w.report()), Vec::<&str>::new());
@@ -721,6 +725,27 @@ fn a_file_that_is_far_too_large_is_refused() {
 }
 
 // ---- turned off -------------------------------------------------------------------------------
+
+#[test]
+fn all_runs_no_check_that_is_off() {
+    let own = format!("shared: acme/ci\n{}", checks(&[("unit", 0), ("e2e", 1)]));
+    let w = World::new(&own, &[("org.yml", &org_yml(E2E_OFF))]);
+    let out = w.preci().args(["run", "--all", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(names(&report), ["unit"]);
+    assert_eq!(report["off"][0]["name"], "e2e");
+}
+
+#[test]
+fn all_does_not_get_around_a_waiting_approval() {
+    let org = org_yml(&checks(&[("lint", 0)]));
+    let w = World::new("shared: acme/ci\n", &[("org.yml", &org)]);
+    let out = w.preci().args(["run", "--all"]).output().unwrap();
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.trim_end().ends_with("preci approve policy"), "{said}");
+}
 
 #[test]
 fn a_check_that_is_off_centrally_stays_off_and_is_listed() {

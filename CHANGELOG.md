@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- In Claude Code 2.1.246 or newer, you approve new commands and guard findings in the session. The agent asks for it, and only
+  your answer counts. Everywhere else it is `preci approve` in a terminal, as before.
+- `preci status` shows how and when each approval was given, and the next run names a new one.
+- preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
+  approvals stay. Each eval now needs an approval of its own.
+- preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;
+  otherwise preci reads the output. For `go-test-json` it no longer writes go's JSON to that path.
+- When a test check's tests are no longer counted, though the base branch had a count, preci says so. It holds the push when
+  the branch changed the check or committed a report that the check didn't write.
+- A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
+
 ## 0.1.0
 
 The first release. preci runs your CI checks on your computer before `git push`. A push that fails there never reaches
@@ -14,6 +27,7 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
   hosted CI, with the reason.
 - Runs checks in parallel and reuses a pass until something that it knows of has changed.
 - `paths` and `when` run only what a change needs. Good for monorepos.
+- `preci run --all` runs every check that can run here, and `--only` runs the checks you name, also when their `paths` didn't change.
 - `preci init` writes `.preci.yml`. A change to it counts once it is merged, and you approve new shared commands once per
   computer.
 - All runs of one user share a memory budget. A check that ran out of memory is never a pass.

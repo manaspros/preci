@@ -67,10 +67,16 @@ pub trait Backend {
         limit: usize,
     ) -> Result<String, String>;
     fn log(&self, run: &str, check: &str, from: u64, to: u64) -> Result<String, String>;
-    fn rerun(&self, check: Option<&str>, fresh: bool, tests: &[String]) -> Result<String, String>;
+    fn rerun(
+        &self,
+        check: Option<&str>,
+        all: bool,
+        fresh: bool,
+        tests: &[String],
+    ) -> Result<String, String>;
     fn history(&self, test: &str) -> Result<String, String>;
     /// What waits for a person's yes, as the text that [`Backend::approve`] wants back.
-    fn waiting(&self, _what: &str) -> Result<String, String> {
+    fn waiting(&self, _what: &str, _person: &dyn Person) -> Result<String, String> {
         Err("preci: nothing here can wait for a person.".into())
     }
     /// Ask `person` about `what`. `text` is what the window before this call showed them.

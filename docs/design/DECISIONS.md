@@ -49,6 +49,8 @@
 
 ## `preci approve` is a terminal barrier, not tamper-proof
 
+Since 2026-12-25 there is a second way: see "A person says yes inside Claude Code".
+
 - Date: 2026-12-21
 - Decision: `preci approve` requires stdin and stdout to be terminals, shows a random five-word code on the controlling terminal (`/dev/tty`, `CONOUT$`) and reads the answer from it (`CONIN$`). The approval file `<state>/approvals/<input_hash>.json` is plain JSON, keyed by a hash of the check inputs plus the content of every changed file, and is not tamper-proof against a local user. Approved flags stay in the stored report as `approved` (audit trail) and do not count toward the exit code.
 - Reason: design spec §7.3 says the override "isn't tamper-proof against a determined local user, and doesn't need to be". The goal is to stop an agent working through a tool channel. Org setups rely on a server-side approval instead.
@@ -851,6 +853,11 @@
 - Decision: on Windows, a check that in 10 seconds got less than a quarter of a processor for each of its processes that ran at all gets normal priority, once and to its end. No more processes count than the computer has processors. A low priority is no smaller share there: while other programs want every processor, it gets nothing but a short boost every few seconds. Measured on battery, where Windows used 8 of 22 processors, beside other builds: `npm ci` got 2.25 seconds of a processor in 9 minutes, and the step took 807 seconds, not 46. An agent whose check stands still until its time limit can't push.
 - Why this rule: one number for the whole check would miss eight test workers that share one processor. Processes that only wait for another one, such as a shell, don't count, or most checks would seem slow. The job object gets the priority, so what the check starts later has it, and a preci inside the check with its checks. The `setup` commands, fixes and evals start the same way as checks.
 - Limit: a check that waits for the network or sleeps for 10 seconds gets normal priority as well. That does no harm while it waits, and it keeps it when it works again. A single process with many threads counts as one, so it is lifted only below a quarter of a processor.
+- Decision: a preci inside a check whose job sets the priority, as a lifted one does, holds its own checks below normal with a limit on their jobs. A creation flag counts for nothing there. preci asks its own job, and then whether it can change its own priority at all, because Windows names only the innermost job and cargo makes one of its own. Without a limit around it nothing changes.
+- Limit: under that limit a program in a check can't choose another priority, not a lower one either. A new check is at normal priority for the few milliseconds until the limit is set. A lift that comes while an inner check already runs takes that check to normal priority too. Linux and macOS have no such fault: nothing lifts there, and a `nice` value can't be lowered without rights.
+- Decision: preci names the variables that it set for a check, and their values, in `PRECI_SET`. A preci inside the check may lower those that still have that value. It never raises one. A check gets no more workers than the lowest of them, and the second try a quarter of that.
+- Limit: preci tells its own value from a person's only by the value. A person who sets, inside a check, the very value that the outer preci set counts as the outer preci.
+- Decision: to find a priority limit, preci only ever asks for a higher priority than it has. At a lower one it could stand still for seconds beside busy programs: 2.5 seconds each time, measured on one processor beside two busy programs.
 - Decision: macOS and Linux stay as they are. `nice` is a smaller share there, not none.
 - Decision: the guess for a first `cargo` run is on the high side, so not all large builds start at once on it. The first run of small builds can take longer for that. From the second run on, the measured peak counts.
 - Limit: a check keeps the number of workers it started with. The tools read it once, at the start.
@@ -861,7 +868,7 @@
 - Date: 2026-12-22
 - Decision: its status stays `failed` in the report and the exit code stays 1, so nothing that reads either can take it for a pass. `resources.shortage` says that it is none. Every view shows `NOT CHECKED`.
 - Decision: it needs a measurement by preci itself: free memory or disk space was low, preci stopped the check, the check reached its own `memory` limit, or preci could not write the log because the disk was full. Words in the output, exit codes such as 137 and the kernel's count of kills are none. Any test can print `MemoryError`, and a hung one ends with 137. They only add a hint to the failure.
-- Decision: a check that looks as if memory had run out still runs once more, alone and with fewer workers. Without a measurement a pass then excuses nothing: the first failure stands, with its log and its report. From there it goes the way of every failure, so only `rerun_failed` may call it flaky. The lower number of workers, or the larger heap for Node.js, is kept for the next run.
+- Decision: a check that looks as if memory had run out still runs once more, alone, with fewer workers where it had more than one. Without a measurement a pass then excuses nothing: the first failure stands, with its log and its report. From there it goes the way of every failure, so only `rerun_failed` may call it flaky. The lower number of workers, or the larger heap for Node.js, is kept for the next run.
 - Decision: that lower number is also kept when the second try was too short to measure. Otherwise the check would run out of memory again each time.
 - Limit: preci looks several times a second. A shortage shorter than that is missed, and so is one large allocation that fails far below the check's own limit. Both are failures with a hint then.
 - Decision: a first try that shows a real failure is a failure. It doesn't run again for memory, and only `rerun_failed` may call it flaky. Otherwise a test that prints `MemoryError` would get a free second try.
@@ -1133,3 +1140,32 @@
 - Limit: a command that a script or a file starts isn't seen, with or without preci.
 - Decision: a line to paste is only printed when the shell passes its words on unchanged. Not for `"` and `%` in cmd, and not for `--%`, a backslash before a quote or whitespace other than a space in PowerShell.
 - Affects: `cmd/rules.rs`, `cmd/words.rs`, `cmd/wsl.rs`, `cmd/refused.rs`, `cmd/run_command.rs`, `preci_core::starter`.
+
+## Nothing from a fetched file or a git server reaches past the repo
+
+- Date: 2026-12-25
+- Problem: a config names files that preci deletes and writes, and a git server names the branch that preci fetches. Both were taken as they came.
+- Decision: preci never deletes, empties, renames or writes a file at a path that a config names. It notes time, size and a hash before each try of the check, and reads the file only when it is new or changed, inside the repo and outside git folders. Otherwise it reads the output, and says so when a test count that the base branch had is missing. That holds a push only when the branch changed the check's definition or committed a report that the check did not write. A bad path never makes a config invalid and never holds a push.
+- Decision: the files that preci names itself below `.preci/` it writes and deletes as before. One that git tracks, or that any check names, gets another name of preci's own.
+- Limit: a check that only touches an old report, or makes a folder a link to one, passes it off as its own.
+- Decision: what a person approves also holds a check's report format and path, `where`, and for an eval its tool, output, trials, budget, prices and the server its model calls go through. Each eval needs an approval of its own. An approved eval also covers the same one with equal or lower trials, tokens and dollars; each limit is compared by itself, no limit counts as unlimited, and changed prices ask again.
+- Changelog: preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other approvals stay. preci no longer deletes or writes a file at a path that a config names.
+- Decision: a name from a server becomes part of a git command only if it is a branch by git's own rules, and a fetch of it writes no ref. Every git call of preci ignores replacement refs and the `GIT_*_PATHSPECS` variables.
+
+## A person says yes inside Claude Code
+
+- Date: 2026-12-25
+- Problem: `preci approve` sent people from their agent to a terminal, to type a command that the agent could have started.
+- Decision: the agent starts the question and never answers it. The MCP server has two tools. `preci_waiting` returns the whole text. `preci_approve` takes that text as an argument, so the permission window of Claude Code shows it, and preci compares it with its own. Then preci asks with an MCP elicitation where no is selected. Both answers have to be yes.
+- Why two windows: the window of an elicitation shows only 3 lines of its message, whatever the size of the terminal (Claude Code 2.1.358). The permission window shows the arguments whole, but yes is selected there and its answer never reaches preci. So the first is the one to read, and the second is a yes that nobody gives by pressing Enter once too often.
+- The mark `anthropic/requiresUserInteraction` makes Claude Code ask for every call. Tried on Windows with 2.1.358 in `bypassPermissions`, also with hooks that allow and answer everything: it asked, and `claude -p` refused the call. The other modes are only from its docs. The changelog first names the mark in 2.1.246, so older versions use the terminal.
+- What fits: what doesn't fit into the terminal is only seen by scrolling up. A part therefore has at most 12 lines of 72 columns, for a terminal of 24 by 80. More comes in up to 5 parts, each with both windows. A single command that is longer goes to the terminal way. A smaller terminal is not covered.
+- Decision: a yes counts only from a program in the table `HARNESSES`, which started the server itself, with no other agent above it. Another client is one more entry, after somebody tried it. Not the variable `AI_AGENT`: anybody can set it.
+- Decision: a hook for `Elicitation` or `ElicitationResult` can answer for the person, and an agent can add one in the middle of a session. preci reads the settings and plugins before it asks and after the answer. A hook that was there is named in the first window and in the record. One that appears later makes the answer void. Many people have such hooks only to watch, so refusing always would shut them out.
+- Decision: a yes in under 2 seconds is asked about once more. A no counts for the session: asked again only with `again`, and never after three. A no in the first window doesn't reach preci, so it can't be counted.
+- Decision: what waits is read again after the yes and has to have the same hash. The text ends with a short code of that hash, because hidden secrets don't show a change.
+- Decision: the record says where the yes was given, with the version and the hooks. `preci status` lists it and the next run names it once, to the agent and to the person apart.
+- Threat model: this stops an agent that uses its tools as they are, not one that sets out to deceive. A copy of a program named `claude`, started so that nobody is above it, can answer itself. At a terminal the same agent can make a pseudo-terminal and type the code. Neither is tamper-proof, and the approval file never was.
+- Not here: `preci host trust`. It allows whatever an org's policy will say in future, on a machine that others use, and the person compares keys. That is worth a terminal.
+- Limit: a mod or a hook in the frontmatter of a skill or an agent isn't looked at. A wrapper that starts Claude Code's server for it is refused.
+- Affects: `cmd/in_harness.rs`, `cmd/question.rs`, `cmd/answering_hooks.rs`, `given.rs`, `preci_mcp::Person`.

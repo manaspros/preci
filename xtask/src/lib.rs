@@ -172,7 +172,7 @@ settings. Set `mode: warn` if a failure should not stop a push.
 preci compares the file with the one on the base branch (the merge-base with your default branch).
 If your working copy differs, `preci run` uses your copy and marks the run `modified`. A push is checked with the
 file on the base branch. The test guard also flags the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
-approves it with `preci approve`.
+approves it.
 
 ```yaml
 version: 1
@@ -195,7 +195,7 @@ fn config_md(schema: &Value) -> Result<String> {
     out.push_str(&fields(schema, defs)?);
     out.push_str("\n## A check (`checks.<name>`)\n\n");
     out.push_str(&fields(&defs["RawCheck"], defs)?);
-    out.push_str("\n## `report`\n\nThe format of the report, and where the check writes it.\n\n");
+    out.push_str("\n## `report`\n\nThe format of the report, and where the check writes it. preci never deletes, empties or writes a file at this path: it reads the file when the check wrote it, inside the repo and outside git's folders, and reads the check's output otherwise. For `go-test-json` it reads the output. A tool that skips unchanged work (Gradle, Turborepo) may write no new report: preci then reads the output, says that the tests weren't counted, and holds nothing for that.\n\n");
     out.push_str(&fields(&defs["ReportSpec"], defs)?);
     out.push_str("\n## `org`\n\nThe org server, and the keys its policy must be signed with.\n\n");
     out.push_str(&fields(&defs["OrgRef"], defs)?);
@@ -351,7 +351,7 @@ impl Backend for NoBackend {
     fn log(&self, _: &str, _: &str, _: u64, _: u64) -> Result<String, String> {
         Err(String::new())
     }
-    fn rerun(&self, _: Option<&str>, _: bool, _: &[String]) -> Result<String, String> {
+    fn rerun(&self, _: Option<&str>, _: bool, _: bool, _: &[String]) -> Result<String, String> {
         Err(String::new())
     }
     fn history(&self, _: &str) -> Result<String, String> {

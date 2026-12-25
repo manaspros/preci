@@ -316,7 +316,7 @@ fn explain_offers_a_runnable_approve_command_for_a_run_with_guard_flags() {
         // Without a terminal a valid run gets as far as asking for a human.
         let out = preci(&env).args(command.split(' ')).assert().failure();
         assert!(
-            stderr(&out).contains("needs a human at a terminal"),
+            stderr(&out).contains("needs a person's yes"),
             "{}",
             stderr(&out)
         );
@@ -489,6 +489,7 @@ fn seed_history(env: &Env) -> String {
             shared_missing: None,
             checks_change: None,
             partial: false,
+            checks_chosen: Default::default(),
             checks_notes: Vec::new(),
             worktree: None,
             tree: None,

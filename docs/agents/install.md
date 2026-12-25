@@ -63,8 +63,8 @@ preci remove --agent --parts git-hook --yes
 ## What only a person can do
 
 - Trust preci's hooks in Codex, with `/hooks`.
-- Approve shared commands with `preci approve policy`, or a guard finding with `preci approve`.
-  Both show a code in a terminal and wait for it.
+- Approve shared commands, or a guard finding. In Claude Code the agent has them asked in the session. Everywhere else they
+  type a code in a terminal. See [saying yes](saying-yes.md).
 - Add the signoff snippet to the CI workflow, unless they ask the agent to.
 
 ## Next

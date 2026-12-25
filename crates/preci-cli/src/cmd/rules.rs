@@ -40,17 +40,17 @@ fn has_flag(line: Option<&str>, flags: &[&str]) -> bool {
 }
 
 /// Where settings can be.
-struct Places {
+pub(super) struct Places {
     /// The settings in these folders and in all above them count.
     folders: Vec<PathBuf>,
     /// `~/.claude`, or what stands for it.
-    settings: Vec<PathBuf>,
+    pub settings: Vec<PathBuf>,
 }
 
 impl Places {
     /// What the system says and what this process says. When Claude Code is above it, also what that
     /// one says: nothing typed in a command can change its folder and its environment.
-    fn here(dir: &Path) -> Result<Places, String> {
+    pub fn here(dir: &Path) -> Result<Places, String> {
         let project = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
         let settings = [
             config_dir_var().map(PathBuf::from),
@@ -245,7 +245,7 @@ impl Rules {
     }
 }
 
-fn is_absent(e: &std::io::Error) -> bool {
+pub(super) fn is_absent(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     [NotFound, NotADirectory].contains(&e.kind())
 }
@@ -489,7 +489,7 @@ fn surely_matches(pattern: &str, form: &str) -> bool {
 
 /// Every settings file that Claude Code may read. `None` when an organization's settings are
 /// somewhere that preci doesn't read.
-fn settings_files(places: &Places) -> Option<Vec<PathBuf>> {
+pub(super) fn settings_files(places: &Places) -> Option<Vec<PathBuf>> {
     let mut files = Vec::new();
     for folder in &places.settings {
         files.push(folder.join("settings.json"));

@@ -182,7 +182,7 @@ fn person_must() -> Vec<String> {
         && let Ok(Some(pending)) = crate::trust::pending(&repo, &resolved)
     {
         steps.push(format!(
-            "Approve the shared commands of this repo ({} wait): run `preci approve policy` in a terminal. preci runs nothing before that.",
+            "Approve the shared commands of this repo ({} wait): in Claude Code, the agent calls the MCP tool preci_waiting and the person is asked there. Everywhere else they run `preci approve policy` in a terminal. preci runs nothing before that.",
             pending.count()
         ));
     }

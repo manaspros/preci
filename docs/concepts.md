@@ -64,8 +64,8 @@ preci run --fresh --only unit   # one of them
 It takes no saved pass and saves the new ones. Evals run again too, and those that call a model can
 cost money: name the checks with `--only` if you don't want that. If a check fails, its old pass is
 gone too. A check
-whose `paths` no changed file matches is still skipped. Agents use `fresh` in the MCP tool
-`preci_rerun`.
+whose `paths` no changed file matches is still skipped, unless you add `--all` or name it with `--only`.
+Agents use `fresh` in the MCP tool `preci_rerun`.
 
 ## Results that count
 
@@ -99,6 +99,12 @@ uncommitted changes with the last commit.
 A check with `paths` runs only when your change touches one of them. When the base is `HEAD` itself,
 or there is no base, preci cannot tell what your change is, so every check runs. A skipped check is
 never counted as passed. If every check was skipped, the run says that nothing needed to run.
+
+`preci run --all` runs every check that can run here, whatever changed, and a check that you name with
+`--only` runs too. What passed before with the same files still counts, unless you add `--fresh`. A check
+doesn't run if it is off, has a false `when`, is for another operating system, or runs only in hosted CI
+or on a build host that isn't there. Commands that wait for your approval still wait. The answer names
+what didn't run. A push runs only what its changed files need.
 
 Your `.preci.yml` is compared with the one on the base. If they differ, `preci run` uses your copy and
 the run is marked `modified`. A push is checked with the one on the base.
@@ -136,7 +142,7 @@ repo and writes none of its files to a working folder.
 The shared checks run on your computer as you. preci shows them and asks a person once, before the
 first run and when a command is new. If the history of the central repo no longer contains the version
 you use, someone rewrote it or another repo took its name. preci then keeps the old version until a
-person agrees with `preci approve policy`.
+person [agrees](agents/saying-yes.md).
 
 An [org server](getting-started/org-self-host.md) is optional. If a repo names one, its signed policy
 counts instead of `shared`, and preci says so.
@@ -279,11 +285,10 @@ out of the commit. `preci explain
 
 ## Approving a guard finding
 
-An approval is only needed when the guard blocks. A person runs `preci approve <run>` in a terminal and types back a code that preci shows there.
-The approval covers only that exact state of the repo.
+An approval is only needed when the guard blocks. In Claude Code a person says yes in the session. Everywhere else they run
+`preci approve <run>` in a terminal and type back a code. The approval covers only that exact state of the repo.
 
-This stops an agent that runs commands without a terminal. The approval file is not tamper-proof
-against a local user who writes it by hand.
+[Saying yes](agents/saying-yes.md) shows both ways, and what they don't stop.
 
 ## Flaky history
 

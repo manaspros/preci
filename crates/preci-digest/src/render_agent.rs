@@ -17,8 +17,8 @@ use std::collections::HashMap;
 
 use preci_core::config::CheckKind;
 use preci_core::report::{
-    CheckResult, CheckStatus, EvalResult, EvalVerdict, Failure, GuardFlag, GuardRule, Novelty,
-    OffCheck, RunReport, count_of,
+    CheckResult, CheckStatus, Chosen, EvalResult, EvalVerdict, Failure, GuardFlag, GuardRule,
+    Novelty, OffCheck, RunReport, SkipReason, count_of,
 };
 
 use crate::budget::{MAX_CHARS, clip};
@@ -137,6 +137,8 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         .flat_map(|c| units_for(c, report))
         .collect();
 
+    let left = skipped_line(report);
+
     if failed == 0
         && units.is_empty()
         && guard.is_none()
@@ -145,7 +147,8 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         && remarks.is_empty()
         && not_run.is_empty()
     {
-        return format!("preci {ok} {checks} (run {id}, {secs}s)");
+        let one = format!("preci {ok} {checks} (run {id}, {secs}s)");
+        return with_room(one, left, max);
     }
     // Stable: within a rank, checks keep their order.
     units.sort_by_key(|u| u.rank);
@@ -269,10 +272,66 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         out.push('\n');
         out.push_str(r);
     }
+    let footer = footer_line(report, &units, keep, dropped);
+    // Only in room that nothing else wants.
+    let taken = out.chars().count() + 1 + footer.chars().count();
+    if let Some(line) = left.filter(|line| taken + 1 + line.chars().count() <= max) {
+        out.push('\n');
+        out.push_str(&line);
+    }
     out.push('\n');
-    out.push_str(&footer_line(report, &units, keep, dropped));
+    out.push_str(&footer);
     // The header, guard line and footer are all bounded, so this only guards against surprises.
     clip(&out, max)
+}
+
+/// What was skipped: after `--all` or `--only` each check with its reason, else how many `paths`
+/// left out.
+fn skipped_line(report: &RunReport) -> Option<String> {
+    if report.checks_chosen == Chosen::Changed {
+        return left_out_line(report);
+    }
+    let skipped: Vec<String> = report
+        .checks
+        .iter()
+        .filter_map(|c| {
+            let why = match c.status {
+                CheckStatus::Skipped(SkipReason::RemoteOnly) => "only in hosted CI",
+                CheckStatus::Skipped(SkipReason::Condition) => "its `when` is false",
+                CheckStatus::Skipped(SkipReason::OsMismatch) => "for another operating system",
+                CheckStatus::Skipped(SkipReason::DependencyFailed) => {
+                    "a check it needs did not pass"
+                }
+                _ => return None,
+            };
+            Some(format!("{} ({why})", c.name))
+        })
+        .collect();
+    let line = format!("skipped: {}", skipped.join("; "));
+    (!skipped.is_empty()).then(|| clip(&line, MAX_REMARK_CHARS))
+}
+
+/// That `paths` left checks out. It must not lead an agent to run everything each time.
+fn left_out_line(report: &RunReport) -> Option<String> {
+    let their = match report.left_out_by_paths() {
+        0 => return None,
+        1 => "its `paths` didn't change, so this change doesn't need it",
+        _ => "their `paths` didn't change, so this change doesn't need them",
+    };
+    let count = count_of(report.left_out_by_paths(), "check");
+    Some(format!(
+        "{count} left out: {their} (`preci run --all` runs every check)."
+    ))
+}
+
+/// `text` with `line` under it, when both fit in `max` characters.
+fn with_room(text: String, line: Option<String>, max: usize) -> String {
+    match line {
+        Some(line) if text.chars().count() + 1 + line.chars().count() <= max => {
+            format!("{text}\n{line}")
+        }
+        _ => text,
+    }
 }
 
 /// What the result doesn't say by itself: that shared checks did not run or are an old copy, that

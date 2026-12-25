@@ -175,9 +175,8 @@ mod tests {
 
     #[test]
     fn a_client_has_to_say_that_it_shows_forms() {
-        let shows = |capabilities: Value| {
-            Client::of(&json!({"capabilities": capabilities})).shows_forms
-        };
+        let shows =
+            |capabilities: Value| Client::of(&json!({"capabilities": capabilities})).shows_forms;
         assert!(shows(json!({"elicitation": {}})));
         assert!(shows(json!({"elicitation": {"form": {}, "url": {}}})));
         assert!(!shows(json!({"elicitation": {"url": {}}})));

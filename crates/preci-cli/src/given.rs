@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
-use preci_core::report::count_of;
 use preci_core::repo_name::RepoName;
+use preci_core::report::count_of;
 use serde::{Deserialize, Serialize};
 
 /// Where the person said yes. It says what preci was told, and is as good as that.
@@ -101,14 +101,18 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
     found
 }
 
-fn told_file(paths: &PreciPaths) -> PathBuf {
+fn told_file(paths: &PreciPaths, agent: bool) -> PathBuf {
     // Not in `approvals`: a change in there starts a run anew.
-    paths.state.join("approvals-told")
+    paths.state.join(match agent {
+        true => "approvals-told-agent",
+        false => "approvals-told",
+    })
 }
 
-/// The approvals that no run in `repo` has named yet. After this they count as named.
-pub fn news(repo: &Repo, shared: Option<&RepoName>) -> Vec<String> {
-    let file = told_file(&PreciPaths::for_repo(repo));
+/// The approvals that no run in `repo` has named yet, to a person or to an `agent`. After this they
+/// count as named. An agent that hears of one doesn't keep it from the person.
+pub fn news(repo: &Repo, shared: Option<&RepoName>, agent: bool) -> Vec<String> {
+    let file = told_file(&PreciPaths::for_repo(repo), agent);
     let told = std::fs::read_to_string(&file).unwrap_or_default();
     let told: BTreeSet<&str> = told.lines().collect();
     let now: Vec<String> = all(repo, shared).iter().map(Given::to_string).collect();
@@ -119,6 +123,8 @@ pub fn news(repo: &Repo, shared: Option<&RepoName>) -> Vec<String> {
     // When this can't be written, the next run says it again.
     let _ = preci_core::atomic::write(&file, now.join("\n") + "\n");
     new.iter()
-        .map(|given| format!("new since the last run: {given}. If that wasn't you, run `preci status`"))
+        .map(|given| {
+            format!("new since the last run: {given}. If that wasn't you, run `preci status`")
+        })
         .collect()
 }

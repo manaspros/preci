@@ -174,7 +174,8 @@ preci run
 `preci login --device-code`. A build host uses `preci login --enroll-token <token>`, with a token
 an admin creates for it.
 
-The first time the org's commands arrive, preci asks a person to approve them in a terminal:
+The first time the org's commands arrive, a person has to approve them. In Claude Code they are
+[asked in the session](../agents/saying-yes.md). Everywhere else they run this in a terminal:
 
 ```sh
 preci approve policy

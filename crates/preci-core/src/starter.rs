@@ -216,6 +216,46 @@ impl Process {
                 && script.iter().any(|s| line.replace('\\', "/").contains(s)))
     }
 
+    /// Whether this is a coding agent that preci knows: its program, or Node with its script.
+    pub fn is_agent(&self) -> bool {
+        const AGENTS: [&str; 19] = [
+            "aider",
+            "amp",
+            "auggie",
+            "cline",
+            "codex",
+            "copilot",
+            "crush",
+            "cursor-agent",
+            "devin",
+            "droid",
+            "gemini",
+            "goose",
+            "grok",
+            "hermes",
+            "kilo",
+            "kiro-cli",
+            "opencode",
+            "qwen",
+            "vibe",
+        ];
+        let Some(line) = &self.command_line else {
+            return false;
+        };
+        let script = || {
+            let mut words = line.split(' ').skip(1).filter(|w| !w.starts_with('-'));
+            let script = words.next().unwrap_or_default().trim_matches('"');
+            let script = script.replace('\\', "/").to_lowercase();
+            let mut parts = script.split('/').map(|p| p.trim_end_matches(".js"));
+            parts.any(|p| AGENTS.contains(&p.trim_end_matches("-cli")))
+        };
+        let program = program_of(line);
+        self.is_claude()
+            || AGENTS.contains(&program.as_str())
+            || (["node", "bun", "deno", "python", "python3"].contains(&program.as_str())
+                && script())
+    }
+
     /// The folder it is in, and those of the variables `names` that its own environment has. `None`
     /// when the system doesn't say both.
     pub fn folder_and<'a>(
