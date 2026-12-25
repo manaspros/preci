@@ -8,6 +8,7 @@ pub(crate) mod gh;
 mod hosted_log;
 mod report;
 
+use preci_core::proc::{Held, Input};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -374,7 +375,7 @@ impl<'a> Ci<'a> {
         let mut git = self.repo.command();
         git.args(["for-each-ref", "--count=1", "--contains", head])
             .arg("refs/remotes/origin");
-        git.output()
+        git.held_output(Input::Nothing)
             .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
     }
 

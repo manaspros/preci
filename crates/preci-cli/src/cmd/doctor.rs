@@ -1,6 +1,7 @@
 //! `preci doctor`: check the install, say what is wrong in one line each, and give the command
 //! that fixes it. `--fix` runs the fixes that are safe and reversible.
 
+use preci_core::proc::Held;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
@@ -491,8 +492,7 @@ enum GitVersion {
 fn git_version() -> GitVersion {
     let out = match preci_core::proc::command("git")
         .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
+        .held_output(preci_core::proc::Input::Nothing)
     {
         Ok(o) => o,
         Err(_) => return GitVersion::Missing,

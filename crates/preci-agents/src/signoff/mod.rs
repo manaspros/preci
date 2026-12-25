@@ -4,8 +4,8 @@
 //! has landed, preci posts the `preci` commit status to GitHub through `gh` ([`post_status`]). It
 //! is information and skips nothing. Signoff is honor-system; see [`TRUST_NOTE`].
 
+use preci_core::proc::{Held, Input};
 use std::path::Path;
-use std::process::Stdio;
 
 use preci_core::config::Config;
 use preci_core::git::{HiddenChange, Repo};
@@ -307,8 +307,7 @@ fn git(repo: &Repo, args: &[&str]) -> Result<String> {
         .command()
         .args(args)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
+        .held_output(Input::Nothing)
         .map_err(|e| failed(e.to_string()))?;
     if !out.status.success() {
         return Err(failed(
@@ -473,7 +472,7 @@ fn run_gh(gh: &str, argv: &[String], cwd: &Path, sha: &str) -> Result<()> {
     })?;
     let out = command
         .current_dir(cwd)
-        .output()
+        .held_output(Input::Nothing)
         .map_err(|e| Error::CommandFailed {
             command: display.clone(),
             detail: format!(

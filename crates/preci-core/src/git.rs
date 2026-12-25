@@ -2,15 +2,15 @@
 //! own `git` does (config, hooks-free plumbing, worktrees).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use sha2::{Digest, Sha256};
 
-use crate::proc::{command, git_as_called};
-use crate::retry::{PAUSE, again};
+use crate::proc::{Held, Input, NeverStarted, command, git_as_called};
+use crate::retry::{PAUSE, again_unless};
 
 /// Settings that keep `git commit`, `git fetch` and others from cleaning up the user's repo on the
 /// side. That clean-up also forgets worktrees whose folder can't be seen right now.
@@ -70,6 +70,9 @@ pub enum GitError {
         "could not start `git` ({0}). Install git and make sure it is on your PATH, then run `git --version`."
     )]
     Spawn(#[from] std::io::Error),
+    /// See [`crate::proc::Held`].
+    #[error("{0}")]
+    NeverStarted(String),
     /// Without a next step: whoever shows it knows a better one than to run git by hand.
     #[error("`git {args}` failed (exit {code}): {}", said(.stderr))]
     Failed {
@@ -133,6 +136,11 @@ impl GitError {
 
 /// The remote branches that this process has seen, by repo: see [`Repo::exact`].
 static REMOTE_BRANCHES: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+/// [`crate::retry::again`] for git. [`crate::proc::Held`] has started a frozen one twice already.
+fn again_git<T>(read: impl FnMut() -> Result<T>) -> Result<T> {
+    again_unless(|e| matches!(e, GitError::NeverStarted(_)), read)
+}
 
 /// A discovered repository: the working tree root and the shared `.git` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,13 +260,23 @@ fn in_dir(mut git: Command, dir: &Path) -> Command {
     git
 }
 
-fn run(mut git: Command, args: &[&str]) -> Result<Output> {
+fn run(git: Command, args: &[&str]) -> Result<Output> {
+    run_reading(git, args, Input::Nothing)
+}
+
+fn run_reading(mut git: Command, args: &[&str], input: Input<'_>) -> Result<Output> {
     let out = git
         .args(args)
         // Stable English messages: we match on a few of them below.
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .output()?;
+        .held_output(input)
+        .map_err(
+            |e| match e.get_ref().is_some_and(|e| e.is::<NeverStarted>()) {
+                true => GitError::NeverStarted(e.to_string()),
+                false => e.into(),
+            },
+        )?;
     Ok(Output {
         code: out.status.code().unwrap_or(-1),
         stdout: out.stdout,
@@ -266,13 +284,9 @@ fn run(mut git: Command, args: &[&str]) -> Result<Output> {
     })
 }
 
-/// [`run`] with `stdin`. It comes from a file, so that neither side waits for the other.
-fn run_with(mut git: Command, args: &[&str], stdin: &str) -> Result<Output> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(stdin.as_bytes())?;
-    file.seek(SeekFrom::Start(0))?;
-    git.stdin(file);
-    run(git, args)
+/// [`run`] with `stdin`. A git that is started again gets all of it again.
+fn run_with(git: Command, args: &[&str], stdin: &str) -> Result<Output> {
+    run_reading(git, args, Input::Bytes(stdin.as_bytes()))
 }
 
 fn failed(args: &[&str], out: &Output) -> GitError {
@@ -382,8 +396,8 @@ fn not_trusted(stderr: &str) -> Option<GitError> {
 fn find(git: impl Fn() -> Command, start: &Path) -> Result<Option<(Repo, PathBuf)>> {
     let found = find_once(&git, start);
     match found {
-        // This won't change by itself.
-        Err(GitError::NotTrusted { .. }) | Ok(_) => found,
+        // This won't change by itself, and a git that never started was tried twice already.
+        Err(GitError::NotTrusted { .. } | GitError::NeverStarted(_)) | Ok(_) => found,
         Err(_) => {
             std::thread::sleep(PAUSE);
             find_once(&git, start)
@@ -635,7 +649,7 @@ impl Repo {
 
     /// Ask git, and once more when `answer` finds none in what it said. See [`again`].
     fn ask<T>(&self, args: &[&str], answer: impl Fn(Output) -> Result<T>) -> Result<T> {
-        again(|| answer(self.git(args)?))
+        again_git(|| answer(self.git(args)?))
     }
 
     /// What git prints. A complaint is an error, also with exit code 0.
@@ -664,6 +678,18 @@ impl Repo {
             && self
                 .git(&["check-ref-format", name])
                 .is_ok_and(|out| out.code == 0)
+    }
+
+    /// Whether git knows the file at `path`, relative to the root, or files below it.
+    pub fn knows(&self, path: &str) -> Result<bool> {
+        // Where the file system doesn't tell `A` from `a`, neither may this.
+        let magic = if cfg!(any(windows, target_os = "macos")) {
+            ":(literal,icase)"
+        } else {
+            ":(literal)"
+        };
+        let spec = format!("{magic}{path}");
+        Ok(!self.git_ok(&["ls-files", "-z", "--", &spec])?.is_empty())
     }
 
     /// The commit id `HEAD` points at. Errors in a repo with no commits yet.
@@ -871,7 +897,7 @@ impl Repo {
     /// Works on a copy of the index and writes its objects to a temporary folder, so nothing in the
     /// repo changes.
     pub fn files_id(&self) -> Result<String> {
-        again(|| self.files_id_now())
+        again_git(|| self.files_id_now())
     }
 
     fn files_id_now(&self) -> Result<String> {
@@ -1025,7 +1051,7 @@ impl Repo {
     /// in the index which of them only have a new time, and its lock would make a `git add` fail that
     /// runs right now. Told not to, it names those files as changed. So it gets a copy.
     pub fn look(&self, args: &[&str]) -> Result<Vec<u8>> {
-        again(|| {
+        again_git(|| {
             let place = tempfile::tempdir()?;
             let index = place.path().join("index");
             self.copy_index(&index)?;
@@ -1100,7 +1126,7 @@ impl Repo {
     /// A sparse checkout marks the files that it leaves out. Those count as deleted only with
     /// `also_missing`.
     pub fn index_that_hides_nothing(&self, to: &Path, also_missing: bool) -> Result<bool> {
-        again(|| self.unhidden_index(to, also_missing))
+        again_git(|| self.unhidden_index(to, also_missing))
     }
 
     fn unhidden_index(&self, to: &Path, also_missing: bool) -> Result<bool> {
@@ -1270,7 +1296,7 @@ impl Repo {
         if !there.is_empty() {
             let paths: String = there.iter().map(|(path, _)| format!("{path}\n")).collect();
             let args = ["hash-object", "--stdin-paths"];
-            let now = again(|| worked(&args, run_with(self.command(), &args, &paths)?))?;
+            let now = again_git(|| worked(&args, run_with(self.command(), &args, &paths)?))?;
             let pairs = now.lines().zip(&there);
             differs.extend(
                 pairs
@@ -1585,7 +1611,10 @@ fn hunks(diff: &str) -> Vec<Hunk> {
 /// A program that Git for Windows brings along, such as `bin/bash.exe`. Asks git where it is.
 #[cfg(windows)]
 pub fn program_of_git(path: &str) -> Option<PathBuf> {
-    let out = command("git").arg("--exec-path").output().ok()?;
+    let out = command("git")
+        .arg("--exec-path")
+        .held_output(Input::Nothing)
+        .ok()?;
     let exec = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     // `Git\mingw64\libexec\git-core`, or without `mingw64`.
     let found = exec

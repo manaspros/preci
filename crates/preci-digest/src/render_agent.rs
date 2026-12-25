@@ -203,7 +203,9 @@ pub fn render_agent_with_logs_within(report: &RunReport, max: usize) -> String {
         .map(|(c, printed)| (c.name.as_str(), Quote::of(c, printed, &report.id.0)))
         .filter(|(name, quote)| {
             let size: usize = quote.lines.iter().map(|(_, l)| 1 + l.chars().count()).sum();
-            read.cut.contains(name) || read.sizes.get(name).is_some_and(|s| size <= *s)
+            // Of a longer one only the end would stand here, which says less than the list.
+            size <= max
+                && (read.cut.contains(name) || read.sizes.get(name).is_some_and(|s| size <= *s))
         })
         .collect();
     let (text, cut) = (read.text, read.cut.len());
@@ -1361,6 +1363,7 @@ pub fn rule_name(rule: GuardRule) -> &'static str {
         GuardRule::AssertionsReduced => "assertions-reduced",
         GuardRule::ProtectedFileEdited => "protected-file-edited",
         GuardRule::SuppressionAdded => "suppression-added",
+        GuardRule::CouldNotLook => "could-not-look",
     }
 }
 

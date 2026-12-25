@@ -39,8 +39,9 @@ static CARET: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*[|│]\s*\^"));
 static PYTEST_CODE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^>\s{2,}(\S.*)$"));
 
 /// Not one's own code: dependencies, the runtime, and code without a file.
-fn is_foreign(path: &str) -> bool {
+pub(crate) fn is_foreign(path: &str) -> bool {
     let path = path.replace('\\', "/");
+    let lower = path.to_ascii_lowercase();
     [
         "node_modules/",
         "site-packages/",
@@ -52,7 +53,9 @@ fn is_foreign(path: &str) -> bool {
     .any(|p| path.contains(p))
         || path.starts_with("node:")
         || path.starts_with('<')
-        || path.to_ascii_lowercase().contains("/lib/unittest/")
+        // Python's own, which Windows has in `Lib` without the version.
+        || ["/lib/unittest/", "/lib/importlib/"].iter().any(|p| lower.contains(p))
+        || lower.ends_with("/lib/ast.py")
         || path.contains("/lib/python")
 }
 

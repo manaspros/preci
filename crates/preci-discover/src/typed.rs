@@ -11,7 +11,7 @@ use preci_core::config::{CheckDef, CheckKind};
 use serde_json::Value;
 
 use crate::verdict::listed;
-use crate::{Why, database, infer_kind, known, make_def, shell, shows, text_of, verdict};
+use crate::{Why, database, files, infer_kind, known, make_def, shell, shows, text_of, verdict};
 
 /// The shell that reads a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +66,9 @@ pub fn may_repeat(root: &Path, dir: &Path, words: &[String]) -> bool {
         return false;
     }
     shows::forget();
-    known::again(root, &place, &all)
-        .is_some_and(|calls| !database::may_test(&calls) || database::evidence(root).is_none())
+    let may = known::again(root, &place, &all)
+        .is_some_and(|calls| !database::may_test(&calls) || database::evidence(root).is_none());
+    may && files::all_read()
 }
 
 /// Whether the command is known to go on until somebody stops it: a dev server, a watcher.

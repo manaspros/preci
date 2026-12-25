@@ -1,5 +1,6 @@
 //! Where the current commit left the default branch, asked of the remote itself.
 
+use preci_core::proc::{Held, Input};
 use std::time::Duration;
 
 use preci_core::git::{Repo, is_object_id};
@@ -111,13 +112,17 @@ pub(crate) fn has_commit(repo: &Repo, id: &str) -> bool {
     // Offline: in a clone without all files, git would otherwise fetch a missing commit by itself,
     // for as long as it takes.
     let mut ask = repo.offline().command();
-    let out = ask.args(["cat-file", "-e", &spec]).output();
+    let out = ask
+        .args(["cat-file", "-e", &spec])
+        .held_output(Input::Nothing);
     out.is_ok_and(|o| o.status.success())
 }
 
 pub(crate) fn is_shallow(repo: &Repo) -> bool {
     let mut ask = repo.command();
-    let out = ask.args(["rev-parse", "--is-shallow-repository"]).output();
+    let out = ask
+        .args(["rev-parse", "--is-shallow-repository"])
+        .held_output(Input::Nothing);
     out.is_ok_and(|o| o.stdout.starts_with(b"true"))
 }
 

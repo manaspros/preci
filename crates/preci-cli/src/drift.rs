@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use preci_core::config::{CheckDef, Config, Where, parse_config};
 use preci_core::git::Repo;
 use preci_core::policy::Effective;
+use preci_core::proc::{Held, Input};
 use preci_core::report::name_some;
 use preci_discover::{DiscoveredCheck, discover_workflows};
 
@@ -134,7 +135,7 @@ fn find(repo: &Repo, tip: &str, known: &Known) -> Result<Option<Drift>> {
     let config = parse_config(&text)?;
     let mut last = repo.command();
     let last = last.args(["log", "-1", "--format=%H", tip, "--", REPO_CONFIG]);
-    let out = last.output()?;
+    let out = last.held_output(Input::Nothing)?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(anyhow!(
@@ -189,7 +190,7 @@ fn same_workflows(repo: &Repo, a: &str, b: &str) -> Result<bool> {
         let mut ask = repo.command();
         let out = ask
             .args(["rev-parse", "--verify", "--quiet", &spec])
-            .output()?;
+            .held_output(Input::Nothing)?;
         match out.status.code() {
             Some(0) => Ok(Some(out.stdout)),
             Some(1) => Ok(None),

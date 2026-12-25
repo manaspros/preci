@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use preci_core::git::Repo;
-use preci_core::proc::command;
+use preci_core::proc::{Held, command};
 
 /// A program that takes longer is left out.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -44,7 +44,7 @@ fn version_of(repo: &Repo, program: &str) -> Option<String> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .held_spawn()
             .ok()
     })?;
     let started = Instant::now();

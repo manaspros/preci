@@ -2743,7 +2743,6 @@ fn half_a_saved_policy_holds_the_push_also_with_checks_of_its_own() {
     assert_eq!(std::fs::read(&file).unwrap(), whole);
 }
 
-/// Such a repo doesn't use preci.
 /// The push goes ahead, and all that is said is that the repo has no check.
 fn goes_without_checks(who: &str, (passes, said): &(bool, String)) {
     let note = "preci: nothing was checked. This repo has no check that preci can run on this computer. To choose one, run `preci init`.\n";
@@ -2757,6 +2756,7 @@ fn goes_without_checks(who: &str, (passes, said): &(bool, String)) {
     }
 }
 
+/// Such a repo doesn't use preci.
 fn repo_without_preci() -> Clone {
     let c = Clone::new("version: 1\n");
     git(c.path(), &["rm", "-q", ".preci.yml"]);

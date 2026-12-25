@@ -8,6 +8,7 @@
 //!
 //! An undo is a swap. It first saves what it is about to replace, so a second undo brings that back.
 
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -1151,19 +1152,12 @@ impl<'a> Blobs<'a> {
     }
 
     fn id_of(&self, text: &str) -> Result<String> {
-        use std::process::Stdio;
-        let mut child = self
+        let out = self
             .repo
             .command()
             .args(["hash-object", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
+            .held_output(Input::Bytes(text.as_bytes()))
             .context("could not start git")?;
-        if let Some(mut to) = child.stdin.take() {
-            to.write_all(text.as_bytes())?;
-        }
-        let out = child.wait_with_output()?;
         if !out.status.success() {
             bail!("`git hash-object --stdin` failed");
         }
@@ -1475,7 +1469,7 @@ fn git_output(mut cmd: std::process::Command, what: &str) -> Result<Vec<u8>> {
     let out = cmd
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
+        .held_output(Input::Nothing)
         .context("could not start git")?;
     if !out.status.success() {
         bail!(

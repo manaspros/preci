@@ -9,9 +9,10 @@
 //! to continue the one in use. An owner who gives up a name leaves it to anyone, and the first
 //! thing a stranger would do is turn checks off.
 
+use preci_core::proc::{Held, Input};
 use std::collections::BTreeMap;
 use std::fs::{OpenOptions, TryLockError};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -321,7 +322,11 @@ fn consider(dir: &Path, state: &mut State, commit: &str) -> Result<()> {
         }
         let mut cmd = git(dir.join("repo.git").as_path());
         cmd.args(["merge-base", "--is-ancestor", &copy.commit, commit]);
-        let continues = cmd.stdin(Stdio::null()).output()?.status.success();
+        let continues = cmd
+            .stdin(Stdio::null())
+            .held_output(Input::Nothing)?
+            .status
+            .success();
         if !continues {
             state.replaced = Some(commit.to_string());
             return Ok(());
@@ -428,22 +433,11 @@ pub(crate) fn read_blobs<'a>(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut child = git
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take();
     let list = ids.join("\n") + "\n";
-    // git answers while it still reads, so writing and reading can't take turns.
-    let writer = std::thread::spawn(move || {
-        if let Some(stdin) = &mut stdin {
-            let _ = stdin.write_all(list.as_bytes());
-        }
-    });
-    let out = child.wait_with_output()?.stdout;
-    let _ = writer.join();
+    let out = git
+        .args(["cat-file", "--batch"])
+        .held_output(Input::Bytes(list.as_bytes()))?
+        .stdout;
     let mut rest = out.as_slice();
     let mut blobs = Vec::new();
     for id in ids {
@@ -472,7 +466,7 @@ pub(crate) fn read_blobs<'a>(
 fn said(cmd: &mut Command) -> Result<String> {
     let out = cmd
         .stdin(Stdio::null())
-        .output()
+        .held_output(Input::Nothing)
         .map_err(|e| anyhow!("could not start git: {e}. Install git, then run `git --version`"))?;
     if !out.status.success() {
         bail!("{}", hidden_in(&String::from_utf8_lossy(&out.stderr)));
@@ -525,7 +519,10 @@ fn origin_url(repo: &Repo) -> Option<String> {
     let (remote, _) = branch.split_once('/')?;
     let mut cmd = repo.command();
     cmd.args(["config", "--get", &format!("remote.{remote}.url")]);
-    let out = cmd.output().ok().filter(|out| out.status.success())?;
+    let out = cmd
+        .held_output(Input::Nothing)
+        .ok()
+        .filter(|out| out.status.success())?;
     Some(String::from_utf8(out.stdout).ok()?.trim().to_string())
 }
 
@@ -594,7 +591,7 @@ pub(crate) fn never_asks(mut cmd: Command, reader: impl Fn() -> Command) -> Comm
     let configured = || {
         let out = reader()
             .args(["config", "--get", "core.sshCommand"])
-            .output();
+            .held_output(Input::Nothing);
         let text = String::from_utf8(out.ok()?.stdout).ok()?.trim().to_string();
         (!text.is_empty()).then_some(text)
     };
@@ -692,7 +689,7 @@ pub(crate) fn within(
             "could not start git: {e}. Install git, then run `git --version`"
         ))
     };
-    let mut child = cmd.spawn().map_err(failed)?;
+    let mut child = cmd.held_spawn().map_err(failed)?;
     let out = child.stdout.take().map(|pipe| read_all(pipe, u64::MAX));
     let err = child.stderr.take().map(|pipe| read_all(pipe, 64 * 1024));
     // Something that git started may hold a pipe open after git ended.

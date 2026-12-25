@@ -825,7 +825,11 @@ fn plan_in(files: &[(&str, &str)], text: &str, config: &Config) -> (BTreeSet<Str
     for (file, content) in files {
         fx.write(file, content);
     }
-    let file = skip::read(fx.dir.path(), "ci.yml", text).unwrap();
+    plan_at(fx.dir.path(), text, config)
+}
+
+fn plan_at(root: &Path, text: &str, config: &Config) -> (BTreeSet<String>, String) {
+    let file = skip::read(root, "ci.yml", text).unwrap();
     let mut yes = BTreeSet::new();
     let mut why = String::new();
     for (id, planned) in file.plan(config, Os::Linux, "main") {
@@ -1051,6 +1055,71 @@ fn an_install_that_runs_code_of_this_repo_is_no_install_from_a_registry() {
     let files = root(script);
     let (yes, why) = plan_in(&[("package.json", &files)], &quiet, &both());
     assert!(yes.contains("test"), "{why}");
+}
+
+/// Nobody knows then what the install runs, and a push can break it.
+#[test]
+fn a_package_file_that_cannot_be_read_needs_github() {
+    let top = ("package.json", r#"{"workspaces": ["apps/*"]}"#);
+    let web = ("apps/web/package.json", "{}");
+    let npm = with_run("npm ci");
+    let in_web = with_step("      - run: npm ci\n        working-directory: apps/web\n");
+    let yarn = ".yarnrc.yml";
+    let pnpm = "pnpm-workspace.yaml";
+    let cases = [
+        ("the package", &npm, vec![top], top.0),
+        ("another package", &npm, vec![top, web], web.0),
+        ("the one at the top", &in_web, vec![top, web], top.0),
+        ("yarn", &npm, vec![top, (yarn, "nodeLinker: x\n")], yarn),
+        ("pnpm", &npm, vec![top, (pnpm, "packages: []\n")], pnpm),
+    ];
+    let mut skipped = vec![];
+    for (what, text, files, locked) in cases {
+        let fx = preci_testkit::fixture("empty");
+        for (file, content) in &files {
+            fx.write(file, content);
+        }
+        let root = fx.dir.path();
+        let (yes, why) = plan_at(root, text, &both());
+        assert!(yes.contains("test"), "{what}: {why}");
+        {
+            let _held = preci_testkit::hold(&root.join(locked));
+            let (yes, why) = plan_at(root, text, &both());
+            let named = format!("preci can't read `{locked}`, which the install reads");
+            if yes.contains("test") || !why.contains(&named) {
+                skipped.push(format!("{what}, locked: {yes:?} {why}"));
+            }
+        }
+        std::fs::write(root.join(locked), b"{\"name\": \"caf\xe9\"}").unwrap();
+        let (yes, why) = plan_at(root, text, &both());
+        if yes.contains("test") {
+            skipped.push(format!("{what}, no UTF-8: {why}"));
+        }
+    }
+    assert!(skipped.is_empty(), "{skipped:#?}");
+}
+
+/// Of a closed folder only one that git has something in: see `locked.rs`.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_that_may_have_a_package_needs_github() {
+    let fx = preci_testkit::fixture("empty");
+    fx.write("package.json", r#"{"workspaces": ["apps/*"]}"#);
+    fx.write("apps/web/package.json", "{}");
+    let root = fx.dir.path();
+    let skips = || plan_at(root, &with_run("npm ci"), &both());
+    let closed = || preci_testkit::hold(&root.join("apps/web"));
+    {
+        let _held = closed();
+        let (yes, why) = skips();
+        assert!(yes.contains("test"), "{why}");
+    }
+    let mut git = preci_testkit::sandboxed("git");
+    git.current_dir(root).args(["add", "apps"]);
+    assert!(git.status().unwrap().success());
+    let _held = closed();
+    let (yes, why) = skips();
+    assert!(!yes.contains("test") && why.contains("apps/web"), "{why}");
 }
 
 /// Only a range, a tag and another name in the registry are surely no code of this repo.

@@ -3,6 +3,7 @@
 //! Keep the start of this file cheap. A call that is not a push or PR command must parse stdin
 //! and exit without opening SQLite, reading config or running git (spec: under 20 ms).
 
+use preci_core::proc::{Held, Input};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -18,7 +19,7 @@ use preci_core::git::{GitError, Repo};
 use preci_core::paths::PreciPaths;
 use preci_core::proc::command;
 use preci_core::report::{CheckStatus, RunReport, SkipReason};
-use preci_core::retry::again;
+use preci_core::retry::again_unless;
 use preci_runner::Deadline;
 
 use crate::fix::state::key;
@@ -569,7 +570,12 @@ impl HookBackend for CliBackend {
                 }));
             }
         }
-        let changed = again(|| crate::fix::state::differ_from_head(&repo))
+        // A git that never started was started twice already.
+        let frozen = |e: &anyhow::Error| {
+            e.chain()
+                .any(|e| matches!(e.downcast_ref(), Some(GitError::NeverStarted(_))))
+        };
+        let changed = again_unless(frozen, || crate::fix::state::differ_from_head(&repo))
             .map_err(|e| BackendError::Internal(format!("{e:#}")))?;
         let text = match changed.len() {
             0 => return Ok(None),
@@ -716,7 +722,11 @@ fn count_if_held(repo: &Repo, head: &str, report: &RunReport, exit_code: i32) {
 /// Whether `git push` without a name may send other branches than the current one.
 fn pushes_more(repo: &Repo) -> bool {
     let set = |args: &[&str]| {
-        let out = repo.command().arg("config").args(args).output();
+        let out = repo
+            .command()
+            .arg("config")
+            .args(args)
+            .held_output(Input::Nothing);
         out.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let default = set(&["--get", "push.default"]);

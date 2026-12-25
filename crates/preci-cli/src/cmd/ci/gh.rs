@@ -1,5 +1,6 @@
 //! The user's `gh`, asked one thing at a time through `gh api`, with a time limit.
 
+use preci_core::proc::Held;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -238,7 +239,7 @@ impl Gh {
             .stderr(File::create(&errors).map_err(failed)?);
         // To start it can take long, too, on a busy computer.
         let started = Instant::now();
-        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        let mut child = cmd.held_spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => GhError::Missing,
             _ => failed(e),
         })?;

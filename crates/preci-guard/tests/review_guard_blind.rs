@@ -150,3 +150,80 @@ fn a_skip_with_other_diff_settings() {
     fx.write("tests/a.test.ts", SKIPPED);
     assert!(sees(&fx));
 }
+
+/// A base that is there and can't be read is not one that is missing.
+#[test]
+// git writes its objects read-only, and this one is a throwaway.
+#[allow(clippy::permissions_set_readonly_false)]
+fn a_base_that_git_cannot_read_is_said() {
+    let fx = repo_with("a.test.js");
+    git(&fx.repo, &["branch", "base"]);
+    let id = fx.repo.head().unwrap();
+    git(&fx.repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let object = fx
+        .repo
+        .common_dir
+        .join("objects")
+        .join(&id[..2])
+        .join(&id[2..]);
+    let mut may = std::fs::metadata(&object).unwrap().permissions();
+    may.set_readonly(false);
+    std::fs::set_permissions(&object, may).unwrap();
+    std::fs::write(&object, "broken").unwrap();
+    let flags = evaluate(&fx.repo, Some("base"), &GuardConfig::default(), None, None);
+    let blind = flags.iter().any(|f| f.rule == GuardRule::CouldNotLook);
+    assert!(blind, "{flags:?}");
+}
+
+/// A git that never starts when the guard asks for the new files. The test hooks are set by
+/// environment, so this test program runs itself again as the guard.
+#[cfg(debug_assertions)] // the freeze hook is for debug builds only (R7)
+#[test]
+fn new_files_that_git_does_not_name_are_said() {
+    if std::env::var_os("PRECI_GUARD_ROLE").is_some() {
+        let repo = Repo::discover(std::path::Path::new(".")).unwrap().unwrap();
+        let flags = evaluate(&repo, Some("HEAD"), &GuardConfig::default(), None, None);
+        println!("{flags:?}");
+        return;
+    }
+    let fx = repo_with("a.test.js");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["new_files_that_git", "--nocapture"])
+        .current_dir(fx.dir.path())
+        .env("PRECI_GUARD_ROLE", "guard")
+        .env("PRECI_TEST_FREEZE_GIT", "ls-files --others:2")
+        .env("PRECI_TEST_FROZEN_MS", "500")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("CouldNotLook"), "{said}");
+}
+
+fn blind(flags: &[preci_core::report::GuardFlag]) -> bool {
+    flags.iter().any(|f| f.rule == GuardRule::CouldNotLook)
+}
+
+/// Without a commit there is nothing to compare with. git has nothing to answer, which is not the
+/// same as giving no answer.
+#[test]
+fn a_repo_without_a_commit_is_not_one_that_git_cannot_read() {
+    let fx = fixture("empty");
+    git(&fx.repo, &["checkout", "-q", "--orphan", "unborn"]);
+    fx.write("a.test.js", SKIPPED);
+    fx.write("pyproject.toml", "[tool.pytest]\naddopts = \"-q\"\n");
+    git(&fx.repo, &["add", "pyproject.toml"]);
+    for base in [None, Some("HEAD"), Some("no-such-branch")] {
+        let flags = evaluate(&fx.repo, base, &GuardConfig::default(), None, None);
+        assert!(!blind(&flags), "{base:?}: {flags:?}");
+    }
+}
+
+#[test]
+fn a_file_that_this_change_adds_has_no_older_form_and_that_is_an_answer() {
+    let fx = repo_with("a.test.js");
+    fx.write("pyproject.toml", "[tool.pytest]\naddopts = \"-q\"\n");
+    git(&fx.repo, &["add", "pyproject.toml"]);
+    fx.write("b.test.js", TEST);
+    let flags = evaluate(&fx.repo, Some("HEAD"), &GuardConfig::default(), None, None);
+    assert!(!blind(&flags), "{flags:?}");
+}

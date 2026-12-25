@@ -1,6 +1,7 @@
 //! Which checks to run, and whether they are the ones the base branch and the org or the shared
 //! checks define (spec §6.3 and §8).
 
+use preci_core::proc::{Held as _, Input};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -513,7 +514,9 @@ pub(crate) fn on_a_remote(repo: &Repo, commit: &str) -> bool {
     drop(tips);
     let mut ask = repo.command();
     let asked = ask.args(["merge-base", "--is-ancestor", commit, &tip]);
-    asked.output().is_ok_and(|out| out.status.success())
+    asked
+        .held_output(Input::Nothing)
+        .is_ok_and(|out| out.status.success())
 }
 
 /// The commit whose own failures may be called "also fails on the base branch", given the commit
@@ -1009,7 +1012,7 @@ fn checkout(
 /// Without any remote, the default branch is a local one that holds the developer's own commits:
 /// nothing arrived from anyone else. When git can't tell, commands are asked about.
 fn has_remote(repo: &Repo) -> bool {
-    let out = repo.command().arg("remote").output();
+    let out = repo.command().arg("remote").held_output(Input::Nothing);
     out.map_or(true, |o| !o.status.success() || !o.stdout.is_empty())
 }
 

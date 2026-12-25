@@ -24,7 +24,7 @@ use preci_core::git::{self, Repo, is_object_id};
 use preci_core::hash::canonical_hash;
 use preci_core::lock::LockFile;
 use preci_core::paths::PreciPaths;
-use preci_core::proc::command;
+use preci_core::proc::{Held, Input, command};
 use preci_core::report::{count_of, name_some};
 use serde::{Deserialize, Serialize};
 
@@ -179,7 +179,16 @@ impl Remotes {
 
     fn read(repo: &Repo) -> git::Result<Remotes> {
         let pattern = r"^(remote\..*\.(push)?url|url\..*\.(push)?insteadof)$";
-        let text = repo.git_if_any(&["config", "-z", "--get-regexp", pattern])?;
+        let text = repo.git_if_any(&["config", "-z", "--get-regexp", pattern]);
+        // What a person reads names the command without the pattern, which says nothing to them.
+        let text = text.map_err(|e| match e {
+            git::GitError::Failed { code, stderr, .. } => git::GitError::Failed {
+                args: "config --get-regexp".into(),
+                code,
+                stderr,
+            },
+            e => e,
+        })?;
         Ok(Remotes::from(&text.unwrap_or_default()))
     }
 
@@ -236,7 +245,7 @@ fn push_address(repo: &Repo, remote: &str) -> Option<String> {
     let url = |push: &[&str]| {
         let mut ask = repo.command();
         ask.args(["remote", "get-url"]).args(push);
-        let out = ask.args(["--", remote]).output().ok()?;
+        let out = ask.args(["--", remote]).held_output(Input::Nothing).ok()?;
         let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
         (!text.is_empty()).then_some(text)
     };
@@ -595,7 +604,10 @@ fn get_files(
 ) -> Result<(), Stopped> {
     let mut ask = repo.command();
     ask.args(["config", "--get-regexp", r"^remote\..*\.promisor$"]);
-    if !ask.output().is_ok_and(|out| out.status.success()) {
+    if !ask
+        .held_output(Input::Nothing)
+        .is_ok_and(|out| out.status.success())
+    {
         return Ok(());
     }
     let list = |args: &[&str]| {
@@ -870,7 +882,11 @@ pub fn has_main(repo: &Repo, commit: &str) -> HasMain {
     };
     let mut ask = repo.offline().command();
     let asked = ask.args(["merge-base", "--is-ancestor", &tip, commit]);
-    match asked.output().ok().and_then(|out| out.status.code()) {
+    match asked
+        .held_output(Input::Nothing)
+        .ok()
+        .and_then(|out| out.status.code())
+    {
         Some(0) => HasMain::Yes { tip },
         // It may be in the part of the history that is not here.
         Some(1) if is_shallow(repo) => HasMain::Unknown(format!(
@@ -893,7 +909,7 @@ fn catch_up(repo: &Repo, remote: &str, name: &str, tip: &str) -> String {
         let out = repo
             .command()
             .args(["config", "--get", key])
-            .output()
+            .held_output(Input::Nothing)
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
         (!text.is_empty()).then_some(text)
@@ -934,7 +950,10 @@ fn beside(repo: &Repo, here: &Here, name: &str) -> Option<Beside> {
     }
     let mut count = repo.command();
     let count = count.args(["rev-list", "--count", &tip, "--not", &head]);
-    let out = count.output().ok().filter(|out| out.status.success())?;
+    let out = count
+        .held_output(Input::Nothing)
+        .ok()
+        .filter(|out| out.status.success())?;
     let commits = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
     let (conflicts, command) = match commits {
         0 => Default::default(),

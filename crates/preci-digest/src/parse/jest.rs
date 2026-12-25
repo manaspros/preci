@@ -5,7 +5,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use super::thrown::not_parsed;
 use super::{Cx, Report, TestRun, strip_error_prefix, to_u32, uncoded};
+use crate::facts::own_frame;
 
 /// `file.ts:LINE:COL` in a stack frame.
 static FRAME: LazyLock<Regex> = LazyLock::new(|| {
@@ -59,9 +61,24 @@ pub(super) fn parse(cx: &Cx, body: &[u8]) -> Option<Report> {
             let message = if message.trim().is_empty() {
                 "test suite failed to run"
             } else {
+                // jest puts its own title above it.
                 message
+                    .trim_start()
+                    .strip_prefix("● Test suite failed to run")
+                    .unwrap_or(message)
             };
-            failures.push(cx.failure(None, file.clone(), None, message, None, None));
+            let message = &*uncoded(message);
+            let thrown = not_parsed(cx, message);
+            let (message, place) = match &thrown {
+                Some(thrown) => (thrown.text.as_str(), thrown.place.clone()),
+                None => {
+                    let place = own_frame(message);
+                    (message, place.map(|(at, line)| (cx.path(&at), line)))
+                }
+            };
+            let line = place.filter(|(at, _)| file.as_ref() == Some(at));
+            let line = line.map(|(_, line)| line);
+            failures.push(cx.failure(None, file.clone(), line, message, None, None));
         }
     }
 

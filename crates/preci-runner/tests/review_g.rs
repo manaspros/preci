@@ -71,13 +71,21 @@ impl Room {
     }
 
     async fn run(&self, checks: Vec<(&str, CheckDef)>) -> (Vec<CheckExecution>, Vec<RunEvent>) {
+        self.run_with(checks, |_| ()).await
+    }
+
+    async fn run_with(
+        &self,
+        checks: Vec<(&str, CheckDef)>,
+        set: impl FnOnce(&mut RunOptions),
+    ) -> (Vec<CheckExecution>, Vec<RunEvent>) {
         let plan = ExecPlan {
             checks: checks.into_iter().map(|(n, c)| (n.into(), c)).collect(),
             repo_root: self.dir.path().to_path_buf(),
             run_dir: self.file("run"),
             skip: HashMap::new(),
         };
-        let options = RunOptions {
+        let mut options = RunOptions {
             default_timeout: Duration::from_secs(300),
             governed: Some(Governed {
                 governor: Arc::clone(&self.governor),
@@ -87,6 +95,7 @@ impl Room {
             }),
             ..RunOptions::default()
         };
+        set(&mut options);
         let events = Mutex::new(Vec::new());
         let done = execute(&plan, &options, |e| events.lock().unwrap().push(e)).await;
         (done, events.into_inner().unwrap())
@@ -626,4 +635,80 @@ async fn a_folder_that_stays_locked_keeps_no_check_from_running() {
         .await
         .expect("it waits for ever");
     assert_eq!(done[0].status, CheckStatus::Passed);
+}
+
+// ---- a check that missed a file beside another one ----
+
+/// Says `said`, fails, and waits for `theirs`, which the other check makes: so both ran at once.
+fn failing(room: &Room, said: &str, mine: &str, theirs: &str, more: &[&str]) -> CheckDef {
+    let path = |name: &str| room.file(name).to_string_lossy().into_owned();
+    let (mine, theirs) = (path(mine), path(theirs));
+    let mut args = vec!["--say", said, "--exit", "1", "--touch-file", &mine];
+    args.extend(["--wait-for-file", &theirs]);
+    args.extend(more);
+    tool(&args)
+}
+
+fn beside(room: &Room) -> CheckDef {
+    let path = |name: &str| room.file(name).to_string_lossy().into_owned();
+    let (mine, theirs) = (path("b"), path("a"));
+    tool(&["--touch-file", &mine, "--wait-for-file", &theirs])
+}
+
+fn missed(options: &mut RunOptions) {
+    options.vanished = Some(Arc::new(|_| Some("gone.tmp".into())));
+}
+
+#[tokio::test]
+async fn a_held_check_is_not_done_before_it_ran_alone() {
+    let room = Room::new(Some(machine(14 * GB)));
+    let once = room.file("once").to_string_lossy().into_owned();
+    let lint = failing(&room, "x", "a", "b", &["--only-first", &once]);
+    let mut after = tool(&[]);
+    after.depends_on = vec!["lint".into()];
+    let checks = vec![("lint", lint), ("other", beside(&room)), ("after", after)];
+    let (done, events) = room.run_with(checks, missed).await;
+    let finished: Vec<usize> = (0..events.len())
+        .filter(|&i| matches!(&events[i], RunEvent::Finished(d) if d.name == "lint"))
+        .collect();
+    let second = events
+        .iter()
+        .rposition(|e| matches!(e, RunEvent::Started(n) if n == "lint"));
+    let after_starts = events
+        .iter()
+        .position(|e| matches!(e, RunEvent::Started(n) if n == "after"));
+    assert_eq!(finished.len(), 1, "{events:?}");
+    assert!(second < Some(finished[0]), "{events:?}");
+    assert!(after_starts > Some(finished[0]), "{events:?}");
+    assert_eq!(done[0].status, CheckStatus::Passed, "{events:?}");
+}
+
+/// The first run stopped for memory and ran again: no third run for the file.
+#[tokio::test]
+async fn a_memory_stop_leaves_no_third_run_for_a_missing_file() {
+    let room = Room::new(Some(machine(14 * GB)));
+    let lint = failing(&room, "MemoryError", "a", "b", &[]);
+    let checks = vec![("lint", lint), ("other", beside(&room))];
+    let (_, events) = room.run_with(checks, missed).await;
+    assert_eq!(starts(&events, "lint"), 2, "{events:?}");
+}
+
+/// The run alone then lacks memory: it is the second run, so there is no third.
+#[tokio::test]
+async fn a_run_alone_is_the_last_also_when_it_lacks_memory() {
+    let room = Room::new(Some(machine(14 * GB)));
+    let said = room.file("said");
+    std::fs::write(&said, "x\n").unwrap();
+    let path = said.to_string_lossy().into_owned();
+    let lint = failing(&room, "x", "a", "b", &["--stdout-file", &path]);
+    let checks = vec![("lint", lint), ("other", beside(&room))];
+    let (_, events) = room
+        .run_with(checks, |options| {
+            options.vanished = Some(Arc::new(move |_| {
+                std::fs::write(&said, "MemoryError\n").unwrap();
+                Some("gone.tmp".into())
+            }));
+        })
+        .await;
+    assert_eq!(starts(&events, "lint"), 2, "{events:?}");
 }

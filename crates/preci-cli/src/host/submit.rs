@@ -4,6 +4,7 @@
 //! `refs/preci/host/<commit>`, which is deleted afterwards. A record next to the repo's other state
 //! says so before the push, so that the next run can clean up after one that was killed.
 
+use preci_core::proc::{Held, Input};
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::Command;
@@ -370,6 +371,8 @@ fn quiet_push(repo: &Repo) -> Command {
     }
     cmd.args(["push", "--quiet", "--no-verify"]);
     cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
+    // It runs inside `preci run` and the hooks, where no window may wait for a login.
+    cmd.env("GCM_INTERACTIVE", "never");
     cmd
 }
 
@@ -395,7 +398,10 @@ fn undo(client: &Client, repo: &Repo, record: &Record) -> bool {
             .iter()
             .any(|m| said.contains(m))
     };
-    match cmd.stdin(std::process::Stdio::null()).output() {
+    match cmd
+        .stdin(std::process::Stdio::null())
+        .held_output(Input::Nothing)
+    {
         Ok(out) => out.status.success() || gone(&String::from_utf8_lossy(&out.stderr)),
         Err(_) => false,
     }
@@ -480,3 +486,27 @@ fn judge(
 
 /// How every refusal of a host starts.
 pub(super) const REFUSED: &str = "the build host refused, and nothing was run";
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn the_push_to_a_build_host_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init(dir.path());
+        let push = quiet_push(&repo);
+        let never = Some(std::ffi::OsStr::new("never"));
+        assert!(
+            push.get_envs()
+                .any(|(n, v)| n == "GCM_INTERACTIVE" && v == never)
+        );
+    }
+
+    fn init(dir: &std::path::Path) -> Repo {
+        let mut git = preci_core::proc::command("git");
+        git.args(["init", "-q"]).arg(dir);
+        assert!(git.held_output(Input::Nothing).unwrap().status.success());
+        Repo::discover(dir).unwrap().unwrap()
+    }
+}

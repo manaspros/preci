@@ -1,8 +1,10 @@
 //! What this computer runs checks with.
 
+use preci_core::proc::Held;
+use preci_core::proc::{held_pipe_limit, read_beside};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -159,7 +161,7 @@ fn ask_once(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn();
+        .held_spawn();
     let mut child = match child {
         Ok(child) => child,
         // Out of memory or processes.
@@ -169,6 +171,8 @@ fn ask_once(
         }
         Err(_) => return Answer::Says(None),
     };
+    let out = read_beside(child.stdout.take());
+    let err = read_beside(child.stderr.take());
     let give_up = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -181,14 +185,14 @@ fn ask_once(
             }
         }
     };
-    // A line or two, so the pipes could not fill up. Java writes to stderr.
-    let mut said = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_end(&mut said);
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_end(&mut said);
-    }
+    // Java writes to stderr. A program that the probe started may hold the pipes for long.
+    let (Ok(Ok(mut said)), Ok(Ok(err))) = (
+        out.recv_timeout(held_pipe_limit()),
+        err.recv_timeout(held_pipe_limit()),
+    ) else {
+        return Answer::TooSlow;
+    };
+    said.extend(err);
     let version = version_in(&String::from_utf8_lossy(&said));
     Answer::Says(version.filter(|_| status.success()))
 }
@@ -213,7 +217,9 @@ fn is_real(program: &str) -> bool {
             cmd
         }
     };
-    installed.output().is_ok_and(|o| o.status.success())
+    installed
+        .held_output(preci_core::proc::Input::Nothing)
+        .is_ok_and(|o| o.status.success())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -293,5 +299,21 @@ mod tests {
             assert_eq!(version_in(said).as_deref(), Some(version), "{said}");
         }
         assert_eq!(version_in("command not found"), None);
+    }
+}
+
+#[cfg(test)]
+mod held_pipe_tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_holds_the_pipe_of_an_ended_probe_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let like = super::super::plain_command(Vec::new());
+        let argv = ["git", "-c", "alias.x=!sleep 40 & echo 1.2.3", "x"];
+        let started = Instant::now();
+        let limit = Duration::from_secs(20);
+        ask_once(dir.path(), &like, &argv, None, limit);
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 }

@@ -1,6 +1,7 @@
 //! The run pipeline: resolve, discover, skip, inject reporters, execute, rerun, parse,
 //! fingerprint and classify, guard, save, prune. Rendering is left to the caller.
 
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -29,7 +30,9 @@ use preci_digest::{
 use preci_flaky::{History, fingerprint};
 use preci_index::Index;
 use preci_runner::cache::{PassCache, Snapshot, affected};
-use preci_runner::{CheckExecution, Deadline, ExecPlan, RunEvent, RunOptions, execute};
+use preci_runner::{
+    CheckExecution, Deadline, ExecPlan, ReadVanished, RunEvent, RunOptions, execute,
+};
 
 use crate::hint::{WRITABLE, hinted};
 use crate::prep::{self, Prepared};
@@ -847,8 +850,10 @@ impl Ctx<'_> {
                 .collect(),
             env.clone(),
         );
+        let vanished = self.vanished(&tries, &prepared);
         let options = RunOptions {
             findings: Some(Arc::new(move |exec| looks.look(exec))),
+            vanished: Some(vanished),
             blocks_nothing: self.static_checks(),
             ..tries.followed(self.run_options())
         };
@@ -861,7 +866,11 @@ impl Ctx<'_> {
                 }
                 progress.hear(&e);
                 if let RunEvent::Finished(done) = &e {
-                    if done.status == CheckStatus::Passed && !retried(done.resources.as_deref()) {
+                    // A run alone for a missing file is a second try, too.
+                    if done.status == CheckStatus::Passed
+                        && done.alone_for.is_none()
+                        && !retried(done.resources.as_deref())
+                    {
                         passes.add(&done.name);
                     }
                     let _ = tell.send(Some(done.clone()));
@@ -929,6 +938,18 @@ impl Ctx<'_> {
         // Step 7 (and the fingerprints of step 8): read what each check produced.
         let mut ran: Vec<Ran> = Vec::new();
         for mut exec in executions {
+            // One that found no time or memory for its second try is reported as not checked.
+            let short = exec
+                .resources
+                .as_ref()
+                .is_some_and(|r| r.shortage.is_some());
+            if let Some(file) = exec.alone_for.as_ref().filter(|_| !short) {
+                left_alone.push(format!(
+                    "`{}` ran once more, alone: it missed `{file}` beside another check, and that \
+                     file is not there and not known to git. This result counts",
+                    exec.name
+                ));
+            }
             let name = exec.name.clone();
             let elsewhere = self.failed_there(&mut exec);
             let planned = skip.get(&name).copied();
@@ -973,7 +994,9 @@ impl Ctx<'_> {
                 continue;
             };
             let attempts = self.selected[&entry.name].rerun_failed;
-            if entry.status != CheckStatus::Failed
+            // One second try for one check.
+            if entry.exec.alone_for.is_some()
+                || entry.status != CheckStatus::Failed
                 || !valid
                 || attempts == 0
                 || !names_its_tests(entry.structured, p.def.kind, &entry.failures)
@@ -1010,6 +1033,7 @@ impl Ctx<'_> {
         for entry in &ran {
             if entry.clean_pass
                 && !retried(entry.resources.as_ref())
+                && entry.exec.alone_for.is_none()
                 && self.opts.at.is_none()
                 && let Some(hash) = hashes.get(&entry.name)
                 && let Some(now) = &after
@@ -1167,6 +1191,9 @@ impl Ctx<'_> {
             .then(|| self.files_id(&mut notes))
             .flatten();
 
+        // Without the guard's answer the run proves nothing: signoff and the Stop hook go by `tree`.
+        let blind = guard.iter().any(|f| f.rule == GuardRule::CouldNotLook);
+
         // Step 10: report, index, prune. First what the tools wrote only to their reports goes to
         // the logs, where `preci log` and the search look.
         // Not for evals: their log has the secrets taken out.
@@ -1240,8 +1267,8 @@ impl Ctx<'_> {
                 lines
             },
             worktree: (self.opts.at.is_none()).then(|| crate::fix::state::key(&self.repo.root)),
-            tree,
-            tree_after,
+            tree: tree.filter(|_| !blind),
+            tree_after: tree_after.filter(|_| !blind),
             checks,
             guard,
             compliance: self.compliance,
@@ -1299,6 +1326,30 @@ impl Ctx<'_> {
         let _ = std::fs::copy(there.run_dir.join(log), &exec.log_path);
         exec.resources = None;
         true
+    }
+
+    /// For [`RunOptions::vanished`].
+    fn vanished(&self, tries: &Arc<Tries>, prepared: &HashMap<String, Prepared>) -> ReadVanished {
+        let tries = Arc::clone(tries);
+        let repo = self.repo.clone();
+        // Lint and format checks only: a test can miss a file for a reason of its own.
+        let cwds: HashMap<String, PathBuf> = prepared
+            .iter()
+            .filter(|(_, p)| p.def.kind == CheckKind::Lint)
+            .map(|(name, p)| (name.clone(), prep::cwd_of(&repo.root, &p.def)))
+            .collect();
+        Arc::new(move |exec| {
+            let cwd = cwds.get(&exec.name)?;
+            // A check that names a failed test or a finding stands as it is.
+            tries.look(exec);
+            let read = tries.of(exec)?;
+            if read.found.is_some_and(|f| f.is_ok_and(|f| !f.is_empty()))
+                || read.output.failures.iter().any(crate::gone::is_finding)
+            {
+                return None;
+            }
+            crate::gone::file(&repo, cwd, &exec.log_path)
+        })
     }
 
     /// The checks that only look at the code. What comes after one in a workflow needs none of its
@@ -1385,7 +1436,7 @@ impl Ctx<'_> {
             .repo
             .command()
             .args(["diff", "--quiet", "--end-of-options", base, "--", &spec])
-            .output();
+            .held_output(Input::Nothing);
         out.is_ok_and(|out| out.status.code() == Some(1))
     }
 
@@ -2497,6 +2548,7 @@ mod tests {
             log_path: "no-such.log".into(),
             not_started: None,
             resources,
+            alone_for: None,
         };
         let flaky = Failure {
             check: "unit".into(),

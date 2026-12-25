@@ -1301,7 +1301,7 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: more than five hosted steps are one entry for each workflow, or one for all of them with more than five workflows. The entries stay `required` with `where: remote`, because signoff must know that hosted CI checks more than this computer.
 - Decision: what looks like a check and isn't run is offered, with the text that preci could read. `--pick` takes a name, and `preci setup --agent` lists the offers, so that an agent can propose checks and the person decides.
 - Decision: a push for which nothing ran says so, for a person and for an agent. The push goes ahead.
-- Decision (2026-12-26): a file or a folder of the repo that can't be read ends the search with an error, also deep in a script or a lock file. It never turns a check that runs here into one that is only offered. Without a `.preci.yml` the push then goes ahead, says that nothing was checked and names the file. What git ignores, or knows nothing of, doesn't count: the data folder of a database is often closed to everybody else.
+- Decision (2026-12-26): a file or a folder of the repo that can't be read ends the search with an error, also deep in a script or a lock file. It never turns a check that runs here into one that is only offered. Without a `.preci.yml` the push then goes ahead, says that nothing was checked and names the file. What git ignores, or knows nothing of, doesn't count: the data folder of a database is often closed to everybody else. The same file is a reason to leave a job to hosted CI, and to not start a test again after it ran out of memory.
 - Decision: a step that only looks at files (`test -f dist/app.js`) and comes after a hosted step in its job stays hosted, and so do a part of split tests (`TEST_SHARD`), merged reports and `cargo test -- --ignored`. Here they would fail before each push, or pass and say nothing.
 - Decision: a secret that a whole workflow gets holds only the steps back that name it, and the check runs without it. A secret of a job or a step holds back what gets it, except linters.
 - Decision: a linter that would change files is run in the form that only looks, such as `npx eslint .` for `eslint . --fix`, when nothing else gives the lint.
@@ -1378,6 +1378,30 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Exit test: `tests/e2e/local.rs`, the renamed check: `preci run` exits 1 and not 2, because the approved set runs and its shared `lint` fails. Part 3: the push after the merge of `add-audit` goes ahead instead of being held, `audit` does not run, the answer says that newer checks wait, and the commit gets no mark.
 - Affects: `trust.rs`, `resolve.rs`, `signoff/mod.rs`, `docs/concepts.md`.
 
+## A git that never starts, and none left behind
+
+- Date: 2026-12-25
+- Problem: on a very busy Windows 11 machine, git processes stayed for hours, frozen before their first step: no processor time, their only thread suspended. preci waited for such a git forever, and left it behind when it was stopped.
+- Decision: git, gh and the version probes are started through `preci_core::proc::Held`. Checks are not.
+- Decision: a program is ended by facts, not by a time limit alone: after 10 seconds it has had no processor time and its only thread is suspended (Windows), or it is stopped and has had at most one clock tick (Unix). It is started once more. When preci started it itself, nothing of it ran, so this is safe for a call that writes, too. When a git that did run started it, only a call that changes nothing is asked again.
+- Decision: Windows puts each of them into one job that is closed with preci. Nothing may leave it, because the shell of git leaves every job that allows it. preci's own commits, pushes and checkouts turn hooks off, so no detached preci is started from inside it.
+- Decision: Unix starts one `/bin/sh` per preci that reads ids from a pipe and kills those that still run when the pipe closes.
+- Limit: Unix ends only the programs that preci started itself, not what those started; they end when they next write to preci's closed pipe. A new process group would cover them, and would take away the terminal for a password.
+- Limit: Windows has a moment of microseconds between the start and the job in which a killed preci leaves the program. A daemon that preci's git starts, such as a credential cache or a file system monitor, ends with preci.
+- Affects: `preci_core::proc`, `preci_core::git`, `held.rs` and `proc.rs` in the tests of `preci-core`.
+- Decision: when a program preci started has ended and another one still holds its output after 10 s, the call is an error. preci does not wait for ever, and takes no part of an output for the whole.
+
+## A file that was there for a moment
+
+- Date: 2026-12-25
+- Problem: checks run at the same time in one folder. A test tool can write a file beside its config for a few milliseconds; a linter lists it, fails to open it, and is red for nothing.
+- Decision: a check runs once more, alone, when it failed, another check of the run ran at the same time, and every file that its output calls missing is inside the repo, not there now and not known to git. That result counts, and the answer says so in one line.
+- Decision: only for lint and format checks, and never for a failed test or a finding with a place of its own. No tool is named in the code.
+- Decision: a pass of the run alone is not saved for the next run, like a pass of a second try for memory.
+- Decision: one second try for one check. A check that ran again for memory is not run again for this, and `rerun_failed` adds none after this.
+- Limit: a file missing outside the repo, or in a folder that is missing too, stays a failure.
+- Affects: `preci_runner::RunOptions::vanished`, `preci-cli/src/gone.rs`, `Repo::knows`.
+
 ## A person says yes inside Claude Code
 
 - Date: 2026-12-25
@@ -1437,3 +1461,11 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: a policy that the server offers and that is refused, such as one with a wrong signature, holds the push when there is no saved one and the repo has no checks of its own.
 - Decision: with checks of its own, or with a saved policy, the repo is checked with those, as before. A saved policy that can't be read, and can't be fetched again, holds the push also with checks of its own.
 - Affects: `preci_core::git`, `RepoName::read_of_remote`, `preci_client::Current::never_had`, `resolve.rs`, the hooks.
+
+## One second try, and a guard that says when it could not look
+
+- Date: 2026-12-26
+- Decision: a git that never started is started once more by `preci_core::proc::Held`, and nothing above it asks again. So one call is started twice at most.
+- Decision: when git gives the guard no answer, the run gets the flag `could-not-look`. Nobody can approve it. Such a run has no `tree`, so signoff and the Stop hook don't count it, and `preci verify` signs nothing.
+- Decision: preci's git may open a login window only in `preci propose` at a terminal; there it stays when preci ends, with the browser it opened. Everywhere else `GCM_INTERACTIVE=never`.
+- Affects: `retry::again_unless`, `Held::held_asking`, `GuardRule::CouldNotLook`.
