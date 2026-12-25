@@ -634,8 +634,6 @@ fn what_the_shell_changes_first_still_counts() {
         ("Bash(tool packag?.json)", "preci -- tool packag?.json"),
         ("Bash(tool \\*)", "preci -- tool \\*"),
         ("Bash(tool $'a')", "preci -- tool $'a'"),
-        ("Bash(tool -rf /*)", "preci -- tool -rf /tmp/zz"),
-        ("Bash(/usr/bin/env *)", "preci -- /usr/bin/env tool x"),
     ];
     if cfg!(windows) {
         cases.push(("Bash(tool -rf /*)", "preci -- tool -rf /c/Users/zz"));
@@ -651,10 +649,13 @@ fn what_the_shell_changes_first_still_counts() {
             false => Err(format!("{rule} names a line that it doesn't stop: {said}")),
         }
     });
-    // Here the rule still fits what the shell made of it.
+    // Here the rule still fits what the shell made of it. The last two only outside of Windows, where
+    // Git Bash rewrites them.
     let same = [
         ("Bash(tool ./*)", "preci -- tool ./*"),
         ("Bash(tool 'a  b')", "preci -- tool 'a  b'"),
+        ("Bash(tool -rf /*)", "preci -- tool -rf /tmp/zz"),
+        ("Bash(/usr/bin/env *)", "preci -- /usr/bin/env tool x"),
     ];
     each(&same, |desk, (rule, text)| stops(desk, Bash, rule, text));
     // Safety rules of this kind are common, and stay about what they say.
