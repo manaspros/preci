@@ -4,7 +4,7 @@
 //! job with a lock inside the process. Both are right only while no other server runs jobs on this
 //! database. A second one, as in a rolling deploy, waits for the first to stop.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
@@ -16,6 +16,7 @@ use postgres::Client;
 use super::postgres::Connector;
 use crate::jobs::Jobs;
 use crate::settings::{Advised, DatabaseUrl};
+use preci_core::lock::LockFile;
 
 /// How long a starting server waits for the other one: longer than `docker stop` gives it.
 pub const WAIT: Duration = Duration::from_secs(30);
@@ -33,7 +34,7 @@ pub struct ServerLock(Holder);
 enum Holder {
     /// The system lets go when the file is closed, also when the process is killed.
     File {
-        _file: File,
+        _file: LockFile,
     },
     Postgres(Box<PostgresLock>),
     Watched {
@@ -58,6 +59,7 @@ pub fn lock_sqlite(database: &Path, wait: Duration) -> Result<ServerLock> {
         .truncate(false)
         .open(&path)
         .with_context(what)?;
+    let file = LockFile::new(file);
     wait_for(wait, || match file.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),

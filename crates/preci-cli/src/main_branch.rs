@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cmd::propose::parent_remote;
 use crate::shared::{self, KEEP, LIMIT, Stopped, ago, in_short, never_asks, now, within};
-use crate::verify::fork::{fetch_of, has_commit, is_shallow, tip_in};
+use crate::verify::fork::{fetch_of, has_commit, is_shallow, nowhere, tip_in};
 
 /// How long a look that failed is good for. The network may be back.
 const KEEP_FAILED: Duration = Duration::from_secs(60);
@@ -419,7 +419,7 @@ fn ask(
     ask.args(["ls-remote", "--symref", remote, "HEAD"]);
     let said = within(ask.env("LC_ALL", "C"), until, || None)?.said()?;
     let said = String::from_utf8_lossy(&said);
-    let Some((branch, tip)) = tip_in(&said) else {
+    let Some((branch, tip)) = tip_in(repo, &said) else {
         return Ok(None);
     };
     if !has_commit(repo, tip) {
@@ -428,7 +428,13 @@ fn ask(
                 "its new commits are still on their way here, in the background".into(),
             ));
         }
-        fetch(repo, remote, &fetch_of(remote, branch), until, place)?;
+        fetch(
+            repo,
+            remote,
+            &fetch_of(remote, &nowhere(branch)),
+            until,
+            place,
+        )?;
         if !has_commit(repo, tip) {
             return Err(Stopped::Failed("it changed at the same time".into()));
         }
@@ -571,7 +577,12 @@ fn get_files(
         "--no-write-fetch-head",
         "--no-recurse-submodules",
     ]);
-    args.extend(["--refmap=", "--filter=blob:none", remote]);
+    args.extend([
+        "--refmap=",
+        "--filter=blob:none",
+        "--end-of-options",
+        remote,
+    ]);
     args.extend(missing);
     fetch(repo, remote, &args, until, place)
 }

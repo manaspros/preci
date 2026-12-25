@@ -182,3 +182,67 @@ fn a_fix_that_cannot_work_is_a_config_error() {
         );
     }
 }
+
+fn refusal(yaml: &str, what: &str) -> String {
+    let config = parse_config(yaml).unwrap();
+    config.check_paths().expect_err(what).to_string()
+}
+
+/// preci writes and deletes a report, and makes folders under `cwd`.
+#[test]
+fn paths_that_preci_writes_stay_in_the_repo() {
+    let check = |more: &str| format!("checks:\n  a:\n    run: [x]\n{more}");
+    let report = |path: &str| {
+        check(&format!(
+            "    report: {{ format: junit, path: '{path}' }}\n"
+        ))
+    };
+    for path in [
+        "/etc/x",
+        "\\x",
+        "../x",
+        "a/../../x",
+        "a\\..\\..\\x",
+        "C:x",
+        "C:/x",
+        "\\\\host\\x",
+        "\\\\?\\C:\\x",
+        "//host/x",
+        "NUL",
+        "out/nul.xml",
+        "COM1",
+        "a:b",
+        ".. /x",
+        ".git/config",
+        "a/.GIT/x",
+        "",
+        ".",
+    ] {
+        let err = refusal(&report(path), path);
+        for part in ["`a`", "`report.path: ", ".preci/out/"] {
+            assert!(err.contains(part), "{path}: {err}");
+        }
+    }
+    for path in [".preci/out/a.xml", "./a.xml", "a/../b.xml", "nulls.xml"] {
+        let config = parse_config(&report(path)).unwrap();
+        config
+            .check_paths()
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+    // Counted from `cwd`.
+    parse_config(&check(
+        "    cwd: web\n    report: { format: junit, path: ../out/a.xml }\n",
+    ))
+    .unwrap()
+    .check_paths()
+    .unwrap();
+    for cwd in ["..", "/tmp", "a/../..", "C:x"] {
+        let err = refusal(&check(&format!("    cwd: '{cwd}'\n")), cwd);
+        assert!(err.contains("`cwd: "), "{cwd}: {err}");
+    }
+    let err = refusal(
+        &check("    kind: eval\n    eval: { tool: cases, output: ../x, budget: { tokens: 5 } }\n"),
+        "eval",
+    );
+    assert!(err.contains("`eval.output: "), "{err}");
+}

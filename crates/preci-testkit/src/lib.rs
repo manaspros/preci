@@ -34,7 +34,9 @@ use preci_core::git::Repo;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+mod program;
 mod sandbox;
+pub use program::{install_program, write_program};
 pub use sandbox::{preci_command, preci_exe, sandboxed};
 
 const DELETE_SUFFIX: &str = ".preci-delete";
@@ -187,12 +189,23 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if is_program(src) || is_program(dst) {
+        install_program(src, dst);
+        return Ok(());
+    }
     fs::write(dst, fs::read(src)?)?;
     #[cfg(unix)]
     {
         fs::set_permissions(dst, fs::metadata(src)?.permissions())?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
@@ -281,6 +294,11 @@ impl FixtureRepo {
         let path = self.dir.path().join(rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        // A file that is a program already is started again after this.
+        #[cfg(unix)]
+        if is_program(&path) {
+            return write_program(&path, contents);
         }
         fs::write(path, contents).expect("write file");
     }

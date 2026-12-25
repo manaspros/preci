@@ -47,7 +47,7 @@ impl Ctx<'_> {
 
         let root = self.repo.root.as_path();
         if let Some(spec) = &p.report {
-            prep::clear_report(&prep::cwd_of(root, &p.def), spec);
+            prep::clear_report(self.repo, &p.def, spec);
         }
         let mut def = p.def.clone();
         def.run = argv;
@@ -59,7 +59,7 @@ impl Ctx<'_> {
             ));
             return changes;
         }
-        let parsed = read_check(root, root, &name, &def, p.report.as_ref(), &exec);
+        let parsed = read_check(self.repo, root, &name, &def, p.report.as_ref(), &exec);
         let second = Second {
             passed: exec.status == CheckStatus::Passed && parsed.failures.is_empty(),
             tests_run: parsed.tests_run.filter(|_| parsed.structured),

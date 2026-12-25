@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use preci_core::git::Repo;
+use preci_core::git::{Repo, is_object_id};
 
 use crate::cmd::signoff::ask_remote;
 use crate::resolve::no_common_commit;
@@ -28,13 +28,13 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
         ASK_TIMEOUT,
     )
     .ok_or_else(unreadable)?;
-    let Some((branch, tip)) = tip_in(&said) else {
+    let Some((branch, tip)) = tip_in(repo, &said) else {
         return Err(format!(
             "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
         ));
     };
     if !has_commit(repo, tip) {
-        ask_remote(repo, &fetch_of(remote, branch), FETCH_TIMEOUT)
+        ask_remote(repo, &fetch_of(remote, &nowhere(branch)), FETCH_TIMEOUT)
             .filter(|_| has_commit(repo, tip))
             .ok_or_else(unreadable)?;
     }
@@ -43,7 +43,7 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
 
 /// The default branch by its full name and its newest commit, from what
 /// `ls-remote --symref <remote> HEAD` prints. `None` when the remote has none.
-pub(crate) fn tip_in(said: &str) -> Option<(&str, &str)> {
+pub(crate) fn tip_in<'a>(repo: &Repo, said: &'a str) -> Option<(&'a str, &'a str)> {
     let (mut branch, mut tip) = (None, None);
     for line in said.lines() {
         if let Some((left, "HEAD")) = line.split_once('\t') {
@@ -53,11 +53,15 @@ pub(crate) fn tip_in(said: &str) -> Option<(&str, &str)> {
             }
         }
     }
+    // The server chose both: see [`Repo::is_branch_ref`].
+    let branch = branch.filter(|name| repo.is_branch_ref(name));
+    let tip = tip.filter(|id| is_object_id(id));
     Some((branch?, tip?))
 }
 
-/// Gets the commits of `branch` and moves no ref of the user, `FETCH_HEAD` included.
-pub(crate) fn fetch_of<'a>(remote: &'a str, branch: &'a str) -> [&'a str; 8] {
+/// Gets the commits of `spec`, which [`nowhere`] made, and moves no ref of the user, `FETCH_HEAD`
+/// included.
+pub(crate) fn fetch_of<'a>(remote: &'a str, spec: &'a str) -> [&'a str; 9] {
     [
         "fetch",
         "--quiet",
@@ -65,9 +69,15 @@ pub(crate) fn fetch_of<'a>(remote: &'a str, branch: &'a str) -> [&'a str; 8] {
         "--no-write-fetch-head",
         "--no-recurse-submodules",
         "--refmap=",
+        "--end-of-options",
         remote,
-        branch,
+        spec,
     ]
+}
+
+/// The refspec of `branch` with nothing after the colon: the fetch writes no ref.
+pub(crate) fn nowhere(branch: &str) -> String {
+    format!("{branch}:")
 }
 
 /// The merge base of `HEAD` and `tip`, which is from [`fetch_tip`]. The error says what to do.

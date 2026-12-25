@@ -444,8 +444,18 @@ pub(crate) fn has_no_config(repo: &Repo) -> bool {
     approved.is_ok_and(|approved| approved.text.is_none())
 }
 
-/// `working` gives the working copy's `.preci.yml` from the approved one.
+/// [`resolve_unchecked`], refusing a config that names a file or folder outside the repo.
 fn resolve_with(
+    repo: &Repo,
+    working: impl Fn(Option<&String>) -> Option<String>,
+) -> Result<Resolved> {
+    let resolved = resolve_unchecked(repo, working)?;
+    resolved.config.check_paths()?;
+    Ok(resolved)
+}
+
+/// `working` gives the working copy's `.preci.yml` from the one on the base branch.
+fn resolve_unchecked(
     repo: &Repo,
     working: impl Fn(Option<&String>) -> Option<String>,
 ) -> Result<Resolved> {

@@ -1141,3 +1141,13 @@
 - Decision: no A2A and no ACP. A2A lets agents give each other tasks, and ACP connects an editor with an agent. In both, preci would have to be an agent or sit between the two, and neither one sees a `git push` that the agent runs in its shell. The command line, the git hook and the MCP server reach the same agents without that.
 - Limit: only Codex was tried for real, on Windows with version 0.180.0 and a local stand-in for the model. The others were tested with the payloads that their documentation describes.
 - Affects: `preci add skill|grok|droid|devin|qwen`, `preci setup --agent`, `docs/agents/any-agent.md`.
+
+## Nothing from a fetched file or a git server reaches past the repo
+
+- Date: 2026-12-25
+- Problem: a config names files that preci deletes and writes, and a git server names the branch that preci fetches. Both were taken as they came.
+- Decision: `report.path`, `cwd` and `eval.output` must stay inside the repo. One rule (`preci_core::inside`) is asked when the config is resolved and again right before a file is written or deleted, where links and junctions are followed. A file that git tracks is never deleted or emptied.
+- Decision: what a person approves also holds a check's `report` and, for an eval, its tool, output, trials, budget and prices.
+- Changelog: preci asks once more for approval of commands whose check has a `report` or is an eval. Other approvals stay.
+- Decision: a name from a server becomes part of a git command only if it is a branch by git's own rules, and a fetch of it writes no ref. Every git call of preci ignores replacement refs.
+- Limit: a `report.path` that names an untracked file inside the repo, such as `.env`, is still deleted once the command with it is approved or is the person's own.

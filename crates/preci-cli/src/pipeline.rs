@@ -15,6 +15,7 @@ use preci_core::config::{
     CheckDef, CheckKind, GuardMode, Mode, OnNoResources, Os, ReportSpec, Trigger, Where,
 };
 use preci_core::git::Repo;
+use preci_core::inside;
 use preci_core::paths::{CheckDir, PreciPaths};
 use preci_core::policy::Effective;
 use preci_core::repo_name::RepoName;
@@ -552,7 +553,7 @@ impl Ctx<'_> {
         let mut cached: HashSet<String> = HashSet::new();
         let mut hashes: HashMap<String, String> = HashMap::new();
         let mut prepared: HashMap<String, Prepared> = HashMap::new();
-        let mut rooms: HashMap<String, (PathBuf, Option<ReportSpec>)> = HashMap::new();
+        let mut rooms: HashMap<String, (CheckDef, Option<ReportSpec>)> = HashMap::new();
         let mut plan_checks: IndexMap<String, CheckDef> = IndexMap::new();
         // These don't go through the runner.
         let mut on_hosts: Vec<String> = Vec::new();
@@ -621,8 +622,9 @@ impl Ctx<'_> {
                 continue;
             }
             // Step 4: reporters.
-            let p = prep::prepare(root, def);
-            rooms.insert(name.clone(), (prep::cwd_of(root, def), p.report.clone()));
+            let mut p = prep::prepare(root, def);
+            prep::guard_report(self.repo, &mut p);
+            rooms.insert(name.clone(), (def.clone(), p.report.clone()));
             plan_checks.insert(name.clone(), p.def.clone());
             prepared.insert(name.clone(), p);
         }
@@ -640,7 +642,8 @@ impl Ctx<'_> {
             .iter()
             .map(|(name, p)| (name.clone(), (p.def.clone(), p.report.clone())))
             .collect();
-        let at = root.to_path_buf();
+        let at = self.repo.clone();
+        let room_in = self.repo.clone();
         // What the first try of a check said. A second one writes the report file again.
         let first_reads: Arc<Mutex<HashMap<String, CheckOutput>>> = Arc::default();
         let reads = Arc::clone(&first_reads);
@@ -659,7 +662,8 @@ impl Ctx<'_> {
                 readers
                     .get(&exec.name)
                     .map_or_else(Findings::default, |(def, report)| {
-                        let read = read_check(&at, &at, &exec.name, def, report.as_ref(), exec);
+                        let read =
+                            read_check(&at, &at.root, &exec.name, def, report.as_ref(), exec);
                         let found = crate::machine::findings(&read.failures);
                         if let Ok(mut reads) = reads.lock() {
                             reads.entry(exec.name.clone()).or_insert(read);
@@ -672,9 +676,9 @@ impl Ctx<'_> {
         let local = execute(&plan, &options, |e| {
             // Only now: a check may run in a folder that an earlier check creates.
             if let RunEvent::Started(name) = &e
-                && let Some((cwd, report)) = rooms.get(name)
+                && let Some((def, report)) = rooms.get(name)
             {
-                make_room(cwd, report.as_ref());
+                make_room(&room_in, def, report.as_ref());
             }
             progress.hear(&e);
             if let RunEvent::Finished(done) = &e
@@ -761,7 +765,14 @@ impl Ctx<'_> {
                             && !entry.resources.as_ref().is_some_and(|r| r.retried)
                     });
                 let mut parsed = first.unwrap_or_else(|| {
-                    read_check(root, root, &name, &p.def, p.report.as_ref(), &entry.exec)
+                    read_check(
+                        self.repo,
+                        root,
+                        &name,
+                        &p.def,
+                        p.report.as_ref(),
+                        &entry.exec,
+                    )
                 });
                 let short = entry
                     .resources
@@ -1277,7 +1288,7 @@ impl Ctx<'_> {
         let mut whole = None;
         for attempt in 1..=attempts {
             if let Some(spec) = &p.report {
-                prep::clear_report(&cwd, spec);
+                prep::clear_report(self.repo, &p.def, spec);
             }
             let dir = self.run_dir.join(format!("rerun-{attempt}"));
             let failing: Vec<Failure> = entry
@@ -1292,7 +1303,7 @@ impl Ctx<'_> {
                 // The failure from before stands.
                 return changes;
             }
-            let parsed = read_check(root, root, &entry.name, &def, p.report.as_ref(), &exec);
+            let parsed = read_check(self.repo, root, &entry.name, &def, p.report.as_ref(), &exec);
             let Ok(now) = Snapshot::take(self.repo) else {
                 break;
             };
@@ -1335,14 +1346,21 @@ impl Ctx<'_> {
         }
         if whole.is_none() {
             if let Some(spec) = &p.report {
-                prep::clear_report(&cwd, spec);
+                prep::clear_report(self.repo, &p.def, spec);
             }
             let dir = self.run_dir.join("rerun-whole");
             let exec = run_single(&entry.name, &p.def, root, dir, None, &self.run_options()).await;
             if exec.unfinished() {
                 return changes;
             }
-            let parsed = read_check(root, root, &entry.name, &p.def, p.report.as_ref(), &exec);
+            let parsed = read_check(
+                self.repo,
+                root,
+                &entry.name,
+                &p.def,
+                p.report.as_ref(),
+                &exec,
+            );
             let Ok(now) = Snapshot::take(self.repo) else {
                 return changes;
             };
@@ -1423,7 +1441,8 @@ impl Ctx<'_> {
             }
             let limit = p.def.timeout.map_or(remaining, |t| t.min(remaining));
             let cwd = prep::cwd_of(probe_root, &p.def);
-            make_room(&cwd, p.report.as_ref());
+            let probe_repo = self.repo.linked_worktree(probe_root.to_path_buf());
+            make_room(&probe_repo, &p.def, p.report.as_ref());
             let dir = self.run_dir.join("base").join(name);
             let wanted: Vec<Failure> = ran
                 .iter()
@@ -1447,7 +1466,7 @@ impl Ctx<'_> {
             )
             .await;
             let parsed = read_check(
-                probe_root,
+                &probe_repo,
                 &self.repo.root,
                 name,
                 &def,
@@ -1636,13 +1655,16 @@ fn share_fingerprints(org: &OrgContext, head: &str, exact: bool, ran: &mut [Ran]
 
 /// Make the folder reports go to and remove an old report. A working folder that does not exist
 /// is left missing: the check then cannot start, which is how a wrong `cwd` gets reported.
-fn make_room(cwd: &Path, report: Option<&ReportSpec>) {
-    if !cwd.is_dir() {
+fn make_room(repo: &Repo, def: &CheckDef, report: Option<&ReportSpec>) {
+    if !prep::cwd_of(&repo.root, def).is_dir() {
         return;
     }
-    let _ = std::fs::create_dir_all(cwd.join(".preci").join("out"));
+    let out = Path::new(".preci/out");
+    if let Ok(out) = inside::resolve(&repo.root, def.cwd.as_deref(), out) {
+        let _ = std::fs::create_dir_all(out);
+    }
     if let Some(spec) = report {
-        prep::clear_report(cwd, spec);
+        prep::clear_report(repo, def, spec);
     }
 }
 
@@ -1680,21 +1702,25 @@ struct CheckOutput {
 /// Step 7: structured report first, then the text parser, then the fallback. Fingerprints are
 /// filled in here; novelty is decided later. `home` is the checkout that `root` was made from.
 fn read_check(
-    root: &Path,
+    repo: &Repo,
     home: &Path,
     name: &str,
     def: &CheckDef,
     report: Option<&ReportSpec>,
     exec: &CheckExecution,
 ) -> CheckOutput {
+    let root = repo.root.as_path();
     let cwd = prep::cwd_of(root, def);
+    // Asked again after the check ran: it can have made a link on the way there.
+    let file = report.and_then(|spec| prep::report_file(repo, def, spec));
     if let Some(spec) = report
+        && let Some(file) = &file
         && prep::writes_stdout_json(spec)
         && cwd.is_dir()
     {
-        let _ = prep::save_stdout_json(&exec.log_path, &prep::report_path(&cwd, spec));
+        let _ = prep::save_stdout_json(&exec.log_path, file);
     }
-    let body = report.and_then(|s| std::fs::read(prep::report_path(&cwd, s)).ok());
+    let body = file.and_then(|file| std::fs::read(file).ok());
     let input = ParseInput {
         check: name,
         kind: def.kind,

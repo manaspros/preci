@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use preci_testkit::{FixtureRepo, fake_tool_path, fixture};
+use preci_testkit::{FixtureRepo, fake_tool_path, fixture, write_program};
 use serde_json::Value;
 
 const AGENT_ENV: [&str; 6] = [
@@ -50,12 +50,7 @@ impl Place {
         std::fs::create_dir_all(&hooks).unwrap();
         let hook = hooks.join("pre-push");
         let script = preci_agents::githook::script(&preci_testkit::preci_exe());
-        std::fs::write(&hook, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&hook, script);
         place
     }
 

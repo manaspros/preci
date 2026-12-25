@@ -1516,6 +1516,7 @@ impl PolicySet {
                 let env = self.org.env_problem(name, &check.def);
                 let paths = cwd_problem(name, &check.def)
                     .into_iter()
+                    .chain(report_problem(name, &check.def))
                     .chain(output_problem(name, &check.def));
                 for (what, fix) in env.into_iter().chain(paths) {
                     add(format!(
@@ -1592,23 +1593,21 @@ fn output_problem(name: &str, def: &CheckDef) -> Option<(String, String)> {
     })
 }
 
-/// Read the same way on every system, because the server and the laptop have to agree: `/` and
-/// `\` both separate folders, and `C:` is a drive.
 fn leaves_repo(path: &Path) -> bool {
-    let path = path.to_string_lossy();
-    if path.starts_with(['/', '\\']) || path.chars().nth(1) == Some(':') {
-        return true;
-    }
-    let mut depth = 0;
-    for part in path.split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." if depth == 0 => return true,
-            ".." => depth -= 1,
-            _ => depth += 1,
-        }
-    }
-    false
+    crate::inside::why_outside(None, path).is_some()
+}
+
+/// The same for `report.path`, which preci deletes and writes.
+fn report_problem(name: &str, def: &CheckDef) -> Option<(String, String)> {
+    let report = def.report.as_ref()?;
+    crate::inside::why_outside(def.cwd.as_deref(), &report.path).map(|why| {
+        let what = format!(
+            "check `{name}` has `{}` as its `report.path`, which {why}",
+            report.path.display()
+        );
+        let fix = "Write a path inside the repo, such as `path: .preci/out/report.xml`";
+        (what, fix.to_string())
+    })
 }
 
 /// Whether `path`, from the top of the policy repo, is a file that [`PolicySet::from_files`]

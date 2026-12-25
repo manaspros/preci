@@ -15,6 +15,7 @@ use preci_client::host::{HostReport, JobState, is_refusal, unchecked};
 use preci_client::{Client, ClientError};
 use preci_core::config::{HostReq, Os};
 use preci_core::git::Repo;
+use preci_core::lock::LockFile;
 use preci_core::paths::PreciPaths;
 use preci_core::repo_name::RepoName;
 use preci_core::report::count_of;
@@ -183,7 +184,7 @@ struct Sent<'a> {
     noted: bool,
     /// The job has ended by itself.
     ended: bool,
-    _lock: File,
+    _lock: LockFile,
 }
 
 impl Drop for Sent<'_> {
@@ -343,7 +344,7 @@ fn not_noted(file: &std::path::Path, e: &std::io::Error) -> HostFailure {
     ))
 }
 
-fn try_lock(file: &std::path::Path) -> std::io::Result<Option<File>> {
+fn try_lock(file: &std::path::Path) -> std::io::Result<Option<LockFile>> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -352,6 +353,7 @@ fn try_lock(file: &std::path::Path) -> std::io::Result<Option<File>> {
         .truncate(false)
         .write(true)
         .open(file.with_extension("lock"))?;
+    let lock = LockFile::new(lock);
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),

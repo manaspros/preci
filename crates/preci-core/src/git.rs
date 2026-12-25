@@ -157,6 +157,11 @@ impl Changed {
     }
 }
 
+/// Whether `text` is a full object id, as a server gives them.
+pub fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Whether git's mode is that of a submodule or a link.
 fn is_folder(mode: &str) -> bool {
     matches!(mode, "160000" | "120000")
@@ -407,6 +412,15 @@ impl Repo {
             return Err(failed(args, &out));
         }
         text(args, out.stdout)
+    }
+
+    /// Whether `name`, as a server sent it, is a branch's full name by git's own rules. Anything
+    /// else must not become part of a refspec, where `a:b` writes the ref `b`.
+    pub fn is_branch_ref(&self, name: &str) -> bool {
+        name.starts_with("refs/heads/")
+            && self
+                .git(&["check-ref-format", name])
+                .is_ok_and(|out| out.code == 0)
     }
 
     /// The commit id `HEAD` points at. Errors in a repo with no commits yet.

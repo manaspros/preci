@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use preci_client::state::{Saved, lock, read_json, state_dir};
-use preci_core::config::{CheckDef, Config, Where};
+use preci_core::config::{CheckDef, Config, EvalSpec, Where};
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::repo_name::RepoName;
@@ -70,6 +70,85 @@ pub struct Command {
     /// push. Approvals from before this was told apart count for checks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix: bool,
+    /// The file that preci deletes before the check and writes after it, with its format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<(String, String)>,
+    /// What an eval may spend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<Spend>,
+}
+
+/// What of an `eval` block decides what it costs and which files it touches. The rest only says how
+/// the answer is judged.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Spend {
+    pub tool: String,
+    pub output: Option<String>,
+    pub trials: u8,
+    pub tokens: Option<u64>,
+    /// Millionths of a US dollar.
+    pub micro_usd: Option<u64>,
+    /// By model: input, output and cache writes. They decide how far a dollar budget reaches.
+    pub prices: BTreeMap<String, (u64, u64, Option<u64>)>,
+}
+
+impl Spend {
+    fn of(spec: &EvalSpec) -> Spend {
+        Spend {
+            tool: written(&spec.tool),
+            output: spec
+                .output
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            trials: spec.trials,
+            tokens: spec.budget.tokens,
+            micro_usd: spec.budget.micro_usd,
+            prices: spec
+                .prices
+                .iter()
+                .filter(|_| spec.budget.micro_usd.is_some())
+                .map(|(model, p)| (model.clone(), (p.input, p.output, p.cache_write)))
+                .collect(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut cap = Vec::new();
+        if let Some(tokens) = self.tokens {
+            cap.push(format!("{tokens} tokens"));
+        }
+        if let Some(micro) = self.micro_usd {
+            cap.push(format!(
+                "${}.{:02}",
+                micro / 1_000_000,
+                micro % 1_000_000 / 10_000
+            ));
+        }
+        let mut text = format!(
+            "an eval with {}, {} trials, at most {}",
+            self.tool,
+            self.trials,
+            cap.join(" and ")
+        );
+        for (model, (input, output, _)) in &self.prices {
+            text.push_str(&format!(
+                ", {} priced at {input} and {output} millionths of a dollar per million tokens",
+                quoted(model)
+            ));
+        }
+        if let Some(output) = &self.output {
+            text.push_str(&format!(", results in {}", quoted(output)));
+        }
+        text
+    }
+}
+
+/// The word a file writes for a value of the config.
+fn written(value: &impl Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(word)) => word,
+        _ => String::new(),
+    }
 }
 
 impl Command {
@@ -83,6 +162,12 @@ impl Command {
         }
         if self.shell {
             extra.push("in a shell".to_string());
+        }
+        if let Some((_, path)) = &self.report {
+            extra.push(format!("writes the report {}", quoted(path)));
+        }
+        if let Some(eval) = &self.eval {
+            extra.push(eval.describe());
         }
         if let Some(cwd) = &self.cwd {
             extra.push(format!("in the folder {}", quoted(cwd)));
@@ -137,12 +222,21 @@ fn setup_command(run: &[String]) -> Command {
         cwd: None,
         env: BTreeMap::new(),
         fix: false,
+        report: None,
+        eval: None,
     }
 }
 
 pub(crate) fn check_command(def: &CheckDef, run: &[String], fix: bool) -> Command {
     Command {
         fix,
+        // `preci fix` reads and writes no report, and runs no eval.
+        report: def
+            .report
+            .as_ref()
+            .filter(|_| !fix)
+            .map(|r| (written(&r.format), r.path.to_string_lossy().into_owned())),
+        eval: def.eval.as_ref().filter(|_| !fix).map(Spend::of),
         run: run.to_vec(),
         shell: def.shell,
         cwd: def
@@ -639,6 +733,48 @@ mod tests {
     }
 
     #[test]
+    fn what_writes_a_file_or_costs_money_is_part_of_a_command() {
+        let eval = |more: &str| {
+            format!("checks: {{ a: {{ run: [x, y], kind: eval, eval: {{ tool: cases{more} }} }} }}")
+        };
+        let base = eval(", budget: { tokens: 5 }");
+        let hash = |yaml: &str| canonical_hash(&commands(yaml));
+        for yaml in [
+            eval(", budget: { tokens: 6 }"),
+            eval(", budget: { usd: \"5.00\" }, prices: { m: { input: \"1\", output: \"1\" } }"),
+            eval(", budget: { tokens: 5 }, trials: 20"),
+            eval(", budget: { tokens: 5 }, output: other.json"),
+            "checks: { a: { run: [x, y] } }".to_string(),
+        ] {
+            assert_ne!(hash(&yaml), hash(&base), "{yaml}");
+        }
+        // These only say how the answer is judged.
+        let judged = eval(", budget: { tokens: 5 }, max_drop: 9, min_score: 1");
+        assert_eq!(hash(&judged), hash(&base));
+
+        let report = |path: &str| {
+            commands(&format!(
+                "checks: {{ a: {{ run: [x, y], report: {{ format: junit, path: {path} }} }} }}"
+            ))
+        };
+        assert_ne!(
+            canonical_hash(&report("a.xml")),
+            canonical_hash(&report("b.xml"))
+        );
+        assert_ne!(
+            canonical_hash(&report("a.xml")),
+            canonical_hash(&commands("checks: { a: { run: [x, y] } }"))
+        );
+        let shown = report("a.xml")[0].describe();
+        assert!(shown.contains("writes the report a.xml"), "{shown}");
+        let shown = commands(&base)[0].describe();
+        assert!(
+            shown.contains("eval") && shown.contains("tokens"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn a_command_for_a_fix_is_another_one_than_the_same_for_a_check() {
         let check = commands("checks: { a: { run: [x, y] } }");
         let fix = commands("checks: { a: { run: [z], fix: [x, y] } }");
@@ -664,6 +800,8 @@ mod tests {
             cwd: Some("a b".into()),
             env: BTreeMap::from([("A".into(), "1 2".into())]),
             fix: false,
+            report: None,
+            eval: None,
         };
         let text = c.describe();
         assert!(
@@ -685,6 +823,8 @@ mod tests {
                 cwd: None,
                 env: BTreeMap::new(),
                 fix: false,
+                report: None,
+                eval: None,
             })
             .collect();
         let mut known = vec![true; 200];

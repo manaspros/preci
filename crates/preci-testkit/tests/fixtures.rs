@@ -479,12 +479,7 @@ fn fixture_git_ignores_the_callers_git_environment() {
     let hooks = dir.path().join("hooks");
     std::fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("commit-msg");
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    preci_testkit::write_program(&hook, "#!/bin/sh\nexit 1\n");
     let global = dir.path().join("gitconfig");
     let hooks = hooks.to_str().unwrap().replace('\\', "/");
     std::fs::write(&global, format!("[core]\n\thooksPath = {hooks}\n")).unwrap();
