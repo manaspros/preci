@@ -739,11 +739,14 @@ fn ci_files(w: &World, api: &Path, wrong: &mut Wrong) {
         assert!(said.text.contains("approv"), "{}", said.text);
         assert_eq!(aside(&["remove", "signoff"]).code, Some(0));
         laptop.approve(api);
-        w.is_blocked(api, "after", "the audit ran");
+        // `after` is on the remote by now, so the push that must be held is a new one.
+        w.branch(api, "approved", &[("src/approved.js", GOOD)]);
+        w.is_blocked(api, "approved", "the audit ran");
         assert_eq!(names(&laptop.report(api)), ["lint", "unit", "audit"]);
 
         // A check that was approved and then changed still holds the push: the approved one runs.
-        let changed = check("audit", "process.exit(0)");
+        // Not a command of an earlier step: what was approved once doesn't wait again.
+        let changed = check("audit", "process.exit(0) /* no more audit */");
         w.merge(api, &[(".preci.yml", &api_yml(&changed))]);
         w.branch(api, "changed", &[("src/changed.js", GOOD)]);
         w.is_blocked(api, "changed", "the audit ran");

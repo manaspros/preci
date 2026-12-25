@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use sha2::{Digest, Sha256};
 
@@ -97,6 +97,8 @@ pub struct Repo {
     git_dir: Option<PathBuf>,
     /// See [`Repo::offline`].
     offline: bool,
+    /// Where the index is, once git was asked: a `git` for each look at it is one too many.
+    index: OnceLock<PathBuf>,
 }
 
 /// What [`Repo::objects`] finds for a name.
@@ -290,6 +292,7 @@ fn find(git: Command) -> Result<Option<(Repo, PathBuf)>> {
         common_dir,
         git_dir: None,
         offline: false,
+        index: OnceLock::new(),
     };
     Ok(Some((repo, git_dir)))
 }
@@ -398,6 +401,7 @@ impl Repo {
             common_dir: self.common_dir.clone(),
             git_dir: None,
             offline: self.offline,
+            index: OnceLock::new(),
         }
     }
 
@@ -618,7 +622,7 @@ impl Repo {
         };
         // The copy knows which files are as they were, so git reads only the others. In a fresh
         // index it would read them all.
-        if path_of("index")?.exists() {
+        if self.index_path()?.exists() {
             self.index_that_hides_nothing(&index, true)?;
         } else if self.resolves_to_commit("HEAD")? {
             ask(&["read-tree", "HEAD"])?;
@@ -706,11 +710,19 @@ impl Repo {
         Ok(id)
     }
 
+    fn index_path(&self) -> Result<PathBuf> {
+        if let Some(path) = self.index.get() {
+            return Ok(path.clone());
+        }
+        let path = self.git_ok(&["rev-parse", "--git-path", "index"])?;
+        // A relative answer is one from `root`.
+        let path = self.root.join(path.trim_end_matches(['\r', '\n']));
+        Ok(self.index.get_or_init(|| path).clone())
+    }
+
     /// Copy the index to `to`. `Ok(false)` when there is none yet.
     fn copy_index(&self, to: &Path) -> Result<bool> {
-        let index = self.git_ok(&["rev-parse", "--git-path", "index"])?;
-        // A relative answer is one from `root`.
-        let index = self.root.join(index.trim_end_matches(['\r', '\n']));
+        let index = self.index_path()?;
         match std::fs::copy(&index, to) {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -1351,6 +1363,7 @@ mod tests {
             common_dir: store.clone(),
             git_dir: Some(store),
             offline: false,
+            index: OnceLock::new(),
         };
         repo.git_ok(&["init", "-q"]).unwrap();
         repo.git_ok(&["config", "user.name", "t"]).unwrap();
@@ -1379,6 +1392,7 @@ mod tests {
             common_dir: tmp.path().join(".git"),
             git_dir: None,
             offline: false,
+            index: OnceLock::new(),
         };
         repo.git_ok(&["init", "-q"]).unwrap();
         repo.git_ok(&["config", "user.name", "t"]).unwrap();

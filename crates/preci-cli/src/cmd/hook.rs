@@ -407,11 +407,15 @@ impl HookBackend for CliBackend {
         }
         // This is a push or a pull request, so it is worth asking what is on the default branch now.
         crate::main_branch::look(&repo);
-        let resolved = resolve_as(&repo, |repo| {
-            // Merged, it would stop everyone's checks. The approved ones can't find that.
-            crate::ci_change::no_mistake(repo)?;
-            resolve_for_push(repo)
-        })?;
+        let resolved = resolve_as(
+            &repo,
+            |repo| {
+                // Merged, it would stop everyone's checks. The approved ones can't find that.
+                crate::ci_change::no_mistake(repo)?;
+                resolve_for_push(repo)
+            },
+            crate::trust::admit,
+        )?;
         let config = &resolved.config;
         // Shared checks that can't run are worth a word, also when there are no others.
         let nothing = config.checks.is_empty() && resolved.shared_missing.is_none();
@@ -557,14 +561,15 @@ impl HookBackend for CliBackend {
 
 /// The config, telling a `.preci.yml` the user has to fix from a failure of preci itself.
 fn resolve(repo: &Repo) -> Result<Config, BackendError> {
-    resolve_as(repo, crate::resolve::resolve).map(|r| r.config)
+    resolve_as(repo, crate::resolve::resolve, crate::trust::admit_at_stop).map(|r| r.config)
 }
 
 fn resolve_as(
     repo: &Repo,
     how: impl Fn(&Repo) -> anyhow::Result<Resolved>,
+    admit: fn(&Repo, &Resolved) -> anyhow::Result<Admission>,
 ) -> Result<Resolved, BackendError> {
-    let resolved = how(repo).and_then(|r| match crate::trust::admit(repo, &r)? {
+    let resolved = how(repo).and_then(|r| match admit(repo, &r)? {
         Admission::Nothing(waiting) => {
             let mut message = waiting.message();
             for line in &r.addresses {

@@ -978,14 +978,16 @@ fn a_remote_that_hangs_or_asks_for_a_password_does_not_hold_the_push() {
             assert!(said.contains("credential.helper"), "{said}");
         }
         // From the start of the git that asks. The rest of a push can take long on a busy computer.
-        let asking = fs::read_dir(logs.path()).unwrap().find_map(|file| {
+        // A look that ran out of time goes on in the background and asks again, so this is the
+        // first of those gits, whichever log the folder lists first.
+        let asking = fs::read_dir(logs.path()).unwrap().filter_map(|file| {
             let file = file.unwrap().path();
             let text = fs::read_to_string(&file).unwrap();
             let meta = fs::metadata(&file).unwrap();
             text.contains("ls-remote")
                 .then(|| meta.created().or(meta.modified()).unwrap())
         });
-        let asking = asking.unwrap().duration_since(std::time::UNIX_EPOCH);
+        let asking = asking.min().unwrap().duration_since(std::time::UNIX_EPOCH);
         let looked = w.state()["looked_at"].as_u64().unwrap();
         let took = looked.saturating_sub(asking.unwrap().as_secs());
         assert!(took <= 15, "{url}: {took} seconds");

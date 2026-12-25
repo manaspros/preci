@@ -622,15 +622,15 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
 
 /// The commands that wait for a person. Reads only.
 pub fn pending(repo: &Repo, r: &Resolved) -> Result<Option<Pending>> {
-    look(repo, r, false)
+    look(repo, r, false, false)
 }
 
 /// [`pending`] for a caller that is about to run the commands: records the baseline.
 pub fn gate(repo: &Repo, r: &Resolved) -> Result<Option<Pending>> {
-    look(repo, r, true)
+    look(repo, r, true, true)
 }
 
-fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>> {
+fn look(repo: &Repo, r: &Resolved, about_to_run: bool, note: bool) -> Result<Option<Pending>> {
     let mut waiting = Pending::default();
     for source in &r.sources {
         match standing(repo, source)? {
@@ -649,7 +649,7 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
             Standing::Approved | Standing::FirstSight => {}
         }
     }
-    if waiting.sets.is_empty() && about_to_run && r.org.is_none() {
+    if waiting.sets.is_empty() && note && r.org.is_none() {
         // Without a place to write, the set stays the one from before.
         let _ = note_approved(repo, r);
     }
@@ -735,6 +735,12 @@ const EARLIER_FOR: i64 = 7 * 24 * 60 * 60;
 /// [`gate`] for a caller that can run the checks approved earlier.
 pub fn admit(repo: &Repo, r: &Resolved) -> Result<Admission> {
     decide(repo, r, gate(repo, r)?, true)
+}
+
+/// [`admit`] for the Stop hook, which runs at the end of each turn: it leaves the note about the
+/// set approved last to whoever runs or pushes, because asking for the newest commit takes gits.
+pub fn admit_at_stop(repo: &Repo, r: &Resolved) -> Result<Admission> {
+    decide(repo, r, look(repo, r, true, false)?, true)
 }
 
 /// [`admit`] for a caller that only tells. Reads only.
