@@ -35,7 +35,7 @@ pub fn has_file(repo: &Repo, commit: &str, path: &str) -> Result<bool> {
     let out = git(repo)
         .args(["ls-tree", "--full-tree", "--name-only", commit, "--"])
         .arg(path)
-        .output()
+        .held_output(Input::Nothing)
         .context("could not start git")?;
     if !out.status.success() {
         bail!("git could not read {commit}");
@@ -48,7 +48,7 @@ pub fn is_tracked(repo: &Repo, path: &str) -> bool {
     let out = git(repo)
         .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--"])
         .arg(path)
-        .output();
+        .held_output(Input::Nothing);
     out.is_ok_and(|o| o.status.success())
 }
 
