@@ -1,13 +1,16 @@
+# What the computer that pushed could not check (.preci.yml does the rest there): the tests and
+# exit tests on Linux and macOS. A fork, a release or a run by hand also gets Windows and the quick checks.
 name: ci
 
-# A pull request runs once per commit, and a newer commit stops the older run.
 on:
-  push:
-    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:
+  workflow_dispatch:
 
+# A newer commit of a pull request stops the older run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -15,31 +18,22 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Not a pull request from this repo: its author may not have preci, or a release asks for all.
+  # A called workflow sees the caller's event, so a release tag is a `push`.
+  ALL: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
 
 jobs:
-  # The oldest Rust that Cargo.toml promises (`rust-version`). Keep the two in step.
-  msrv:
-    name: msrv (1.89)
-    runs-on: ubuntu-latest
-    env:
-      # Beats rust-toolchain.toml, which asks for stable.
-      RUSTUP_TOOLCHAIN: "1.89"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: "1.89"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Check
-        run: cargo check --workspace --locked
-
-  check:
-    name: check (${{ matrix.os }})
+  test:
+    name: test (${{ matrix.os }})
+    # A draft starts nothing.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # `env` can't be read here, so the condition of ALL stands once more.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     # Service containers need a Linux runner. An empty image starts nothing.
     services:
       postgres:
@@ -57,30 +51,81 @@ jobs:
           --health-retries 12
     steps:
       # Keep line endings as committed so fixture and golden-file tests behave the same everywhere.
-      - name: Disable git autocrlf
-        run: git config --global core.autocrlf false
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Later fixture tests run real Node, Python and Go test suites.
+      # The fixture tests run real Node, Python and Go test suites.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.x"
-      - name: Install pytest
-        run: python -m pip install pytest
+      - run: python -m pip install pytest
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
-      # wizard/dist is committed so that building preci-server needs no Node. One OS is enough: the
-      # output doesn't depend on it.
+      # The Rust here is newer than on our computers, and Linux has code of its own.
+      - name: Clippy
+        if: ${{ env.ALL == 'true' || matrix.os == 'ubuntu-latest' }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # A failed lint or test must not hide the ones after it.
+      - name: Tests
+        if: ${{ !cancelled() }}
+        env:
+          # Empty except on Linux, and then the server's store tests cover SQLite only.
+          PRECI_TEST_POSTGRES_URL: ${{ matrix.os == 'ubuntu-latest' && 'postgres://preci:preci@127.0.0.1:5432/preci' || '' }}
+        run: cargo test --workspace --no-fail-fast
+      # A repo, an agent and a push, from start to end. --nocapture shows the time of each step.
+      - name: Exit tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p preci-e2e --no-fail-fast -- --include-ignored --nocapture
+
+  # What .preci.yml checks at our own pushes, for those who may not have it.
+  quick:
+    name: quick checks
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # The docs commands run pytest in an example repo.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.x"
+      - run: python -m pip install pytest
+      - name: Format
+        run: cargo fmt --all --check
+      # The oldest Rust that Cargo.toml promises (`rust-version`). Keep the two in step.
+      - name: Rust 1.89
+        if: ${{ !cancelled() }}
+        run: |
+          rustup toolchain install 1.89 --profile minimal
+          CARGO_TARGET_DIR=target/msrv cargo +1.89 check --workspace --locked
+      - name: Docs commands
+        if: ${{ !cancelled() }}
+        run: cargo run -p xtask -- docs --check --check-commands
+      - name: Docs website
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci --ignore-scripts --prefix site/docs
+          npm test --prefix site/docs
+          npm run build --prefix site/docs
+      # wizard/dist is committed, so that building preci-server needs no Node.
       - name: Setup wizard
-        if: ${{ matrix.os == 'ubuntu-latest' }}
+        if: ${{ !cancelled() }}
         run: |
           npm ci --prefix wizard --no-audit --no-fund
           npm run check --prefix wizard
@@ -89,27 +134,3 @@ jobs:
           # Marks new files too, so a file missing from the commit shows up as a difference.
           git add --intent-to-add wizard/dist
           git diff --exit-code wizard/dist
-      - name: Format
-        if: ${{ !cancelled() }}
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      # Run even when a lint fails, so a lint on one OS never hides test failures there. For the same
-      # reason a failed test doesn't keep the tests of the next crates from running.
-      - name: Test
-        if: ${{ !cancelled() }}
-        env:
-          # Empty except on Linux, and then the server's store tests cover SQLite only.
-          PRECI_TEST_POSTGRES_URL: ${{ matrix.os == 'ubuntu-latest' && 'postgres://preci:preci@127.0.0.1:5432/preci' || '' }}
-        run: cargo test --workspace --no-fail-fast
-      # Generated reference is current, and the commands in the docs still work.
-      - name: Docs
-        if: ${{ !cancelled() }}
-        run: cargo run -p xtask -- docs --check --check-commands
-      # Fails on a dead link, a page that the menu lacks, or a quoted message that preci no longer prints.
-      - name: Docs website
-        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
-        run: |
-          npm ci --ignore-scripts --prefix site/docs
-          npm test --prefix site/docs
-          npm run build --prefix site/docs

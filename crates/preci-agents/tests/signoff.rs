@@ -90,6 +90,7 @@ fn green_report(repo: &Repo, commit: &str) -> RunReport {
         shared_missing: None,
         checks_change: None,
         partial: false,
+        checks_chosen: Default::default(),
         checks_notes: Vec::new(),
         worktree: None,
         tree: repo.tree_of("HEAD").unwrap(),

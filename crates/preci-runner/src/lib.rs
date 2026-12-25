@@ -265,6 +265,8 @@ async fn run_in_turn(
         }
         finish(first)
     };
+    // Why the check runs a second time.
+    let mut again: Option<String> = None;
     loop {
         let tell = |line: String| on_event(RunEvent::Waiting(name.clone(), line));
         let share = match turn.wait(def, &plan.repo_root, get, tell).await {
@@ -287,6 +289,13 @@ async fn run_in_turn(
                 });
             }
         };
+        // Said now, when the number of workers is known.
+        if let Some(why) = again.take() {
+            let n = share.workers;
+            let s = if n == 1 { "" } else { "s" };
+            let line = format!("{why}. It runs once more, alone, with {n} worker{s}");
+            on_event(RunEvent::Waiting(name.clone(), line));
+        }
         let (mut exec, ended) =
             run_check(&name, def, plan, opts, &share, Some(&turn), on_event).await;
         let peak = ended.seen.peak;
@@ -332,7 +341,7 @@ async fn run_in_turn(
             if exec.status == CheckStatus::Passed {
                 turn.learn(true, peak, exec.duration_ms, share.workers);
                 turn.leave();
-                let then = "It passed when it ran again, alone and with fewer workers";
+                let then = "It passed when it ran again, alone";
                 return first_stands(first, then);
             }
             if resources.shortage.is_some() {
@@ -349,10 +358,7 @@ async fn run_in_turn(
             if guess.of == Resource::Memory && turn.again(share.workers, said == Some(Said::JsHeap))
             {
                 let _ = std::fs::rename(&log, &first_log);
-                on_event(RunEvent::Waiting(
-                    name.clone(),
-                    format!("{why}. It runs once more, alone and with fewer workers"),
-                ));
+                again = Some(why.clone());
                 exec.resources = Some(Box::new(resources));
                 unproven = Some((exec, why));
                 continue;
@@ -370,10 +376,7 @@ async fn run_in_turn(
             if memory && turn.again(share.workers, said == Some(Said::JsHeap)) {
                 // The first log is worth keeping: the second try may pass.
                 let _ = std::fs::rename(&log, &first_log);
-                on_event(RunEvent::Waiting(
-                    name.clone(),
-                    format!("{title}: {why}. It runs once more, alone and with fewer workers"),
-                ));
+                again = Some(format!("{title}: {why}"));
                 continue;
             }
         } else {
