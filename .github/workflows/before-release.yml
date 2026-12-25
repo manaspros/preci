@@ -1,0 +1,116 @@
+# Everything on all systems, for a release (release.yml): the tests of ci.yml, then what needs
+# containers, Kubernetes or VS Code. No job here may have an `if:`: a skipped job would not stop it.
+name: before-release
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
+  compose:
+    name: compose (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
+    env:
+      DATABASE: ${{ matrix.database }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: bash deploy/compose-test.sh
+
+  # The second exit test against the shipped compose file. The image is a release build, whose clock
+  # no test can move, so step 3 doesn't wait for the window to pass here and step 6 is left out.
+  compose-exit-test:
+    name: phase 2 exit test (compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE_FILE: deploy/docker-compose.yml:tests/e2e/compose.override.yml
+      # Where the test's GitHub stub listens. The server is told before the test starts.
+      PRECI_E2E_GITHUB: 127.0.0.1:8790
+      PRECI_GITHUB_API_URL: http://127.0.0.1:8790
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Start the server
+        run: |
+          docker compose up --detach --build
+          curl -fsS --retry 60 --retry-delay 2 --retry-all-errors --retry-max-time 120 http://localhost:8787/healthz
+          link=$(docker compose logs --no-log-prefix server | sed -n 's/^Open \(http[^ ]*\) to finish setup$/\1/p')
+          test -n "$link"
+          echo "PRECI_E2E_SERVER=$link" >> "$GITHUB_ENV"
+      - run: cargo test -p preci-e2e --test phase2 -- --include-ignored --nocapture
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down --volumes
+
+  # The chart: lint and render, then an install in a kind cluster.
+  helm:
+    name: helm (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
+    env:
+      DATABASE: ${{ matrix.database }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml==6.0.3
+      - run: bash deploy/helm/kind-test.sh
+
+  vscode:
+    name: extension (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
+      - name: Test inside VS Code
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a npm run test:host
+          else
+            npm run test:host
+          fi
+      - name: Build the .vsix (not published)
+        run: |
+          cp ../../LICENSE .
+          npx --yes @vscode/vsce@3.6.0 package --no-dependencies --out preci.vsix
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vscode-vsix-${{ matrix.os }}
+          path: editors/vscode/preci.vsix
+          if-no-files-found: error

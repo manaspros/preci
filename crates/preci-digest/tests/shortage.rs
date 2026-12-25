@@ -100,6 +100,7 @@ fn report(checks: Vec<CheckResult>) -> RunReport {
         shared_missing: None,
         checks_change: None,
         partial: false,
+        checks_chosen: Default::default(),
         checks_notes: Vec::new(),
         worktree: None,
         tree: None,
@@ -177,7 +178,7 @@ fn a_pass_on_the_second_try_is_a_pass_with_a_note() {
     assert_eq!(r.exit_code(), 0);
     let text = render_human(&r, false);
     assert!(
-        text.contains("ran again, alone and with fewer workers"),
+        text.contains("seemed to lack memory and ran again, alone") && !text.contains("fewer"),
         "{text}"
     );
 }

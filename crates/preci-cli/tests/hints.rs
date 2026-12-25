@@ -107,6 +107,7 @@ fn report(checks: Vec<CheckResult>) -> RunReport {
         shared_missing: None,
         checks_change: None,
         partial: false,
+        checks_chosen: Default::default(),
         checks_notes: Vec::new(),
         worktree: None,
         tree: None,
