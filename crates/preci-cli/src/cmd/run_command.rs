@@ -13,30 +13,50 @@ use preci_discover::typed;
 use preci_runner::Governed;
 use preci_runner::command::{Command, Ending, Ends, Tries, run};
 
+use super::rules;
+
 /// `preci run` never takes a command. Whoever allowed it allowed the checks of the repo.
 pub(super) fn not_with_run(words: &[String]) -> i32 {
     let how = to_paste(words)
-        .unwrap_or_else(|| format!("type `preci --` and then the command by hand. {NOT_FOR_CMD}"));
+        .unwrap_or_else(|| format!("type `preci --` and then the command by hand. {NOT_SAFE}"));
     say(&format!(
         "`preci run` only runs the checks and takes no command. To run one of your own: {how}"
     ));
     1
 }
 
-const NOT_FOR_CMD: &str =
-    "preci prints no line to paste, because cmd could read the \" or % in it as something else";
+const NOT_SAFE: &str =
+    "preci prints no line to paste, because the shell could read something in it as something else";
 
 /// How to start `words` once more.
 fn again(words: &[String]) -> String {
-    to_paste(words).unwrap_or_else(|| format!("type the same command by hand. {NOT_FOR_CMD}"))
+    to_paste(words).unwrap_or_else(|| format!("type the same command by hand. {NOT_SAFE}"))
 }
 
 /// The line to be pasted into the shell that started this preci. `None` when none is safe there.
 fn to_paste(words: &[String]) -> Option<String> {
+    Some(format!("preci -- {}", as_typed(words)?))
+}
+
+/// The same without preci.
+fn as_typed(words: &[String]) -> Option<String> {
     let shell = Paste::into(Starter::find().shell().as_deref());
-    // Inside of quotes cmd still puts in `%NAME%`, and `"` ends them, also behind a `\`.
-    let safe = shell != Paste::Cmd || !words.iter().any(|w| w.contains(['"', '%', '\n', '\r']));
-    safe.then(|| format!("preci -- {}", line_of(words, shell)))
+    let safe = words.iter().all(|word| is_safe(word, shell));
+    safe.then(|| line_of(words, shell))
+}
+
+fn is_safe(word: &str, shell: Paste) -> bool {
+    match shell {
+        Paste::Posix => true,
+        // Inside of quotes it still puts in `%NAME%`, and `"` ends them, also behind a `\`.
+        Paste::Cmd => !word.contains(['"', '%', '\n', '\r']),
+        // It drops `--%` in any quotes. How it passes the others on depends on the program behind it.
+        Paste::PowerShell { .. } => {
+            word != "--%"
+                && !word.contains("\\\"")
+                && !word.contains(|c: char| c.is_whitespace() && c != ' ')
+        }
+    }
 }
 
 pub(super) fn run_command(words: Vec<String>) -> i32 {
@@ -50,6 +70,16 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
             return 1;
         }
     };
+    if let Some(why) = rules::against(&words, &dir) {
+        let how = as_typed(&words).map_or_else(
+            || format!("type the same command by hand, without `preci --`. {NOT_SAFE}"),
+            |line| format!("run it without preci: {line}"),
+        );
+        say(&format!(
+            "nothing was started, because {why}. Claude Code applies its rules itself when you {how}"
+        ));
+        return 2;
+    }
     // Whatever is wrong with the repo, the command can run.
     let repo = super::open_repo().ok().flatten();
     let root = repo.as_ref().and_then(|r| root_above(&dir, &r.root));
@@ -270,6 +300,19 @@ mod tests {
             ),
             "pytest -k 'a or b' '' src/x.py"
         );
+    }
+
+    #[test]
+    fn no_line_for_what_a_shell_reads_in_its_own_way() {
+        const OLD: Paste = Paste::PowerShell { old: true };
+        for word in ["a\\\"b", "a\u{a0}b\\", "a\tb", "a\nb", "--%"] {
+            assert!(!is_safe(word, OLD), "{word:?}");
+            assert!(is_safe(word, Paste::Posix), "{word:?}");
+        }
+        for word in ["a b\\", "a\"b", "--", "it's", "100%"] {
+            assert!(is_safe(word, OLD), "{word:?}");
+        }
+        assert!(!is_safe("100%", Paste::Cmd));
     }
 
     #[test]

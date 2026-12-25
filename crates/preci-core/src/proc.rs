@@ -108,9 +108,20 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
+/// A small program of the system. On macOS by its whole path: preci may be started with a `PATH` that
+/// doesn't have it, or that has another one of this name.
+pub fn system(name: &str) -> Command {
+    let at = match name {
+        "ps" => "/bin/ps",
+        "lsof" => "/usr/sbin/lsof",
+        "sysctl" => "/usr/sbin/sysctl",
+        other => other,
+    };
+    command(if cfg!(target_os = "macos") { at } else { name })
+}
+
 /// What a small program of the system prints. `None` after 2 seconds: when memory is short even
 /// such a program can hang, and nothing here may wait for it.
-#[cfg(unix)]
 pub fn told_by(cmd: &mut std::process::Command) -> Option<String> {
     use std::io::Read;
     let mut child = cmd
@@ -152,24 +163,23 @@ pub mod windows {
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        WaitForSingleObject,
+        PROCESS_VM_READ, QueryFullProcessImageNameW, WaitForSingleObject,
     };
 
     /// Keeps the process known, also after its end, so its id can't come to mean another one.
     pub(crate) fn open(id: u32) -> Option<OwnedHandle> {
+        open_to(id, PROCESS_SYNCHRONIZE)
+    }
+
+    fn open_to(id: u32, also: u32) -> Option<OwnedHandle> {
         // SAFETY: takes no pointers. A null result is checked before use.
-        let raw = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                id,
-            )
-        };
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | also, 0, id) };
         if raw.is_null() {
             return None;
         }
@@ -228,10 +238,85 @@ pub mod windows {
         let length = usize::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
         let text = bytes.get(head..head + length)?;
         let text: Vec<u16> = text
-            .chunks_exact(2)
-            .map(|two| u16::from_ne_bytes([two[0], two[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|two| u16::from_ne_bytes(*two))
             .collect();
         (filled >= head).then(|| String::from_utf16_lossy(&text))
+    }
+
+    /// The file of the program.
+    pub(crate) fn program_file(process: &OwnedHandle) -> Option<std::path::PathBuf> {
+        let mut text = vec![0u16; 32_768];
+        let mut length = u32::try_from(text.len()).ok()?;
+        // SAFETY: the handle is open, `text` is writable for `length` letters, and so is `length`.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process.as_raw_handle(), 0, text.as_mut_ptr(), &mut length)
+        };
+        (ok != 0).then(|| String::from_utf16_lossy(&text[..length as usize]).into())
+    }
+
+    /// The folder a process is in, and its environment as `NAME=value`. Windows has no call for
+    /// this, so it is read where every process keeps it: the process environment block names its
+    /// parameters, and these name both.
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) fn folder_and_variables(id: u32) -> Option<(String, Vec<String>)> {
+        const PARAMETERS: usize = 0x20;
+        const FOLDER: usize = 0x38;
+        const VARIABLES: usize = 0x80;
+        const VARIABLES_SIZE: usize = 0x3f0;
+        let process = open_to(id, PROCESS_VM_READ)?;
+        let mut info = [0usize; 6];
+        ask(&process, ProcessBasicInformation, &mut info)?;
+        let number = |at| Some(u64::from_ne_bytes(read(&process, at, 8)?.try_into().ok()?));
+        let address = |at| usize::try_from(number(at)?).ok().filter(|a| *a != 0);
+        let parameters = address(info[1].checked_add(PARAMETERS)?)?;
+        // A length in bytes, and at 8 the pointer.
+        let length = usize::from(u16::from_ne_bytes(
+            read(&process, parameters + FOLDER, 2)?.try_into().ok()?,
+        ));
+        let folder = read(&process, address(parameters + FOLDER + 8)?, length)?;
+        let size = usize::try_from(number(parameters + VARIABLES_SIZE)?).ok()?;
+        let variables = read(
+            &process,
+            address(parameters + VARIABLES)?,
+            size.min(1 << 20),
+        )?;
+        let text = |bytes: Vec<u8>| {
+            let letters: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|two| u16::from_ne_bytes(*two))
+                .collect();
+            String::from_utf16_lossy(&letters)
+        };
+        let variables = text(variables).split('\0').map(String::from).collect();
+        Some((text(folder), variables))
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    pub(crate) fn folder_and_variables(_id: u32) -> Option<(String, Vec<String>)> {
+        None
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read(process: &OwnedHandle, at: usize, length: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; length];
+        let mut done = 0usize;
+        // SAFETY: the handle is open, `bytes` is writable for `length` bytes, and an address that is
+        // not there in the other process is an error and no fault in this one.
+        let ok = unsafe {
+            ReadProcessMemory(
+                process.as_raw_handle(),
+                at as *const _,
+                bytes.as_mut_ptr().cast(),
+                length,
+                &mut done,
+            )
+        };
+        (ok != 0 && done == length).then_some(bytes)
     }
 
     /// Whether the registry has the value `name` under `key`, for the computer or for the user.

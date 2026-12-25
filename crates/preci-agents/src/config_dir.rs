@@ -28,6 +28,20 @@ pub fn home_dir() -> Option<PathBuf> {
     named(var).or_else(dirs::home_dir)
 }
 
+/// The user's home folder as the system knows it, whatever the environment says.
+pub fn system_home_dir() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(home) = std::env::var_os("PRECI_TEST_USER_HOME").filter(|h| !h.is_empty()) {
+        return Some(home.into());
+    }
+    #[cfg(unix)]
+    return nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()?
+        .map(|user| user.dir);
+    #[cfg(not(unix))]
+    dirs::home_dir()
+}
+
 /// The config directory preci installs into (the manifest is `<config_dir>/preci/installed.json`).
 ///
 /// This is `APPDATA` on Windows and `dirs::config_dir()` elsewhere, unless the environment

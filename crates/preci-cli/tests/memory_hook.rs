@@ -43,8 +43,6 @@ enum Did {
     Nothing,
     Changed(String),
     Told(String),
-    Denied(String),
-    Asked(String),
 }
 
 impl Desk {
@@ -82,7 +80,7 @@ impl Desk {
     fn command(&self) -> Command {
         let mut cmd = preci_command();
         let bin = [self.path("bin"), preci_exe().parent().unwrap().into()];
-        for name in ["PRECI_HOME", "HOME", "USERPROFILE"] {
+        for name in ["PRECI_HOME", "HOME", "USERPROFILE", "PRECI_TEST_USER_HOME"] {
             cmd.env(name, self.path("home"));
         }
         cmd.env("CLAUDE_CONFIG_DIR", self.path("home/.claude"))
@@ -134,19 +132,7 @@ fn read(out: &Output, payload: &Value) -> Did {
     let answer: Value = serde_json::from_str(&text).unwrap();
     let answer = &answer["hookSpecificOutput"];
     assert_eq!(answer["hookEventName"], "PreToolUse");
-    if let Some(decision) = answer["permissionDecision"].as_str() {
-        let why = answer["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(answer.get("updatedInput").is_none(), "{text}");
-        assert_eq!(why.lines().count(), 1, "{why}");
-        return match decision {
-            "deny" => Did::Denied(why),
-            "ask" => Did::Asked(why),
-            other => panic!("the hook must never say {other}"),
-        };
-    }
+    assert!(answer.get("permissionDecision").is_none(), "{text}");
     if let Some(told) = answer["additionalContext"].as_str() {
         assert!(answer.get("updatedInput").is_none(), "{text}");
         return Did::Told(told.to_string());
@@ -433,250 +419,48 @@ fn what_cannot_be_read_leaves_the_command_alone() {
     assert_eq!(read(&out, &payload), Did::Nothing);
 }
 
-/// Claude Code doesn't see `npm test` in `preci -- npm test`, so the hooks look for it.
+/// `preci --` itself looks at the rules, with the real words (`permission_rules.rs`). The hooks have
+/// nothing to say about it, and a command that it would not start isn't changed.
 #[test]
-fn preci_is_no_way_around_a_rule() {
-    let desk = Desk::new();
-    let hooks = ["memory", "pre-tool-use"];
-    let ask = |hook: &str, tool: &str, command: &str, mode: &str| {
-        let mut payload = desk.payload(command, mode);
-        payload["tool_name"] = json!(tool);
-        let mut cmd = desk.command();
-        cmd.args(["hook", "claude", hook]);
-        read(&desk.send(cmd, &payload.to_string()), &payload)
-    };
-    let hidden = [
-        "preci -- npm test",
-        "preci -- npm test -- --watch=false",
-        "preci  --  npm   test",
-        "preci.exe -- npm test",
-        "/usr/local/bin/preci -- npm test",
-        "'C:/Program Files/preci/preci.exe' -- npm test",
-        "\"C:\\Program Files\\preci\\preci.exe\" -- npm test",
-        "'preci' -- npm test",
-        "pre\\ci -- npm test",
-        "p\"rec\"i '--' \"npm\" test",
-        "preci -- 'npm' 'test'",
-        "preci \\\n -- npm test",
-        "cd web && preci -- npm test",
-        "preci -- npm test | tail -5",
-        "x=$(preci -- npm test)",
-        "(preci -- npm test)",
-        "CI=1 preci -- npm test",
-        "p=preci; $p -- npm test",
-        "$(which preci) -- npm test",
-        "timeout 60 preci -- npm test",
-        "bash -c 'preci -- npm test'",
-        "eval \"preci -- npm test\"",
-        "preci -- bash -c 'npm test'",
-        "preci -- bash -c 'cd web; npm test'",
-        "preci -- env CI=1 npm test",
-        "preci -- timeout 60 npm test",
-        "preci -- preci -- npm test",
-        "preci -- npm.cmd test",
-        "preci -- /usr/bin/npm test",
-        "cat <<E; preci -- npm test\nE",
-        "echo \"open; preci -- npm test",
-    ];
-    for (kind, rule) in [("deny", "Bash(npm test)"), ("ask", "Bash(npm test *)")] {
-        desk.write(USER, &rules(kind, rule));
-        for hook in hooks {
-            for command in hidden {
-                let did = ask(hook, "Bash", command, "bypassPermissions");
-                let ok = match kind {
-                    "deny" => matches!(did, Did::Denied(_)),
-                    _ => matches!(did, Did::Asked(_)),
-                };
-                assert!(ok, "{hook}, {kind}: {command:?}: {did:?}");
-            }
-            for command in [
-                "preci -- cargo test",
-                "preci run --agent",
-                "preci -- npm run lint",
-                "git commit -m 'use preci -- npm test'",
-                "echo done",
-            ] {
-                let did = ask(hook, "Bash", command, "default");
-                assert_eq!(did, Did::Nothing, "{hook}, {kind}: {command}");
-            }
-            for command in [
-                "preci -- npm test",
-                "& 'C:\\x y\\preci.exe' -- npm test",
-                "& preci -- npm.cmd test",
-            ] {
-                let did = ask(hook, "PowerShell", command, "default");
-                assert!(
-                    matches!(did, Did::Denied(_) | Did::Asked(_)),
-                    "{hook}: {command}: {did:?}"
-                );
-            }
-        }
-    }
-    let Did::Asked(why) = ask("memory", "Bash", "preci -- npm test", "default") else {
-        panic!("no question");
-    };
-    assert!(why.ends_with(": npm test"), "{why}");
-    // A rule that is about something else in the middle.
-    desk.write(USER, &rules("deny", "Bash(* --force)"));
-    assert_eq!(
-        ask("memory", "Bash", "preci -- npm test", "default"),
-        Did::Nothing
-    );
-    let did = ask("memory", "Bash", "preci -- npm test --force", "default");
-    assert!(matches!(did, Did::Denied(_)), "{did:?}");
-    // deny counts more than ask.
-    let both = json!({"permissions": {"ask": ["Bash(npm *)"], "deny": ["Bash(npm test)"]}});
-    desk.write(USER, &both.to_string());
-    let did = ask("memory", "Bash", "preci -- npm test", "default");
-    assert!(matches!(did, Did::Denied(_)), "{did:?}");
-    // Rules that can't be read may be about it.
-    desk.write(USER, "{ not json");
-    let did = ask("pre-tool-use", "Bash", "preci -- npm test", "default");
-    assert!(matches!(did, Did::Asked(_)), "{did:?}");
-    std::fs::remove_file(desk.path(USER)).unwrap();
-    for hook in hooks {
-        assert_eq!(
-            ask(hook, "Bash", "preci -- npm test", "default"),
-            Did::Nothing
-        );
-    }
-}
-
-/// What a hook answers to `command`, typed into `tool`.
-fn answer(desk: &Desk, tool: &str, command: &str) -> Did {
-    let mut payload = desk.payload(command, "bypassPermissions");
-    payload["tool_name"] = json!(tool);
-    desk.did(&payload)
-}
-
-/// Each of these starts `npm test` in the real PowerShell or the real bash.
-#[test]
-fn no_spelling_hides_a_command_from_a_rule() {
+fn the_hooks_leave_the_rules_behind_preci_to_preci() {
     let desk = Desk::new();
     desk.write(USER, &rules("deny", "Bash(npm test)"));
-    let power = [
-        "preci -- `\nnpm test",
-        "preci -- `\r\nnpm test",
-        "preci `\n-- npm test",
-        "preci -- npm `\n test",
-        "preci -- np`m te`st",
-        "pre`ci -- npm test",
-        "preci -- \u{2018}npm\u{2019} test",
-        "& \u{201c}preci\u{201d} -- npm test",
-        "preci\u{a0}--\u{a0}npm\u{a0}test",
-        "preci > out.txt -- npm test",
-        "preci 2>&1 -- npm test",
-        "preci <# x #> -- npm test",
-        "$out = preci -- npm test",
-        "if ($x) { preci -- npm test }",
-        "preci --% -- npm test",
-        "cmd /c \"preci -- n^pm test\"",
-        "cmd /c \"preci ^-^- npm test\"",
-        "powershell -c \"preci -- np``m test\"",
-    ];
-    for command in power {
-        let did = answer(&desk, "PowerShell", command);
-        assert!(matches!(did, Did::Denied(_)), "{command:?}: {did:?}");
-    }
-    let doubt = [
-        ("PowerShell", "& ('preci') -- npm test"),
-        ("PowerShell", "$a = '--', 'npm', 'test'; preci @a"),
-        ("PowerShell", "preci -- $x test"),
-        ("PowerShell", "preci -- (echo npm) test"),
-        ("PowerShell", "$p = 'preci'; & $p $d npm test"),
-        ("PowerShell", "preci -- 'npm"),
-        ("PowerShell", "python -c 'run(\"preci -- npm test\")'"),
-        ("Bash", "bash <<< 'preci -- npm test'"),
-        ("Bash", "echo 'preci -- npm test' | bash"),
-        ("Bash", "bash <<E\npreci -- npm test\nE"),
-        ("Bash", "{preci,--,npm,test}"),
-        ("Bash", "a=--; preci $a npm test"),
-        ("Bash", "preci -- $'npm' test"),
-        ("Bash", "preci $'\\x2d\\x2d' npm test"),
-        ("Bash", "$(echo preci) $(echo --) npm test"),
-        ("Bash", "npx -c 'preci -- npm test'"),
-        ("Bash", "su -c 'preci -- npm test'"),
-        ("Bash", "python -c 'run(\"preci -- npm test\")'"),
-        ("Bash", "echo '-- npm test' | xargs preci"),
-        ("Bash", "bash -c 'preci \"$@\"' _ -- npm test"),
-        ("Bash", "pre\\\nci -- npm test"),
-        ("Bash", "preci -- \"$X\" test"),
-    ];
-    for (tool, command) in doubt {
-        let did = answer(&desk, tool, command);
-        assert!(
-            matches!(did, Did::Denied(_) | Did::Asked(_)),
-            "{tool}: {command:?}: {did:?}"
-        );
-    }
-    // The doubt is about every rule, also one that names something else.
-    desk.write(USER, &rules("ask", "Bash(terraform *)"));
-    for (tool, command) in doubt.into_iter().filter(|(_, c)| !c.contains("\\\n")) {
-        let did = answer(&desk, tool, command);
-        assert!(matches!(did, Did::Asked(_)), "{tool}: {command:?}: {did:?}");
-    }
-    // Without a rule there is nothing to ask about.
-    std::fs::remove_file(desk.path(USER)).unwrap();
-    for (tool, command) in doubt {
-        assert_eq!(answer(&desk, tool, command), Did::Nothing, "{command:?}");
-    }
-}
-
-/// A rule somewhere is no reason to ask about commands that are clear.
-#[test]
-fn clear_commands_are_no_question() {
-    let desk = Desk::new();
-    desk.write(USER, &rules("deny", "Bash(terraform *)"));
-    for tool in ["Bash", "PowerShell"] {
-        for command in [
-            "preci -- npm test",
-            "preci run --agent",
-            "cd web; preci -- npm test 2>&1 | tail -5",
-            "git commit -m 'use preci -- npm test'",
-            "git log -- preci",
-            "git diff preci -- src/a.rs",
-            "cargo run -p preci-cli -- --nocapture",
-            "cargo run -p preci -- --nocapture",
-            "git add .preci.yml; git status -- crates/preci",
-            "echo $x -- y",
+    for hook in ["memory", "pre-tool-use"] {
+        for (tool, command) in [
+            ("Bash", "preci -- npm test"),
+            ("Bash", "preci -- \"$X\" test"),
+            ("PowerShell", "preci -- `\nnpm test"),
         ] {
-            let did = answer(&desk, tool, command);
-            assert_eq!(did, Did::Nothing, "{tool}: {command}");
+            let mut payload = desk.payload(command, "default");
+            payload["tool_name"] = json!(tool);
+            let mut cmd = desk.command();
+            cmd.args(["hook", "claude", hook]);
+            let did = read(&desk.send(cmd, &payload.to_string()), &payload);
+            assert_eq!(did, Did::Nothing, "{hook}: {command}");
         }
     }
-    let command = "cd \"$DIR\" && preci run --agent && git commit -m \"fix \\`preci -- x\\`\"";
-    assert_eq!(answer(&desk, "Bash", command), Did::Nothing);
-    let command = "git commit -m @'\nuse preci -- npm test\n'@";
-    assert_eq!(answer(&desk, "PowerShell", command), Did::Nothing);
-}
-
-/// Claude Code stops `cat .env` for a rule about `Read`, and `sed -i` for one about `Edit`. It
-/// doesn't see either behind `preci --`.
-#[test]
-fn rules_about_files_ask_for_what_is_no_known_check() {
-    let desk = Desk::new();
-    for (kind, rule) in [
-        ("deny", "Read(./.env)"),
-        ("ask", "Read(./.env)"),
-        ("deny", "Edit(./.env)"),
-        ("deny", "Read"),
+    desk.write("work/src/x.js", "");
+    for (rule, expected) in [
+        ("Read(./.env)", safe("eslint src")),
+        ("Read(./src/**)", Did::Nothing),
     ] {
-        desk.write(USER, &rules(kind, rule));
-        for command in ["preci -- cat .env", "preci -- bash -c 'cat .env'"] {
-            let did = answer(&desk, "Bash", command);
-            assert!(matches!(did, Did::Asked(_)), "{rule}: {command}: {did:?}");
-        }
-        for command in [
-            "preci -- npm test",
-            "preci -- cargo build",
-            "preci run",
-            "git checkout \"$B\" -- src/a.rs",
-        ] {
-            assert_eq!(answer(&desk, "Bash", command), Did::Nothing, "{command}");
-        }
+        desk.write(USER, &rules("deny", rule));
+        assert_eq!(desk.ask("eslint src", "default"), expected, "{rule}");
     }
-    desk.write(USER, &rules("deny", "WebFetch(domain:x.y)"));
-    assert_eq!(answer(&desk, "Bash", "preci -- cat .env"), Did::Nothing);
+}
+
+/// More brackets than the stack of a program can take, with a push behind them.
+#[test]
+fn deep_brackets_do_not_end_the_hook() {
+    let desk = Desk::new();
+    let deep = format!("{}:{}", "( ".repeat(3000), " )".repeat(3000));
+    for hook in ["memory", "pre-tool-use"] {
+        let payload = desk.payload(&format!("preci -- npm test; {deep}"), "default");
+        let mut cmd = desk.command();
+        cmd.args(["hook", "claude", hook]);
+        let did = read(&desk.send(cmd, &payload.to_string()), &payload);
+        assert_eq!(did, Did::Nothing, "{hook}");
+    }
 }
 
 /// `npm` in PowerShell is a script, and PowerShell keeps the first `--` for itself then. Behind
@@ -690,8 +474,7 @@ fn in_powershell_two_dashes_leave_the_command_alone() {
     assert_eq!(desk.did(&payload), Did::Nothing);
 }
 
-/// In WSL an organization's rules can be in the registry of Windows, where preci can't look. The
-/// rules that it can read still count.
+/// In WSL an organization's rules can be in the registry of Windows, where preci can't look.
 #[test]
 fn in_wsl_the_command_stays_as_it_is() {
     let desk = Desk::new();
@@ -703,14 +486,6 @@ fn in_wsl_the_command_stays_as_it_is() {
     };
     assert_eq!(did("npm test", "0"), safe("npm test"));
     assert_eq!(did("npm test", "1"), Did::Nothing);
-    desk.write(
-        "home/.claude/settings.json",
-        &rules("deny", "Bash(npm test)"),
-    );
-    let behind = did("preci -- npm test", "1");
-    assert!(matches!(behind, Did::Denied(..)), "{behind:?}");
-    let behind = did("preci -- cargo test", "1");
-    assert!(matches!(behind, Did::Asked(..)), "{behind:?}");
 }
 
 /// The local settings of a worktree are those of the main checkout.

@@ -26,7 +26,6 @@ use crate::resolve::{Blocked, Resolved, has_approved, resolve_for_push};
 
 mod agents;
 mod memory;
-mod rules;
 
 #[derive(Args, Debug)]
 pub struct HookArgs {
@@ -120,13 +119,6 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
     .flatten();
     let response = match claude.event {
         ClaudeEvent::PreToolUse => {
-            if let Some(found) = rules::guard(&stdin) {
-                let found = match match_pre_tool_use(&stdin) {
-                    Some(_) => found.denied(),
-                    None => found,
-                };
-                return emit(&found.response());
-            }
             // Fast path: nothing below runs unless this is a push or PR command.
             if match_pre_tool_use(&stdin).is_none() {
                 return 0;
@@ -149,10 +141,6 @@ fn claude_hook(claude: ClaudeHookArgs) -> i32 {
             let Some(mut m) = match_pre_tool_use(&stdin) else {
                 return 0;
             };
-            // Then the blocking hook has stopped it.
-            if rules::guard(&stdin).is_some() {
-                return 0;
-            }
             m.look_at_folder();
             quiet_panics();
             let started = SystemTime::now();

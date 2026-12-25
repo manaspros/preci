@@ -188,7 +188,7 @@ mod os {
 
     #[cfg(not(target_os = "linux"))]
     pub(super) fn memory() -> Option<(u64, u64, bool)> {
-        let mut cmd = preci_core::proc::command("sysctl");
+        let mut cmd = preci_core::proc::system("sysctl");
         cmd.args(["-n", "hw.memsize", "kern.memorystatus_level"]);
         super::of_sysctl(&super::told_by(&mut cmd)?)
     }

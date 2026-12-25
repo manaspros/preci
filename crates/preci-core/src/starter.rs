@@ -110,6 +110,195 @@ impl Starter {
     }
 }
 
+/// Every process above this one, nearest first, also those behind the first program that is no shell.
+/// Where the way up ends before one that is `wanted`, the table of Git Bash may know how it goes on.
+/// The second value says that there can be more: the system gave no answer, or there are too many.
+pub fn everyone_above(wanted: impl Fn(&Process) -> bool) -> (Vec<Process>, bool) {
+    const FAR: usize = 64;
+    let top = top_for_tests();
+    let mut all: Vec<Process> = Vec::new();
+    let mut next = parent_of_this();
+    while all.len() < FAR {
+        if next.is_none() && !all.iter().any(&wanted) {
+            // A busy computer answers late, or while a process starts or ends.
+            let Some(found) = past_a_gap(&all).or_else(|| past_a_gap(&all)) else {
+                return (all, true);
+            };
+            next = found;
+        }
+        let Some((process, parent)) = next.filter(|(p, _)| Some(p.id) != top) else {
+            break;
+        };
+        next = parent.and_then(|id| look(id, Some(&process)));
+        all.push(process);
+    }
+    let more = all.len() == FAR;
+    (all, more)
+}
+
+/// A process that is no parent of this one, if it is there.
+pub fn process(id: u32) -> Option<Process> {
+    #[cfg(windows)]
+    return look_before(id, u64::MAX).map(|(process, _)| process);
+    #[cfg(unix)]
+    look(id, None).map(|(process, _)| process)
+}
+
+/// Tests run below an agent, too. For them the way up ends at the test.
+fn top_for_tests() -> Option<u32> {
+    #[cfg(debug_assertions)]
+    return std::env::var("PRECI_TEST_TOP").ok()?.parse().ok();
+    #[cfg(not(debug_assertions))]
+    None
+}
+
+/// When a program of Git Bash starts another one in its own place, as `env` in a script, Windows only
+/// knows a parent that has ended. The `ps` beside such a program knows the real one. `None` when it
+/// doesn't say, and `Some(None)` when nobody is above.
+#[cfg(windows)]
+fn past_a_gap(all: &[Process]) -> Option<Option<(Process, Option<u32>)>> {
+    use crate::proc::windows::program_file;
+    let Some(tool) = all.iter().find_map(|p| {
+        let file = program_file(&p.handle)?.with_file_name("ps.exe");
+        (file.with_file_name("msys-2.0.dll").is_file() && file.is_file()).then_some(file)
+    }) else {
+        return Some(None);
+    };
+    let table = crate::proc::told_by(&mut crate::proc::command(tool))?;
+    let mut known: Vec<u32> = all.iter().map(|p| p.id).collect();
+    known.push(std::process::id());
+    match next_above(&table, &known)? {
+        Some(id) => look_before(id, u64::MAX).map(Some),
+        None => Some(None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn past_a_gap(_all: &[Process]) -> Option<Option<(Process, Option<u32>)>> {
+    Some(None)
+}
+
+/// Only `ps` can have failed: nobody there has a parent that isn't there.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn past_a_gap(all: &[Process]) -> Option<Option<(Process, Option<u32>)>> {
+    let above = match all.last() {
+        Some(last) => status(last.id)?.0,
+        None => std::os::unix::process::parent_id(),
+    };
+    if above <= 1 {
+        return Some(None);
+    }
+    look(above, None).map(Some)
+}
+
+/// The first parent of the `known` processes that isn't known, by the numbers of Windows. The columns
+/// are PID, PPID, PGID and WINPID, with a letter in front when the process waits. `Some(None)` when the
+/// way ends at one that Git Bash didn't start, and `None` when a line is missing.
+#[cfg(windows)]
+fn next_above(table: &str, known: &[u32]) -> Option<Option<u32>> {
+    let rows: Vec<[u32; 3]> = table
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let mut numbers = line.split_whitespace().map_while(|n| n.parse().ok());
+            let (id, parent) = (numbers.next()?, numbers.next()?);
+            Some([id, parent, numbers.nth(1)?])
+        })
+        .collect();
+    let mut end = None;
+    for mut row in rows.iter().filter(|r| known.contains(&r[2])) {
+        while known.contains(&row[2]) {
+            if row[1] <= 1 {
+                end = Some(None);
+                break;
+            }
+            row = rows.iter().find(|r| r[0] == row[1] && r[0] != row[0])?;
+        }
+        if !known.contains(&row[2]) {
+            return Some(Some(row[2]));
+        }
+    }
+    end
+}
+
+impl Process {
+    /// Whether this is Claude Code: `claude`, or Node with its script.
+    pub fn is_claude(&self) -> bool {
+        let Some(line) = &self.command_line else {
+            return false;
+        };
+        // Joined with spaces, a folder such as `Application Support` looks like two words.
+        let whole = line.split(" -").next().unwrap_or_default();
+        let whole = whole.trim_matches('"').replace('\\', "/");
+        let named = |path: &str| {
+            let name = path.rsplit('/').next().unwrap_or_default().to_lowercase();
+            name.strip_suffix(".exe").unwrap_or(&name) == "claude"
+        };
+        let script = ["/claude-code/", "/claude-agent-sdk/"];
+        program_of(line) == "claude"
+            || (named(&whole) && std::path::Path::new(&whole).is_file())
+            || whole
+                .split(' ')
+                .next()
+                .unwrap_or_default()
+                .contains("/claude/versions/")
+            || (["node", "bun", "deno"].contains(&program_of(line).as_str())
+                && script.iter().any(|s| line.replace('\\', "/").contains(s)))
+    }
+
+    /// The folder it is in, and those of the variables `names` that its own environment has. `None`
+    /// when the system doesn't say where it is.
+    pub fn folder_and<'a>(
+        &self,
+        names: &[&'a str],
+    ) -> Option<(std::path::PathBuf, Vec<(&'a str, String)>)> {
+        let (folder, all) = folder_and_variables(self.id)?;
+        let value = |line: &String| {
+            let (name, value) = line.split_once('=')?;
+            let same = |n: &&str| match cfg!(windows) {
+                true => n.eq_ignore_ascii_case(name),
+                false => **n == *name,
+            };
+            let name = names.iter().find(|n| same(n) && !value.is_empty())?;
+            Some((*name, value.to_string()))
+        };
+        Some((folder.into(), all.iter().filter_map(value).collect()))
+    }
+}
+
+#[cfg(windows)]
+use crate::proc::windows::folder_and_variables;
+
+#[cfg(target_os = "linux")]
+fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let folder = std::fs::read_link(format!("/proc/{id}/cwd")).ok()?;
+    let all = std::fs::read(format!("/proc/{id}/environ")).unwrap_or_default();
+    let all = String::from_utf8_lossy(&all);
+    Some((folder, all.split('\0').map(String::from).collect()))
+}
+
+/// `ps -E` puts the environment behind the command line, all of it with spaces in between.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn folder_and_variables(id: u32) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let id = id.to_string();
+    let mut lsof = crate::proc::system("lsof");
+    let said = crate::proc::told_by(lsof.args(["-a", "-d", "cwd", "-F", "n", "-p", &id]))?;
+    let folder = said.lines().find_map(|l| l.strip_prefix('n'))?.into();
+    let mut ps = crate::proc::system("ps");
+    let said = crate::proc::told_by(ps.args(["-E", "-ww", "-o", "command=", "-p", &id]));
+    let mut all: Vec<String> = Vec::new();
+    for word in said.unwrap_or_default().trim_end().split(' ') {
+        let is_new = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        match all.last_mut().filter(|_| !is_new) {
+            Some(last) => *last = format!("{last} {word}"),
+            None => all.push(word.to_string()),
+        }
+    }
+    Some((folder, all))
+}
+
 /// Only when the system says that there is no such process, or that only its exit code is left.
 #[cfg(unix)]
 fn has_ended(id: u32) -> bool {
@@ -159,7 +348,10 @@ pub fn ignored_signals(id: u32) -> Option<u128> {
     };
     #[cfg(all(unix, not(target_os = "linux")))]
     let mask = {
-        let mut cmd = crate::proc::command("ps");
+        if id == std::process::id() {
+            return survived();
+        }
+        let mut cmd = crate::proc::system("ps");
         crate::proc::told_by(cmd.args(["-o", "sigignore=", "-p", &id.to_string()]))?
     };
     #[cfg(windows)]
@@ -168,6 +360,19 @@ pub fn ignored_signals(id: u32) -> Option<u128> {
         String::new()
     };
     read_mask(&mask)
+}
+
+/// The signals 1, 2, 3 and 15, as far as this process ignores them. A program gets that from the one
+/// that starts it, so a shell that a signal doesn't end says it for this process.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn survived() -> Option<u128> {
+    const TRY: &str =
+        "for s in 1 2 3 15; do /bin/sh -c \"kill -$s \\$\\$; echo $s\"; done; echo end";
+    let said = crate::proc::told_by(crate::proc::command("/bin/sh").args(["-c", TRY]))?;
+    let numbers = said.strip_suffix("end\n")?.split_whitespace();
+    numbers
+        .map(|n| Some(1 << (n.parse::<u32>().ok()? - 1)))
+        .sum::<Option<u128>>()
 }
 
 fn read_mask(mask: &str) -> Option<u128> {
@@ -236,7 +441,7 @@ fn status(id: u32) -> Option<(u32, Option<String>)> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn status(id: u32) -> Option<(u32, Option<String>)> {
-    let mut cmd = crate::proc::command("ps");
+    let mut cmd = crate::proc::system("ps");
     cmd.args(["-ww", "-o", "stat=,ppid=,command=", "-p", &id.to_string()]);
     let said = crate::proc::told_by(&mut cmd)?;
     let (stat, rest) = said.trim().split_once(char::is_whitespace)?;
@@ -270,6 +475,103 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_is_known_in_all_its_forms() {
+        let is = |line: &str| {
+            let mut all = Starter::find().chain;
+            let mut process = all.remove(0);
+            process.command_line = Some(line.into());
+            process.is_claude()
+        };
+        for line in [
+            "claude",
+            "claude --settings x",
+            "\"C:\\Users\\a b\\.local\\bin\\claude.exe\" --model x",
+            "/home/a/.local/share/claude/versions/2.1.358 -p x",
+            "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "\"C:\\Program Files\\nodejs\\node.exe\" C:\\x\\@anthropic-ai\\claude-code\\cli.js",
+        ] {
+            assert!(is(line), "{line}");
+        }
+        for line in [
+            "bash -c claude",
+            "node claude.js",
+            "vim /x/claude",
+            "",
+            "claude-x",
+        ] {
+            assert!(!is(line), "{line}");
+        }
+    }
+
+    /// Of a process that is there: this one's parent has the folder that it gave to this one, or at
+    /// least one of its own.
+    #[test]
+    fn says_where_another_process_is() {
+        let mut child = crate::proc::command(if cfg!(windows) { "ping" } else { "sleep" });
+        let dir = tempfile::tempdir().unwrap();
+        let wait: &[&str] = if cfg!(windows) {
+            &["-n", "60", "127.0.0.1"]
+        } else {
+            &["60"]
+        };
+        let mut child = child
+            .args(wait)
+            .current_dir(dir.path())
+            .env("PRECI_TEST_WORD", "a b")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let found = process(child.id())
+            .unwrap()
+            .folder_and(&["PRECI_TEST_WORD"]);
+        // For a look at a system that isn't here.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let id = child.id().to_string();
+            let mut lsof = crate::proc::system("lsof");
+            let lsof = lsof.args(["-a", "-d", "cwd", "-F", "n", "-p", &id]);
+            println!("lsof: {:?}", lsof.output());
+            let mut ps = crate::proc::system("ps");
+            let ps = ps.args(["-E", "-ww", "-o", "command=", "-p", &id]);
+            println!("ps -E: {:?}", ps.output());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (folder, words) = found.unwrap();
+        let real = |p: &std::path::Path| p.canonicalize().unwrap();
+        assert_eq!(real(&folder), real(dir.path()));
+        assert_eq!(words, [("PRECI_TEST_WORD", "a b".to_string())]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_table_of_git_bash_leads_over_a_gap() {
+        let table = "      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND\n\
+                     \x20   33520   33515   33515      83976  ?         197609 05:14:40 /c/preci\n\
+                     I   33515   33501   33515      53876  ?         197609 05:14:39 /usr/bin/bash\n\
+                     \x20   33501       1   33501        700  ?         197609 05:14:39 /usr/bin/bash\n";
+        assert_eq!(next_above(table, &[83976]), Some(Some(53876)));
+        assert_eq!(next_above(table, &[82884, 83976, 53876]), Some(Some(700)));
+        assert_eq!(
+            next_above(table, &[83976, 53876, 700]),
+            Some(None),
+            "the end"
+        );
+        // A table that doesn't have these, or not the one above, is no end.
+        assert_eq!(next_above(table, &[1]), None);
+        assert_eq!(next_above("", &[1]), None);
+        let cut = table.lines().take(3).collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            next_above(
+                table.replace("33501       1", "33501       7").as_str(),
+                &[700]
+            ),
+            None
+        );
+        assert_eq!(next_above(&cut, &[53876]), None);
+    }
+
+    #[test]
     fn reads_the_mask_of_ignored_signals() {
         assert_eq!(read_mask("\t0000000000000003\n"), Some(3));
         assert_eq!(read_mask("0x1001"), Some(0x1001));
@@ -289,12 +591,49 @@ mod tests {
         assert!(!has_ended(u32::MAX), "no number of a process");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn sees_what_this_process_ignores() {
         // Rust has SIGPIPE ignored, which is signal 13.
         let mask = ignored_signals(std::process::id()).unwrap();
         assert_eq!(mask >> 12 & 1, 1, "{mask:x}");
+    }
+
+    /// What this process ignores itself, no test can change. So this one starts itself once more from a
+    /// shell that ignores two signals. `ps` is only shown, for a look at what this system says.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn sees_what_this_process_ignores() {
+        if std::env::var_os("PRECI_TEST_INNER").is_some() {
+            let id = std::process::id().to_string();
+            for name in ["sigignore=", "ignored=", "stat=,ppid=,command="] {
+                let mut ps = crate::proc::system("ps");
+                let out = ps.args(["-ww", "-o", name, "-p", &id]).output();
+                println!("ps -o {name}: {out:?}");
+            }
+            println!("mask {:?}", ignored_signals(std::process::id()));
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        for (ignored, mask) in [("HUP INT", 3), ("TERM", 1 << 14), ("USR1", 0)] {
+            let script = format!(
+                "trap '' {ignored}; '{}' --exact starter::tests::sees_what_this_process_ignores --nocapture",
+                me.display()
+            );
+            let mut cmd = crate::proc::command("sh");
+            let out = cmd
+                .args(["-c", &script])
+                .env("PRECI_TEST_INNER", "1")
+                .output();
+            let said = format!("{:?}", out.unwrap());
+            // An agent or a build server can ignore some itself.
+            let got: u128 = said
+                .split("mask Some(")
+                .nth(1)
+                .and_then(|rest| rest.split(')').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("no mask: {said}"));
+            assert_eq!(got & mask, mask, "{ignored}: {said}");
+        }
     }
 
     #[test]

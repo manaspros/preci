@@ -5,8 +5,8 @@
 //! question to the person. This hook never answers for them: it returns no decision, and it changes
 //! a command only when it has read all rules that could be about it and found none. Where the rules
 //! are in the way but let the command run, Claude gets one line that names the safe command.
-//! Otherwise, and whenever something can't be read, nothing happens. A command that starts with
-//! `preci --` already is looked at by [`super::rules::guard`].
+//! Otherwise, and whenever something can't be read, nothing happens. `preci --` itself keeps to the
+//! rules as well ([`crate::cmd::rules::against`]). So a command that it would not start isn't changed.
 
 use std::path::{Path, PathBuf};
 
@@ -14,15 +14,13 @@ use preci_agents::claude::hook::HookResponse;
 use preci_discover::typed::{self, Syntax};
 use serde_json::{Map, Value, json};
 
-use super::rules::{self, Rules};
+use crate::cmd::rules::{self, Places, Rules};
 
 pub(super) fn hook(stdin: &str) -> i32 {
     super::quiet_panics();
     let answer = std::panic::catch_unwind(|| {
         super::force_panic_for_tests();
-        rules::guard(stdin)
-            .map(|found| found.response())
-            .or_else(|| answer(stdin))
+        answer(stdin)
     });
     match answer {
         Ok(None) => 0,
@@ -51,9 +49,9 @@ fn answer(stdin: &str) -> Option<HookResponse> {
     let safe = format!("{} -- {}", this_preci(found.syntax)?, found.text);
     let old = [found.text.clone(), found.words.join(" ")];
     let new = [safe.clone(), format!("preci -- {}", found.text)];
-    let rules = Rules::read(&found.cwd)?;
-    let in_the_way = rules.sandbox || rules.maybe_more;
-    if in_the_way
+    let rules = Rules::read(&Places::here(&found.cwd)).ok()?;
+    if rules.sandbox
+        || rules.against(&found.words, &found.cwd).is_some()
         || rules.stand_against(&old)
         || rules.stand_against(&new)
         || rules::told_by_flags()

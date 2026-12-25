@@ -14,12 +14,10 @@
 //!    ([`Source::Scripts`]), then `cargo test`, `go test ./...` and `pytest`
 //!    ([`Source::Convention`]).
 
-pub mod behind;
 mod ci_entry;
 mod condition;
 mod conventions;
 mod package;
-mod powershell;
 mod scripts;
 mod shell;
 pub mod typed;

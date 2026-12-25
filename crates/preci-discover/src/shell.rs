@@ -29,14 +29,19 @@ fn scope(scope: i8) -> Command {
 pub(crate) fn commands(text: &str) -> Option<Vec<Command>> {
     let mut parser = Parser {
         chars: text.chars().peekable(),
+        depth: 0,
         out: vec![],
     };
     parser.list(false)?;
     Some(parser.out)
 }
 
+/// More brackets inside of each other are not worth the stack of this program.
+const DEEPEST: usize = 100;
+
 struct Parser<'a> {
     chars: Peekable<Chars<'a>>,
+    depth: usize,
     out: Vec<Command>,
 }
 
@@ -113,8 +118,13 @@ impl Parser<'_> {
 
     /// Commands up to a `)`.
     fn nested(&mut self) -> Option<()> {
+        self.depth += 1;
+        if self.depth > DEEPEST {
+            return None;
+        }
         self.out.push(scope(1));
         self.list(true)?;
+        self.depth -= 1;
         self.out.push(scope(-1));
         Some(())
     }
@@ -364,5 +374,11 @@ mod tests {
         ] {
             assert_eq!(split(text), None, "{text}");
         }
+        // Deeper than the stack: that can't be caught, and the hook of a push would be gone.
+        for (open, close) in [("( ", " )"), ("$(", ")"), ("\"$(", ")\""), ("<(", ")")] {
+            let text = format!("{}:{}", open.repeat(20_000), close.repeat(20_000));
+            assert_eq!(split(&text), None, "{open}");
+        }
+        assert!(split(&format!("{}a{}", "(".repeat(90), ")".repeat(90))).is_some());
     }
 }

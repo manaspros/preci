@@ -27,6 +27,7 @@ pub mod policy;
 pub mod policy_workflows;
 pub mod propose;
 pub mod quarantine;
+mod rules;
 pub mod run;
 mod run_command;
 pub mod search;
@@ -37,6 +38,7 @@ pub mod status;
 mod store;
 pub mod verify;
 pub mod wait;
+mod words;
 
 #[derive(Parser, Debug)]
 #[command(
