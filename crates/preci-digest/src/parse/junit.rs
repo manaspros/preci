@@ -6,7 +6,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use regex::Regex;
 
-use super::{Cx, Report, TestRun, to_u32, uncoded};
+use super::{Cx, Report, TestRun, pytest, to_u32, uncoded};
 
 /// `path/to/file.ext:LINE` anywhere in a failure body (stack frames, pytest's location line).
 static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -228,10 +228,16 @@ fn build_failure(cx: &Cx, c: &Case) -> Option<preci_core::report::Failure> {
 
     // File and line: explicit attributes win, then the first `file:line` in the body, then a
     // path-like classname (vitest puts the file there).
+    let not_loaded = message_attr == "collection failure";
+    let lines: Vec<&str> = body.lines().collect();
+    let own = (not_loaded.then(|| pytest::own_place(cx, &lines)))
+        .flatten()
+        .map(|(file, line)| (file, Some(line)));
     let located = LOCATION
         .captures_iter(body)
         .find(|m| !m[1].contains("node_modules"))
         .map(|m| (cx.path(&m[1]), m[2].parse::<u64>().ok().and_then(to_u32)));
+    let located = own.or(located);
     let (file, line) = match (&c.file, located) {
         (Some(f), loc) => (
             Some(cx.path(f)),
@@ -251,9 +257,13 @@ fn build_failure(cx: &Cx, c: &Case) -> Option<preci_core::report::Failure> {
         format!("{}.{}", c.classname, name)
     };
 
+    // pytest writes only this for a file that it can't load. The error is in its `E ` lines.
+    let explained = pytest::explained(&lines).filter(|_| not_loaded);
+    let message_attr = explained.unwrap_or(message_attr);
+
     let has_message = !message_attr.trim().is_empty();
     let (raw_message, extra) = if has_message {
-        (message_attr.as_str(), Some(body))
+        (message_attr, Some(body))
     } else {
         (body, None)
     };

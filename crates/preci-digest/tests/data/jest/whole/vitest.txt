@@ -1,0 +1,84 @@
+
+ RUN  v5.1.2 /work/js
+
+ ❯ vitest/c-deep.test.js (0 test)
+ ❯ vitest/f-package.test.js (0 test)
+ ❯ vitest/e-require.test.js (0 test)
+ ❯ vitest/d-syntax.test.js (0 test)
+ ❯ vitest/b-throws.test.js (0 test)
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 5 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  vitest/b-throws.test.js [ vitest/b-throws.test.js ]
+Error: this test fails
+ ❯ vitest/b-throws.test.js:2:7
+      1| import { test } from 'vitest';
+      2| throw new Error('this test fails');
+       |       ^
+      3|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/5]⎯
+
+ FAIL  vitest/c-deep.test.js [ vitest/c-deep.test.js ]
+Error: SHOP_KEY is not set
+ ❯ src/config-esm.js:2:34
+      1| export const add = (a, b) => a + b;
+      2| if (!process.env.SHOP_KEY) throw new Error('SHOP_KEY is not set');
+       |                                  ^
+      3|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/5]⎯
+
+ FAIL  vitest/d-syntax.test.js [ vitest/d-syntax.test.js ]
+RolldownError: Parse failure: Parse failed with 1 error:
+Unexpected token
+1: import { test } from "/node_modules/vitest/dist/index.js";
+2: test('x', () => {
+3:   const a = ;
+               ^
+4: });
+At file: /vitest/d-syntax.test.js:3:12
+  File: /vitest/d-syntax.test.js:3:12
+  1  |  import { test } from "/node_modules/vitest/dist/index.js";
+  2  |  test('x', () => {
+  3  |    const a = ;
+     |              ^
+  4  |  });
+  5  |  
+ ❯ error node_modules/rolldown/dist/shared/logs-DLa4CA2_.mjs:195:24
+ ❯ normalizeParseError node_modules/rolldown/dist/parse-ast-index.mjs:25:9
+ ❯ wrap node_modules/rolldown/dist/parse-ast-index.mjs:5:39
+ ❯ parseAstAsync node_modules/rolldown/dist/parse-ast-index.mjs:54:9
+ ❯ ssrTransformScript node_modules/vite/dist/node/chunks/node.js:22363:9
+ ❯ loadAndTransform node_modules/vite/dist/node/chunks/node.js:25067:64
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/5]⎯
+
+ FAIL  vitest/e-require.test.js [ vitest/e-require.test.js ]
+Error: Cannot find module '../src/shoop' imported from /work/js/vitest/e-require.test.js
+ ❯ vitest/e-require.test.js:2:1
+      1| import { test } from 'vitest';
+      2| import shop from '../src/shoop';
+       | ^
+      3| test('x', () => {});
+      4|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/5]⎯
+
+ FAIL  vitest/f-package.test.js [ vitest/f-package.test.js ]
+Error: Cannot find package 'left-pad-that-is-not-there' imported from /work/js/vitest/f-package.test.js
+ ❯ vitest/f-package.test.js:2:1
+      1| import { test } from 'vitest';
+      2| import p from 'left-pad-that-is-not-there';
+       | ^
+      3| test('x', () => {});
+      4|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/5]⎯
+
+
+ Test Files  5 failed | 1 passed (6)
+      Tests  1 passed (1)
+   Start at  03:50:03
+   Duration  773ms (worker 65%, import 23%, transform 7%, tests 3%, environment 2%)
+
