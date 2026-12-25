@@ -2,7 +2,7 @@
 //! own `git` does (config, hooks-free plumbing, worktrees).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -215,13 +215,9 @@ fn run_reading(mut git: Command, args: &[&str], input: Input<'_>) -> Result<Outp
     })
 }
 
-/// [`run`] with `stdin`. It comes from a file, so that neither side waits for the other.
-fn run_with(mut git: Command, args: &[&str], stdin: &str) -> Result<Output> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(stdin.as_bytes())?;
-    file.seek(SeekFrom::Start(0))?;
-    git.stdin(file);
-    run_reading(git, args, Input::AsSet)
+/// [`run`] with `stdin`. A git that is started again gets all of it again.
+fn run_with(git: Command, args: &[&str], stdin: &str) -> Result<Output> {
+    run_reading(git, args, Input::Bytes(stdin.as_bytes()))
 }
 
 fn failed(args: &[&str], out: &Output) -> GitError {
@@ -368,6 +364,18 @@ impl Repo {
             && self
                 .git(&["check-ref-format", name])
                 .is_ok_and(|out| out.code == 0)
+    }
+
+    /// Whether git knows the file at `path`, relative to the root, or files below it.
+    pub fn knows(&self, path: &str) -> Result<bool> {
+        // Where the file system doesn't tell `A` from `a`, neither may this.
+        let magic = if cfg!(any(windows, target_os = "macos")) {
+            ":(literal,icase)"
+        } else {
+            ":(literal)"
+        };
+        let spec = format!("{magic}{path}");
+        Ok(!self.git_ok(&["ls-files", "-z", "--", &spec])?.is_empty())
     }
 
     /// The commit id `HEAD` points at. Errors in a repo with no commits yet.

@@ -158,6 +158,7 @@ pub async fn run_eval(r: &EvalRun<'_>) -> Result<EvalOutcome> {
         log_path,
         not_started: session.not_started.take(),
         resources: None,
+        alone_for: None,
     };
     r.emit(RunEvent::Finished(execution.clone()));
     Ok(EvalOutcome { result, execution })

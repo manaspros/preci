@@ -1289,3 +1289,14 @@
 - Limit: Unix ends only the programs that preci started itself, not what those started; they end when they next write to preci's closed pipe. A new process group would cover them, and would take away the terminal for a password.
 - Limit: Windows has a moment of microseconds between the start and the job in which a killed preci leaves the program. A daemon that preci's git starts, such as a credential cache or a file system monitor, ends with preci.
 - Affects: `preci_core::proc`, `preci_core::git`, `held.rs` and `proc.rs` in the tests of `preci-core`.
+- Decision: when a program preci started has ended and another one still holds its output after 10 s, the call is an error. preci does not wait for ever, and takes no part of an output for the whole.
+
+## A file that was there for a moment
+
+- Date: 2026-12-25
+- Problem: checks run at the same time in one folder. A test tool can write a file beside its config for a few milliseconds; a linter lists it, fails to open it, and is red for nothing.
+- Decision: a check runs once more, alone, when it failed, another check of the run ran at the same time, and every file that its output calls missing is inside the repo, not there now and not known to git. That result counts, and the answer says so in one line.
+- Decision: only for lint and format checks, and never for a failed test or a finding with a place of its own. No tool is named in the code.
+- Decision: one second try for one check. A check that ran again for memory is not run again for this, and `rerun_failed` adds none after this.
+- Limit: a file missing outside the repo, or in a folder that is missing too, stays a failure.
+- Affects: `preci_runner::RunOptions::vanished`, `preci-cli/src/gone.rs`, `Repo::knows`.

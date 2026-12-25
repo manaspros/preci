@@ -10,9 +10,10 @@
 //!   suspended (Windows), or it is stopped and has had at most one clock tick (Unix). A slow git, or
 //!   one that waits for a server or a password, has run and is left alone.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,28 @@ impl std::ops::DerefMut for HeldChild {
 }
 
 impl HeldChild {
+    /// Like [`Child::wait_with_output`], but `None` when the program has ended and its output is
+    /// still open `limit` later: something that it started holds it, and preci can't see what.
+    fn output_within(self, limit: Duration) -> io::Result<Option<Output>> {
+        let HeldChild { mut child, _guard } = self;
+        let out = read_beside(child.stdout.take());
+        let err = read_beside(child.stderr.take());
+        let status = child.wait()?;
+        let until = Instant::now() + limit;
+        let end_of = |read: Receiver<io::Result<Vec<u8>>>| {
+            read.recv_timeout(until.saturating_duration_since(Instant::now()))
+                .ok()
+        };
+        let (Some(stdout), Some(stderr)) = (end_of(out), end_of(err)) else {
+            return Ok(None);
+        };
+        Ok(Some(Output {
+            status,
+            stdout: stdout?,
+            stderr: stderr?,
+        }))
+    }
+
     pub fn wait_with_output(self) -> io::Result<Output> {
         let HeldChild { child, _guard } = self;
         child.wait_with_output()
@@ -91,13 +114,18 @@ impl Held for Command {
             let pipe = child.stdin.take();
             let ended = child._guard.ended.clone();
             // git answers while it still reads, so writing and reading can't take turns.
-            let out = std::thread::scope(|scope| {
-                if let (Some(mut pipe), Input::Bytes(bytes)) = (pipe, &input) {
-                    // A program that fails early closes its input. Its own message says more.
-                    scope.spawn(move || pipe.write_all(bytes));
-                }
-                child.wait_with_output()
-            })?;
+            if let (Some(mut pipe), Input::Bytes(bytes)) = (pipe, &input) {
+                let bytes = bytes.to_vec();
+                // A program that fails early closes its input. Its own message says more.
+                std::thread::spawn(move || pipe.write_all(&bytes));
+            }
+            let Some(out) = child.output_within(frozen_after())? else {
+                return Err(never(format!(
+                    "`{}` ended, but a program that it started still holds its output, so preci \
+                     doesn't wait for the rest. Run `git status`, then `preci run` again.",
+                    named(self)
+                )));
+            };
             match ended.load(Ordering::SeqCst) {
                 RAN => return Ok(out),
                 // Not one step of it ran, so it has written nothing.
@@ -127,6 +155,17 @@ impl Held for Command {
     }
 }
 
+/// Read `pipe` to its end, beside whatever else is going on.
+fn read_beside(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+        let _ = tell.send(read.map(|_| bytes));
+    });
+    told
+}
+
 fn never(why: String) -> io::Error {
     io::Error::other(NeverStarted(why))
 }
@@ -154,7 +193,8 @@ fn asked(cmd: &Command) -> Vec<String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-c" | "-C" | "--git-dir" | "--work-tree" if left.is_empty() => drop(args.next()),
-            "--no-replace-objects" | "--literal-pathspecs" if left.is_empty() => {}
+            "--no-replace-objects" | "--literal-pathspecs" | "--no-optional-locks"
+                if left.is_empty() => {}
             _ => left.push(arg),
         }
     }
@@ -191,7 +231,7 @@ fn only_reads(cmd: &Command) -> bool {
         && match first {
             "cat-file" | "check-ignore" | "check-ref-format" | "diff" | "for-each-ref"
             | "ls-files" | "ls-remote" | "ls-tree" | "merge-base" | "rev-list" | "rev-parse"
-            | "show" | "status" | "--exec-path" => true,
+            | "show" | "status" | "diff-tree" | "--exec-path" => true,
             "config" => has("--get") || has("--list") || has("--get-regexp"),
             "symbolic-ref" => has("--quiet"),
             "hash-object" => !has("-w"),
@@ -226,6 +266,14 @@ pub struct Adopted {
     #[cfg_attr(windows, allow(dead_code))]
     id: u32,
     ended: Arc<AtomicU8>,
+}
+
+impl Adopted {
+    /// Whether preci ended the program, or one that it started, because the system never let it
+    /// run. Its exit and its output then say nothing.
+    pub fn never_ran(&self) -> bool {
+        self.ended.load(Ordering::SeqCst) != RAN
+    }
 }
 
 fn watched() -> MutexGuard<'static, Vec<Watched>> {
@@ -404,5 +452,17 @@ mod test {
         if let Ok(mut file) = file {
             let _ = writeln!(file, "{id}{}", if frozen { " frozen" } else { "" });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_tree_only_reads() {
+        let mut git = std::process::Command::new("git");
+        git.args(["diff-tree", "-r", "--name-only", "HEAD"]);
+        assert!(only_reads(&git));
     }
 }

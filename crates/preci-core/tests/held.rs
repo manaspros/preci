@@ -79,6 +79,31 @@ fn role() {
             println!("{}", String::from_utf8_lossy(&out.stdout));
         }
         "wrapper" => wrapper(),
+        // What git was told not to look at: `hash-object` reads the paths from preci.
+        "hidden" => {
+            for change in repo().hidden_changes().unwrap() {
+                println!("changed {}", change.path);
+            }
+        }
+        // A git that has ended while a program of it still holds its output.
+        "left" => {
+            let out = Command::new(Path::new("stand-in").join(git_name()))
+                .args(["rev-parse", "role", "--exact", "--nocapture"])
+                .env(ROLE, "leaves")
+                .held_output(Input::Nothing);
+            match out {
+                Ok(out) => println!("answered {out:?}"),
+                Err(why) => println!("said {why}"),
+            }
+        }
+        "leaves" => {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["role", "--exact"])
+                .env(ROLE, "holds")
+                .spawn()
+                .unwrap();
+        }
+        "holds" => std::thread::sleep(Duration::from_secs(40)),
         // A git that runs a program of its own, through its shell as for a hook or an alias.
         "through-git" => {
             let exe = std::env::current_exe().unwrap();
@@ -311,4 +336,44 @@ fn no_git_stays_when_preci_is_killed() {
         end(git);
     }
     assert!(gone, "git {git} stayed after preci was killed");
+}
+
+/// git has read all of its input when a program that it starts for a file never runs. Asked again, it
+/// must get the whole input again: with none of it, it says that no file differs.
+#[test]
+fn a_git_that_is_asked_again_reads_all_of_its_input_again() {
+    let (dir, _) = repo();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "a"]);
+    git(dir.path(), &["update-index", "--skip-worktree", "a.txt"]);
+    std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+    // The filter of the file: the first time it waits for a program that never runs.
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_string_lossy().replace('\\', "/");
+    let clean = format!(
+        "test -e started-once || {ROLE}=wrapper '{exe}' role --exact --nocapture >/dev/null; cat"
+    );
+    git(dir.path(), &["config", "filter.once.clean", &clean]);
+    std::fs::write(
+        dir.path().join(".git/info/attributes"),
+        "a.txt filter=once\n",
+    )
+    .unwrap();
+    let (ok, said) = ends(preci("hidden", dir.path(), &[AFTER]));
+    assert!(dir.path().join("started-once").is_file(), "{said}");
+    assert!(ok && said.contains("changed a.txt"), "{said}");
+}
+
+/// The git that preci started has ended, so there is nothing below it that preci could look at.
+#[test]
+fn a_program_that_holds_the_output_of_an_ended_git_is_not_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let stand_in = dir.path().join("stand-in");
+    std::fs::create_dir(&stand_in).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), stand_in.join(git_name())).unwrap();
+    let started = Instant::now();
+    let (ok, said) = ends(preci("left", dir.path(), &[AFTER]));
+    assert!(ok && said.contains("still holds its output"), "{said}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{said}");
 }

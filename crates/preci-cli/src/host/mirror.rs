@@ -417,8 +417,11 @@ pub(super) async fn output(cmd: Command) -> Result<std::result::Result<String, S
         .kill_on_drop(true)
         .spawn()
         .context(why)?;
-    let _held = child.id().map(adopt);
+    let held = child.id().map(adopt);
     let out = child.wait_with_output().await.context(why)?;
+    if held.is_some_and(|held| held.never_ran()) {
+        bail!("git, or a program that it started, never started, and preci ended it. Try again.");
+    }
     if out.status.success() {
         return Ok(Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()));
     }
@@ -467,6 +470,27 @@ mod tests {
         }
         assert!(!is_commit(&"A1".repeat(20)));
         assert!(!is_commit(&format!("{}\n", "a1".repeat(20))));
+    }
+
+    /// An ended git says nothing, and an empty answer of git would be taken for a refusal.
+    #[tokio::test]
+    async fn a_git_that_never_starts_is_an_error_of_its_own() {
+        #[cfg(windows)]
+        let frozen = {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = command("git");
+            // CREATE_SUSPENDED: no processor time, and the only thread waits.
+            cmd.arg("--version").creation_flags(0x4);
+            cmd
+        };
+        #[cfg(unix)]
+        let frozen = {
+            let mut cmd = command("/bin/sh");
+            cmd.args(["-c", "kill -STOP $$"]);
+            cmd
+        };
+        let why = output(frozen).await.unwrap_err().to_string();
+        assert!(why.contains("never started"), "{why}");
     }
 
     #[tokio::test]
