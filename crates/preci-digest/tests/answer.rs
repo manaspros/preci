@@ -796,3 +796,77 @@ fn a_message_below_the_place_of_a_panic_is_shown() {
         ],
     );
 }
+
+const SLOW: &str =
+    "     Running tests/slow.rs (target/debug/deps/slow-0123456789abcdef)\nstill waiting\n";
+
+/// A tool wrote its report, then `cargo test` of the same check hung.
+#[test]
+fn a_timeout_keeps_every_failure_of_a_report() {
+    let names = ["charges once", "refunds once", "adds tax", "rounds cents"];
+    let cases: String = names.iter().map(|n| format!("<testcase classname=\"pay\" name=\"{n}\"><failure message=\"expected 2 to be 1\">at pay.test.js:9:5</failure></testcase>")).collect();
+    let xml = format!("<testsuites><testsuite name=\"s\">{cases}</testsuite></testsuites>");
+    let printed: String = names
+        .iter()
+        .map(|n| format!("{n}\n  expected 2 to be 1\n  pay.test.js:9\n"))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::write(&log, format!("{printed}{SLOW}{KILLED}")).unwrap();
+    let input = ParseInput {
+        check: "check",
+        kind: CheckKind::Test,
+        report: Some((&ReportFormat::Junit, xml.as_bytes())),
+        parser: None,
+        log: &log,
+    };
+    let mut ran = check(CheckKind::Test, &log, None, "/none");
+    ran.failures = parse_in(&input, None).failures;
+    ran.status = CheckStatus::TimedOut;
+    ran.duration_ms = 4_000;
+    let shown = render_agent_with_logs(&run(vec![ran]));
+    says(&shown, &names);
+    says(&shown, &["timed out after 4s in tests/slow.rs"]);
+}
+
+#[test]
+fn a_timeout_with_failures_from_the_text_is_their_list_and_one_line() {
+    let failed = " FAIL  tests/pay.test.js > pay > charges once\nAssertionError: expected 2 to be 1\n \u{276f} tests/pay.test.js:9:5\n\n";
+    let shown = timed_out(&format!("{failed}{SLOW}{KILLED}"), Path::new("/none"));
+    says(
+        &shown,
+        &[
+            "charges once",
+            "tests/pay.test.js:9",
+            "timed out after 4s in tests/slow.rs",
+        ],
+    );
+    assert!(!shown.contains("left out"), "{shown}");
+}
+
+/// Whatever is left out after a timeout, the command that reads it is there.
+#[test]
+fn what_a_timeout_leaves_out_has_the_command_that_reads_it() {
+    let shown = timed_out(
+        &format!("not ok 2 - charges once\n{SLOW}{KILLED}"),
+        Path::new("/none"),
+    );
+    says(
+        &shown,
+        &["1 line left out", "preci log r_12345678 check --lines 1-1"],
+    );
+}
+
+/// A line with "error" in it does not say why npm failed.
+#[test]
+fn a_word_like_error_does_not_hide_what_npm_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let text = "/work/x/src/a.js\n  1:7  warning  'a' is defined but never used  no-unused-vars\n\n\u{2716} 1 problem (0 errors, 1 warning)\n\ncopying error-pages\nnpm error Missing script: \"lic\"\n";
+    std::fs::write(&log, text).unwrap();
+    let report = run(vec![check(CheckKind::Lint, &log, None, "/work/x")]);
+    says(
+        &render_agent_with_logs(&report),
+        &["Missing script", "only warnings"],
+    );
+}

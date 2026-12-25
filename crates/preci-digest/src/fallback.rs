@@ -229,15 +229,11 @@ pub(crate) fn beside(check: &str, kind: CheckKind, log: &str, read: &[Failure]) 
     let looks = |i: &usize| says_error(lines[*i]);
     let (npm, rest): (Vec<usize>, Vec<usize>) =
         rest.into_iter().partition(|&i| NPM_SAYS.is_match(lines[i]));
-    // What npm says about a script that failed is left out only when something else says why.
-    let npm: Vec<usize> = match rest.iter().any(looks) {
-        true => Vec::new(),
-        false => npm.into_iter().take(MOST / 2).collect(),
-    };
+    // Here preci read no error, so what npm says about a script that failed is never left out.
     let warned = covered.iter().position(|c| *c).unwrap_or(0);
-    // Those that look like errors, npm's, those above the warnings, then the last ones.
-    let by_weight = (rest.iter().rev().copied().filter(looks))
-        .chain(npm)
+    // npm's, those that look like errors, those above the warnings, then the last ones.
+    let by_weight = (npm.iter().copied().take(MOST / 2))
+        .chain(rest.iter().rev().copied().filter(looks))
         .chain(
             rest.iter()
                 .rev()
@@ -258,7 +254,9 @@ pub(crate) fn beside(check: &str, kind: CheckKind, log: &str, read: &[Failure]) 
     picked.sort_unstable();
     let first = *picked.first()?;
     let last = *picked.last()?;
-    let said = picked.iter().copied().find(looks).unwrap_or(first);
+    let said = (npm.first().copied())
+        .or_else(|| picked.iter().copied().find(looks))
+        .unwrap_or(first);
     let text: Vec<String> = picked
         .iter()
         .map(|&i| clip(lines[i], MAX_LINE_CHARS))

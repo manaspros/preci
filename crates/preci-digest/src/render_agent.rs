@@ -166,9 +166,16 @@ pub fn render_agent_with_logs_within(report: &RunReport, max: usize) -> String {
         let Some(printed) = output::read(&c.log_path) else {
             continue;
         };
-        if open_failures(c).all(is_unread) {
-            quotes.insert(&c.name, Quote::of(c, printed));
+        // With a failure that was read, a timeout is one line under the list.
+        let listed = c.status == CheckStatus::TimedOut && !c.failures.iter().all(is_unread);
+        if !listed && open_failures(c).all(is_unread) {
+            quotes.insert(&c.name, Quote::of(c, printed, &report.id.0));
             continue;
+        }
+        if listed {
+            let name = clip(&c.name, MAX_CHECK_CHARS);
+            let after = after_timeout(c, output::still_running(&c.log_path).as_ref());
+            remarks.insert(0, format!("⚠ {name}: timed out{after}"));
         }
         if let Some(n) = printed.counted.filter(|n| *n > c.failures.len()) {
             remarks.push(format!(
@@ -183,14 +190,14 @@ pub fn render_agent_with_logs_within(report: &RunReport, max: usize) -> String {
             let said = clip_middle(said.trim(), MAX_FACT_CHARS);
             remarks.push(format!("⚠ {name} also printed: {said}"));
         }
-        if printed.whole && has_all(&printed, c) {
+        if !listed && printed.whole && has_all(&printed, c) {
             short.push((c, printed));
         }
     }
     let read = layout(report, max, &quotes, &remarks);
     let better: Vec<(&str, Quote)> = short
         .into_iter()
-        .map(|(c, printed)| (c.name.as_str(), Quote::of(c, printed)))
+        .map(|(c, printed)| (c.name.as_str(), Quote::of(c, printed, &report.id.0)))
         .filter(|(name, quote)| {
             let size: usize = quote.lines.iter().map(|(_, l)| 1 + l.chars().count()).sum();
             read.cut.contains(name) || read.sizes.get(name).is_some_and(|s| size <= *s)
@@ -237,7 +244,7 @@ fn has_all(printed: &Output, c: &CheckResult) -> bool {
 }
 
 impl Quote {
-    fn of(c: &CheckResult, printed: Output) -> Quote {
+    fn of(c: &CheckResult, printed: Output, run: &str) -> Quote {
         let mut lines = printed.lines;
         let printed_lines = lines.len();
         let mut found: BTreeSet<u64> = BTreeSet::new();
@@ -258,29 +265,27 @@ impl Quote {
         paths_from_repo(&mut lines, c);
         let timed_out = c.status == CheckStatus::TimedOut;
         let mut late = String::new();
-        if let Some(running) = output::still_running(&c.log_path).filter(|_| timed_out) {
-            // What passed says nothing about where it hangs. What failed or says error stays.
-            let failed: Vec<(u64, u64)> = open_failures(c)
-                .filter(|f| !is_unread(f))
-                .filter_map(|f| f.log_lines)
-                .collect();
-            let before = lines.len();
+        // Where it hung is all there is to go by only when no failure was read from anywhere.
+        let running = output::still_running(&c.log_path).filter(|_| timed_out);
+        if let Some(running) = &running {
+            late = after_timeout(c, Some(running));
+        }
+        if let Some(running) = running.filter(|_| c.failures.iter().all(is_unread)) {
+            // What passed says nothing about where it hangs. What says error stays.
+            let mut left_out = Vec::new();
             lines.retain(|(n, l)| {
                 let passed = l.starts_with("test ") && l.ends_with(" ... ok")
                     || l.starts_with("test result: ok.");
-                failed.iter().any(|(from, to)| (from..=to).contains(&n))
-                    || !passed && (*n >= running.line || says_error(l))
+                let kept = !passed && (*n >= running.line || says_error(l));
+                if !kept {
+                    left_out.push(*n);
+                }
+                kept
             });
-            let left_out = before - lines.len();
-            let program = clip_path(&running.program, MAX_PATH_CHARS);
-            late = format!(" after {} in {program}", about(c.duration_ms));
-            if running.passed > 0 {
-                let programs = count_of(running.passed, "test program");
-                late.push_str(&format!(", {programs} passed before"));
-            }
-            if left_out > 0 {
-                let what = count_of(left_out, "line");
-                late.push_str(&format!(", {what} left out"));
+            if let (Some(from), Some(to)) = (left_out.iter().min(), left_out.iter().max()) {
+                let what = count_of(left_out.len(), "line");
+                let read = command::log(run, &c.name, Some((*from, *to)));
+                late.push_str(&format!(", {what} left out ({read})"));
             }
         }
         let count = lines.len();
@@ -333,6 +338,21 @@ impl Quote {
             false => format!("{late}{}, {what}:", self.tags),
         }
     }
+}
+
+/// `after 25m in tests/a.rs, 3 test programs passed before`, as far as cargo says.
+fn after_timeout(c: &CheckResult, running: Option<&output::Running>) -> String {
+    let mut after = format!(" after {}", about(c.duration_ms));
+    let Some(running) = running else {
+        return after;
+    };
+    let program = clip_path(&running.program, MAX_PATH_CHARS);
+    after.push_str(&format!(" in {program}"));
+    if running.passed > 0 {
+        let programs = count_of(running.passed, "test program");
+        after.push_str(&format!(", {programs} passed before"));
+    }
+    after
 }
 
 /// `25m` or `40s`.
@@ -458,7 +478,7 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
                 whole: false,
                 counted: None,
             };
-            quotes.insert(c.name.as_str(), Quote::of(c, printed));
+            quotes.insert(c.name.as_str(), Quote::of(c, printed, &report.id.0));
         }
     }
     layout(report, max, &quotes, &[]).text
