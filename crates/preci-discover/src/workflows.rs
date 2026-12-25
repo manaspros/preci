@@ -29,7 +29,7 @@ use serde_norway::Value;
 use crate::condition::{Runs, runs};
 use crate::{
     DiscoverError, DiscoveredCheck, NotHere, Note, Source, Why, argv, infer_kind, make_def,
-    package, slugify, verdict,
+    package, read_optional, slugify, verdict,
 };
 
 /// Known wrapper actions and the command each one runs: `(action, argv, kind)`.
@@ -224,11 +224,9 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
     let mut used = HashSet::new();
     for file in files {
         let rel = format!(".github/workflows/{file}");
-        let text =
-            std::fs::read_to_string(dir.join(&file)).map_err(|source| DiscoverError::Io {
-                path: rel.clone(),
-                source,
-            })?;
+        let Some(text) = read_optional(root, &rel)? else {
+            continue;
+        };
         let workflow: Workflow =
             serde_norway::from_str(&text).map_err(|e| DiscoverError::Parse {
                 path: rel.clone(),

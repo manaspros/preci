@@ -3,8 +3,9 @@
 //! names the git to run, and while `hold` exists a `git worktree add` of a seat does not return;
 //! `held` appears when one waits. Its files, not variables: the host passes few of those on.
 //!
-//! With the file `fail-at` beside it, the call with that number fails, counted from 1. The calls
-//! after it work again. `call-1` and so on say what each call was.
+//! With the file `fail-at` beside it, the call with that number fails, counted from 1, and so does the
+//! same question later, as when a file stays locked. The calls in between work. `fail-with` has the
+//! exit code in its first line, then what git says. `call-1` and so on hold each call as JSON.
 
 use std::io::Write;
 use std::path::Path;
@@ -16,11 +17,18 @@ fn main() -> ExitCode {
     let beside = me.parent().expect("own folder");
     let real = std::fs::read_to_string(beside.join("real-git")).expect("read real-git");
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Ok(at) = std::fs::read_to_string(beside.join("fail-at"))
-        && at.trim() == number(beside, &format!("{args:?}")).to_string()
-    {
-        eprintln!("fatal: made to fail");
-        return ExitCode::from(128);
+    if let Ok(at) = std::fs::read_to_string(beside.join("fail-at")) {
+        let call = format!("{args:?}");
+        let number = number(beside, &call).to_string();
+        let failing = std::fs::read_to_string(beside.join(format!("call-{}", at.trim())));
+        if at.trim() == number || failing.is_ok_and(|failing| failing == call) {
+            let answer = std::fs::read_to_string(beside.join("fail-with")).unwrap_or_default();
+            let (code, said) = answer
+                .split_once('\n')
+                .unwrap_or(("128", "fatal: made to fail"));
+            eprintln!("{said}");
+            return ExitCode::from(code.parse::<u8>().expect("an exit code"));
+        }
     }
     let status = Command::new(real.trim())
         .args(&args)

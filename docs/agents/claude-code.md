@@ -104,8 +104,11 @@ If `.preci.yml` cannot be read or is invalid, the push is blocked and the messag
 The same happens when git refuses the repo because another user owns it. The message then has git's
 own command to trust the folder. With `mode: warn` or `async` that case only warns.
 
-If preci itself fails, it prints `preci: internal error, not blocking (see preci doctor)` and lets
-Claude continue. The cause is written to `preci/hook-errors.log` in the repo's git folder.
+A push goes ahead only when preci knows why it may. If git can't answer, a check has no result or preci
+itself breaks, the push is blocked: `nothing could be checked, so this was blocked`, with the reason and the
+next command. With `mode: warn` or `async` on the default branch it goes ahead and says first that nothing
+was checked. At the end of a turn preci's own failures never hold Claude. The cause is written to
+`preci/hook-errors.log` in the repo's git folder.
 
 ## Next
 

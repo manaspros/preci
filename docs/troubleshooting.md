@@ -76,9 +76,13 @@ shows, then push again.
 
 ### `nothing could be checked, so this was blocked`
 
-preci can't read your checks. The rest of the message says why: mostly a mistake in
-[`.preci.yml`](#something-is-wrong-in-preciyml) or a folder that
+The checks have no result, so nobody knows whether the push is right. The rest of the message says why:
+mostly a mistake in [`.preci.yml`](#something-is-wrong-in-preciyml) or a folder that
 [git doesn't trust](#git-refuses-to-use-this-repo-because-another-user-owns-the-folder).
+
+If git can't read one of its files, another program may have had it open. Push again. If it stays, run the git
+command in the message yourself, or `git fsck`. If the checks need more than 25 minutes, see
+[Slow checks](guides/slow-tests.md).
 
 ## The push went ahead, but was not checked
 
@@ -94,12 +98,11 @@ programs and run `preci run`. If the push is held, the report says why. The tabl
 
 ### `internal error, not blocking (see preci doctor)`
 
-preci itself broke, took longer than 25 minutes, or the program that the hook calls is gone. It never
-holds a push for its own mistakes. Run `preci doctor`. The cause is in `preci/hook-errors.log` in the repo's
-git folder.
+Before a push, this means that the program that the hook calls is gone, for example after a new Node
+version. Put the hook back with `preci add git-hook`.
 
-If the program has moved, for example after a new Node version, put the hook back with
-`preci add git-hook`. If the checks need more than 25 minutes, see [Slow checks](guides/slow-tests.md).
+At the end of an agent's turn it means that preci itself broke. Nothing was pushed. Run `preci doctor`. The
+cause is in `preci/hook-errors.log` in the repo's git folder.
 
 ### `this push changes only CI files`
 

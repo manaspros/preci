@@ -853,7 +853,7 @@ fn check_hook_log(state: &Path) -> Finding {
         Finding::bad(
             "hook-errors",
             format!(
-                "{n} hook error{s} in {}, the latest below (hooks let the agent continue; read them, then clear the log)",
+                "{n} hook error{s} in {}, the latest below (read them, then clear the log)",
                 shown(&path)
             ),
             remove_file_cmd(&path),

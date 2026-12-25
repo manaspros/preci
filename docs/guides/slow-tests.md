@@ -52,7 +52,7 @@ checks:
 | What | Limit |
 |---|---|
 | One check | 30 minutes, or its `timeout` |
-| All checks of one push, in a hook | 25 minutes. Then the push goes ahead **unchecked**, and preci says so |
+| All checks of one push, in a hook | 25 minutes. Then the push is blocked, or with `mode: warn` it goes ahead **unchecked** and preci says so |
 | Waiting for memory behind other runs | 10 minutes |
 
 So a suite of more than 25 minutes can't guard a push. Run it with `preci run` before you push, or leave it to

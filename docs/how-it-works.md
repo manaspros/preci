@@ -79,8 +79,10 @@ What the org server gets and keeps is in [SECURITY.md](../SECURITY.md#what-leave
 
 ## When preci itself breaks
 
-It lets the push through and says `preci: internal error, not blocking (see preci doctor)`. The same happens when the
-checks take longer than 25 minutes in a hook. A tool that saves you time must not lock you out.
+The push is blocked, and the message says why and what to run next. The same happens when the checks take
+longer than 25 minutes in a hook. preci never says that all is well when it doesn't know. You can still push
+from your own terminal: the message has the command. Only when the `preci` program itself is gone does the
+push go ahead.
 
 ## Next
 

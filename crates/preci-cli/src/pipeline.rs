@@ -190,6 +190,7 @@ pub(crate) async fn run_resolved(
         mut notes,
         hash: config_hash,
         sources: _,
+        basis: _,
     } = resolved;
     if config.checks.is_empty()
         && let Some(missing) = no_policy

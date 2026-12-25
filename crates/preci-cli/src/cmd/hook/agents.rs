@@ -4,19 +4,25 @@
 //! decision path (`preci_agents::claude::hook`). The git hook has no payload: it runs the checks
 //! for the repo it is started in.
 
+use std::cell::OnceCell;
+
 use clap::{Args, ValueEnum};
 use preci_agents::claude::hook::{
-    BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, config_block_message,
-    guarded, match_pre_tool_use, pre_tool_use, stop, unchecked_message,
+    Applies, BackendError, Goes, HOOK_TIMEOUT, HookBackend, HookResponse, RunSummary, Verdict,
+    crashed, finished, guarded, guarded_push, match_pre_tool_use, may_push, pre_tool_use, stop,
+    unchecked_message,
 };
 use preci_agents::claude_like::{self, Like, LikePart};
 use preci_agents::cursor::CursorPart;
+use preci_agents::signoff::is_pushed;
 use preci_agents::verify::{EditState, edit_state};
 use preci_agents::{Edit, InstallCtx, Part, codex, copilot, cursor};
 use preci_core::config::{Mode, Trigger};
+use preci_core::git::Repo;
+use preci_core::retry::again;
 
 use super::{CliBackend, OutputMode, emit, force_panic_for_tests, log_error, payload_cwd};
-use super::{NOT_HEAD_NOTE, others_note, quiet_panics, read_stdin};
+use super::{NOT_HEAD_NOTE, git_failed, mark_unread, others_note, quiet_panics, read_stdin};
 use crate::cmd::wait::{Waited, wait_for_done};
 use crate::pipeline::shared;
 
@@ -44,7 +50,7 @@ pub fn codex_hook(args: CodexHookArgs) -> i32 {
                 return 0;
             };
             quiet_panics();
-            let response = guarded(HOOK_TIMEOUT, move || {
+            let response = guarded_push(HOOK_TIMEOUT, move || {
                 force_panic_for_tests();
                 pre_tool_use(&stdin, &CliBackend)
             });
@@ -106,7 +112,7 @@ pub fn copilot_hook(args: CopilotHookArgs) -> i32 {
                 return 0;
             };
             quiet_panics();
-            let response = guarded(HOOK_TIMEOUT, move || {
+            let response = guarded_push(HOOK_TIMEOUT, move || {
                 force_panic_for_tests();
                 pre_tool_use(&stdin, &CliBackend)
             });
@@ -240,7 +246,7 @@ pub fn cursor_hook(args: CursorHookArgs) -> i32 {
         return emit(&cursor::finish(HookResponse::pass()));
     };
     quiet_panics();
-    let response = cursor::finish(guarded(HOOK_TIMEOUT, move || {
+    let response = cursor::finish(guarded_push(HOOK_TIMEOUT, move || {
         force_panic_for_tests();
         pre_tool_use(&stdin, &CliBackend)
     }));
@@ -270,7 +276,7 @@ fn answer_like(like: &'static Like, raw: String, event: CodexEvent) -> i32 {
                 return 0;
             };
             quiet_panics();
-            let response = guarded(HOOK_TIMEOUT, move || {
+            let response = guarded_push(HOOK_TIMEOUT, move || {
                 force_panic_for_tests();
                 pre_tool_use(&stdin, &CliBackend)
             });
@@ -401,7 +407,7 @@ fn plan_push(refs: &str, head: &str) -> PushPlan {
 }
 
 /// The ref list git writes to stdin, bounded. Not read from a terminal (a hand-run hook would
-/// wait forever). A read error is an error: the caller fails open.
+/// wait forever). A read error is an error: the push is held.
 fn read_ref_list() -> Result<String, String> {
     use std::io::{IsTerminal, Read};
     let stdin = std::io::stdin();
@@ -416,62 +422,53 @@ fn read_ref_list() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Exit 1 (blocking the push) when the checks fail in `mode: block`, or on a guard block.
+/// Exit 1 holds the push. It goes ahead for the reasons that [`may_push`] knows.
 pub fn git_hook(args: GitHookArgs) -> i32 {
     let GitEvent::PrePush = args.hook;
     quiet_panics();
     // Git passes the remote's name (or URL) first.
     let remote = args.rest.first().cloned();
-    let response = guarded(HOOK_TIMEOUT, move || {
+    let verdict = finished(HOOK_TIMEOUT, move || {
         force_panic_for_tests();
-        read_ref_list()
-            .map_err(BackendError::from)
-            .and_then(|refs| {
-                if let Some(held) = old_mark(&refs) {
-                    return Ok(held);
-                }
-                let answer = pre_push(&refs, remote.as_deref())?;
-                // The checks may have failed for a commit that was marked before.
-                Ok(match answer.exit_code {
-                    0 => old_mark(&refs).unwrap_or(answer),
-                    _ => answer,
-                })
-            })
-            .unwrap_or_else(|e| match e {
-                BackendError::Config(problem) => HookResponse {
-                    exit_code: 1,
-                    stderr: config_block_message(&problem),
-                    ..HookResponse::pass()
-                },
-                BackendError::Unchecked(problem) => HookResponse {
-                    stderr: unchecked_message(&problem),
-                    ..HookResponse::pass()
-                },
-                BackendError::Internal(cause) => HookResponse::fail_open(cause),
-            })
-    });
-    if let Some(cause) = &response.cause {
+        match read_ref_list() {
+            Ok(refs) => pre_push(&refs, remote.as_deref()),
+            Err(e) => Verdict::after(e.into(), false),
+        }
+    })
+    .unwrap_or_else(crashed);
+    if let Some(cause) = &verdict.cause {
         log_error("git", None, "pre-push", cause);
     }
-    emit(&response)
+    let held = verdict.goes.is_none();
+    let mut stderr = verdict.text;
+    // An agent has no say in this.
+    if held && verdict.no_result && crate::background::patience_now().is_none() {
+        stderr.push_str("To push without the checks, run `git push --no-verify`.\n");
+    }
+    emit(&HookResponse {
+        exit_code: i32::from(held),
+        stderr,
+        ..HookResponse::pass()
+    })
 }
 
-/// Hold a push that sends a mark which is not about its commit. git has chosen the commit already, so
-/// it can't be taken off here.
-fn old_mark(refs: &str) -> Option<HookResponse> {
-    let repo = super::repo_at(None).ok()??;
-    let head = repo.head().ok();
+/// Why a push has to wait that sends a mark which is not about its commit. git has chosen the commit
+/// already, so it can't be taken off here.
+fn old_mark(repo: &Repo, refs: &str) -> Result<Option<String>, BackendError> {
+    let head = repo.head_if_any().map_err(git_failed)?;
     for line in refs.lines() {
         let mut fields = line.split_whitespace();
-        let (name, id) = (fields.next()?, fields.next()?);
+        let (Some(name), Some(id)) = (fields.next(), fields.next()) else {
+            return Ok(None);
+        };
         if id.bytes().all(|b| b == b'0') {
             continue;
         }
-        let Some(commit) = repo.commit_of(id).ok().flatten() else {
+        let Some(commit) = repo.commit_of(id).map_err(git_failed)? else {
             continue;
         };
-        if !super::has_old_mark(&repo, &commit)
-            || preci_agents::signoff::is_pushed(&repo, &commit).unwrap_or(false)
+        if !super::has_old_mark(repo, &commit)?
+            || again(|| is_pushed(repo, &commit)).map_err(mark_unread)?
         {
             continue;
         }
@@ -482,67 +479,93 @@ fn old_mark(refs: &str) -> Option<HookResponse> {
                 "Check it out with `git switch {name}`, run `preci signoff --clear`, then push again"
             ),
         };
-        return Some(HookResponse {
-            exit_code: 1,
-            stderr: super::held_for_mark(&format!("The last commit of `{name}`"), &how),
-            ..HookResponse::pass()
-        });
+        let what = format!("The last commit of `{name}`");
+        return Ok(Some(super::held_for_mark(&what, &how)));
     }
-    None
+    Ok(None)
 }
 
 const NO_REPO: &str = "git started its pre-push hook, but preci found no repo with files to check here (a bare repo has none). Push from a checkout of the repo, or run `preci doctor`.";
 
-fn pre_push(refs: &str, remote: Option<&str>) -> Result<HookResponse, BackendError> {
-    let backend = CliBackend;
-    // A push that only deletes refs (or sends tags) has nothing to check: leave before any
-    // config is read.
-    if plan_push(refs, "") == PushPlan::NothingToCheck {
-        return Ok(HookResponse::pass());
+fn pre_push(refs: &str, remote: Option<&str>) -> Verdict {
+    let nothing_to_check = plan_push(refs, "") == PushPlan::NothingToCheck;
+    let only_deletes = nothing_to_check && !refs.contains("refs/tags/");
+    if only_deletes {
+        return Verdict::goes(Goes::Decided, "");
     }
     // git runs this hook for a repo, so finding none is a problem, and never a pass.
-    let Some(repo) = super::repo_to_check(None)? else {
-        return Ok(HookResponse {
-            stderr: unchecked_message(NO_REPO),
-            ..HookResponse::pass()
-        });
+    let repo = match super::repo_to_check(None) {
+        Ok(Some(repo)) => repo,
+        Ok(None) => return Verdict::goes(Goes::Decided, unchecked_message(NO_REPO)),
+        Err(e) => return Verdict::after(e, false),
     };
-    let mode = backend.mode(None, Trigger::Push);
-    if mode == Ok(None) {
-        return Ok(HookResponse::pass());
-    }
-    let head = repo.head().map_err(|e| e.to_string())?;
-    let PushPlan::Check { others } = plan_push(refs, &head) else {
-        return Ok(HookResponse {
-            stderr: format!("{NOT_HEAD_NOTE}\n"),
-            ..HookResponse::pass()
-        });
+    let marks = match old_mark(&repo, refs) {
+        Ok(Some(held)) => return Verdict::held(held),
+        marks => marks,
     };
-    // Before a problem with the config is one: this push may be what repairs it.
-    let beside: Vec<&(String, String)> = others.iter().filter(|(_, sha)| *sha != head).collect();
-    if beside.is_empty()
-        && let Some(text) = super::only_ci(&repo)
-    {
-        return Ok(HookResponse {
-            stderr: text,
-            ..HookResponse::pass()
-        });
+    // A push that only deletes refs or sends tags has nothing to check: no config is read.
+    if nothing_to_check {
+        return match marks {
+            Ok(_) => Verdict::goes(Goes::Decided, ""),
+            Err(e) => Verdict::after(e, false),
+        };
     }
-    // Only now: a broken config must not hold a push that would not have been checked.
-    let Some(mode) = mode? else {
-        return Ok(HookResponse::pass());
+    let applies = CliBackend.mode(None, Trigger::Push);
+    let errors_pass = matches!(&applies, Ok(Some(applies)) if applies.errors_pass);
+    if let (Err(e), Ok(Some(_))) = (&marks, &applies) {
+        return Verdict::after(e.clone(), errors_pass);
+    }
+    let verdict = check_push(&repo, applies, refs, remote);
+    // The checks may have failed for a commit that was marked before.
+    match verdict.goes {
+        None | Some(Goes::NotUsed) => verdict,
+        Some(_) => match old_mark(&repo, refs) {
+            Ok(Some(held)) => Verdict::held(held),
+            Ok(None) => verdict,
+            Err(_) if errors_pass => verdict,
+            Err(e) => Verdict::after(e, false),
+        },
+    }
+}
+
+fn check_push(
+    repo: &Repo,
+    applies: Result<Option<Applies>, BackendError>,
+    refs: &str,
+    remote: Option<&str>,
+) -> Verdict {
+    let head = OnceCell::new();
+    let exception = || {
+        let head: &String = head
+            .get_or_init(|| repo.head())
+            .as_ref()
+            .map_err(|e| BackendError::Internal(e.in_short()))?;
+        let PushPlan::Check { others } = plan_push(refs, head) else {
+            // It would not have been checked, so a mistake in the config must not hold it either.
+            return Ok(Some(format!("{NOT_HEAD_NOTE}\n")));
+        };
+        let alone = others.iter().all(|(_, sha)| sha == head);
+        Ok(alone.then(|| super::only_ci(repo)).flatten())
     };
-    // An annotated tag has its own id; when it names HEAD, its code is what gets checked.
-    let unchecked: Vec<String> = others
-        .into_iter()
-        .filter(|(_, sha)| repo.commit_of(sha).ok().flatten().as_ref() != Some(&head))
-        .map(|(name, _)| name)
-        .collect();
-    let mut response = check_head(&backend, mode, remote, refs)?;
-    if let Some(note) = others_note(&unchecked) {
-        response.stderr.insert_str(0, &format!("{note}\n"));
-    }
-    Ok(response)
+    may_push(applies, exception, |mode| {
+        let head = match head.get() {
+            Some(Ok(head)) => head,
+            _ => return Err("the commit that is pushed is not known".into()),
+        };
+        let mut verdict = check_head(mode, remote, refs)?;
+        if let PushPlan::Check { others } = plan_push(refs, head) {
+            // An annotated tag has its own id; when it names HEAD, its code is what gets checked.
+            let unchecked: Vec<String> = others
+                .into_iter()
+                .filter(|(_, sha)| repo.commit_of(sha).ok().flatten().as_ref() != Some(head))
+                .map(|(name, _)| name)
+                .collect();
+            if let Some(note) = others_note(&unchecked) {
+                verdict.text.insert_str(0, &format!("{note}\n"));
+            }
+        }
+        Ok(verdict)
+    })
 }
 
 /// A coding agent runs `git push` in a tool call that may end before the checks do. Run them in
@@ -594,7 +617,7 @@ fn within(patience: std::time::Duration, mode: Mode, refs: &str) -> Result<Optio
 }
 
 /// The answer to git when run `id` takes longer than the agent waits.
-fn goes_on(id: &str, mode: Mode) -> HookResponse {
+fn goes_on(id: &str, mode: Mode) -> Verdict {
     let wait = crate::background::how_to_wait(id);
     let held = mode == Mode::Block;
     let what = if held {
@@ -602,18 +625,18 @@ fn goes_on(id: &str, mode: Mode) -> HookResponse {
     } else {
         "and this push goes ahead before they are done"
     };
-    HookResponse {
-        exit_code: i32::from(held),
-        stderr: format!(
-            "preci: the checks take longer than your tool may wait, {what}. Run {id} goes on in the background. {wait}\n"
-        ),
-        ..HookResponse::pass()
+    let text = format!(
+        "preci: the checks take longer than your tool may wait, {what}. Run {id} goes on in the background. {wait}\n"
+    );
+    match held {
+        true => Verdict::held(text),
+        false => Verdict::goes(Goes::Decided, text),
     }
 }
 
 enum Within {
     Done(RunSummary),
-    GoesOn(HookResponse),
+    GoesOn(Verdict),
 }
 
 /// The saved result of run `id`. `None`: it left no report, so nothing is known.
@@ -663,20 +686,16 @@ fn saved(
 }
 
 /// Run the checks on HEAD and answer git.
-fn check_head(
-    backend: &CliBackend,
-    mode: Mode,
-    remote: Option<&str>,
-    refs: &str,
-) -> Result<HookResponse, String> {
+fn check_head(mode: Mode, remote: Option<&str>, refs: &str) -> Result<Verdict, BackendError> {
+    let backend = CliBackend;
     if mode == Mode::Async {
         let id = backend.start_detached_inner(None, remote)?;
-        return Ok(HookResponse {
-            stderr: format!(
+        return Ok(Verdict::goes(
+            Goes::Decided,
+            format!(
                 "preci: started the checks in the background (run {id}). See the result with `preci wait {id}`.\n"
             ),
-            ..HookResponse::pass()
-        });
+        ));
     }
     let early = match (from_the_agents_hook(), crate::background::patience_now()) {
         (Some(summary), _) => Some(Within::Done(summary)),
@@ -684,12 +703,12 @@ fn check_head(
         (None, None) => None,
     };
     let mut summary = match early {
-        Some(Within::GoesOn(response)) => return Ok(response),
+        Some(Within::GoesOn(verdict)) => return Ok(verdict),
         Some(Within::Done(summary)) => summary,
         None => backend.run_inner(None, Trigger::Push, OutputMode::Human, remote)?,
     };
     if summary.exit_code == 0
-        && let Some(left) = backend.left_out(None, &[])
+        && let Some(left) = backend.left_out(None, &[])?
     {
         summary.leave_out(left);
     }
@@ -708,16 +727,11 @@ fn check_head(
         if summary.warned {
             said.push_str(&summary.digest);
         }
-        return Ok(HookResponse {
-            stderr: said,
-            ..HookResponse::pass()
-        });
+        return Ok(Verdict::goes(Goes::Checked, said));
     }
-    Ok(HookResponse {
-        exit_code: i32::from(summary.holds(mode)),
-        stdout: String::new(),
-        stderr: summary.digest,
-        cause: None,
+    Ok(match summary.holds(mode) {
+        true => Verdict::held(summary.digest),
+        false => Verdict::goes(Goes::Checked, summary.digest),
     })
 }
 

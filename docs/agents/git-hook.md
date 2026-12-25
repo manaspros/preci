@@ -56,10 +56,13 @@ preci: pushing a commit other than HEAD — not checked (run preci run on it fir
 - A `.preci.yml` that preci cannot use blocks the push. The message names the file and what is wrong.
 - If git refuses the repo because another user owns it, the push is blocked with git's own command to
   trust the folder. With `mode: warn` or `async` the hook only warns.
-- If git can't say which checks count, for example because the default branch can't be read, the push is
-  blocked. The message has git's reason.
+- A push goes ahead only when preci knows why it may. If git can't answer, or preci itself breaks or runs
+  past 25 minutes, the push is blocked. preci tries an unreadable file once more before that. The message
+  has the reason and the next command.
+- With `mode: warn` or `async` in the `.preci.yml` of the default branch, such an error lets the push go. The
+  first thing the hook says is `nothing was checked`. A repo without a `.preci.yml` is the same.
 - A push from a bare repo has no files to check. The hook says so and lets it go.
-- If the `preci` binary is missing or preci itself fails, the push goes ahead with
+- If the `preci` binary is gone, the push goes ahead with
   `preci: internal error, not blocking (see preci doctor)`.
 - `git push --no-verify` skips the hook. That is how git works.
 
@@ -69,7 +72,8 @@ This holds for the hooks of Claude Code and Codex, too. With an `org:` block at 
 clean copy of the commit and the signed result goes to your server, which posts `preci/verified`.
 If the server can't be reached, the push goes ahead unverified and hosted CI runs. The same holds without a
 login. When this computer never had the policy and the repo has no checks of its own, the hook says
-`nothing was checked` and why. A saved policy that can't be read blocks the push. See the
+`nothing was checked` and why. A saved policy that can't be read, and can't be fetched again, blocks the
+push, also when the repo has checks of its own. See the
 [self-hosting guide](../getting-started/org-self-host.md).
 
 ## Other hook tools

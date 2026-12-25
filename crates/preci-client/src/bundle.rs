@@ -51,6 +51,9 @@ pub struct Current {
     /// With [`BundleState::None`]: nothing on this computer is wrong. It never had a policy, and
     /// there is no login, no answer from the server, or no policy there.
     pub never_had: bool,
+    /// With [`BundleState::None`]: a policy is saved on this computer, but it can't be used, and there
+    /// is no other one.
+    pub unreadable: bool,
 }
 
 /// The bundle for `org`. With `refresh`, the server is asked first.
@@ -78,6 +81,7 @@ fn none(why: impl Into<String>) -> Current {
         server_version: None,
         reached: false,
         never_had: false,
+        unreadable: false,
     }
 }
 
@@ -196,6 +200,7 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
     // Read, compare and write under one lock: another run may be saving a newer version.
     let locked = lock(&path);
     let (mut cache, damaged) = read_cache(&path);
+    let saved_before = damaged || cache.envelope.is_some();
     let never_had = not_from_there && !damaged && served.is_none() && cache.envelope.is_none();
     let mut fresh = None;
     if let Some(envelope) = served {
@@ -268,7 +273,7 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
             notes.retain(|n| *n != why);
             let why = match damaged {
                 true => format!(
-                    "the policy saved in {} can't be read, and there is no other one: {why}",
+                    "the org policy saved in {} can't be read, and preci could not get it from the server again: {why}",
                     path.display()
                 ),
                 false => why,
@@ -276,12 +281,14 @@ pub fn bundle_in(state: &Path, org: &OrgRef, refresh: bool) -> Current {
             BundleState::None(why)
         }
     };
+    let unreadable = saved_before && matches!(state, BundleState::None(_));
     Current {
         state,
         notes,
         server_version,
         reached,
         never_had,
+        unreadable,
     }
 }
 
