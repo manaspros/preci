@@ -133,6 +133,11 @@ const FOR_THE_NEXT_PUSH: Duration = Duration::from_secs(60 * 60);
 /// What a push would check now. `refs`: what git says about the push.
 pub(crate) fn key_of_push(repo: &Repo, refs: &str) -> Option<String> {
     let resolved = crate::resolve::resolve_for_push(repo).ok()?;
+    // The key is about the set that runs, which is the earlier one while newer checks wait.
+    let resolved = match crate::trust::admission(repo, &resolved).ok()? {
+        crate::trust::Admission::Earlier(earlier) => *earlier,
+        _ => resolved,
+    };
     let opts = PipelineOpts {
         trigger: Some(preci_core::config::Trigger::Push),
         approved: true,

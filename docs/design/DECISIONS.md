@@ -1337,7 +1337,7 @@
 - Problem: running the approved checks of the newest `.preci.yml` and leaving out the new ones let a changed, broken check pass for a new one in five ways.
 - Decision: nothing is mixed and no check is compared by name or command. While the repo's own checks on the default branch wait, the `.preci.yml` of an approved set runs as a whole. An approval and the first sight note the commit of the default branch.
 - Decision: of the sets that a person approved and the first one, the one whose commit is newest in that history counts, not the last approval in time. It holds when a set can't be read, when a commit isn't part of the default branch, when two sets don't lie on one line, after seven days of waiting, and for an org or shared checks.
-- Limit: a main version whose commands an earlier approval already covered is noted nowhere, so the set before it can be older than the last file that ran.
-- Limit: the seven days count from when this computer first saw something wait.
+- Decision: whenever nothing waits, the newest commit is noted as the approved set, so that rules that counted go on counting. The seven days count from when this computer first saw that change wait; a time in the future holds. A set without checks, one without its shared checks, and one beside an address that nobody agreed to hold the push. A person who approves on the newest commit drops the sets of other lines of history.
+- Limit: with the file of approvals deleted, a branch from before a check can push with the older baseline and the line that newer checks wait.
 - Exit test: `tests/e2e/local.rs`, the renamed check: `preci run` exits 1 and not 2, because the approved set runs and its shared `lint` fails. Part 3: the push after the merge of `add-audit` goes ahead instead of being held, `audit` does not run, the answer says that newer checks wait, and the commit gets no mark.
 - Affects: `trust.rs`, `resolve.rs`, `signoff/mod.rs`, `docs/concepts.md`.

@@ -219,7 +219,11 @@ earlier run as a whole and decide about the push:
 Nothing runs and the push is held when there is no such set: nothing was approved yet, the file of
 approvals can't be read, the commit of the set isn't part of the default branch, or two sets lie on
 different lines of its history. The same after seven days of waiting, and when shared checks or an
-org's policy wait. A set approved with an older preci says nothing about its commit, so approve once.
+org's policy wait, and also when the set has no checks, lacks its shared checks, or an address waits
+for a person. A set approved with an older preci says nothing about its commit, so approve once.
+
+Whenever nothing waits, the newest `.preci.yml` becomes that set. After the default branch was
+rewritten, one approval on its newest commit is enough.
 
 `preci verify` and an org's signed results need the newest checks, so they wait for the approval.
 `preci status` shows what waits, and `preci propose` says so when a change will ask for it.

@@ -523,6 +523,10 @@ pub(crate) fn resolve_at(repo: &Repo, commit: &str) -> Result<Option<Resolved>> 
         return Ok(None);
     }
     let mut main = Main::of(repo);
+    // Asked before that text stands in for what the checkout itself names.
+    if !home_of(repo, &main, Some(&text))?.held.is_empty() {
+        return Ok(None);
+    }
     main.now = Ok(Some(text.clone()));
     main.before = OnceCell::from(Ok(Some(text.clone())));
     resolve_from(repo, main, move |_| Some(text.clone())).map(Some)

@@ -1158,3 +1158,58 @@ fn a_required_shared_check_that_is_not_finished_in_time_holds_the_push() {
         assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
     }
 }
+
+/// An address that only the newest commit names stays held, also when the set approved earlier is
+/// the one of that commit.
+#[cfg(debug_assertions)]
+#[test]
+fn the_set_approved_earlier_does_not_name_an_address_for_the_checkout() {
+    let lint = checks(&[("lint", 0)]);
+    let w = World::new(&lint, &[("org.yml", &org_yml(""))]);
+    let start = git(&w.app(), &["rev-parse", "HEAD"]);
+    let named = format!("shared: acme/ci\n{lint}");
+    w.write(".preci.yml", &named);
+    w.commit_on_main();
+    let first = git(&w.app(), &["rev-parse", "HEAD"]);
+    git(&w.app(), &["reset", "-q", "--hard", &start]);
+    let trace = w.path("trace");
+    let run = |args: &[&str]| {
+        let mut cmd = w.preci();
+        cmd.args(args).env("GIT_TRACE", &trace).output().unwrap()
+    };
+    // Records what that commit has, which is `lint` alone.
+    run(&["run", "--agent"]);
+    git(&w.app(), &["reset", "-q", "--hard", &first]);
+    let new = check("new", 0).replace("\"--exit\"", "\"--say\", \"new\", \"--exit\"");
+    w.write(".preci.yml", &format!("{named}{new}"));
+    w.commit_on_main();
+    git(&w.app(), &["reset", "-q", "--hard", &start]);
+    w.commit_on_a_branch();
+    for out in [run(&["run", "--agent"]), w.agent_push(), w.git_push()] {
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("acme/ci"), "{}", text(&out));
+    }
+    let traced = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!traced.contains("acme/ci"), "{traced}");
+    assert!(!w.path("config/preci/shared").exists());
+    assert!(w.approved().contains("acme/ci"));
+}
+
+/// The set approved earlier is not run without its shared checks.
+#[test]
+fn an_earlier_set_without_its_shared_checks_holds_the_push() {
+    let lint = checks(&[("lint", 0)]);
+    let own = format!("shared: acme/ci\n{lint}");
+    let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("unit", 1)])))]);
+    w.approved();
+    w.run();
+    let new = check("new", 0).replace("\"--exit\"", "\"--say\", \"new\", \"--exit\"");
+    w.write(".preci.yml", &format!("{own}{new}"));
+    w.commit_on_main();
+    w.commit_on_a_branch();
+    fs::remove_dir_all(w.path("config/preci/shared")).unwrap();
+    w.offline();
+    for out in [w.agent_push(), w.git_push()] {
+        assert!(!out.status.success(), "{}", text(&out));
+    }
+}

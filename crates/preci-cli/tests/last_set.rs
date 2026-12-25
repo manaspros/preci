@@ -172,10 +172,14 @@ impl World {
     }
 
     fn tip(&self) -> String {
+        self.rev("refs/remotes/origin/main")
+    }
+
+    fn rev(&self, name: &str) -> String {
         let out = sandboxed("git")
             .arg("-C")
             .arg(self.path())
-            .args(["rev-parse", "refs/remotes/origin/main"])
+            .args(["rev-parse", name])
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -364,7 +368,16 @@ fn sets_from_two_lines_of_history_hold_the_push() {
     );
     w.git(&["commit", "-q", "-am", "two"]);
     w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let (path, before) = w.trust();
     w.approve();
+    // An approval on the newest main drops the other line: put it back, as an older preci left it.
+    let (_, mut file) = w.trust();
+    for (key, sets) in before["repos"].as_object().unwrap() {
+        for (hash, entry) in sets.as_object().unwrap() {
+            file["repos"][key][hash] = entry.clone();
+        }
+    }
+    std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
     w.git(&["merge", "-q", "-s", "ours", "-m", "both", &one]);
     w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     w.merged(&(check("lint", 0, "") + &unseen("three")));
@@ -382,4 +395,158 @@ fn a_run_of_the_approved_set_earns_no_mark() {
         assert!(!out.status.success(), "{args:?}: {}", text(&out));
         assert!(text(&out).contains("approv"), "{args:?}: {}", text(&out));
     }
+}
+
+impl World {
+    /// The commit that the approval of the set with this many commands names.
+    fn commit_of_set(&self, commands: usize) -> String {
+        let (_, file) = self.trust();
+        let sets = file["repos"].as_object().unwrap().values();
+        let mut entries = sets.flat_map(|sets| sets.as_object().unwrap().values());
+        let entry = entries.find(|e| e["commands"].as_array().unwrap().len() == commands);
+        entry.unwrap()["commit"].as_str().unwrap().to_string()
+    }
+
+    /// The checkout goes back to `commit`, with work of its own.
+    fn work_on(&self, commit: &str) {
+        self.git(&["checkout", "-q", "-B", "work", commit]);
+        self.write("work.txt", "older");
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "older work"]);
+    }
+
+    fn set_waiting_since(&self, to: impl Fn(i64) -> i64) {
+        let (path, mut file) = self.trust();
+        for since in file["waiting_since"].as_object_mut().unwrap().values_mut() {
+            *since = json!(to(since.as_i64().unwrap()));
+        }
+        std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_set_without_checks_is_no_set() {
+    let w = World {
+        dir: tempfile::tempdir().unwrap(),
+        _config: tempfile::tempdir().unwrap(),
+    };
+    w.git(&["init", "-q", "-b", "main"]);
+    w.git(&["config", "core.autocrlf", "false"]);
+    w.git(&["remote", "add", "origin", "https://github.com/acme/app"]);
+    w.merged_file("version: 1\nguard: block\n");
+    let start = w.tip();
+    w.merged(&check("unit", 7, ""));
+    w.work_on(&start);
+    w.holds();
+    w.holds();
+}
+
+#[test]
+fn rules_that_counted_go_on_counting_while_a_new_check_waits() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, ", paths: [\"nothing/**\"]")));
+    w.approve();
+    // The same commands, and now `unit` is about every file.
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, "")));
+    let out = w.hook("pre-tool-use");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, "") + &unseen("new")));
+    w.holds();
+    assert_eq!(w.ran(), ["lint", "unit"]);
+}
+
+#[test]
+fn an_approval_moves_a_set_forward_also_when_its_entry_cannot_be_read() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, ", paths: [\"nothing/**\"]")));
+    w.approve();
+    w.edit_approvals(|entry| entry["how"] = json!("a_newer_way"));
+    w.merged(&(check("lint", 0, "") + &check("unit", 1, "")));
+    w.approve();
+    assert_eq!(w.commit_of_set(2), w.tip());
+}
+
+#[test]
+fn a_time_in_the_future_holds_the_push() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &unseen("new")));
+    w.goes();
+    w.set_waiting_since(|since| since + 400 * 24 * 60 * 60);
+    w.holds();
+}
+
+#[test]
+fn the_seven_days_start_again_after_nothing_waited() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &unseen("new")));
+    w.goes();
+    w.set_waiting_since(|since| since - 30 * 24 * 60 * 60);
+    w.merged(&check("lint", 0, ""));
+    w.goes();
+    w.merged(&(check("lint", 0, "") + &unseen("other")));
+    w.goes();
+}
+
+#[test]
+fn an_approval_on_a_rewritten_default_branch_is_the_one_set() {
+    let w = World::new();
+    w.merged(&(check("lint", 0, "") + &unseen("one")));
+    w.approve();
+    w.git(&["checkout", "-q", "--orphan", "other"]);
+    w.write(
+        ".preci.yml",
+        &format!("version: 1\nchecks:\n{}", unseen("two")),
+    );
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-q", "-m", "rewritten"]);
+    w.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    w.git(&["checkout", "-q", "-B", "work"]);
+    w.approve();
+    w.merged(&(unseen("two") + &unseen("three")));
+    w.goes();
+    assert_eq!(w.ran(), ["two"]);
+}
+
+/// The first push outlasts the agent's patience and runs on. After the approval, its result is not
+/// the answer for the next one: it ran the earlier set.
+#[test]
+fn a_run_of_the_earlier_set_is_not_taken_for_the_approved_one() {
+    let w = World::new();
+    let slow = check("lint", 0, "").replace("\"--exit\"", "\"--sleep-ms\", \"8000\", \"--exit\"");
+    w.merged(&slow);
+    w.approve();
+    w.merged(&(slow.clone() + &check("new", 7, "")));
+    let head = w.rev("HEAD");
+    let push = || {
+        let mut cmd = w.preci();
+        cmd.args(["hook", "git", "pre-push", "origin", "x"])
+            .env("CLAUDECODE", "1")
+            .env("PRECI_AGENT_TIMEOUT", "4s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let refs = format!(
+            "refs/heads/work {head} refs/heads/work {}\n",
+            "0".repeat(40)
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(refs.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = push();
+    assert!(
+        text(&out).contains("goes on in the background"),
+        "{}",
+        text(&out)
+    );
+    w.agent(&["wait"]);
+    w.approve();
+    let out = push();
+    // Either it says that the new check failed, or it runs on and holds the push.
+    assert!(!out.status.success(), "{}", text(&out));
 }

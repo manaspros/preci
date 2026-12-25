@@ -565,7 +565,14 @@ fn resolve_as(
     how: impl Fn(&Repo) -> anyhow::Result<Resolved>,
 ) -> Result<Resolved, BackendError> {
     let resolved = how(repo).and_then(|r| match crate::trust::admit(repo, &r)? {
-        Admission::Nothing(waiting) => Err(Blocked(waiting.message()).into()),
+        Admission::Nothing(waiting) => {
+            let mut message = waiting.message();
+            for line in &r.addresses {
+                message.push('\n');
+                message.push_str(line);
+            }
+            Err(Blocked(message).into())
+        }
         Admission::Earlier(earlier) => Ok(*earlier),
         Admission::All => Ok(r),
     });

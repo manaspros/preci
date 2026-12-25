@@ -649,7 +649,71 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>
             Standing::Approved | Standing::FirstSight => {}
         }
     }
+    if waiting.sets.is_empty() && about_to_run && r.org.is_none() {
+        // Without a place to write, the set stays the one from before.
+        let _ = note_approved(repo, r);
+    }
     Ok((!waiting.sets.is_empty()).then_some(waiting))
+}
+
+/// Nothing waits. So what the default branch has now counts, and is the set that stands in for
+/// later changes, which needs no yes; a set only moves forward. The seven days of the next change
+/// that waits start over.
+fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
+    let path = trust_file()?;
+    let key = repo_key(repo);
+    // A file that isn't the one of the newest commit says nothing about that commit.
+    let own = r
+        .sources
+        .iter()
+        .find(|s| s.shared.is_none() && matches!(s.own, Own::AtFirst(_)))
+        .filter(|_| r.broken.is_none());
+    let note = own.zip(crate::resolve::main_commits(repo).0);
+    let noted = |file: &TrustFile| {
+        let Some((source, commit)) = &note else {
+            return true;
+        };
+        let sets = file.repos.get(&key);
+        sets.is_none_or(|sets| {
+            let set = sets.get(&canonical_hash(&source.commands));
+            set.is_some_and(|set| set["commit"].as_str() == Some(commit))
+        })
+    };
+    match read_json::<TrustFile>(&path) {
+        Saved::Found(file) if file.waiting_since.contains_key(&key) || !noted(&file) => {}
+        _ => return Ok(()),
+    }
+    let _lock = lock(&path)?;
+    let Saved::Found(mut file) = read_json::<TrustFile>(&path) else {
+        return Ok(());
+    };
+    file.waiting_since.remove(&key);
+    if !noted(&file)
+        && let Some((source, commit)) = &note
+        && let Some(sets) = file.repos.get_mut(&key)
+        && newest(repo, sets).is_some_and(|last| crate::resolve::contains(repo, commit, &last))
+    {
+        let hash = canonical_hash(&source.commands);
+        let before = sets.get(&hash).cloned();
+        let before = before.and_then(|set| serde_json::from_value::<Entry>(set).ok());
+        let entry = Entry {
+            commands: source.commands.clone(),
+            how: before.map_or(How::Baseline, |set| set.how),
+            at: now_text(),
+            commit: Some(commit.clone()),
+        };
+        sets.insert(hash, serde_json::to_value(entry)?);
+    }
+    Ok(preci_core::atomic::write(
+        &path,
+        serde_json::to_vec_pretty(&file)?,
+    )?)
+}
+
+fn now_text() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }
 
 /// What may run while something waits for a person.
@@ -704,6 +768,10 @@ fn earlier(
     if r.org.is_some() || waiting.sets.iter().any(|set| set.shared.is_some()) {
         return Ok(None);
     }
+    // An address that nobody agreed to: nothing goes on without what it names.
+    if !crate::resolve::held_addresses(repo)?.is_empty() {
+        return Ok(None);
+    }
     let path = trust_file()?;
     let Saved::Found(file) = read_json::<TrustFile>(&path) else {
         return Ok(None);
@@ -714,7 +782,8 @@ fn earlier(
     };
     let now = crate::shared::now();
     match file.waiting_since.get(&key) {
-        Some(since) if now - since >= EARLIER_FOR => return Ok(None),
+        // Also a time that is still to come: nobody knows how long this has waited.
+        Some(&since) if since > now || now - since >= EARLIER_FOR => return Ok(None),
         Some(_) => {}
         // Without a place to write, the seven days start again the next time.
         None if about_to_run => {
@@ -725,11 +794,21 @@ fn earlier(
     let Some(mut earlier) = crate::resolve::resolve_at(repo, &commit)? else {
         return Ok(None);
     };
+    // A set without checks would let everything through, and one that lacks its shared checks some.
+    if earlier.config.checks.is_empty() || earlier.shared_missing.is_some() {
+        return Ok(None);
+    }
     // Shared checks count as they are now, and they may wait themselves.
     if pending(repo, &earlier)?.is_some() {
         return Ok(None);
     }
     earlier.held_back(repo, &r.config);
+    // What the newer file says about addresses is still true.
+    for line in &r.addresses {
+        if !earlier.addresses.contains(line) {
+            earlier.addresses.push(line.clone());
+        }
+    }
     Ok(Some(earlier))
 }
 
@@ -840,14 +919,24 @@ pub(crate) fn record(
     if how == How::Baseline && !sets.is_empty() {
         return Ok(());
     }
-    let at = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
+    // A person on the newest commit decides which line of history counts.
+    if how == How::Person
+        && let Some(new) = &commit
+        && shared.is_none()
+        && crate::resolve::main_commits(repo).0.as_ref() == Some(new)
+    {
+        sets.retain(|_, set| {
+            set["commit"].as_str().is_none_or(|c| {
+                crate::resolve::contains(repo, new, c) || crate::resolve::contains(repo, c, new)
+            })
+        });
+    }
+    let at = now_text();
     let hash = canonical_hash(&commands);
     // Approving the same commands while an older commit is what is known doesn't move the set back.
     let before = sets.get(&hash).and_then(|v| v["commit"].as_str());
     let commit = match (before, commit) {
-        (Some(before), Some(new)) if crate::resolve::contains(repo, &new, before) => {
+        (Some(before), Some(new)) if crate::resolve::contains(repo, before, &new) => {
             Some(before.to_string())
         }
         (_, new) => new,
