@@ -215,7 +215,7 @@ fn is_real(program: &str) -> bool {
         }
     };
     installed
-        .held_output(Input::Nothing)
+        .held_output(preci_core::proc::Input::Nothing)
         .is_ok_and(|o| o.status.success())
 }
 
