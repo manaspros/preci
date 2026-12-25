@@ -1297,6 +1297,7 @@
 - Problem: checks run at the same time in one folder. A test tool can write a file beside its config for a few milliseconds; a linter lists it, fails to open it, and is red for nothing.
 - Decision: a check runs once more, alone, when it failed, another check of the run ran at the same time, and every file that its output calls missing is inside the repo, not there now and not known to git. That result counts, and the answer says so in one line.
 - Decision: only for lint and format checks, and never for a failed test or a finding with a place of its own. No tool is named in the code.
+- Decision: a pass of the run alone is not saved for the next run, like a pass of a second try for memory.
 - Decision: one second try for one check. A check that ran again for memory is not run again for this, and `rerun_failed` adds none after this.
 - Limit: a file missing outside the repo, or in a folder that is missing too, stays a failure.
 - Affects: `preci_runner::RunOptions::vanished`, `preci-cli/src/gone.rs`, `Repo::knows`.

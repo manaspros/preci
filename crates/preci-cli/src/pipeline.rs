@@ -807,7 +807,11 @@ impl Ctx<'_> {
                 }
                 progress.hear(&e);
                 if let RunEvent::Finished(done) = &e {
-                    if done.status == CheckStatus::Passed && !retried(done.resources.as_deref()) {
+                    // A run alone for a missing file is a second try, too.
+                    if done.status == CheckStatus::Passed
+                        && done.alone_for.is_none()
+                        && !retried(done.resources.as_deref())
+                    {
                         passes.add(&done.name);
                     }
                     let _ = tell.send(Some(done.clone()));
@@ -968,6 +972,7 @@ impl Ctx<'_> {
         for entry in &ran {
             if entry.clean_pass
                 && !retried(entry.resources.as_ref())
+                && entry.exec.alone_for.is_none()
                 && self.opts.at.is_none()
                 && let Some(hash) = hashes.get(&entry.name)
                 && let Some(now) = &after

@@ -80,9 +80,12 @@ fn repo_of(
 
 /// The report of `preci run`.
 fn run(fx: &FixtureRepo) -> Value {
+    run_with(fx, &["run", "--all", "--json"])
+}
+
+fn run_with(fx: &FixtureRepo, args: &[&str]) -> Value {
     let mut cmd = preci_testkit::preci_command();
-    cmd.args(["run", "--all", "--json"])
-        .current_dir(fx.dir.path());
+    cmd.args(args).current_dir(fx.dir.path());
     let out = cmd.output().unwrap();
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
 }
@@ -192,5 +195,24 @@ fn rerun_failed_adds_no_third_run() {
         lint(&fx, &report),
         (json!("failed").to_string(), 2),
         "{report}"
+    );
+}
+
+/// Like a second try for lack of memory: the first one can have failed for a reason of its own.
+#[test]
+fn a_pass_of_the_run_alone_is_not_kept_for_the_next_run() {
+    let fx = repo(GONE, false, true);
+    fx.write("new.mjs", "export default 1\n");
+    let first = run_with(&fx, &["run", "--json"]);
+    assert_eq!(
+        lint(&fx, &first),
+        (json!("passed").to_string(), 2),
+        "{first}"
+    );
+    let second = run_with(&fx, &["run", "--json"]);
+    assert_eq!(
+        lint(&fx, &second),
+        (json!("passed").to_string(), 3),
+        "{second}"
     );
 }
