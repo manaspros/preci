@@ -683,3 +683,116 @@ fn a_timeout_names_the_test_program_that_was_running() {
     assert!(!shown.contains(" ... ok"), "{shown}");
     assert!(!shown.contains("test result"), "{shown}");
 }
+
+/// `log` of a test check that the time limit ended.
+fn timed_out(text: &str, root: &Path) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::write(&log, text).unwrap();
+    let mut ran = check(CheckKind::Test, &log, None, &root.to_string_lossy());
+    ran.status = CheckStatus::TimedOut;
+    ran.duration_ms = 4_000;
+    render_agent_with_logs(&run(vec![ran]))
+}
+
+const KILLED: &str = "preci: killed after the 4s timeout.\n";
+
+/// Only cargo's own line says which test program was running.
+#[test]
+fn a_line_that_only_looks_like_cargo_drops_nothing() {
+    let vitest = " FAIL  tests/pay.test.js > pay > charges once\nAssertionError: expected 2 to be 1\n ❯ tests/pay.test.js:9:5\n\nRunning e2e suite (chromium)\nstill waiting\n";
+    let shown = timed_out(&format!("{vitest}{KILLED}"), Path::new("/none"));
+    says(&shown, &["charges once", "tests/pay.test.js:9"]);
+    assert!(!shown.contains("in e2e suite"), "{shown}");
+
+    let seed =
+        "Error: database seed failed: connection refused\n\nRunning migration (step 1 of 3)\n";
+    let shown = timed_out(&format!("{seed}{KILLED}"), Path::new("/none"));
+    says(&shown, &["database seed failed"]);
+    assert!(!shown.contains("in migration"), "{shown}");
+}
+
+/// Also behind a line that is cargo's: what failed or says error stays, and the rest is counted.
+#[test]
+fn a_timeout_never_drops_a_failure_or_an_error() {
+    let cargo = "     Running tests\\slow.rs (target\\debug\\deps\\slow-0123456789abcdef.exe)\ntest quick ... ok\nstill waiting\n";
+    let failed = " FAIL  tests/pay.test.js > pay > charges once\nAssertionError: expected 2 to be 1\n ❯ tests/pay.test.js:9:5\n\n";
+    let shown = timed_out(&format!("{failed}{cargo}{KILLED}"), Path::new("/none"));
+    says(&shown, &["charges once", "tests/pay.test.js:9"]);
+
+    let before = "some step\nanother step\nError: database seed failed\n";
+    let shown = timed_out(&format!("{before}{cargo}{KILLED}"), Path::new("/none"));
+    says(
+        &shown,
+        &["in tests/slow.rs", "database seed failed", "lines left out"],
+    );
+}
+
+/// npm's reason is the only one there is.
+#[test]
+fn what_npm_says_is_shown_when_nothing_else_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let text = "/work/x/src/a.js\n  1:7  warning  'a' is defined but never used  no-unused-vars\n\n✖ 1 problem (0 errors, 1 warning)\n\nnpm error Missing script: \"lic\"\n";
+    std::fs::write(&log, text).unwrap();
+    let report = run(vec![check(CheckKind::Lint, &log, None, "/work/x")]);
+    says(
+        &render_agent_with_logs(&report),
+        &["Missing script", "only warnings"],
+    );
+}
+
+#[test]
+fn a_line_above_the_warnings_is_not_lost_behind_many_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    let after: String = (1..=20).map(|n| format!("step {n} done\n")).collect();
+    let text = format!(
+        "GPL license found in foo\n\n/work/x/src/a.js\n  1:7  warning  'a' is defined but never used  no-unused-vars\n\n✖ 1 problem (0 errors, 1 warning)\n\n{after}"
+    );
+    std::fs::write(&log, text).unwrap();
+    let report = run(vec![check(CheckKind::Lint, &log, None, "/work/x")]);
+    let shown = render_agent_with_logs(&report);
+    says(&shown, &["GPL license found in foo", "--lines 1-"]);
+}
+
+#[test]
+fn control_codes_are_removed_from_a_name_and_a_file_from_a_stack() {
+    let xml = "<testsuites><testsuite name=\"s\"><testcase classname=\"c\" name=\"#x1B[1madds#x1B[22m\"><failure message=\"boom\">at #x1B[2ma.test.js:3:1#x1B[22m</failure></testcase></testsuite></testsuites>";
+    let input = ParseInput {
+        check: "check",
+        kind: CheckKind::Test,
+        report: Some((&ReportFormat::Junit, xml.as_bytes())),
+        parser: None,
+        log: Path::new("none"),
+    };
+    let found = parse_in(&input, None).failures;
+    let all = format!("{:?} {:?}", found[0].test_id, found[0].file);
+    assert!(!all.contains("x1B") && all.contains("a.test.js"), "{all}");
+}
+
+#[test]
+fn a_passed_json_file_in_the_output_is_no_header() {
+    let log = " FAIL  web/a.test.js\n  ● shop › adds\n\n    boom\n\nPASS config.json\n\n  ● shop › reads\n\n    boom\n\nTests:       2 failed, 2 total\n";
+    let found = read_text(CheckKind::Test, log, Path::new("/none"));
+    assert!(
+        found
+            .iter()
+            .all(|f| f.file.as_deref() != Some("config.json")),
+        "{found:?}"
+    );
+}
+
+/// Two commands in one check, and a panic whose message stands below the place.
+#[test]
+fn a_message_below_the_place_of_a_panic_is_shown() {
+    let shown = answer(CheckKind::Test, "cargo/docs-failed.log", None, "/none");
+    says(
+        &shown,
+        &[
+            "docs_commands_exist",
+            "xtask/src/commands.rs:675",
+            "CONTRIBUTING.md:34",
+        ],
+    );
+}

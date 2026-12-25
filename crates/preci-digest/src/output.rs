@@ -70,6 +70,21 @@ pub(crate) struct Running {
 /// So much of the end of a log is read for the programs that cargo ran.
 const PROGRAMS_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The program in cargo's own line before it runs one: `Running tests/a.rs
+/// (target/debug/deps/a-0123456789abcdef)` or `Doc-tests a`. Other tools print `Running` as well.
+fn test_program(line: &str) -> Option<String> {
+    static RUNS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^Running (.+?) \((?:[^()]*[/\\])?target[/\\](?:[^()]*[/\\])?deps[/\\]",
+            r"[^/\\()]+-[0-9a-f]{16}(?:\.exe)?\)$|^(Doc-tests [\w-]+)$"
+        ))
+        .expect("cargo pattern")
+    });
+    let found = RUNS.captures(line)?;
+    let program = found.get(1).or_else(|| found.get(2))?.as_str();
+    Some(program.replace('\\', "/"))
+}
+
 /// Which test program cargo was running at the end of `log`, when it said no result for it.
 pub(crate) fn still_running(log: &Path) -> Option<Running> {
     let mut file = File::open(log).ok()?;
@@ -92,11 +107,7 @@ pub(crate) fn still_running(log: &Path) -> Option<Running> {
     for (at, raw) in lines.into_iter().enumerate() {
         let line = clean_line(raw);
         let line = line.trim();
-        let program = line
-            .strip_prefix("Running ")
-            .and_then(|rest| rest.split_once(" (").map(|(name, _)| name))
-            .map(|name| name.replace('\\', "/"))
-            .or_else(|| line.starts_with("Doc-tests ").then(|| line.to_string()));
+        let program = test_program(line);
         if let Some(program) = program {
             passed += usize::from(ok);
             (ok, ended) = (false, false);

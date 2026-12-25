@@ -71,7 +71,7 @@ pub(crate) fn harmless(word: &str) -> bool {
 }
 
 /// A pattern for `name` in harmless signs. It can match more tests than this one.
-pub(crate) fn loose(name: &str) -> Option<String> {
+fn loose(name: &str) -> Option<String> {
     // `.` matches no line end.
     if name.contains(char::is_control) {
         return None;

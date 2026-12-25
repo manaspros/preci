@@ -69,7 +69,9 @@ fn path_of<'a>(cx: &Cx, line: &'a str, looks: &mut usize) -> Option<&'a str> {
 }
 
 fn is_header(line: &str) -> bool {
-    (has_word(line, "FAIL") || has_word(line, "PASS")) && HEADER.is_match(line)
+    // No test is a `.json` file: `PASS config.json` is what a test printed.
+    let test = !line.trim_end().ends_with(".json");
+    (has_word(line, "FAIL") || has_word(line, "PASS")) && test && HEADER.is_match(line)
 }
 
 /// `Tests:  3 failed, 40 passed, 43 total` and `Tests  3 failed | 40 passed (43)`.

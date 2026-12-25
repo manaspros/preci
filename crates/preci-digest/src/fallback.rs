@@ -43,6 +43,11 @@ fn error_words(text: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Whether `line` looks like an error.
+pub(crate) fn says_error(line: &str) -> bool {
+    error_words(line.as_bytes()).next().is_some()
+}
+
 /// CSI sequences (colors, cursor moves), OSC sequences (titles, hyperlinks) and two-byte escapes. Also
 /// in the `#x1B` spelling that pytest's JUnit writer leaves, because XML can't hold the character.
 pub(crate) static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -189,10 +194,12 @@ fn extract(check: &str, kind: CheckKind, log: &Path) -> std::io::Result<Vec<Fail
 static ABOUT_WARNINGS: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(concat!(
         r"^\s*(?:\S )?\d+ problems? \(0 errors,|potentially fixable|^Checked \d+ files?",
-        r"|^Found \d+ (?:warnings?|infos?)|^npm (?:error|ERR!)|ELIFECYCLE|^> "
+        r"|^Found \d+ (?:warnings?|infos?)|ELIFECYCLE|^> "
     ))
     .expect("warnings pattern")
 });
+static NPM_SAYS: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^npm (?:error|ERR!)").expect("npm pattern"));
 
 /// What else a check printed in a run in which preci read only warnings. They may not be why it
 /// failed: a second command can have said why, above them or below.
@@ -219,16 +226,28 @@ pub(crate) fn beside(check: &str, kind: CheckKind, log: &str, read: &[Failure]) 
         .filter(|&i| !covered[i] && !lines[i].trim().is_empty())
         .filter(|&i| !heads_a_file(i) && !ABOUT_WARNINGS.is_match(lines[i]))
         .collect();
-    let looks = |i: &usize| error_words(lines[*i].as_bytes()).next().is_some();
-    // Those that look like errors, then the last ones.
-    let mut picked: Vec<usize> = rest
-        .iter()
-        .rev()
-        .copied()
-        .filter(looks)
-        .take(MOST)
-        .collect();
-    for &i in rest.iter().rev() {
+    let looks = |i: &usize| says_error(lines[*i]);
+    let (npm, rest): (Vec<usize>, Vec<usize>) =
+        rest.into_iter().partition(|&i| NPM_SAYS.is_match(lines[i]));
+    // What npm says about a script that failed is left out only when something else says why.
+    let npm: Vec<usize> = match rest.iter().any(looks) {
+        true => Vec::new(),
+        false => npm.into_iter().take(MOST / 2).collect(),
+    };
+    let warned = covered.iter().position(|c| *c).unwrap_or(0);
+    // Those that look like errors, npm's, those above the warnings, then the last ones.
+    let by_weight = (rest.iter().rev().copied().filter(looks))
+        .chain(npm)
+        .chain(
+            rest.iter()
+                .rev()
+                .copied()
+                .filter(|&i| i < warned)
+                .take(MOST / 2),
+        )
+        .chain(rest.iter().rev().copied());
+    let mut picked: Vec<usize> = Vec::new();
+    for i in by_weight {
         if picked.len() >= MOST {
             break;
         }

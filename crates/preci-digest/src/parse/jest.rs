@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Cx, Report, TestRun, strip_error_prefix, to_u32};
+use super::{Cx, Report, TestRun, strip_error_prefix, to_u32, uncoded};
 
 /// `file.ts:LINE:COL` in a stack frame.
 static FRAME: LazyLock<Regex> = LazyLock::new(|| {
@@ -82,7 +82,7 @@ fn test_name(a: &Value) -> String {
         .map(|xs| xs.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     parts.push(title);
-    parts.join(" › ")
+    uncoded(&parts.join(" › ")).into_owned()
 }
 
 fn assertion_failure(cx: &Cx, suite_file: Option<&str>, a: &Value) -> preci_core::report::Failure {
@@ -93,7 +93,7 @@ fn assertion_failure(cx: &Cx, suite_file: Option<&str>, a: &Value) -> preci_core
         .and_then(Value::as_array)
         .map(|xs| xs.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let first = messages.first().copied().unwrap_or("");
+    let first = &*uncoded(messages.first().copied().unwrap_or(""));
     let message = strip_error_prefix(first.trim_start());
 
     // The stack frame inside the test file is the precise line; the declared location is the

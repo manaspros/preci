@@ -30,7 +30,7 @@ use preci_core::report::{
 use crate::budget::{MAX_CHARS, clip, clip_middle};
 use crate::command;
 use crate::facts::facts;
-use crate::fallback::{is_unread, window_of};
+use crate::fallback::{is_unread, says_error, window_of};
 use crate::output::{self, Output};
 
 const MAX_GUARD_FLAGS: usize = 3;
@@ -259,13 +259,28 @@ impl Quote {
         let timed_out = c.status == CheckStatus::TimedOut;
         let mut late = String::new();
         if let Some(running) = output::still_running(&c.log_path).filter(|_| timed_out) {
-            // What passed says nothing about where it hangs.
-            lines.retain(|(n, l)| *n >= running.line && !l.ends_with(" ... ok"));
+            // What passed says nothing about where it hangs. What failed or says error stays.
+            let failed: Vec<(u64, u64)> = open_failures(c)
+                .filter(|f| !is_unread(f))
+                .filter_map(|f| f.log_lines)
+                .collect();
+            let before = lines.len();
+            lines.retain(|(n, l)| {
+                let passed = l.starts_with("test ") && l.ends_with(" ... ok")
+                    || l.starts_with("test result: ok.");
+                failed.iter().any(|(from, to)| (from..=to).contains(&n))
+                    || !passed && (*n >= running.line || says_error(l))
+            });
+            let left_out = before - lines.len();
             let program = clip_path(&running.program, MAX_PATH_CHARS);
             late = format!(" after {} in {program}", about(c.duration_ms));
             if running.passed > 0 {
                 let programs = count_of(running.passed, "test program");
                 late.push_str(&format!(", {programs} passed before"));
+            }
+            if left_out > 0 {
+                let what = count_of(left_out, "line");
+                late.push_str(&format!(", {what} left out"));
             }
         }
         let count = lines.len();

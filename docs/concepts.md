@@ -202,8 +202,9 @@ shows the end of the output.
   command of a tool that can pick them: vitest, jest, mocha, `node --test`, pytest, unittest,
   `go test` or `cargo test`. Otherwise the whole check runs again, also when the tool didn't find one
   of the tests, with `shell: true`, or when a name or path has characters that a shell could take for
-  a command. A check that passes on the second try says so, and nothing of it is `NEW`. A test
-  that has failed in three runs on the same files, and never passed, is not tried again.
+  a command. With vitest, jest, mocha and `node --test`, one such name is still picked by its
+  words. A check that passes on the second try says so, and nothing of it is `NEW`. A test that
+  has failed in three runs on the same files, and never passed, is not tried again.
   [What that means for the push](guides/flaky-tests.md)
 
 `could not start` means a program the check needs is not installed, or its folder does not exist.

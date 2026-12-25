@@ -6,7 +6,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use regex::Regex;
 
-use super::{Cx, Report, TestRun, to_u32};
+use super::{Cx, Report, TestRun, to_u32, uncoded};
 
 /// `path/to/file.ext:LINE` anywhere in a failure body (stack frames, pytest's location line).
 static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -188,9 +188,11 @@ fn attr(e: &BytesStart<'_>, key: &str) -> Option<String> {
 
 fn read_case(e: &BytesStart<'_>) -> Case {
     Case {
-        classname: attr(e, "classname").unwrap_or_default(),
-        name: attr(e, "name").unwrap_or_default(),
-        file: attr(e, "file").filter(|f| !f.is_empty()),
+        classname: uncoded(&attr(e, "classname").unwrap_or_default()).into_owned(),
+        name: uncoded(&attr(e, "name").unwrap_or_default()).into_owned(),
+        file: attr(e, "file")
+            .map(|f| uncoded(&f).into_owned())
+            .filter(|f| !f.is_empty()),
         line: attr(e, "line").and_then(|l| l.parse().ok()),
         // googletest lists a test that it left out like one that passed.
         skipped: ["status", "result"].iter().any(|key| {
@@ -221,6 +223,8 @@ fn test_run(cx: &Cx, c: &Case, failed: Option<String>) -> TestRun {
 
 fn build_failure(cx: &Cx, c: &Case) -> Option<preci_core::report::Failure> {
     let (message_attr, body) = c.failure.as_ref()?;
+    // A stack has colour codes in front of its files.
+    let body = &*uncoded(body);
 
     // File and line: explicit attributes win, then the first `file:line` in the body, then a
     // path-like classname (vitest puts the file there).
@@ -249,9 +253,9 @@ fn build_failure(cx: &Cx, c: &Case) -> Option<preci_core::report::Failure> {
 
     let has_message = !message_attr.trim().is_empty();
     let (raw_message, extra) = if has_message {
-        (message_attr.as_str(), Some(body.as_str()))
+        (message_attr.as_str(), Some(body))
     } else {
-        (body.as_str(), None)
+        (body, None)
     };
     Some(cx.failure(
         Some(test_id),
