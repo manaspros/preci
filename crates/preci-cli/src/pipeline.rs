@@ -358,6 +358,8 @@ struct Ran {
     tests_run: Option<u32>,
     /// Why the report that a config names was not read.
     uncounted: Option<String>,
+    /// That report, from the repo's root, when the check did not write it.
+    unwritten: Option<String>,
     not_started: Option<NotStarted>,
     structured: bool,
     /// Passed on the first try, so its result may be cached.
@@ -379,6 +381,7 @@ impl Ran {
             failures: Vec::new(),
             tests_run: None,
             uncounted: None,
+            unwritten: None,
             not_started: None,
             structured: false,
             clean_pass: false,
@@ -582,7 +585,17 @@ impl Ctx<'_> {
             // Step 4: reporters.
             let mut p = prep::prepare(root, def);
             let file = self.origins.get(name).map_or(".preci.yml", String::as_str);
-            left_alone.extend(prep::guard_report(self.repo, name, file, def, &mut p));
+            let taken: Vec<String> = self
+                .all_checks
+                .values()
+                .filter_map(|d| {
+                    let report = d.report.as_ref()?;
+                    Some(prep::spot(d.cwd.as_deref().map(Path::new), &report.path))
+                })
+                .collect();
+            left_alone.extend(prep::guard_report(
+                self.repo, name, file, def, &mut p, &taken,
+            ));
             rooms.insert(name.clone(), (def.clone(), p.report.clone(), p.named));
             plan_checks.insert(name.clone(), p.def.clone());
             prepared.insert(name.clone(), p);
@@ -731,7 +744,8 @@ impl Ctx<'_> {
                     )
                 });
                 left_alone.extend(parsed.unread.take());
-                entry.uncounted = parsed.stale.take();
+                entry.unwritten = parsed.unwritten.take();
+                entry.uncounted = parsed.stale.take().or_else(|| p.dropped.clone());
                 let short = entry
                     .resources
                     .as_ref()
@@ -906,8 +920,21 @@ impl Ctx<'_> {
         notes.extend(guard_note);
         if settings.guard || self.opts.at.is_some() {
             guard.extend(dropped_cases);
-            if let Some(base) = &saved_base {
-                guard.extend(uncounted_tests(&ran, &self.selected, base));
+            if let Some((base, sha)) = saved_base.as_ref().zip(self.base_sha.as_deref()) {
+                for (name, rel, message) in uncounted_tests(&ran, &self.selected, base) {
+                    // Held only when the branch itself is why the count is gone.
+                    if self.changed_check(sha, name) || rel.is_some_and(|r| self.committed(sha, r))
+                    {
+                        guard.push(GuardFlag {
+                            rule: GuardRule::TestCountDrop,
+                            file: None,
+                            line: None,
+                            message,
+                        });
+                    } else {
+                        left_alone.push(message);
+                    }
+                }
             }
         }
         // Flags a person approved for exactly these inputs no longer block. They stay in the
@@ -1069,6 +1096,32 @@ impl Ctx<'_> {
                 }
             }
         }
+    }
+
+    /// Whether this branch changed how `.preci.yml` defines the check `name`. When that can't be
+    /// told, it did not.
+    fn changed_check(&self, base: &str, name: &str) -> bool {
+        let defined = |text: String| {
+            let config = preci_core::config::parse_config(&text).ok()?;
+            Some(config.checks.get(name).cloned())
+        };
+        let before = self.repo.show(base, ".preci.yml").ok().flatten();
+        let now = std::fs::read_to_string(self.repo.root.join(".preci.yml")).ok();
+        match (before.and_then(defined), now.and_then(defined)) {
+            (Some(Some(before)), Some(now)) => now != Some(before),
+            _ => false,
+        }
+    }
+
+    /// Whether the file at `path`, which git tracks here, is not as the base branch has it.
+    fn committed(&self, base: &str, path: &str) -> bool {
+        let spec = format!(":(literal){path}");
+        let out = self
+            .repo
+            .command()
+            .args(["diff", "--quiet", "--end-of-options", base, "--", &spec])
+            .output();
+        out.is_ok_and(|out| out.status.code() == Some(1))
     }
 
     /// See [`Repo::files_id`]. `None`, with a note, when git cannot say.
@@ -1264,6 +1317,10 @@ impl Ctx<'_> {
                 // The selection matched nothing: that says nothing about the failures.
                 break;
             }
+            if parsed.stale.is_some() {
+                // Nor does a try whose report was not read.
+                break;
+            }
             if let Some(h) = evidence.history {
                 for fp in remaining.iter().filter(|fp| !still.contains(*fp)) {
                     let _ = h.record(fp, evidence.hash, evidence.commit, true);
@@ -1306,6 +1363,9 @@ impl Ctx<'_> {
             changes.merge(evidence.before.changes_to(&now));
             changes.settle(evidence.known_writes);
             if changes.invalidates() {
+                return changes;
+            }
+            if parsed.stale.is_some() {
                 return changes;
             }
             if let Some(h) = evidence.history {
@@ -1663,6 +1723,8 @@ struct CheckOutput {
     unread: Option<String>,
     /// Why a report that a config names was not read.
     stale: Option<String>,
+    /// See [`Ran::unwritten`].
+    unwritten: Option<String>,
     failures: Vec<Failure>,
     tests_run: Option<u32>,
     structured: bool,
@@ -1681,7 +1743,7 @@ fn read_check(
 ) -> CheckOutput {
     let root = repo.root.as_path();
     let cwd = prep::cwd_of(root, def);
-    let (mut unread, mut stale) = (None, None);
+    let (mut unread, mut stale, mut unwritten) = (None, None, None);
     // Asked again after the check ran: it can have made a link on the way there.
     let body = report.and_then(|spec| {
         let go = prep::writes_stdout_json(spec);
@@ -1697,8 +1759,11 @@ fn read_check(
                     Ok(Some(body)) => return Some(body),
                     Ok(None) => {
                         stale = Some(format!(
-                            "{named} is as it was before the check, so it wasn't read"
+                            "{named} was not written by the check, so it wasn't read"
                         ));
+                        let from = def.cwd.as_deref().map(Path::new);
+                        let path = from.map_or_else(|| spec.path.clone(), |c| c.join(&spec.path));
+                        unwritten = Some(path.to_string_lossy().replace('\\', "/"));
                     }
                     Err(why) => {
                         let line =
@@ -1758,6 +1823,7 @@ fn read_check(
     CheckOutput {
         unread,
         stale,
+        unwritten,
         failures: parsed.failures,
         tests_run: parsed.tests_run,
         structured: parsed.structured,
@@ -1786,13 +1852,13 @@ fn saved_test_count(report: &RunReport, names: &[&str]) -> Option<u32> {
     (!names.is_empty()).then_some(total)
 }
 
-/// A test check that passed without a count, though the base branch had one for it: that is not
-/// passed over, whatever the reason.
-fn uncounted_tests(
-    ran: &[Ran],
+/// The test checks that passed without a count, though the base branch had one for them: each with
+/// the report that it did not write, and what to say.
+fn uncounted_tests<'a>(
+    ran: &'a [Ran],
     selected: &IndexMap<String, CheckDef>,
     base: &RunReport,
-) -> Vec<GuardFlag> {
+) -> Vec<(&'a str, Option<&'a str>, String)> {
     ran.iter()
         .filter(|r| {
             selected[&r.name].kind == CheckKind::Test
@@ -1803,15 +1869,11 @@ fn uncounted_tests(
             let before = base.checks.iter().find(|c| c.name == r.name)?.tests_run?;
             let why = r.uncounted.as_deref();
             let why = why.unwrap_or("no test count was found in its report or output");
-            (before > 0).then(|| GuardFlag {
-                rule: GuardRule::TestCountDrop,
-                file: None,
-                line: None,
-                message: format!(
-                    "the tests of `{}` weren't counted, and the base had {before}: {why}",
-                    r.name
-                ),
-            })
+            let said = format!(
+                "the tests of `{}` weren't counted, and the base had {before}: {why}",
+                r.name
+            );
+            (before > 0).then_some((r.name.as_str(), r.unwritten.as_deref(), said))
         })
         .collect()
 }
@@ -2029,6 +2091,7 @@ mod tests {
         let nothing = CheckOutput {
             unread: None,
             stale: None,
+            unwritten: None,
             failures: vec![],
             tests_run: None,
             structured: false,

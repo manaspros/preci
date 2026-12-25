@@ -1,7 +1,7 @@
 //! Turning a check definition into the command that actually runs: reporter flags, the program
 //! to start, and where its structured report ends up.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use preci_core::config::{CheckDef, ReportFormat, ReportSpec};
@@ -20,6 +20,8 @@ pub struct Prepared {
     pub not_started: Option<NotStarted>,
     /// A config names the report's path. preci only reads there.
     pub named: bool,
+    /// Why preci dropped that path.
+    pub dropped: Option<String>,
 }
 
 /// What was at a named report's path before a try of the check.
@@ -123,6 +125,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
         report,
         not_started,
         named: orig.report.is_some(),
+        dropped: None,
     }
 }
 
@@ -138,12 +141,32 @@ pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
         report: None,
         not_started: looked_up.err(),
         named: false,
+        dropped: None,
     }
 }
 
 /// The report's file, if preci may write or delete it now: see [`inside::scratch_file`].
 pub fn report_file(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Option<PathBuf> {
     inside::scratch_file(repo, def.cwd.as_deref(), &spec.path).ok()
+}
+
+/// `path`, counted from the folder `cwd`, in a form in which two names of one file compare equal.
+pub fn spot(cwd: Option<&Path>, path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in cwd.into_iter().chain([path]).flat_map(Path::components) {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    let spot = parts.join("/").replace('\\', "/");
+    match cfg!(any(windows, target_os = "macos")) {
+        true => spot.to_lowercase(),
+        false => spot,
+    }
 }
 
 /// Say so when a report can't be used: one that a config names and preci may not read, or preci's
@@ -155,12 +178,19 @@ pub fn guard_report(
     file: &str,
     orig: &CheckDef,
     p: &mut Prepared,
+    taken: &[String],
 ) -> Option<String> {
     let spec = p.report.clone()?;
     let cwd = p.def.cwd.clone();
     let cwd = cwd.as_deref();
     if !p.named {
-        let may_not = |path: &Path| inside::scratch_file(repo, cwd, path).err();
+        // A name that some check names itself is that check's.
+        let may_not = |path: &Path| {
+            if taken.contains(&spot(cwd, path)) {
+                return Some("is a report that a check names");
+            }
+            inside::scratch_file(repo, cwd, path).err()
+        };
         let why = may_not(&spec.path)?;
         // Another name of preci's own, or else the command as it was.
         let old = spec.path.to_string_lossy().into_owned();
@@ -208,6 +238,7 @@ pub fn guard_report(
             format!(". Use `path: .preci/out/{name}.{ext}`, and let the command write there")
         }
     };
+    p.dropped = Some(format!("{} {why}", named_in(name, &spec.path)));
     Some(format!(
         "{} in {file} {why}: preci leaves it alone and reads the output{advice}",
         named_in(name, &spec.path)
@@ -506,7 +537,10 @@ mod tests {
             .swap_remove("t")
             .unwrap();
         let mut p = prepare(dir.path(), &orig);
-        assert_eq!(guard_report(&repo, "t", ".preci.yml", &orig, &mut p), None);
+        assert_eq!(
+            guard_report(&repo, "t", ".preci.yml", &orig, &mut p, &[]),
+            None
+        );
         let report = p
             .report
             .unwrap()
@@ -520,6 +554,43 @@ mod tests {
             args.contains("--outputFile=.preci/out/preci1-vitest-junit.xml"),
             "{args}"
         );
+    }
+
+    #[test]
+    fn a_report_name_of_preci_s_own_that_can_not_be_replaced_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = preci_testkit::sandboxed("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let out = dir.path().join(".preci/out");
+        std::fs::create_dir_all(&out).unwrap();
+        for n in 0..10 {
+            let prefix = if n == 0 {
+                String::new()
+            } else {
+                format!("preci{n}-")
+            };
+            std::fs::write(out.join(format!("{prefix}vitest-junit.xml")), "mine").unwrap();
+        }
+        git(&["add", "-f", "."]);
+        package(dir.path(), r#"{"test": "vitest run"}"#);
+        let repo = Repo::discover(dir.path()).unwrap().unwrap();
+        let orig = preci_core::config::parse_config("checks: { t: { run: [npm, test] } }")
+            .unwrap()
+            .checks
+            .swap_remove("t")
+            .unwrap();
+        let mut p = prepare(dir.path(), &orig);
+        let said = guard_report(&repo, "t", ".preci.yml", &orig, &mut p, &[]).unwrap_or_default();
+        assert!(said.contains("vitest-junit.xml"), "{said}");
+        assert!(p.report.is_none());
     }
 
     #[test]

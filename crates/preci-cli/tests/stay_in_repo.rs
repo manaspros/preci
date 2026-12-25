@@ -615,3 +615,122 @@ fn a_push_goes_through_while_the_base_branch_has_a_bad_path() {
     git(&world.repo(), &["commit", "-q", "-m", "code"]);
     git(&world.repo(), &["push", "-q", "origin", "work"]);
 }
+
+/// A test check that writes its report unless there is a file `skip`, as a build tool does that
+/// finds nothing to do. The base branch ran it and counted one test.
+impl World {
+    fn skipping_tool(path: &str) -> World {
+        let world = World::new();
+        world.write(
+            "seed.xml",
+            &junit("a").replace("<failure message=\"m\"/>", ""),
+        );
+        world.write(".gitignore", "out\nskip\n");
+        let folder = path.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        let yml = format!(
+            "version: 1\nchecks:\n  unit:\n    run: [sh, -c, '[ -f skip ] || {{ mkdir -p {folder}; cp seed.xml {path}; }}']\n    kind: test\n{}",
+            report(path)
+        );
+        world.write(".preci.yml", &yml);
+        git(&world.repo(), &["add", "-A"]);
+        git(&world.repo(), &["commit", "-q", "-m", "base"]);
+        let (code, said) = world.run();
+        assert_eq!(code, Some(0), "{said}");
+        git(&world.repo(), &["switch", "-q", "-c", "work"]);
+        world.write("README.md", "more\n");
+        git(&world.repo(), &["add", "-A"]);
+        git(&world.repo(), &["commit", "-q", "-m", "docs"]);
+        world.write("skip", "");
+        world
+    }
+}
+
+/// One line that says why, and nothing is held.
+#[track_caller]
+fn said_and_not_held(code: Option<i32>, said: &str, why: &str) {
+    assert_eq!(code, Some(0), "{said}");
+    let line = said.lines().find(|l| l.contains("weren't counted"));
+    let line = line.unwrap_or_else(|| panic!("nothing about the count: {said}"));
+    assert!(line.contains(why), "no `{why}` in: {line}");
+}
+
+#[test]
+fn a_tool_that_skips_unchanged_work_holds_nothing() {
+    let world = World::skipping_tool("out/r.xml");
+    let (code, said) = world.run();
+    said_and_not_held(code, &said, "was not written");
+}
+
+#[test]
+fn a_report_path_that_preci_may_no_longer_read_holds_nothing() {
+    let world = World::skipping_tool("out/r.xml");
+    let other = world.tmp.path().join("elsewhere");
+    fs::create_dir(&other).unwrap();
+    fs::remove_dir_all(world.repo().join("out")).unwrap();
+    link(&world.repo().join("out"), &other);
+    let (code, said) = world.run();
+    said_and_not_held(code, &said, "link");
+}
+
+#[test]
+fn a_tool_that_runs_only_the_affected_tests_holds_nothing() {
+    let world = World::new();
+    world.write("said.txt", "===== 3 passed in 0.10s =====\n");
+    world.write(".gitignore", "said.txt\n");
+    world.write(
+        ".preci.yml",
+        "version: 1\nchecks:\n  unit:\n    run: [sh, -c, 'cat said.txt']\n    kind: test\n    parser: pytest\n",
+    );
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "base"]);
+    let (code, said) = world.run();
+    assert_eq!(code, Some(0), "{said}");
+    git(&world.repo(), &["switch", "-q", "-c", "work"]);
+    world.write("README.md", "more\n");
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "docs"]);
+    world.write("said.txt", "No tests found related to files changed\n");
+    let (code, said) = world.run();
+    said_and_not_held(code, &said, "no test count");
+}
+
+/// The branch committed the report, and the check did not write it again.
+#[test]
+fn a_committed_report_that_the_check_does_not_write_is_held() {
+    let world = World::skipping_tool("out/r.xml");
+    git(&world.repo(), &["add", "-f", "out/r.xml"]);
+    git(&world.repo(), &["commit", "-q", "-m", "report"]);
+    let (code, said) = world.run();
+    assert_ne!(code, Some(0), "{said}");
+    assert!(said.contains("weren't counted"), "{said}");
+}
+
+/// A rerun that left the report as it was says nothing about the test in it.
+#[test]
+fn a_rerun_that_writes_no_report_does_not_make_a_test_flaky() {
+    let world = World::new();
+    world.write("seed.xml", &junit("fresh_fail"));
+    world.write(".gitignore", "out.xml\nran\n");
+    let yml = format!(
+        "version: 1\nchecks:\n  unit:\n    run: [sh, -c, '[ -f ran ] && exit 0; touch ran; cp seed.xml out.xml; exit 1']\n    rerun_failed: 1\n{}",
+        report("out.xml")
+    );
+    world.write(".preci.yml", &yml);
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "base"]);
+    let (code, said) = world.run();
+    assert_ne!(code, Some(0), "{said}");
+    assert!(said.contains("fresh_fail"), "{said}");
+    assert!(!said.contains("FLAKY"), "{said}");
+}
+
+/// The path is preci's own name for pytest's report, and one check names it.
+#[test]
+fn a_report_name_of_preci_s_that_a_check_names_is_not_taken_from_it() {
+    let world = World::new();
+    let path = ".preci/out/pytest-junit.xml";
+    world.check(&format!("{}  other:\n    run: [pytest]\n", report(path)));
+    world.write(path, "mine\n");
+    let (_, said) = world.run();
+    assert_eq!(world.read(path).as_deref(), Some("mine\n"), "{said}");
+}

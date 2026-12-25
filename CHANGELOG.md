@@ -5,8 +5,9 @@
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
   approvals stay. Each eval now needs an approval of its own.
 - preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;
-  otherwise preci reads the output. A test check whose tests are no longer counted, though the base branch had a count, is
-  flagged.
+  otherwise preci reads the output. For `go-test-json` it no longer writes go's JSON to that path.
+- When a test check's tests are no longer counted, though the base branch had a count, preci says so. It holds the push when
+  the branch changed the check or committed a report that the check didn't write.
 - A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
 
 ## 0.1.0
