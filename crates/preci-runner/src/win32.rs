@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -28,9 +29,9 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, SetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass,
 };
 use windows_sys::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
@@ -141,9 +142,35 @@ pub(crate) fn limit_job(job: &impl AsHandle, bytes: u64) -> bool {
     })
 }
 
+/// The next priority class above `was`. `None` from high on: there is no limit to look for there.
+fn upwards(was: u32) -> Option<u32> {
+    match was {
+        IDLE_PRIORITY_CLASS => Some(BELOW_NORMAL_PRIORITY_CLASS),
+        BELOW_NORMAL_PRIORITY_CLASS => Some(NORMAL_PRIORITY_CLASS),
+        NORMAL_PRIORITY_CLASS => Some(ABOVE_NORMAL_PRIORITY_CLASS),
+        ABOVE_NORMAL_PRIORITY_CLASS => Some(HIGH_PRIORITY_CLASS),
+        _ => None,
+    }
+}
+
 /// Whether a job around this process sets its priority, as the job of a lifted check does.
 /// `None`: Windows doesn't say.
+///
+/// A limit never goes away, so `true` is remembered. `false` is asked again for each check: the
+/// preci outside may lift the check that this one runs in at any time.
 pub(crate) fn priority_is_limited() -> Option<bool> {
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if SEEN.load(Ordering::Relaxed) {
+        return Some(true);
+    }
+    let limited = look_for_a_limit();
+    if limited == Some(true) {
+        SEEN.store(true, Ordering::Relaxed);
+    }
+    limited
+}
+
+fn look_for_a_limit() -> Option<bool> {
     // One at a time: the second would take the first one's try for the priority to restore.
     static ONE: Mutex<()> = Mutex::new(());
     let own = limits_of(std::ptr::null_mut());
@@ -153,17 +180,20 @@ pub(crate) fn priority_is_limited() -> Option<bool> {
         return Some(true);
     }
     // That was the innermost job only, and cargo and others make one of their own inside. So try:
-    // under a limit of any job around, asking for another priority changes nothing.
+    // under a limit of any job around, asking for another priority changes nothing. Only ever ask
+    // for a higher one: at a lower one all of preci could stand still beside busy programs.
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: the handle of this process needs no closing, and the calls take no pointers.
     unsafe {
         let me = GetCurrentProcess();
         let was = GetPriorityClass(me);
-        let other = match was {
-            IDLE_PRIORITY_CLASS => BELOW_NORMAL_PRIORITY_CLASS,
-            _ => IDLE_PRIORITY_CLASS,
+        if was == 0 {
+            return None;
+        }
+        let Some(other) = upwards(was) else {
+            return Some(false);
         };
-        if was == 0 || SetPriorityClass(me, other) == 0 {
+        if SetPriorityClass(me, other) == 0 {
             return None;
         }
         let now = GetPriorityClass(me);
@@ -345,10 +375,188 @@ fn committed_by(process: &OwnedHandle) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
+    use preci_core::config::parse_config;
     use process_wrap::tokio::{CommandWrap, JobObject, JobObjectChild, KillOnDrop};
     use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
     use super::*;
+    use crate::governor::Share;
+    use crate::process::{Spawned, spawn};
+    use crate::watch::Meter;
+
+    /// PowerShell puts itself in a job that limits the priority to normal, as the job of a lifted
+    /// check does, and then in a plain job inside that one, as cargo makes. Both hold for the test
+    /// that it starts.
+    const IN_A_NORMAL_JOB: &str = r#"
+$code = @'
+using System; using System.Runtime.InteropServices;
+public class J {
+  [DllImport("kernel32.dll")] public static extern IntPtr CreateJobObject(IntPtr a, string n);
+  [DllImport("kernel32.dll")] public static extern bool SetInformationJobObject(IntPtr j, int c, ref Info i, int n);
+  [DllImport("kernel32.dll")] public static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+  [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+  [StructLayout(LayoutKind.Sequential)] public struct Info {
+    public long a; public long b; public uint Flags; public UIntPtr c; public UIntPtr d;
+    public uint e; public UIntPtr f; public uint Priority; public uint g; }
+}
+'@
+Add-Type $code
+$outer = [J]::CreateJobObject([IntPtr]::Zero, $null)
+$info = New-Object J+Info
+$info.Flags = 0x20; $info.Priority = 0x20
+if (-not [J]::SetInformationJobObject($outer, 2, [ref]$info, [Runtime.InteropServices.Marshal]::SizeOf($info))) { exit 3 }
+if (-not [J]::AssignProcessToJobObject($outer, [J]::GetCurrentProcess())) { exit 4 }
+$inner = [J]::CreateJobObject([IntPtr]::Zero, $null)
+if (-not [J]::AssignProcessToJobObject($inner, [J]::GetCurrentProcess())) { exit 5 }
+& $env:PRECI_TEST_EXE --exact $env:PRECI_TEST_NAME --nocapture
+exit $LASTEXITCODE
+"#;
+
+    /// Runs the test `name` again inside those two jobs. `false` in that process.
+    fn in_a_normal_job(name: &str) -> bool {
+        if std::env::var_os("PRECI_TEST_EXE").is_some() {
+            return false;
+        }
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", IN_A_NORMAL_JOB])
+            .env("PRECI_TEST_EXE", std::env::current_exe().unwrap())
+            .env("PRECI_TEST_NAME", format!("win32::tests::{name}"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        true
+    }
+
+    /// A check as the governor starts it. No watcher looks at it, so nothing lifts it, however long
+    /// the computer takes to start it.
+    fn governed(run: &[&str]) -> Spawned {
+        let run = serde_json::to_string(run).unwrap();
+        let text = format!("version: 1\nchecks:\n  x:\n    run: {run}\n");
+        let def = parse_config(&text).unwrap().checks["x"].clone();
+        let share = Share {
+            inside: Some("test".into()),
+            ..Share::default()
+        };
+        let here = std::env::current_dir().unwrap();
+        spawn(&def, &here, None, &share).unwrap()
+    }
+
+    async fn said(check: Spawned) -> String {
+        let Spawned {
+            mut tree,
+            mut output,
+        } = check;
+        tree.wait(Duration::from_secs(300)).await;
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        text.trim().to_string()
+    }
+
+    fn priority_of_the_job(check: &Spawned) -> Option<u32> {
+        let Meter::Job(job) = check.tree.meter() else {
+            panic!("a check has a job");
+        };
+        let info = limits_of(job.as_handle().as_raw_handle()).unwrap();
+        let flags = info.BasicLimitInformation.LimitFlags;
+        (flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS != 0)
+            .then_some(info.BasicLimitInformation.PriorityClass)
+    }
+
+    fn own_priority() -> u32 {
+        // SAFETY: the handle of this process needs no closing.
+        unsafe { GetPriorityClass(GetCurrentProcess()) }
+    }
+
+    /// Lower, and every thread of preci, the memory watcher too, may stand still for seconds.
+    #[test]
+    fn the_probe_only_ever_asks_for_a_higher_priority() {
+        let order = [
+            IDLE_PRIORITY_CLASS,
+            BELOW_NORMAL_PRIORITY_CLASS,
+            NORMAL_PRIORITY_CLASS,
+            ABOVE_NORMAL_PRIORITY_CLASS,
+            HIGH_PRIORITY_CLASS,
+        ];
+        for pair in order[..4].windows(2) {
+            assert_eq!(upwards(pair[0]), Some(pair[1]));
+        }
+        assert_eq!(
+            upwards(ABOVE_NORMAL_PRIORITY_CLASS),
+            Some(HIGH_PRIORITY_CLASS)
+        );
+        assert_eq!(upwards(HIGH_PRIORITY_CLASS), None);
+    }
+
+    #[test]
+    fn a_limit_around_an_inner_job_is_seen() {
+        if in_a_normal_job("a_limit_around_an_inner_job_is_seen") {
+            return;
+        }
+        // Windows names the inner job only, so asking it is not enough.
+        let own = limits_of(std::ptr::null_mut()).unwrap();
+        assert_eq!(
+            own.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+            0
+        );
+        let was = own_priority();
+        assert_eq!(priority_is_limited(), Some(true));
+        assert_eq!(own_priority(), was, "the probe leaves preci as it was");
+    }
+
+    #[tokio::test]
+    async fn a_governed_check_starts_below_normal() {
+        let asks = "(Get-Process -Id $PID).PriorityClass";
+        let check = governed(&["powershell", "-NoProfile", "-Command", asks]);
+        assert_eq!(said(check).await, "BelowNormal");
+    }
+
+    #[tokio::test]
+    async fn under_an_outer_limit_the_job_of_a_check_holds_it_low_until_it_is_lifted() {
+        let name = "under_an_outer_limit_the_job_of_a_check_holds_it_low_until_it_is_lifted";
+        if in_a_normal_job(name) {
+            return;
+        }
+        let check = governed(&["ping", "-n", "30", "127.0.0.1"]);
+        assert_eq!(
+            priority_of_the_job(&check),
+            Some(BELOW_NORMAL_PRIORITY_CLASS)
+        );
+        let Meter::Job(job) = check.tree.meter() else {
+            panic!("a check has a job");
+        };
+        assert!(lift_job(&job));
+        assert_eq!(priority_of_the_job(&check), Some(NORMAL_PRIORITY_CLASS));
+    }
+
+    /// As any program here may. Where a job around preci forbids that, the check is held below
+    /// normal instead.
+    #[tokio::test]
+    async fn a_check_can_set_itself_to_idle_unless_a_limit_outside_forbids_it() {
+        let limited = priority_is_limited() == Some(true);
+        let asks = "$me = Get-Process -Id $PID; $me.PriorityClass = 'Idle'; $me.Refresh(); $me.PriorityClass";
+        let check = governed(&["powershell", "-NoProfile", "-Command", asks]);
+        assert_eq!(priority_of_the_job(&check).is_some(), limited);
+        let expected = if limited { "BelowNormal" } else { "Idle" };
+        assert_eq!(said(check).await, expected);
+    }
+
+    #[tokio::test]
+    async fn under_an_outer_limit_a_check_cannot_go_below_its_own() {
+        if in_a_normal_job("under_an_outer_limit_a_check_cannot_go_below_its_own") {
+            return;
+        }
+        assert_eq!(priority_is_limited(), Some(true));
+        let asks = "$me = Get-Process -Id $PID; $me.PriorityClass = 'Idle'; $me.Refresh(); $me.PriorityClass";
+        let check = governed(&["powershell", "-NoProfile", "-Command", asks]);
+        assert_eq!(said(check).await, "BelowNormal");
+    }
 
     #[tokio::test]
     async fn a_lift_changes_the_priority_and_leaves_the_other_limits() {

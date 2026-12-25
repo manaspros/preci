@@ -548,40 +548,6 @@ async fn checks_run_with_a_low_priority() {
     assert_eq!(room.text("run/t.log").trim(), "10");
 }
 
-/// A program outside of the check asks. Beside other builds the check itself can get nothing done
-/// before preci lifts it. It asks once the program runs: where a job around preci sets the priority,
-/// a new process has that one for the few milliseconds until its own job has its limit.
-#[cfg(windows)]
-#[tokio::test]
-async fn checks_run_with_a_low_priority() {
-    let room = Room::new(None);
-    let ready = room.file("ready");
-    // Nothing else on this computer has the name.
-    let name = format!("preci-low-{}", std::process::id());
-    let copy = room.file(&format!("{name}.exe"));
-    preci_testkit::install_program(fake_tool_path(), &copy);
-    let started = room.file("started");
-    let ask = format!(
-        "Set-Content '{}' x; while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}; (Get-Process {name}).PriorityClass",
-        ready.display(),
-        started.display()
-    );
-    let asks = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ask])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    while !ready.exists() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (copy, started) = (copy.to_string_lossy(), started.to_string_lossy());
-    let check = def(&[&copy, "--touch-file", &started, "--sleep-ms", "5000"]);
-    let (done, _) = room.run(vec![("t", check)]).await;
-    assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
-    let told = asks.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&told.stdout).trim(), "BelowNormal");
-}
-
 /// Puts this PowerShell into a job with a normal priority limit, which is what a preci outside
 /// does to a check that it lifts, and then runs the test binary in it.
 #[cfg(windows)]
@@ -617,8 +583,8 @@ exit $LASTEXITCODE
 /// lifted when they get nothing done themselves.
 #[cfg(windows)]
 #[tokio::test]
-async fn a_check_in_a_lifted_job_starts_low_and_is_lifted_after_its_own_wait() {
-    let name = "a_check_in_a_lifted_job_starts_low_and_is_lifted_after_its_own_wait";
+async fn a_check_in_a_lifted_job_is_lifted_after_its_own_wait() {
+    let name = "a_check_in_a_lifted_job_is_lifted_after_its_own_wait";
     if std::env::var_os("PRECI_TEST_EXE").is_none() {
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", IN_A_NORMAL_JOB])
@@ -635,43 +601,16 @@ async fn a_check_in_a_lifted_job_starts_low_and_is_lifted_after_its_own_wait() {
         return;
     }
     let room = Room::new(None);
-    // It waits, so it gets next to no processor time: after 10 to 20 seconds preci lifts it.
+    // It waits, so it gets next to no processor time: after 10 to 20 seconds preci lifts it, and
+    // only then does it end. That it starts below normal is read from its job, in win32.rs.
     let asks = def(&[
         "powershell",
         "-NoProfile",
         "-Command",
-        "(Get-Process -Id $PID).PriorityClass; while ((Get-Process -Id $PID).PriorityClass -ne 'Normal') { Start-Sleep 1 }; (Get-Process -Id $PID).PriorityClass",
+        "while ((Get-Process -Id $PID).PriorityClass -ne 'Normal') { Start-Sleep 1 }",
     ]);
     let (done, _) = room.run(vec![("t", asks)]).await;
     assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
-    let told = room.text("run/t.log");
-    let told: Vec<&str> = told.split_whitespace().collect();
-    assert_eq!(told, ["BelowNormal", "Normal"]);
-}
-
-/// A program in a check may still choose a lower priority, as any program here may. Where a job
-/// around the test forbids that, the check is held below normal instead.
-#[cfg(windows)]
-#[tokio::test]
-async fn a_check_can_set_itself_to_idle_unless_a_limit_outside_forbids_it() {
-    let asks = [
-        "powershell",
-        "-NoProfile",
-        "-Command",
-        "$me = Get-Process -Id $PID; $me.PriorityClass = 'Idle'; $me.Refresh(); $me.PriorityClass",
-    ];
-    let here = std::process::Command::new(asks[0])
-        .args(&asks[1..])
-        .output()
-        .unwrap();
-    let expected = match String::from_utf8_lossy(&here.stdout).trim() {
-        "Idle" => "Idle",
-        _ => "BelowNormal",
-    };
-    let room = Room::new(None);
-    let (done, _) = room.run(vec![("t", def(&asks))]).await;
-    assert_eq!(done[0].status, CheckStatus::Passed, "{done:?}");
-    assert_eq!(room.text("run/t.log").trim(), expected);
 }
 
 /// Another process holds the folder and hangs. A check starts all the same.

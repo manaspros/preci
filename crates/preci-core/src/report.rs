@@ -154,7 +154,7 @@ pub struct ResourceUse {
     /// The variables and flags with which preci limited its tools, such as `CARGO_BUILD_JOBS=4`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<String>,
-    /// The first try seemed to lack memory, so the check ran again, alone and with fewer workers.
+    /// The first try seemed to lack memory, so the check ran again, alone.
     /// This is the result of the second try.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub retried: bool,

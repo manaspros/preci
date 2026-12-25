@@ -434,6 +434,65 @@ fn what_an_outer_preci_set_may_be_lowered_and_never_raised() {
     );
 }
 
+/// A value that the check's `env` sets is the person's. An old note must not name it any more.
+#[test]
+fn a_note_that_no_longer_holds_is_taken_back() {
+    use preci_runner::tame::limits;
+    let dir = tempfile::tempdir().unwrap();
+    let mut def = check(&[]);
+    def.env.insert("GOMAXPROCS".into(), "5".into());
+    let get = |name: &str| match name {
+        "GOMAXPROCS" => Some("4".to_string()),
+        "PRECI_SET" => Some("GOMAXPROCS=5".to_string()),
+        _ => None,
+    };
+    let got = limits(&def, dir.path(), 8, 8, None, get);
+    assert_eq!(got.env["PRECI_SET"], "");
+}
+
+/// Windows takes a variable in any case.
+#[cfg(windows)]
+#[test]
+fn a_variable_of_the_check_in_another_case_wins() {
+    use preci_runner::tame::limits;
+    let dir = tempfile::tempdir().unwrap();
+    let mut def = check(&[]);
+    def.env.insert("gomaxprocs".into(), "3".into());
+    let got = limits(&def, dir.path(), 2, 8, None, |_| None);
+    assert!(!got.env.contains_key("GOMAXPROCS"), "{:?}", got.env);
+}
+
+/// The outer preci gave one worker: nothing is left to lower, and preci doesn't say so.
+#[tokio::test]
+async fn a_second_try_of_a_check_with_one_worker_says_how_many_it_has() {
+    let name = "a_second_try_of_a_check_with_one_worker_says_how_many_it_has";
+    let set = [
+        ("GOMAXPROCS", "1".to_string()),
+        ("PRECI_SET", "GOMAXPROCS=1".to_string()),
+    ];
+    if in_its_own_process(name, &set) {
+        return;
+    }
+    let room = Room::new();
+    let mut def = check(&["--allocate-mb", "200", "--sleep-ms", "3000"]);
+    def.memory = Some(60 * MB);
+    let (done, events) = room.run(vec![("t", def)]).await;
+    assert_eq!(done[0].status, CheckStatus::Failed, "{:?}", done[0]);
+    let told: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Waiting(_, t) if t.contains("once more") => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 1, "{events:?}");
+    assert!(
+        told[0].ends_with("It runs once more, alone, with 1 worker"),
+        "{}",
+        told[0]
+    );
+}
+
 #[tokio::test]
 async fn a_cancelled_run_gives_its_memory_back_and_leaves_no_process() {
     let room = Room::new();
