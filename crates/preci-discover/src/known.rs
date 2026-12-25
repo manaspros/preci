@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -66,49 +67,6 @@ pub(crate) fn again(root: &Path, folder: &str, words: &[&str]) -> Option<Vec<Str
     };
     reader.call(folder, words)?;
     (!reader.calls.is_empty()).then_some(reader.calls)
-}
-
-/// Whether a program that fetches or finds a tool starts one that preci knows, and nothing else:
-/// `npx tsc --noEmit`, `uv run ruff check`. It may take another version than the repo does, so a
-/// person is asked, but the text says all of it. Those that also have scripts of their own, such as
-/// pdm and hatch, aren't here.
-pub(crate) fn launches(root: &Path, folder: &str, words: &[&str]) -> bool {
-    let inner = match words {
-        [
-            "npx" | "bunx" | "pnpx",
-            "--yes" | "-y" | "--no-install" | "--no",
-            inner @ ..,
-        ]
-        | ["npx" | "bunx" | "pnpx" | "uvx", inner @ ..]
-        | ["npm" | "pnpm" | "yarn", "exec", "--", inner @ ..]
-        | ["npm" | "pnpm" | "yarn", "exec", inner @ ..]
-        | [
-            "uv",
-            "run",
-            "--locked" | "--frozen" | "--no-sync",
-            inner @ ..,
-        ]
-        | ["uv" | "poetry", "run", inner @ ..] => inner,
-        _ => return false,
-    };
-    let Some(name) = inner.first() else {
-        return false;
-    };
-    // A package called `tsc` exists, and it is not TypeScript.
-    let listed = match package_of(name) {
-        Some((tool, package)) if tool != package => {
-            let has = |(_, json): &(String, Value)| {
-                let lists = ["dependencies", "devDependencies"];
-                let mut lists = lists.iter().filter_map(|l| json.get(l));
-                lists.any(|l| l.get(package).is_some())
-            };
-            walked(root).packages.iter().any(has)
-        }
-        _ => true,
-    };
-    // `npx npm test` starts something that is not a tool.
-    let starts = ["npm", "pnpm", "yarn", "bun", "npx", "cargo"].contains(name);
-    listed && !starts && again(root, folder, inner).is_some()
 }
 
 /// Whether a variable that the workflow sets is known to change nothing but how a tool prints, how
@@ -297,6 +255,8 @@ struct Cache {
     walked: Option<Rc<Walked>>,
     /// The names in the lock files of a folder.
     locked: HashMap<String, Rc<HashSet<String>>>,
+    /// Files that git was asked about, and whether it has them.
+    tracked: HashMap<String, bool>,
 }
 
 thread_local! {
@@ -313,11 +273,6 @@ fn cached<T>(root: &Path, with: impl FnOnce(&mut Cache) -> T) -> T {
         }
         with(cache)
     })
-}
-
-/// Every `package.json` of the repo. `None` when one of them can't be read.
-pub(crate) fn packages(root: &Path) -> Option<Rc<Walked>> {
-    reader(root).packages()
 }
 
 pub(crate) fn walked(root: &Path) -> Rc<Walked> {
@@ -376,7 +331,8 @@ impl Reader<'_> {
     }
 
     fn call(&mut self, folder: &str, words: &[&str]) -> Option<()> {
-        match words {
+        match self.behind_variables(folder, words)? {
+            [wrapper @ ("c8" | "nyc"), args @ ..] => self.with_coverage(folder, wrapper, args),
             [manager @ ("npm" | "pnpm" | "yarn" | "bun"), args @ ..] => {
                 self.manager(folder, manager, args)
             }
@@ -385,11 +341,11 @@ impl Reader<'_> {
                 let known =
                     "--frozen --locked --all-extras --all-groups --all-packages --dev --no-dev";
                 self.is_file(folder, "uv.lock").then_some(())?;
-                self.install(words, args, known)
+                self.install(&[&["uv", "sync"], args].concat(), args, known)
             }
-            ["go", "mod", "download"] | ["cargo", "fetch"] | ["cargo", "fetch", "--locked"] => {
-                self.install(words, &[], "")
-            }
+            words @ (["go", "mod", "download"]
+            | ["cargo", "fetch"]
+            | ["cargo", "fetch", "--locked"]) => self.install(words, &[], ""),
             ["uv", "run", args @ ..] => {
                 let flags =
                     "--frozen --locked --no-sync --all-extras --all-groups --all-packages --dev";
@@ -407,7 +363,8 @@ impl Reader<'_> {
                 let ["-m", args @ ..] = args else { return None };
                 self.module(folder, args)
             }
-            ["bundle", "exec", tool, ..] => {
+            ["bundle", "exec", call @ ..] => {
+                let tool = call.first()?;
                 let gem = match *tool {
                     "erblint" => "erb_lint",
                     tool => tool,
@@ -415,7 +372,7 @@ impl Reader<'_> {
                 let lock = self.text(folder, "Gemfile.lock")?;
                 let gem = format!("    {gem} (");
                 lock.lines().any(|l| l.starts_with(&gem)).then_some(())?;
-                self.tool(folder, &words[2..], Kind::Ruby)
+                self.tool(folder, call, Kind::Ruby)
             }
             [program, args @ ..] => {
                 let installed = ["node_modules/.bin/", "./node_modules/.bin/"];
@@ -427,6 +384,70 @@ impl Reader<'_> {
         }
     }
 
+    /// The words behind `CI=1` and `cross-env NODE_ENV=test`. Only ordinary variables may stand
+    /// there, and none that makes a program load something.
+    fn behind_variables<'a, 'b>(
+        &self,
+        folder: &str,
+        words: &'a [&'b str],
+    ) -> Option<&'a [&'b str]> {
+        let ordinary = |word: &&&str| {
+            word.split_once('=').is_some_and(|(name, value)| {
+                name != "NODE_OPTIONS" && !name.starts_with("PYTHON") && variable(name, value)
+            })
+        };
+        let behind = |words: &'a [&'b str]| &words[words.iter().take_while(ordinary).count()..];
+        match behind(words) {
+            ["cross-env", rest @ ..] => {
+                self.is_locked_program(folder, "cross-env")?;
+                Some(behind(rest))
+            }
+            words => Some(words),
+        }
+    }
+
+    /// `c8 node --test`: a call that is known, and a report in one of the usual folders.
+    fn with_coverage(&mut self, folder: &str, wrapper: &str, args: &[&str]) -> Option<()> {
+        self.is_locked_program(folder, wrapper)?;
+        let tool = tools::WRAPPERS.iter().find(|t| t.call == wrapper)?;
+        for folder in up(folder) {
+            let has = |file: &&str| self.root.join(file_in(&folder, file)).exists();
+            if tools::COVERAGE_IN_CODE.iter().any(has) {
+                return None;
+            }
+            for file in tools::COVERAGE_SETTINGS.iter().filter(|f| has(f)) {
+                let all: Value = serde_json::from_str(&self.text(&folder, file)?).ok()?;
+                tool.has_plain_settings(&all).then_some(())?;
+            }
+            if has(&"package.json") {
+                let package = self.package_json(&folder)?;
+                let mut own = ["c8", "nyc"].iter().filter_map(|key| package.get(key));
+                own.all(|all| tool.has_plain_settings(all)).then_some(())?;
+            }
+        }
+        let inner = behind(args, tool.flags, tool.valued)?;
+        let own = &args[..args.len() - inner.len()];
+        let report = |file: &str| self.is_report(folder, file);
+        tool.options(own, tool.flags, tool.valued, &report)?;
+        self.call(folder, inner)
+    }
+
+    /// The lock file has the package of this name, and nothing in the repo stands in for it.
+    fn is_locked_program(&self, folder: &str, name: &str) -> Option<()> {
+        self.is_no_file(folder, name)?;
+        self.is_the_real_one(name)?;
+        self.locked(folder, name).then_some(())
+    }
+
+    /// `cmd` takes a program of this folder before the one that is installed.
+    fn is_no_file(&self, folder: &str, name: &str) -> Option<()> {
+        let ends = [
+            "", ".exe", ".cmd", ".bat", ".com", ".js", ".vbs", ".wsf", ".ps1",
+        ];
+        let own = |end: &&str| self.is_file(folder, &format!("{name}{end}"));
+        (!ends.iter().any(own)).then_some(())
+    }
+
     /// Every option has to be in the row of the tool.
     fn tool(&mut self, folder: &str, words: &[&str], kind: Kind) -> Option<()> {
         let fits = |t: &&Tool| {
@@ -434,13 +455,8 @@ impl Reader<'_> {
                 && t.call.split(' ').count() <= words.len()
                 && t.call.split(' ').zip(words).all(|(a, b)| a == *b)
         };
-        // `cmd` takes a program of this folder before the one that is installed.
-        let ends = [
-            "", ".exe", ".cmd", ".bat", ".com", ".js", ".vbs", ".wsf", ".ps1",
-        ];
-        let own = |end: &&str| self.is_file(folder, &format!("{}{end}", words[0]));
-        if !words[0].contains('/') && ends.iter().any(own) {
-            return None;
+        if !words[0].contains('/') {
+            self.is_no_file(folder, words[0])?;
         }
         if TOOLS
             .iter()
@@ -451,11 +467,46 @@ impl Reader<'_> {
         self.changes_nothing(folder, words)?;
         let takes = |tools: &'static [Tool]| {
             let tool = tools.iter().filter(fits).max_by_key(|t| t.call.len())?;
-            tool.takes(&words[tool.call.split(' ').count()..])
+            let report = |file: &str| self.is_report(folder, file);
+            tool.takes(&words[tool.call.split(' ').count()..], &report)
         };
         takes(TOOLS).or_else(|| takes(BUILDS).filter(|()| self.builds))?;
         self.calls.push(words.join(" "));
         Some(())
+    }
+
+    /// `coverage.out`: a name without a folder, for a file that git doesn't have. Nothing is lost
+    /// when a test run writes it: it isn't there yet, or an earlier run wrote it.
+    fn is_report(&self, folder: &str, file: &str) -> bool {
+        const ENDS: [&str; 7] = [".out", ".xml", ".json", ".txt", ".info", ".lcov", ".cov"];
+        // Tools read these, so a new one would change what runs.
+        const READ: &str = "package.json package-lock.json tsconfig.json jsconfig.json composer.json deno.json \
+            nx.json turbo.json lerna.json biome.json global.json pom.xml requirements.txt";
+        let file = file.strip_prefix("./").unwrap_or(file);
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        let report = !file.starts_with('.') && ENDS.iter().any(|end| file.ends_with(end));
+        (report || file == ".eslintcache")
+            && file.chars().all(plain)
+            && !listed(READ, &file.to_ascii_lowercase())
+            && was_written_by_a_run(&self.root.join(file_in(folder, file)))
+            && !self.is_tracked(&file_in(folder, file))
+    }
+
+    /// Whether git has this file, also when it is gone from the disk. Yes when git can't tell.
+    fn is_tracked(&self, file: &str) -> bool {
+        if let Some(known) = cached(self.root, |c| c.tracked.get(file).copied()) {
+            return known;
+        }
+        let ask = || {
+            let repo = preci_core::git::Repo::discover(self.root).ok()??;
+            let same = self.root.canonicalize().ok()? == repo.root.canonicalize().ok()?;
+            let path = format!(":(top,literal,icase){file}");
+            let found = repo.look(&["ls-files", "-z", "--", &path]).ok()?;
+            Some(!same || !found.is_empty())
+        };
+        let tracked = ask().unwrap_or(true);
+        cached(self.root, |c| c.tracked.insert(file.to_string(), tracked));
+        tracked
     }
 
     /// No package of the repo has a program of this name, and none is installed under it.
@@ -583,10 +634,9 @@ impl Reader<'_> {
         };
         let name = words.first()?;
         if *name != "unittest" {
-            let line = format!("name = \"{name}\"");
             let has = |folder: &str, lock: &&str| {
                 let text = self.text(folder, lock);
-                text.is_some_and(|t| t.lines().any(|l| l == line))
+                text.is_some_and(|t| is_from_pypi(&t, name))
             };
             let there = locks.iter().any(|l| has(folder, l) || has("", l));
             there.then_some(())?;
@@ -595,11 +645,16 @@ impl Reader<'_> {
         let mut scripts = false;
         for line in project.lines().map(str::trim) {
             if line.starts_with('[') {
-                scripts = line.contains("scripts");
+                // `[tool.uv.sources]` can take the tool from a folder.
+                scripts = line.contains("scripts") || line.contains("tool.uv.sources");
+                if line.contains(&format!("sources.{name}")) {
+                    return None;
+                }
             }
             let own = line.trim_start_matches('"').starts_with(name);
             if (scripts && own)
                 || line.starts_with("scripts")
+                || line.starts_with("sources")
                 || line.contains(".scripts") && line.contains('=')
             {
                 return None;
@@ -617,6 +672,7 @@ impl Reader<'_> {
         let (name, args) = args.split_first()?;
         let (tool, package) = package_of(name)?;
         (package == *name && self.locked(folder, package)).then_some(())?;
+        self.settings(folder)?;
         self.tool(folder, &[&[tool], args].concat(), Kind::Js)
     }
 
@@ -931,6 +987,18 @@ impl Reader<'_> {
     }
 }
 
+/// Whether a lock file of uv or poetry has this package, and from the usual registry.
+fn is_from_pypi(lock: &str, name: &str) -> bool {
+    let line = format!("name = \"{name}\"");
+    let of_name = |block: &&str| block.lines().any(|l| l == line);
+    let usual = |block: &str| {
+        let from = |l: &str| l.starts_with("source = ") && !l.contains("https://pypi.org/simple");
+        !block.contains("[package.source]") && !block.lines().any(from)
+    };
+    let mut blocks = lock.split("[[package]]").filter(of_name).peekable();
+    blocks.peek().is_some() && blocks.all(usual)
+}
+
 /// The words behind options that are all known.
 fn behind<'a, 'b>(mut args: &'a [&'b str], flags: &str, valued: &str) -> Option<&'a [&'b str]> {
     while let [first, rest @ ..] = args
@@ -1007,16 +1075,40 @@ fn is_value(value: &str) -> bool {
 /// Options that name a file or a folder that the tool writes.
 const WRITES: &str = "\
     --junitxml --junit-xml --junit-path --log-junit --coverage-clover -coverprofile --cov-report \
-    --out-format --cache-location --cache-dir --results-directory";
+    --out-format --cache-location --cache-dir --results-directory --report-dir --reports-dir";
+
+/// Whether nothing is there, or a report by its first lines: Go's coverage, lcov, JUnit, Cobertura,
+/// the JSON of a coverage tool or a cache.
+fn was_written_by_a_run(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Ok(there) if !there.is_file() => return false,
+        Ok(_) => {}
+    }
+    let mut head = vec![];
+    let read = std::fs::File::open(path).and_then(|f| f.take(2048).read_to_end(&mut head));
+    let head = String::from_utf8_lossy(&head);
+    let head = head.trim_start();
+    let starts = ["mode: set", "mode: count", "mode: atomic", "TN:", "SF:"];
+    let xml = ["<testsuite", "<coverage"];
+    read.is_ok()
+        && (starts.iter().any(|s| head.starts_with(s))
+            || (head.starts_with('<') && xml.iter().any(|x| head.contains(x)))
+            // The cache of ESLint.
+            || head.starts_with("[{\"")
+            || (head.starts_with("{\"meta\"") && head.contains("coverage")))
+}
 
 /// Something in one of the folders for what a run makes: `reports/junit.xml`. Some options take a
-/// kind of report, and a place only behind it: `term-missing`, `xml:coverage/a.xml`.
-fn is_output(option: &str, value: &str) -> bool {
+/// kind of report, and a place only behind it: `term-missing`, `xml:coverage/a.xml`. `report` knows
+/// which files without a folder may be written.
+fn is_output(option: &str, value: &str, report: &dyn Fn(&str) -> bool) -> bool {
     const FOLDERS: &str = "coverage reports test-results target dist .preci";
     let place = |path: &str| {
-        let path = path.trim_start_matches("./");
-        let top = path.split('/').next().unwrap_or("");
-        listed(FOLDERS, top) && !path.contains("..")
+        let below = path.trim_start_matches("./");
+        let top = below.split('/').next().unwrap_or("");
+        let cache = option == "--cache-location" && below.starts_with("node_modules/.cache/");
+        ((cache || listed(FOLDERS, top)) && !path.contains("..")) || report(path)
     };
     value.split(',').all(|part| match part.split_once(':') {
         _ if !listed("--cov-report --out-format", option) => place(part),
@@ -1040,7 +1132,7 @@ fn names_a_test(path: &str) -> bool {
 }
 
 impl Tool {
-    fn takes(&self, args: &[&str]) -> Option<()> {
+    fn takes(&self, args: &[&str], report: &dyn Fn(&str) -> bool) -> Option<()> {
         // The tests of the whole app need a browser or the running app.
         if self.rest.runs_code() && needs::picks_the_app(args) {
             return None;
@@ -1057,11 +1149,11 @@ impl Tool {
         if !self.needs.is_empty() && !args.iter().chain(after).any(asked) {
             return None;
         }
-        self.options(args, self.flags, self.valued)?;
+        self.options(args, self.flags, self.valued, report)?;
         let after_flags = format!("{} {}", self.after, self.needs);
         after.is_empty().then_some(()).or_else(|| {
             (!self.after.is_empty()).then_some(())?;
-            self.options(after, &after_flags, self.after_valued)
+            self.options(after, &after_flags, self.after_valued, report)
         })
     }
 
@@ -1082,7 +1174,60 @@ impl Tool {
         })
     }
 
-    fn options(&self, args: &[&str], flags: &str, valued: &str) -> Option<()> {
+    /// Whether an option that makes this tool load files names only tests, or what it brings itself:
+    /// `-p "test_*.py"`, `--standard=PSR12`.
+    fn loads_nothing_else(&self, option: &str, value: &str) -> bool {
+        const STANDARDS: &str = "PSR1 PSR2 PSR12 PEAR Squiz Zend Generic";
+        match (self.call, option) {
+            ("unittest discover", "-p" | "--pattern") => names_a_test(value),
+            // `{spec,scripts}/*` names more than one place.
+            ("rspec", "-P" | "--pattern") => names_a_test(value) && !value.contains(['{', ',']),
+            // `error::scripts.x.W` imports `scripts.x`.
+            ("pytest", "-W") => !value.contains('.'),
+            ("vendor/bin/phpcs", "--standard") => {
+                let own = [
+                    "phpcs.xml",
+                    "phpcs.xml.dist",
+                    ".phpcs.xml",
+                    ".phpcs.xml.dist",
+                ];
+                own.contains(&value) || value.split(',').all(|v| listed(STANDARDS, v))
+            }
+            _ => true,
+        }
+    }
+
+    /// The settings of `c8` and `nyc`. `require` and `extends` load code.
+    fn has_plain_settings(&self, all: &Value) -> bool {
+        const KNOWN: &str = "\
+            all cache check-coverage lines branches functions statements include exclude extension per-file \
+            skip-full exclude-node-modules exclude-after-remap clean src allowExternal watermarks";
+        let texts = |value: &Value| -> Option<Vec<String>> {
+            let list = match value {
+                Value::Array(list) => list.clone(),
+                one => vec![one.clone()],
+            };
+            list.iter().map(|v| Some(v.as_str()?.to_string())).collect()
+        };
+        let known = |(key, value): (&String, &Value)| match key.as_str() {
+            "reporter" => {
+                texts(value).is_some_and(|t| t.iter().all(|r| self.has_own("--reporter", r)))
+            }
+            "report-dir" | "reports-dir" => {
+                texts(value).is_some_and(|t| t.iter().all(|d| is_output(key, d, &|_| false)))
+            }
+            key => listed(KNOWN, key),
+        };
+        all.as_object().is_some_and(|all| all.iter().all(known))
+    }
+
+    fn options(
+        &self,
+        args: &[&str],
+        flags: &str,
+        valued: &str,
+        report: &dyn Fn(&str) -> bool,
+    ) -> Option<()> {
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             if !arg.starts_with('-') {
@@ -1103,18 +1248,13 @@ impl Tool {
             let endings = option == "--ext" && !value.contains('/');
             let good = listed(valued, option) && is_value(value);
             let good = good && (settings || endings || !is_code(value));
-            let good = good && (!listed(WRITES, option) || is_output(option, value));
+            let good = good && (!listed(WRITES, option) || is_output(option, value, report));
             let good = good && (!listed(tools::NAMED, option) || self.has_own(option, value));
-            let good = good && (self.call != "unittest discover" || is_for_tests(option, value));
+            let good = good && self.loads_nothing_else(option, value);
             good.then_some(())?;
         }
         Some(())
     }
-}
-
-/// `-p "test_*.py"`: a pattern for files that are called tests.
-fn is_for_tests(option: &str, value: &str) -> bool {
-    !listed("-p --pattern", option) || names_a_test(value)
 }
 
 impl Rest {

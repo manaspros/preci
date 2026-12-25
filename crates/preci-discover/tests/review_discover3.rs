@@ -475,6 +475,7 @@ fn ordinary_checks_stay() {
         "cargo doc --no-deps --document-private-items",
         "cargo check --target wasm32-unknown-unknown",
         "cargo deny check advisories",
+        "go test -v -covermode=atomic -coverprofile=coverage.out ./...",
         "go test -race -count=1 -timeout 10m ./...",
         "golangci-lint run --timeout=5m",
         "pytest -n auto --dist loadfile",

@@ -607,9 +607,12 @@ fn reports_go_only_to_the_usual_folders() {
         "pytest --junitxml=Makefile",
         "pytest --junitxml=reports/../Makefile",
         "pytest --cov-report=html:src",
-        "pytest --cov=src --cov-report xml:cov.xml",
+        "pytest --junitxml=../junit.xml",
+        "pytest --junitxml=pom.xml",
+        "pytest --cov=src --cov-report xml:docs/cov.xml",
         "mypy --cache-dir src .",
-        "go test -coverprofile=main.out ./...",
+        "go test -coverprofile=src/main.out ./...",
+        "go test -coverprofile=main.go ./...",
     ] {
         assert!(!runs(run), "{run}");
     }
@@ -617,9 +620,56 @@ fn reports_go_only_to_the_usual_folders() {
         "pytest --junitxml=reports/junit.xml",
         "pytest --cov=src --cov-report=xml:coverage/a.xml --cov-report=term-missing",
         "go test -coverprofile=coverage/a.out ./...",
+        "go test -coverprofile=coverage.out ./...",
+        "go test -coverprofile ./c.out ./...",
+        "pytest --junitxml=junit.xml",
+        "pytest --cov=src --cov-report xml:cov.xml",
     ] {
         assert!(runs(run), "{run}");
     }
+}
+
+/// Without a folder, the file must be new or the report of an earlier run. git must not have it.
+#[test]
+fn a_report_never_replaces_a_file_of_the_repo() {
+    use preci_core::config::Where;
+    let runs = |folder: &str, disk: &[(&str, &str)], tracked: bool, gone: bool| {
+        let fx = preci_testkit::fixture("empty");
+        let top = match folder {
+            "" => String::new(),
+            folder => format!("defaults: {{ run: {{ working-directory: {folder} }} }}"),
+        };
+        fx.write("sub/x.go", "package x\n");
+        fx.write(
+            CI,
+            &job(&top, &["run: go test -coverprofile=cover.out ./..."]),
+        );
+        for (file, text) in disk {
+            fx.write(file, text);
+        }
+        if tracked {
+            let added = fx.repo.command().args(["add", "-A"]).status();
+            assert!(added.unwrap().success());
+        }
+        if gone {
+            std::fs::remove_file(fx.dir.path().join(disk[0].0)).unwrap();
+        }
+        let found = preci_discover::discover(&fx.repo).unwrap();
+        found
+            .iter()
+            .any(|c| c.def.run.join(" ").contains("cover.out") && c.def.r#where == Where::Local)
+    };
+    let report = "mode: set\nexample.com/a/a.go:1.1,2.2 1 1\n";
+    assert!(runs("", &[], false, false));
+    assert!(runs("", &[("cover.out", report)], false, false));
+    assert!(!runs("", &[("cover.out", "my own notes\n")], false, false));
+    assert!(!runs("", &[("cover.out", report)], true, false));
+    assert!(!runs("", &[("cover.out", report)], true, true));
+    // Windows and macOS take both for the same file.
+    assert!(!runs("", &[("Cover.out", report)], true, true));
+    // It goes to the folder of the step.
+    assert!(!runs("sub", &[("sub/cover.out", report)], true, false));
+    assert!(runs("sub", &[("cover.out", report)], true, false));
 }
 
 /// Their tests may write to an account of the person, or empty the database on this computer.
@@ -700,5 +750,193 @@ fn drivers_that_others_bring_along_count_too() {
     ] {
         assert!(asks(file, there), "{file}");
         assert!(!asks(file, only_named), "{file} only names it");
+    }
+}
+
+const LOCK: &str =
+    "lockfileVersion: '9.0'\npackages:\n  cross-env@7.0.3:\n  c8@10.1.3:\n  nyc@17.1.0:\n";
+
+fn with_lock(script: &str, more: &[(&str, &str)]) -> Vec<String> {
+    let text = package(&[("test", script)]);
+    here(&[&[("package.json", &*text), ("pnpm-lock.yaml", LOCK)], more].concat())
+}
+
+/// They change nothing about a call that would run anyway.
+#[test]
+fn ordinary_words_in_front_of_a_known_call() {
+    for script in [
+        "CI=1 jest",
+        "CI=true NODE_ENV=test jest --ci",
+        "cross-env NODE_ENV=test CI=1 jest",
+        "eslint . && cross-env TZ=UTC vitest run",
+        "c8 node --test",
+        "c8 --all --reporter=lcov --reporter text --report-dir=coverage/unit mocha",
+        "nyc --silent -r lcov mocha",
+        "cross-env CI=1 nyc mocha",
+    ] {
+        assert_eq!(with_lock(script, &[]), ["test: pnpm test"], "{script}");
+    }
+    for script in [
+        "CI=1 acme-test",
+        "PATH=./bin jest",
+        "NODE_OPTIONS=--max-old-space-size=4096 jest",
+        "NODE_OPTIONS=--require=./x.js jest",
+        "JEST_CONFIG=./x.js jest",
+        "LD_PRELOAD=./x.so jest",
+        "PYTHONPATH=x pytest",
+        "PYTHONUNBUFFERED=1 pytest",
+        "cross-env PATH=./bin jest",
+        "cross-env NODE_OPTIONS=--max-old-space-size=4096 jest",
+        "cross-env CI=1",
+        "cross-env CI=1 acme-test",
+        "cross-env-shell CI=1 jest",
+        "c8 acme-test",
+        "c8 report",
+        "c8",
+        "c8 --require ./x.js mocha",
+        "c8 --reporter ./x.js mocha",
+        "c8 --report-dir src mocha",
+        "c8 --report-dir=coverage/../src mocha",
+        "c8 --temp-directory src mocha",
+        "nyc -i ./x.js mocha",
+        "nyc --temp-dir src mocha",
+        "nyc instrument src dist",
+    ] {
+        assert_eq!(with_lock(script, &[]), Vec::<String>::new(), "{script}");
+    }
+}
+
+#[test]
+fn a_wrapper_has_to_be_the_real_one() {
+    for script in ["cross-env CI=1 jest", "c8 mocha", "nyc mocha"] {
+        let text = package(&[("test", script)]);
+        never_runs(script, &[("package.json", &text)]);
+        let name = script.split(' ').next().unwrap();
+        let shadow = format!("{name}.cmd");
+        assert_eq!(with_lock(script, &[(&shadow, "x")]), Vec::<String>::new());
+        let own = format!(r#"{{"name":"x","bin":{{"{name}":"./x.js"}}}}"#);
+        let own = [("tools/package.json", &*own)];
+        assert_eq!(with_lock(script, &own), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn the_settings_of_a_coverage_tool() {
+    for (file, text, good) in [
+        (
+            ".nycrc",
+            r#"{"all":true,"reporter":["lcov","text"],"include":["src"]}"#,
+            true,
+        ),
+        (".c8rc.json", r#"{"report-dir":"coverage/unit"}"#, true),
+        (".nycrc", r#"{"require":["./x.js"]}"#, false),
+        (".nycrc.json", r#"{"extends":"./x.js"}"#, false),
+        (".nycrc.json", r#"{"reporter":"./x.js"}"#, false),
+        (".nycrc.json", r#"{"report-dir":"src"}"#, false),
+        (".nycrc.json", r#"{"temp-dir":"src"}"#, false),
+        (".nycrc", "all: true\n", false),
+        (".nycrc.yml", "all: true\n", false),
+        ("nyc.config.js", "module.exports = {}\n", false),
+    ] {
+        let runs = !with_lock("nyc mocha", &[(file, text)]).is_empty();
+        assert_eq!(runs, good, "{file}: {text}");
+    }
+    let text = r#"{"scripts":{"test":"nyc mocha"},"nyc":{"require":["ts-node/register"]}}"#;
+    never_runs(
+        "package.json",
+        &[("package.json", text), ("pnpm-lock.yaml", LOCK)],
+    );
+}
+
+#[test]
+fn caches_and_a_build_with_more_words() {
+    let runs = |run: &str| !here(&[(CI, &job("", &[&format!("run: {run}")]))]).is_empty();
+    for run in [
+        "eslint --cache --cache-location .eslintcache .",
+        "eslint --cache --cache-location node_modules/.cache/eslint .",
+        "go test -coverprofile=coverage.txt ./...",
+        "vendor/bin/phpunit --coverage-clover coverage.xml",
+        "vendor/bin/phpcs --standard=PSR12 src",
+    ] {
+        assert!(runs(run), "{run}");
+    }
+    for run in [
+        "eslint --cache --cache-location node_modules/.cache/../x .",
+        "eslint --cache --cache-location node_modules/eslint .",
+        "eslint --cache --cache-location src .",
+        "go test -coverprofile=node_modules/.cache/x ./...",
+        "go build -o x ./...",
+        "go build -v ./cmd",
+        "vendor/bin/phpcs --standard=./scripts/x src",
+        "vendor/bin/phpcs --standard=scripts src",
+        "rspec --pattern \"scripts/x*\"",
+        "rspec -P \"{spec,scripts}/x*\"",
+        "pytest -W error::scripts.x.W",
+    ] {
+        assert!(!runs(run), "{run}");
+    }
+    let mods = ("go.mod", "module example.com/x\n");
+    let build = job("", &["run: go build -v ./..."]);
+    assert_ne!(here(&[(CI, &build), mods]), Vec::<String>::new());
+}
+
+/// The name says pytest, and the project or another place says what that is.
+#[test]
+fn a_python_tool_from_somewhere_else() {
+    let lock = |source: &str| {
+        format!(
+            "[[package]]\nname = \"pytest\"\nversion = \"8.0.0\"\n{source}\n\n[[package]]\nname = \"x\"\n"
+        )
+    };
+    let usual = lock("source = { registry = \"https://pypi.org/simple\" }");
+    let plain = "[project]\nname = \"a\"\n";
+    let ci = job("", &["run: uv run pytest"]);
+    let runs = |lock: &str, project: &str| {
+        !here(&[(CI, &ci), ("uv.lock", lock), ("pyproject.toml", project)]).is_empty()
+    };
+    assert!(runs(&usual, plain));
+    assert!(!runs(
+        &lock("source = { registry = \"https://evil.example/simple\" }"),
+        plain
+    ));
+    assert!(!runs(&lock("source = { directory = \"evil\" }"), plain));
+    for more in [
+        "[project.scripts]\npytest = \"acme:deploy\"\n",
+        "[tool.poetry.scripts]\npytest = \"acme:deploy\"\n",
+        "[tool.uv.sources]\npytest = { path = \"evil\" }\n",
+        "[tool.uv.sources.pytest]\npath = \"evil\"\n",
+        "[tool.uv]\nsources = { pytest = { path = \"evil\" } }\n",
+    ] {
+        assert!(!runs(&usual, &format!("{plain}{more}")), "{more}");
+    }
+    let ci = job("", &["run: poetry run pytest"]);
+    let runs = |lock: &str| {
+        !here(&[(CI, &ci), ("poetry.lock", lock), ("pyproject.toml", plain)]).is_empty()
+    };
+    assert!(runs(&lock("")));
+    assert!(!runs(&lock(
+        "[package.source]\ntype = \"directory\"\nurl = \"evil\""
+    )));
+}
+
+#[test]
+fn more_drivers_of_databases() {
+    for name in ["rethinkdb", "surrealdb", "snowflake-sdk", "aws-sdk"] {
+        let text = format!(r#"{{"scripts":{{"test":"jest"}},"devDependencies":{{"{name}":"1"}}}}"#);
+        never_runs(name, &[("package.json", &text)]);
+    }
+    for name in [
+        "supabase",
+        "google-cloud-bigquery",
+        "snowflake-connector-python",
+        "redshift-connector",
+        "boto3",
+        "psycopg2cffi",
+    ] {
+        let ci = job("", &["run: pytest"]);
+        never_runs(
+            name,
+            &[(CI, &ci), ("requirements.txt", &format!("{name}==1.0\n"))],
+        );
     }
 }

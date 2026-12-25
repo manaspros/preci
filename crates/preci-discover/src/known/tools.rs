@@ -124,7 +124,7 @@ const DENO: &str = "\
 /// Options whose value can be a package or a file that the tool loads.
 pub(super) const NAMED: &str = "\
     --reporter --reporters --coverageReporters --coverage.reporter --coverage.provider --coverage-reporter \
-    --test-reporter -R --format -f --formatter --output-format --env --environment --pool --ui -u --parser";
+    --test-reporter -R -r --format -f --formatter --output-format --env --environment --pool --ui -u --parser";
 
 /// The values that a tool brings itself, for those tools that take a module there: the tools, the
 /// options, the names. For any other tool a plain word is enough.
@@ -137,6 +137,11 @@ pub(super) const OWN: &[(&str, &str, &str)] = &[
     (
         "jest react-scripts vitest",
         "--coverageReporters --coverage.reporter",
+        "clover cobertura html html-spa json json-summary lcov lcovonly none teamcity text text-lcov text-summary",
+    ),
+    (
+        "c8 nyc",
+        "--reporter -r",
         "clover cobertura html html-spa json json-summary lcov lcovonly none teamcity text text-lcov text-summary",
     ),
     ("jest", "--env", "node jsdom"),
@@ -651,6 +656,7 @@ pub(super) const TOOLS: &[Tool] = &[
         "-tags",
         Nothing,
     ),
+    tool(Other, "go build -v ./...", "", "", "", Nothing),
     tool(Other, "go mod verify", "", "", "", Nothing),
     tool(Other, "gofmt", "-l -d", "-s -e", "", Reads),
     tool(Other, "gofumpt", "-l -d", "-e -extra", "", Reads),
@@ -1003,6 +1009,44 @@ pub(super) fn settings_are_known(file: &str, text: &str) -> bool {
             || listed(KNOWN, &key)
     })
 }
+
+/// They start another call and write down which lines it reached.
+pub(super) const WRAPPERS: &[Tool] = &[
+    tool(
+        Js,
+        "c8",
+        "",
+        "--all --check-coverage --per-file --100 --skip-full --exclude-after-remap",
+        "--reporter -r --report-dir --reports-dir --lines --functions --branches --statements --include -n --exclude -x --src",
+        Nothing,
+    ),
+    tool(
+        Js,
+        "nyc",
+        "",
+        "--all -a --check-coverage --per-file --silent -s --skip-full --cache --no-cache",
+        "--reporter -r --report-dir --lines --functions --branches --statements --include -n --exclude -x --extension -e",
+        Nothing,
+    ),
+];
+
+pub(super) const COVERAGE_SETTINGS: [&str; 4] = [".nycrc", ".nycrc.json", ".c8rc", ".c8rc.json"];
+
+/// The same settings in a form that preci doesn't read.
+pub(super) const COVERAGE_IN_CODE: [&str; 12] = [
+    ".nycrc.yml",
+    ".nycrc.yaml",
+    "nyc.config.js",
+    "nyc.config.cjs",
+    "nyc.config.mjs",
+    ".c8rc.yml",
+    ".c8rc.yaml",
+    ".c8rc.js",
+    ".c8rc.cjs",
+    ".c8rc.mjs",
+    "c8.config.js",
+    "c8.config.cjs",
+];
 
 /// Builds that write nothing but their output. preci never starts one unasked. When a person did and
 /// the memory ran out, it may start again.

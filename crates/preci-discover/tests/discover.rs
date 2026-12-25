@@ -442,7 +442,7 @@ fn real_workflows() {
             "a coverage step after the tests",
             "on: push\njobs:\n  test:\n    steps:\n      - run: go test -coverprofile=c.out ./...\n      - uses: codecov/codecov-action@v5\n      - run: bash <(curl -s https://codecov.io/bash)\n      - if: failure()\n        run: cat npm-debug.log\n      - if: failure()\n        uses: slackapi/slack-github-action@v2\n",
             &[
-                "test/go-test-coverprofile-c-out = Unclear: go test -coverprofile=c.out ./...",
+                "test/go-test-coverprofile-c-out = local",
                 "test/codecov-action = Action: codecov/codecov-action@v5",
                 "test/bash-curl-s-https-codecov-io-bash = Installs: bash <(curl -s https://codecov.io/bash)",
             ],
