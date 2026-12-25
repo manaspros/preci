@@ -255,6 +255,19 @@ fn assert_runs_the_earlier(c: &Clone) {
         "{said}"
     );
     assert!(said.contains("preci approve policy"), "{said}");
+    // And the newer command of `a` did not run. The approved one prints one line, finds no `A` and
+    // leaves nothing in `sub`.
+    let runs = std::fs::read_dir(c.path().join(".git/preci/runs")).unwrap();
+    let logs: Vec<String> = runs
+        .flatten()
+        .filter_map(|run| std::fs::read_to_string(run.path().join("a.log")).ok())
+        .collect();
+    assert!(!logs.is_empty());
+    for log in logs {
+        assert_eq!(log.matches("stdout line").count(), 1, "{log}");
+        assert!(!log.contains("A=b"), "{log}");
+    }
+    assert!(!c.path().join("sub/here").exists());
 }
 
 // ---- which checks run, and the label --------------------------------------------------------
@@ -726,7 +739,7 @@ fn a_damaged_trust_file_does_not_make_a_new_baseline() {
 fn changed_base_config_needs_approval() {
     let yml = |extra: &str, arg: &str, setup: &str| {
         format!(
-            "{setup}checks:\n  a: {{ run: [{}, \"--stdout-lines\", \"{arg}\"]{extra} }}\n",
+            "{setup}checks:\n  a: {{ run: [{}, \"--stdout-lines\", \"{arg}\", \"--print-env\", \"A\", \"--touch-file\", \"here\"]{extra} }}\n",
             tool()
         )
     };

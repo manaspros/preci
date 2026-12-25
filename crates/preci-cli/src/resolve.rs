@@ -532,6 +532,15 @@ pub(crate) fn resolve_at(repo: &Repo, commit: &str) -> Result<Option<Resolved>> 
     resolve_from(repo, main, move |_| Some(text.clone())).map(Some)
 }
 
+/// Whether the `.preci.yml` of `commit` can be read, or surely is not there.
+pub(crate) fn reads_whole(repo: &Repo, commit: &str) -> bool {
+    match read_at(&repo.offline(), commit) {
+        Ok(Some(text)) => parse_config(&text).is_ok(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// The commit of the default branch as known here, and the one where this branch started from it.
 pub(crate) fn main_commits(repo: &Repo) -> (Option<String>, Option<String>) {
     let main = Main::of(repo);

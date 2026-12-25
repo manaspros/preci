@@ -746,6 +746,12 @@ impl CliBackend {
         let approved = has_approved(&repo);
         let verified = signs(&repo)?;
         let head = repo.head().unwrap_or_default();
+        // Taken before the run: an approval while it runs makes another set count, which this result
+        // says nothing about.
+        let agents = out == OutputMode::Agent && trigger == Trigger::Push;
+        let key = agents
+            .then(|| crate::pipeline::shared::key_of_push(&repo, ""))
+            .flatten();
         // The pipeline ends by itself at the deadline. This is for what it can't cut short, such as
         // `setup`. Dropping the pipeline future on timeout kills every check's process tree (the runner
         // wraps each check in a job object / kill-on-drop), so nothing is left running.
@@ -795,9 +801,8 @@ impl CliBackend {
                     .checks
                     .iter()
                     .any(|c| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut));
-                let agents = out == OutputMode::Agent && trigger == Trigger::Push;
-                if agents && failed && !summary.holds(o.mode) {
-                    crate::pipeline::shared::leave_for_gits_hook(&repo, &o.report.id.0);
+                if let Some(key) = key.filter(|_| failed && !summary.holds(o.mode)) {
+                    crate::pipeline::shared::leave_for_gits_hook(&repo, &key, &o.report.id.0);
                 }
                 Ok(summary)
             }

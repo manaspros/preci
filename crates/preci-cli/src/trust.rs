@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use preci_client::state::{Saved, lock, read_json, state_dir};
-use preci_core::config::{CheckDef, Config, EvalSpec, Where};
+use preci_core::config::{CheckDef, Config, EvalSpec, Trigger, Where};
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::repo_name::RepoName;
@@ -690,6 +690,8 @@ fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
     file.waiting_since.remove(&key);
     if !noted(&file)
         && let Some((source, commit)) = &note
+        // With a mistake in its file, the checks here are another one's, not that commit's.
+        && crate::resolve::reads_whole(repo, commit)
         && let Some(sets) = file.repos.get_mut(&key)
         && newest(repo, sets).is_some_and(|last| crate::resolve::contains(repo, commit, &last))
     {
@@ -802,6 +804,11 @@ fn earlier(
     };
     // A set without checks would let everything through, and one that lacks its shared checks some.
     if earlier.config.checks.is_empty() || earlier.shared_missing.is_some() {
+        return Ok(None);
+    }
+    // A set that no push runs would let one go unchecked, while the checks that count now ask for it.
+    let pushes = |c: &Config| c.triggers.contains(&Trigger::Push);
+    if pushes(&r.config) && !r.config.checks.is_empty() && !pushes(&earlier.config) {
         return Ok(None);
     }
     // Shared checks count as they are now, and they may wait themselves.

@@ -550,3 +550,93 @@ fn a_run_of_the_earlier_set_is_not_taken_for_the_approved_one() {
     // Either it says that the new check failed, or it runs on and holds the push.
     assert!(!out.status.success(), "{}", text(&out));
 }
+
+/// A world whose first and only approved set comes from this `.preci.yml`.
+fn approved_from(yml: &str) -> World {
+    let w = World {
+        dir: tempfile::tempdir().unwrap(),
+        _config: tempfile::tempdir().unwrap(),
+    };
+    w.git(&["init", "-q", "-b", "main"]);
+    w.git(&["config", "core.autocrlf", "false"]);
+    w.git(&["remote", "add", "origin", "https://github.com/acme/app"]);
+    w.merged_file(yml);
+    w.agent(&["run", "--agent"]);
+    w
+}
+
+#[test]
+fn a_set_that_runs_on_no_push_holds_the_push_while_newer_checks_wait() {
+    let lint = check("lint", 7, "");
+    let w = approved_from(&format!("version: 1\ntriggers: [pr]\nchecks:\n{lint}"));
+    // Nothing on a push before and after: it goes as it would without anything waiting.
+    w.merged_file(&format!(
+        "version: 1\ntriggers: [pr]\nchecks:\n{lint}{}",
+        unseen("first")
+    ));
+    w.goes();
+    w.merged(&(lint.clone() + &unseen("new")));
+    w.holds();
+    let out = w.agent(&["hook", "git", "pre-push", "origin", "x"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains(APPROVE), "{}", text(&out));
+}
+
+#[test]
+fn a_file_that_cannot_be_read_names_no_approved_set() {
+    let w = World::new();
+    w.merged_file("version: 1\nchecks: [\n");
+    // The branch repairs it with what is approved already.
+    let lint = check("lint", 0, "");
+    let yml = |more: &str| format!("version: 1\nguard: warn\nchecks:\n{lint}{more}");
+    w.merged_on_the_branch(&yml(""));
+    w.goes();
+    // The newest file waits, and the set from before the mistake stands in.
+    w.merged_file(&yml(&unseen("new")));
+    w.goes();
+    assert_eq!(w.ran(), ["lint"]);
+}
+
+#[test]
+fn a_run_that_began_before_an_approval_is_not_left_for_gits_hook() {
+    let w = World::new();
+    let (started, go) = (
+        w._config.path().join("started"),
+        w._config.path().join("go"),
+    );
+    let arg = |path: &Path| serde_json::to_string(&path.to_string_lossy()).unwrap();
+    let held = check("lint", 1, "").replace(
+        "\"--exit\"",
+        &format!(
+            "\"--touch-file\", {}, \"--wait-for-file\", {}, \"--exit\"",
+            arg(&started),
+            arg(&go)
+        ),
+    );
+    let yml = |more: &str| format!("version: 1\nmode: warn\nchecks:\n{held}{more}");
+    w.merged_file(&yml(""));
+    w.approve();
+    w.merged_file(&yml(&unseen("new")));
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| w.goes());
+        while !started.exists() {
+            assert!(!first.is_finished(), "{}", first.join().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        w.approve();
+        std::fs::write(&go, "").unwrap();
+        first.join().unwrap();
+    });
+    let out = w.agent(&["hook", "git", "pre-push", "origin", "x"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(w.ran(), ["lint", "new"], "{}", text(&out));
+}
+
+impl World {
+    /// This `.preci.yml` on the branch only.
+    fn merged_on_the_branch(&self, yml: &str) {
+        self.write(".preci.yml", yml);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "repair"]);
+    }
+}

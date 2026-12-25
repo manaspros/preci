@@ -191,10 +191,8 @@ fn note_for_git(repo: &Repo) -> PathBuf {
 
 /// An agent's push goes ahead although a check failed. git's own hook is asked about the same push
 /// next. A failure is never a saved pass, so without this the check would run a second time.
-pub(crate) fn leave_for_gits_hook(repo: &Repo, id: &str) {
-    let Some(key) = key_of_push(repo, "") else {
-        return;
-    };
+/// `key` is [`key_of_push`] from before the run.
+pub(crate) fn leave_for_gits_hook(repo: &Repo, key: &str, id: &str) {
     let note = note_for_git(repo);
     if let Some(dir) = note.parent() {
         let _ = std::fs::create_dir_all(dir);
