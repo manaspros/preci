@@ -11,13 +11,13 @@ use clap::{Args, Subcommand, ValueEnum};
 use preci_agents::claude::hook::{
     Applies, BackendError, HOOK_TIMEOUT, HookBackend, HookResponse, LeftOut, Matched, RUN_TIMEOUT,
     RunSummary, StopStatus, Verdict, guarded, guarded_push, holds_push, match_pre_tool_use,
-    pre_tool_use, pre_tool_use_in_claude, stop,
+    pre_tool_use, pre_tool_use_in_claude, stop, unchecked_message,
 };
 use preci_core::config::{Config, ConfigError, Mode, Trigger, parse_config};
 use preci_core::git::{GitError, Repo};
 use preci_core::paths::PreciPaths;
 use preci_core::proc::command;
-use preci_core::report::{CheckStatus, RunReport};
+use preci_core::report::{CheckStatus, RunReport, SkipReason};
 use preci_core::retry::again;
 use preci_runner::Deadline;
 
@@ -369,6 +369,10 @@ fn lets_failures_through(dir: &Path) -> bool {
         })
 }
 
+/// A push of a repo in which preci has nothing to run.
+const NO_CHECKS: &str =
+    "This repo has no check that preci can run on this computer. To choose one, run `preci init`.";
+
 /// Said when nothing that is pushed was checked.
 const NOT_HEAD_NOTE: &str =
     "preci: pushing a commit other than HEAD — not checked (run preci run on it first)";
@@ -438,6 +442,22 @@ impl HookBackend for CliBackend {
             mode: config.mode,
             errors_pass: resolved.errors_pass(),
         }))
+    }
+
+    fn nothing_note(
+        &self,
+        cwd: Option<&Path>,
+        trigger: Trigger,
+    ) -> Result<Option<String>, BackendError> {
+        let Some(repo) = repo_to_check(cwd)? else {
+            return Ok(None);
+        };
+        if !has_commits(&repo)? {
+            return Ok(None);
+        }
+        let config = resolve_as(&repo, resolve_for_push, crate::trust::admit)?.config;
+        let none = config.checks.is_empty() && config.triggers.contains(&trigger);
+        Ok(none.then(|| unchecked_message(NO_CHECKS)))
     }
 
     fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, BackendError> {
@@ -983,10 +1003,13 @@ impl CliBackend {
 }
 
 /// Whether a green run still has to be shown: a guard finding, shared checks that did not run or
-/// are an old copy, a change to the checks that does not count, or a check that runs what another
-/// one, which is off, would run.
+/// are an old copy, a change to the checks that does not count, a check that runs what another one,
+/// which is off, would run, or that no check at all runs on this computer.
 fn worth_a_word(report: &RunReport) -> bool {
-    !report.guard.is_empty()
+    let hosted = CheckStatus::Skipped(SkipReason::RemoteOnly);
+    let nothing_here = report.checks.iter().all(|c| c.status == hosted);
+    (nothing_here && !report.checks.is_empty())
+        || !report.guard.is_empty()
         || report.shared_missing.is_some()
         || report.checks_change.is_some()
         || !report.checks_notes.is_empty()

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use preci_agents::{Manifest, Part as _, config_dir, forget};
 use preci_client::{BundleState, ClientError};
-use preci_core::config::{Config, Mode, Trigger};
+use preci_core::config::{Config, Mode, Trigger, Where};
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_core::paths::shown;
@@ -594,6 +594,13 @@ fn check_config(repo: Option<&Repo>, now: Option<&Installed>) -> Finding {
             "config",
             "no checks were found in this repo, so pushes are not checked — add some: preci init",
         ),
+        Ok((config, _)) if config.checks.values().all(|c| c.r#where == Where::Remote) => Finding {
+            unchecked: true,
+            ..Finding::info(
+                "config",
+                "every check of this repo runs only in hosted CI, so pushes are not checked on this computer — see what can run here too: preci setup --agent",
+            )
+        },
         Ok((config, _)) => {
             let n = config.checks.len();
             let s = if n == 1 { "" } else { "s" };

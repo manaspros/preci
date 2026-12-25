@@ -1,5 +1,8 @@
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::{CheckKind, Where};
-use preci_discover::{DiscoveredCheck, Note, Source, Why, discover};
+use preci_discover::{DiscoveredCheck, Note, Source, Why};
 use preci_testkit::fixture;
 
 fn by_name<'a>(checks: &'a [DiscoveredCheck], name: &str) -> &'a DiscoveredCheck {
@@ -118,8 +121,8 @@ fn workflow_run_steps() {
     assert!(checks.iter().all(|c| c.source == Source::Workflow));
 
     let lint = by_name(&checks, "build/lint");
-    assert_eq!(lint.def.r#where, Where::Local);
-    assert_eq!(lint.def.run, ["echo \"lint ok\""]);
+    assert_eq!(held(lint).map(|h| h.0), Some(Why::Unclear));
+    assert_eq!(lint.def.run, ["git --version && echo \"lint ok\""]);
     assert!(lint.def.shell);
     assert_eq!(lint.origin, ".github/workflows/ci.yml#build");
     assert_eq!(by_name(&checks, "build/test").def.kind, CheckKind::Test);
@@ -152,14 +155,14 @@ fn workflow_expressions_and_duplicate_names() {
     let fx = fixture("empty");
     fx.write(
         ".github/workflows/ci.yaml",
-        "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo one\n      - run: echo one\n      - run: echo ${{ secrets.TOKEN }}\n      - name: In dir\n        working-directory: app\n        run: |\n          npm ci\n          npm test\n",
+        "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make one\n      - run: make one\n      - run: echo ${{ secrets.TOKEN }}\n      - name: In dir\n        working-directory: app\n        run: |\n          npm ci\n          npm test\n",
     );
     let checks = discover(&fx.repo).unwrap();
     assert_eq!(
         names(&checks),
         [
-            "t/echo-one",
-            "t/echo-one-2",
+            "t/make-one",
+            "t/make-one-2",
             "t/echo-secrets-token",
             "t/in-dir"
         ]
@@ -238,24 +241,24 @@ fn workflow_steps_chain_and_jobs_follow_needs() {
     let fx = fixture("empty");
     fx.write(
         ".github/workflows/ci.yml",
-        "on: [push]\njobs:\n  test:\n    needs: [lint, empty]\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: npm test\n  lint:\n    steps:\n      - run: npm run lint\n      - run: npm run fmt\n  empty:\n    needs: lint\n    steps:\n      - uses: actions/checkout@v4\n",
+        "on: [push]\njobs:\n  test:\n    needs: [lint, empty]\n    steps:\n      - uses: actions/checkout@v4\n      - run: cargo fetch\n      - run: cargo test\n  lint:\n    steps:\n      - run: cargo clippy\n      - run: cargo fmt --check\n  empty:\n    needs: lint\n    steps:\n      - uses: actions/checkout@v4\n",
     );
     let checks = discover(&fx.repo).unwrap();
     assert_eq!(
         names(&checks),
         [
-            "test/npm-ci",
-            "test/npm-test",
-            "lint/npm-run-lint",
-            "lint/npm-run-fmt"
+            "test/cargo-fetch",
+            "test/cargo-test",
+            "lint/cargo-clippy",
+            "lint/cargo-fmt-check"
         ]
     );
     let deps = |n: &str| by_name(&checks, n).def.depends_on.clone();
     // `lint` is declared after `test`, and `empty` has no kept steps, so it passes `lint` through.
-    assert_eq!(deps("test/npm-ci"), ["lint/npm-run-fmt"]);
-    assert_eq!(deps("test/npm-test"), ["test/npm-ci"]);
-    assert!(deps("lint/npm-run-lint").is_empty());
-    assert_eq!(deps("lint/npm-run-fmt"), ["lint/npm-run-lint"]);
+    assert_eq!(deps("test/cargo-fetch"), ["lint/cargo-fmt-check"]);
+    assert_eq!(deps("test/cargo-test"), ["test/cargo-fetch"]);
+    assert!(deps("lint/cargo-clippy").is_empty());
+    assert_eq!(deps("lint/cargo-fmt-check"), ["lint/cargo-clippy"]);
 }
 
 #[test]
@@ -286,10 +289,10 @@ fn conditional_steps_are_remote() {
     let fx = fixture("empty");
     fx.write(
         ".github/workflows/ci.yml",
-        "on: push\njobs:\n  j:\n    steps:\n      - run: npm test\n      - if: github.ref == 'refs/heads/main'\n        run: npm run deploy\n",
+        "on: push\njobs:\n  j:\n    steps:\n      - run: cargo test\n      - if: github.ref == 'refs/heads/main'\n        run: npm run deploy\n",
     );
     let checks = discover(&fx.repo).unwrap();
-    assert_eq!(by_name(&checks, "j/npm-test").def.r#where, Where::Local);
+    assert_eq!(by_name(&checks, "j/cargo-test").def.r#where, Where::Local);
     assert_eq!(
         by_name(&checks, "j/npm-run-deploy").def.r#where,
         Where::Remote
@@ -404,7 +407,7 @@ fn real_workflows() {
             "on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n      - name: Install dependencies\n        run: |\n          python -m pip install --upgrade pip\n          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi\n      - name: Lint with flake8\n        run: |\n          # stop the build if there are errors\n          flake8 . --count --select=E9 --show-source\n          flake8 . --count --exit-zero\n      - name: Test with pytest\n        run: pytest\n",
             &[
                 "build/install-dependencies = Installs: python -m pip install --upgrade pip",
-                "build/lint-with-flake8 = local",
+                "build/lint-with-flake8 = Unclear: # stop the build if there are errors",
                 "build/test-with-pytest = local",
             ],
         ),
@@ -412,8 +415,8 @@ fn real_workflows() {
             "starter: npm publish",
             "on: push\njobs:\n  build:\n    steps:\n      - run: npm ci\n      - run: npm test\n  publish-npm:\n    needs: build\n    steps:\n      - run: npm ci\n      - run: npm publish\n        env:\n          NODE_AUTH_TOKEN: ${{secrets.npm_token}}\n",
             &[
-                "build/npm-ci = local",
-                "build/npm-test = local",
+                "build/npm-ci = Unclear: npm ci",
+                "build/npm-test = Unclear: npm test",
                 "publish-npm/npm-ci = ReleaseJob: publish-npm",
                 "publish-npm/npm-publish = Publishes: npm publish",
             ],
@@ -423,7 +426,7 @@ fn real_workflows() {
             "on: pull_request\njobs:\n  build:\n    steps:\n      - run: chmod +x gradlew\n      - run: ./gradlew build\n      - run: dotnet test --no-build --verbosity normal\n",
             &[
                 "build/chmod-x-gradlew = Unclear: chmod +x gradlew",
-                "build/gradlew-build = local",
+                "build/gradlew-build = Unclear: ./gradlew build",
                 "build/dotnet-test-no-build-verbosity-normal = local",
             ],
         ),
@@ -431,8 +434,8 @@ fn real_workflows() {
             "starter: laravel",
             "on: push\njobs:\n  tests:\n    steps:\n      - name: Copy .env\n        run: php -r \"file_exists('.env') || copy('.env.example', '.env');\"\n      - name: Execute tests\n        env:\n          DB_CONNECTION: sqlite\n        run: vendor/bin/phpunit\n",
             &[
-                "tests/copy-env = Unclear: php -r file_exists('.env') || copy('.env.example', '.env');",
-                "tests/execute-tests = local",
+                "tests/copy-env = Unclear: php -r \"file_exists('.env') || copy('.env.example', '.env');\"",
+                "tests/execute-tests = Unclear: DB_CONNECTION: sqlite",
             ],
         ),
         (
@@ -441,7 +444,7 @@ fn real_workflows() {
             &[
                 "test/go-test-coverprofile-c-out = local",
                 "test/codecov-action = Action: codecov/codecov-action@v5",
-                "test/bash-curl-s-https-codecov-io-bash = Installs: bash $()",
+                "test/bash-curl-s-https-codecov-io-bash = Installs: bash <(curl -s https://codecov.io/bash)",
             ],
         ),
         (
@@ -452,31 +455,36 @@ fn real_workflows() {
                 "plan/terraform-init = Unclear: terraform init",
                 "plan/terraform-plan-input-false = Unclear: terraform plan -input=false",
                 "site/npm-run-build = ReleaseJob: environment: github-pages",
-                "comment/npm-test = local",
-                "comment/scripts-ci-sh = JobWrites: ./scripts/ci.sh",
+                "comment/npm-test = Unclear: npm test",
+                "comment/scripts-ci-sh = Unclear: ./scripts/ci.sh",
             ],
         ),
         (
             "names of jobs",
             "on: push\njobs:\n  build-and-deploy:\n    steps:\n      - run: npm run build\n      - run: ./ci.sh\n      - run: npx wrangler deploy\n  staging:\n    name: Deploy to staging\n    steps:\n      - run: npm run build\n      - uses: golangci/golangci-lint-action@v6\n",
             &[
-                "build-and-deploy/npm-run-build = local",
-                "build-and-deploy/ci-sh = JobWrites: ./ci.sh",
+                "build-and-deploy/npm-run-build = Unclear: npm run build",
+                "build-and-deploy/ci-sh = Unclear: ./ci.sh",
                 "build-and-deploy/npx-wrangler-deploy = Publishes: npx wrangler deploy",
                 "staging/npm-run-build = ReleaseJob: Deploy to staging",
                 "staging/golangci-lint-action = ReleaseJob: Deploy to staging",
             ],
         ),
     ];
+    let mut wrong = vec![];
     for (name, workflow, want) in cases {
-        assert_eq!(verdicts(workflow), want, "{name}");
+        let got = verdicts(workflow);
+        if got != want {
+            wrong.push((name, got));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
 fn conditions_that_hold_in_a_normal_run_are_none() {
     let got = verdicts(
-        "on: push\njobs:\n  j:\n    if: always()\n    steps:\n      - name: a\n        if: ${{ !cancelled() }}\n        run: npm test\n      - name: b\n        if: success()\n        run: npm test\n      - name: c\n        if: failure()\n        run: npm test\n      - name: d\n        if: github.ref == 'refs/heads/main'\n        run: npm test\n      - name: e\n        if: ${{ always() && matrix.os == 'x' }}\n        run: npm test\n  cleanup:\n    if: failure()\n    needs: j\n    steps:\n      - run: npm test\n",
+        "on: push\njobs:\n  j:\n    if: always()\n    steps:\n      - name: a\n        if: ${{ !cancelled() }}\n        run: cargo test\n      - name: b\n        if: success()\n        run: cargo test\n      - name: c\n        if: failure()\n        run: cargo test\n      - name: d\n        if: github.ref == 'refs/heads/main'\n        run: cargo test\n      - name: e\n        if: ${{ always() && matrix.os == 'x' }}\n        run: cargo test\n  cleanup:\n    if: failure()\n    needs: j\n    steps:\n      - run: cargo test\n",
     );
     assert_eq!(
         got,
@@ -493,7 +501,7 @@ fn conditions_that_hold_in_a_normal_run_are_none() {
 fn a_variable_that_only_github_knows_is_left_out_unless_the_step_needs_it() {
     let step = |name: &str, value: &str, run: &str| {
         verdicts(&format!(
-            "on: push\njobs:\n  j:\n    steps:\n      - name: s\n        env:\n          KEEP: here\n          {name}: ${{{{ {value} }}}}\n        run: {run}\n"
+            "on: push\njobs:\n  j:\n    steps:\n      - name: s\n        env:\n          CI: 1\n          {name}: ${{{{ {value} }}}}\n        run: {run}\n"
         ))
     };
     assert_eq!(
@@ -505,14 +513,14 @@ fn a_variable_that_only_github_knows_is_left_out_unless_the_step_needs_it() {
         ["j/s = OnlyOnGitHub: DB: ${{ matrix.db }}"]
     );
     assert_eq!(
-        step("TOKEN", "secrets.TOKEN", "npm test"),
+        step("TOKEN", "secrets.TOKEN", "cargo test"),
         ["j/s = OnlyOnGitHub: TOKEN: ${{ secrets.TOKEN }}"]
     );
 
     let fx = fixture("empty");
     fx.write(
         ".github/workflows/ci.yml",
-        "on: push\njobs:\n  j:\n    env:\n      OS: ${{ matrix.os }}\n      CI: 1\n    steps:\n      - run: npm test\n",
+        "on: push\njobs:\n  j:\n    env:\n      OS: ${{ matrix.os }}\n      CI: 1\n    steps:\n      - run: cargo test\n",
     );
     let checks = discover(&fx.repo).unwrap();
     let env: Vec<_> = checks[0].def.env.iter().collect();
@@ -524,7 +532,7 @@ fn a_check_waits_only_for_checks_that_run_here() {
     let fx = fixture("empty");
     fx.write(
         ".github/workflows/ci.yml",
-        "on: push\njobs:\n  a:\n    steps:\n      - name: lint\n        run: npm run lint\n      - name: push\n        run: git push\n      - name: test\n        run: npm test\n      - name: publish\n        run: npm publish\n  b:\n    needs: a\n    steps:\n      - name: global\n        run: npm i -g x\n      - name: fmt\n        run: cargo fmt --check\n  c:\n    needs: b\n    steps:\n      - name: publish\n        run: npm publish\n  d:\n    needs: c\n    steps:\n      - name: build\n        run: npm run build\n",
+        "on: push\njobs:\n  a:\n    steps:\n      - name: lint\n        run: cargo clippy\n      - name: push\n        run: git push\n      - name: test\n        run: cargo test\n      - name: publish\n        run: npm publish\n  b:\n    needs: a\n    steps:\n      - name: global\n        run: npm i -g x\n      - name: fmt\n        run: cargo fmt --check\n  c:\n    needs: b\n    steps:\n      - name: publish\n        run: npm publish\n  d:\n    needs: c\n    steps:\n      - name: build\n        run: cargo build\n",
     );
     let checks = discover(&fx.repo).unwrap();
     let deps = |n: &str| by_name(&checks, n).def.depends_on.clone();
@@ -572,7 +580,7 @@ fn what_preci_yml_says_is_left_as_it_is() {
 fn a_step_is_judged_with_what_the_workflow_and_the_job_set() {
     let of = |top: &str, job: &str, step: &str| {
         verdicts(&format!(
-            "on: push\n{top}\njobs:\n  j:\n    {job}\n    steps:\n      - name: Step\n        run: npm test\n        {step}\n"
+            "on: push\n{top}\njobs:\n  j:\n    {job}\n    steps:\n      - name: Step\n        run: cargo test\n        {step}\n"
         ))
         .join("; ")
     };
@@ -717,16 +725,15 @@ fn a_remote_step_is_a_check_or_only_a_step() {
 fn only_linters_of_a_job_with_a_database_run_here() {
     let here = [
         "cargo fmt --all --check",
-        "cargo +nightly clippy -- -D warnings",
-        "npx --yes prettier@3 --check .",
-        "npx @biomejs/biome ci .",
-        "pnpm exec eslint .",
-        "yarn tsc --noEmit",
-        "uv run ruff check .",
+        "cargo clippy -- -D warnings",
+        "prettier --check .",
+        "biome ci .",
+        "eslint .",
+        "tsc --noEmit",
+        "ruff check .",
         "python -m mypy src",
-        "bundle exec rubocop",
+        "rubocop",
         "go vet ./...",
-        "test -z \"$(gofmt -l .)\"",
         "terraform fmt -check",
         "vendor/bin/phpstan analyse",
         "cargo fmt --check && cargo clippy",
@@ -745,6 +752,20 @@ fn only_linters_of_a_job_with_a_database_run_here() {
         "./scripts/lint.sh",
         "echo ok",
     ];
+    // They need no database either, but a person is asked.
+    let asked = [
+        "cargo +nightly clippy -- -D warnings",
+        "npx --yes prettier@3 --check .",
+        "npx @biomejs/biome ci .",
+        "pnpm exec eslint .",
+        "uv run ruff check .",
+        "bundle exec rubocop",
+        "test -z \"$(gofmt -l .)\"",
+    ];
+    for text in asked {
+        let checks = steps_with(&[], "PGHOST: localhost", &[&format!("run: {text}")]);
+        assert_eq!(held(&checks[0]).map(|h| h.0), Some(Why::Unclear), "{text}");
+    }
     for around in [
         "services: { db: { image: postgres } }",
         "container: node:22",
@@ -855,25 +876,30 @@ fn package_scripts_are_read() {
         (
             &root,
             "run: npm test",
-            Some((Why::Rewrites, Some("npx prettier --check ."))),
+            Some((Why::Rewrites, Some("npx cross-env CI=1 prettier --check ."))),
         ),
         (&root, "run: npm run build", Some((Why::Publishes, None))),
         (&root, "run: npm run format:check", None),
-        (&root, "run: npm run unit", None),
-        (&root, "run: npm run types", None),
-        (&root, "run: npm run e2e", None),
-        // Not found, so the name counts.
-        (&root, "run: npm run test:unit", None),
-        (&[], "run: npm run lint", None),
+        // Nobody reads another language here, so the name of the file counts.
+        (&root, "run: npm run unit", Some((Why::Publishes, None))),
+        (&root, "run: npm run types", Some((Why::Unclear, None))),
+        (&root, "run: npm run e2e", Some((Why::EndToEnd, None))),
+        // Not found, so nobody knows what it would do.
+        (&root, "run: npm run test:unit", Some((Why::Unclear, None))),
+        (&[], "run: npm run lint", Some((Why::Unclear, None))),
         (
             &[("web/package.json", "no json")],
             "run: cd web && npm run lint",
-            None,
+            Some((Why::Unclear, None)),
         ),
         // In another folder.
-        (&web, "run: npm run lint", None),
+        (&web, "run: npm run lint", Some((Why::Unclear, None))),
         (&web, "run: cd web && npm run lint", no_form),
-        (&web, "run: (cd web && npm ci) && npm run lint", None),
+        (
+            &web,
+            "run: (cd web && npm ci) && npm run lint",
+            Some((Why::Unclear, None)),
+        ),
         (&web, "run: npm --prefix web run lint", no_form),
         (
             &web,
@@ -892,14 +918,22 @@ fn package_scripts_are_read() {
         "package.json",
         r#"{"scripts":{"ci":"npm run lint && npm test","lint":"eslint . --fix","test":"jest"}}"#,
     );
+    // `npx` would fetch a package that the lock file doesn't have.
+    fx.write(
+        "package-lock.json",
+        r#"{"packages":{"node_modules/eslint":{"version":"9.0.0"}}}"#,
+    );
     let checks = discover(&fx.repo).unwrap();
-    assert_eq!(names(&checks), ["test", "lint"]);
+    assert_eq!(names(&checks), ["test", "lint", "ci"]);
     assert_eq!(held(&checks[0]), None);
+    // The linter runs without its `--fix`, and the script with it is only offered.
+    assert_eq!(held(&checks[1]), None);
+    assert_eq!(checks[1].def.run, ["npx eslint ."]);
     assert_eq!(
-        held(&checks[1]),
+        held(&checks[2]),
         Some((Why::Rewrites, Some("npx eslint .")))
     );
-    assert_eq!(checks[1].def.r#where, Where::Remote);
+    assert_eq!(checks[2].def.r#where, Where::Remote);
 }
 
 #[test]
@@ -915,12 +949,7 @@ fn after_a_step_that_starts_a_database_only_linters_run_here() {
         let checks = steps_with(
             &[],
             "",
-            &[
-                "run: cargo test",
-                start,
-                "run: npm test",
-                "run: npx eslint .",
-            ],
+            &["run: cargo test", start, "run: cargo test", "run: eslint ."],
         );
         let why: Vec<_> = checks.iter().map(|c| held(c).map(|h| h.0)).collect();
         assert_eq!(why[0], None, "before {start}");
@@ -935,52 +964,120 @@ fn after_a_step_that_starts_a_database_only_linters_run_here() {
         "run: docker build .",
         "uses: acme/setup-foo@v1",
     ] {
-        let checks = steps_with(&[], "", &[step, "run: npm test"]);
+        let checks = steps_with(&[], "", &[step, "run: cargo test"]);
         assert_eq!(held(&checks[1]), None, "{step}");
     }
 
     // Nobody saw it start, but the address says enough.
-    for (env, step, runs_here) in [
-        (url, "run: npm test", false),
-        ("PGHOST: localhost", "run: npm test", false),
-        ("DSN: \"mysql://root@127.0.0.1/x\"", "run: npm test", false),
-        ("", "run: REDIS_URL=redis://localhost:6379 npm test", false),
+    for (env, step, why) in [
+        (url, "run: cargo test", Some(Why::Services)),
+        ("PGHOST: localhost", "run: cargo test", Some(Why::Services)),
+        (
+            "DSN: \"mysql://root@127.0.0.1/x\"",
+            "run: cargo test",
+            Some(Why::Services),
+        ),
         (
             "",
-            "run: export MONGO_URL=mongodb://localhost && npm test",
-            false,
+            "run: REDIS_URL=redis://localhost:6379 cargo test",
+            Some(Why::Services),
         ),
-        (url, "run: npx tsc --noEmit", true),
-        ("API_URL: \"http://localhost:3000\"", "run: npm test", true),
-        ("DATABASE_URL: \"sqlite://test.db\"", "run: npm test", true),
+        (
+            "",
+            "run: export MONGO_URL=mongodb://localhost && cargo test",
+            Some(Why::Services),
+        ),
+        (url, "run: tsc --noEmit", None),
+        (
+            "API_URL: \"http://localhost:3000\"",
+            "run: cargo test",
+            Some(Why::Unclear),
+        ),
+        (
+            "DATABASE_URL: \"sqlite://test.db\"",
+            "run: cargo test",
+            Some(Why::Unclear),
+        ),
     ] {
         let checks = steps_with(&[], env, &[step]);
-        let want = (!runs_here).then_some(Why::Services);
-        assert_eq!(held(&checks[0]).map(|h| h.0), want, "{env} {step}");
+        assert_eq!(held(&checks[0]).map(|h| h.0), why, "{env} {step}");
     }
 }
 
 #[test]
 fn node_env_production_is_for_builds() {
     let env = "NODE_ENV: production";
-    for (env, step, runs_here) in [
-        (env, "run: npm run build", true),
-        (env, "run: npm ci && npm run build", true),
-        (env, "run: npx vite build", true),
-        (env, "run: pnpm --filter web run build", true),
-        (env, "run: npx eslint .", true),
-        (env, "run: npm test", false),
-        (env, "run: npm run build && npm test", false),
+    for (env, step, why) in [
+        (env, "run: npm run build", Why::Unclear),
+        (env, "run: npm ci && npm run build", Why::Unclear),
+        (env, "run: npx vite build", Why::Unclear),
+        (env, "run: pnpm --filter web run build", Why::Unclear),
+        (env, "run: npx eslint .", Why::Unclear),
+        (env, "run: npm test", Why::RealUsers),
+        (env, "run: npm run build && npm test", Why::RealUsers),
         (
             "",
             "run: NODE_ENV=production npm run build && npm test",
-            true,
+            Why::Unclear,
         ),
-        ("", "run: NODE_ENV=production npx jest build", false),
-        ("", "run: export NODE_ENV=production && npm run e2e", false),
+        (
+            "",
+            "run: NODE_ENV=production npx jest build",
+            Why::RealUsers,
+        ),
+        (
+            "",
+            "run: export NODE_ENV=production && npm run e2e",
+            Why::RealUsers,
+        ),
     ] {
         let checks = steps_with(&[], env, &[step]);
-        let want = (!runs_here).then_some(Why::RealUsers);
-        assert_eq!(held(&checks[0]).map(|h| h.0), want, "{env} {step}");
+        // A build is offered at most. Only with the tests does the value count as real.
+        assert_eq!(held(&checks[0]).map(|h| h.0), Some(why), "{env} {step}");
     }
+}
+
+/// The checks for other workflows than the ones here, such as the newest of the default branch.
+fn given(here: &[(&str, &str)], workflows: &[(&str, &str)]) -> Vec<DiscoveredCheck> {
+    let fx = fixture("empty");
+    for (path, text) in here {
+        fx.write(path, text);
+    }
+    let texts = workflows
+        .iter()
+        .map(|(name, text)| (name.to_string(), text.to_string()));
+    preci_discover::discover_with_workflows(&fx.repo, &texts.collect()).unwrap()
+}
+
+/// The gate for unknown commands, and what the scripts of the repo add, count here as well.
+#[test]
+fn given_workflows_are_judged_like_the_ones_in_the_repo() {
+    let ci = "on: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n      - run: npm run e2e\n";
+    let package = r#"{"scripts":{"test":"vitest run","e2e":"node ./deploy.js","lint":"eslint ."}}"#;
+    let here = [("package.json", package)];
+    let fx = fixture("empty");
+    fx.write("package.json", package);
+    fx.write(".github/workflows/ci.yml", ci);
+    let seen = |checks: Vec<DiscoveredCheck>| -> Vec<String> {
+        let line = |c: DiscoveredCheck| format!("{} {:?} {:?}", c.name, c.def.run, c.def.r#where);
+        checks.into_iter().map(line).collect()
+    };
+    let usual = preci_discover::discover_detected(&fx.repo).unwrap();
+    assert_eq!(seen(given(&here, &[("ci.yml", ci)])), seen(usual));
+}
+
+#[test]
+fn a_called_workflow_is_read_from_the_given_ones() {
+    let ci = "on: [push]\njobs:\n  call:\n    uses: ./.github/workflows/test.yml\n";
+    let test = |run: &str| {
+        format!(
+            "on: [workflow_call]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n"
+        )
+    };
+    let checks = given(
+        &[(".github/workflows/test.yml", &test("cargo fmt --check"))],
+        &[("ci.yml", ci), ("test.yml", &test("cargo clippy"))],
+    );
+    let runs: Vec<String> = checks.iter().map(|c| c.def.run.join(" ")).collect();
+    assert_eq!(runs, ["cargo clippy"]);
 }

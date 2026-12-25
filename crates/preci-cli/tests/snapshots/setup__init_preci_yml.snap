@@ -10,22 +10,23 @@ checks:
     shell: true
     kind: lint
   "test/test":
-    # GitHub also sets DATABASE_URL. Only GitHub knows the value.
     run: ["cargo test --workspace --all-features --no-fail-fast --locked --color always -- --include-ignored"]
     shell: true
+    env: {"DATABASE_URL":"${{ matrix.database }}"}
     depends_on: ["test/format"]
+    where: remote   # needs values that only GitHub has
     kind: test
   "test/python":
     # This can run here, as a check of its own: python -m pytest -q
     run: ["python -m pip install -r requirements.txt\npython -m pytest -q"]
     shell: true
-    depends_on: ["test/test"]
+    depends_on: ["test/format"]
     where: remote   # installs software on the computer
     kind: test
   "test/containers":
     run: ["docker compose up --detach\n./scripts/wait.sh"]
     shell: true
-    depends_on: ["test/test"]
+    depends_on: ["test/format"]
     where: remote   # not clearly a check
 triggers: ["push","pr"]
 mode: block   # a failing check: block stops the push, warn reports it, async runs in the background

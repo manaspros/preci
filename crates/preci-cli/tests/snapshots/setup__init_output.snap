@@ -4,21 +4,27 @@ expression: shown
 ---
 Checks preci found:
 
-  NAME         COMMAND                                                 SOURCE
-  test/format  cargo fmt --all --check                                 .github/workflows/ci.yml#test
-  test/test    cargo test --workspace --all-features --no-fail-fast …  .github/workflows/ci.yml#test
+  NAME         COMMAND                  SOURCE
+  test/format  cargo fmt --all --check  .github/workflows/ci.yml#test
 
-test/test runs without DATABASE_URL: only GitHub has or needs the value.
+These can run here too, if you pick them:
+
+  NAME         COMMAND                                             WHY NOT YET
+  test/test    cargo test --workspace --all-features --no-fail-f…  needs values that only GitHub has
+  test/python  python -m pytest -q                                 installs software on the computer
+
+preci shows what it could read. It can start more than that, so look into the files first.
+To run one on each push, use its line:
+
+  preci init --yes --pick test/test@71911261
+  preci init --yes --pick test/python@379d1169
 
 Only hosted CI runs these:
 
   NAME             COMMAND                                    WHY
+  test/test        DATABASE_URL: ${{ matrix.database }}       needs values that only GitHub has
   test/python      python -m pip install -r requirements.txt  installs software on the computer
   test/containers  docker compose up --detach                 not clearly a check
-
-Of these, preci can run a part or another form here. Add the command as a check of its own:
-
-  test/python: python -m pytest -q
 
 If one of them can run here, delete its `where: remote` line in .preci.yml.
 
@@ -29,4 +35,4 @@ The other steps are no checks, so they are not saved:
   1 step belongs to a job that deploys or publishes
   1 step publishes, deploys or sends something
 
-✓ Saved .preci.yml with 2 checks, 2 more only in hosted CI. Commit it so your team and CI share it. Try it now: `preci run`.
+✓ Saved .preci.yml with 1 check, 3 more only in hosted CI. Commit it so your team and CI share it. Try it now: `preci run`.

@@ -299,6 +299,29 @@ pub fn may_push(
     }
 }
 
+/// [`may_push`] for what `backend` finds in `cwd`. A push without any check says so.
+pub fn decide_push(
+    backend: &dyn HookBackend,
+    cwd: Option<&Path>,
+    trigger: Trigger,
+    exception: impl FnOnce() -> Result<Option<String>, BackendError>,
+    check: impl FnOnce(Mode) -> Result<Verdict, BackendError>,
+) -> Verdict {
+    let applies = backend.mode(cwd, trigger);
+    let note = match applies {
+        Ok(None) => backend.nothing_note(cwd, trigger),
+        _ => Ok(None),
+    };
+    match note {
+        Ok(note) => {
+            let mut verdict = may_push(applies, exception, check);
+            verdict.text.push_str(&note.unwrap_or_default());
+            verdict
+        }
+        Err(e) => may_push(Err(e), exception, check),
+    }
+}
+
 impl From<String> for BackendError {
     fn from(cause: String) -> BackendError {
         BackendError::Internal(cause)
@@ -328,6 +351,15 @@ pub trait HookBackend {
     /// What applies when there is a run for `trigger` here; `None` when there is surely nothing to
     /// run (not a repo, no checks, trigger not enabled).
     fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Applies>, BackendError>;
+    /// What to say about a push that [`HookBackend::mode`] has nothing to run for, because the repo
+    /// has no check. `None` when that is what somebody chose, or when it is no repo.
+    fn nothing_note(
+        &self,
+        _cwd: Option<&Path>,
+        _trigger: Trigger,
+    ) -> Result<Option<String>, BackendError> {
+        Ok(None)
+    }
     fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, BackendError>;
     /// Start a background run and return its id.
     fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError>;
@@ -566,9 +598,10 @@ fn answer(m: &Matched, backend: &dyn HookBackend, wakes: bool) -> HookResponse {
 
 fn decide(m: &Matched, backend: &dyn HookBackend, wakes: bool) -> Verdict {
     let cwd = m.cwd.as_deref();
-    let applies = backend.mode(cwd, m.trigger);
     let exception = || Ok(m.alone.then(|| backend.only_ci(cwd, &m.sources)).flatten());
-    may_push(applies, exception, |mode| check(m, backend, mode, wakes))
+    decide_push(backend, cwd, m.trigger, exception, |mode| {
+        check(m, backend, mode, wakes)
+    })
 }
 
 fn check(

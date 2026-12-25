@@ -2633,7 +2633,7 @@ fn a_repo_that_does_not_use_preci_is_never_held_by_what_it_searches() {
     let latin = b"# caf\xe9\nhello:\n\techo hello\n";
     let as_before = |c: &Clone| {
         for who in ["git", "claude"] {
-            assert_eq!(c.passes(who, |_| {}), (true, String::new()), "{who}");
+            goes_without_checks(who, &c.passes(who, |_| {}));
         }
         let (passes, said) = c.passes("run", |_| {});
         assert!(!said.contains("could not read"), "{passes}: {said}");
@@ -2664,6 +2664,30 @@ fn a_repo_that_does_not_use_preci_is_never_held_by_what_it_searches() {
         assert!(said.contains("Makefile"), "{who}: {said}");
     }
     assert!(!c.passes("run", |_| {}).0);
+
+    // Without its lock file nobody knows the test, and then it must not look like one for hosted CI.
+    let c = bare();
+    c.write("package.json", r#"{"scripts": {"test": "jest"}}"#);
+    c.write(
+        "package-lock.json",
+        r#"{"packages": {"node_modules/jest": {}}}"#,
+    );
+    let _held = preci_testkit::hold(&c.path().join("package-lock.json"));
+    for who in ["git", "claude"] {
+        let (passes, said) = c.passes(who, |_| {});
+        assert!(passes, "{who}: {said}");
+        assert!(said.contains("nothing was checked"), "{who}: {said}");
+        assert!(said.contains("package-lock.json"), "{who}: {said}");
+    }
+    assert!(!c.passes("run", |_| {}).0);
+}
+
+#[test]
+fn a_push_from_a_repo_without_any_check_says_so() {
+    let c = repo_without_preci();
+    for who in ["git", "claude"] {
+        goes_without_checks(who, &c.passes(who, |_| {}));
+    }
 }
 
 /// preci has no name for such a repo, and neither has the server.
@@ -2720,6 +2744,19 @@ fn half_a_saved_policy_holds_the_push_also_with_checks_of_its_own() {
 }
 
 /// Such a repo doesn't use preci.
+/// The push goes ahead, and all that is said is that the repo has no check.
+fn goes_without_checks(who: &str, (passes, said): &(bool, String)) {
+    let note = "preci: nothing was checked. This repo has no check that preci can run on this computer. To choose one, run `preci init`.\n";
+    assert!(passes, "{who}: {said}");
+    match who {
+        "git" => assert_eq!(said, note),
+        _ => {
+            let answer: Value = serde_json::from_str(said).expect(said);
+            assert_eq!(answer["hookSpecificOutput"]["additionalContext"], note);
+        }
+    }
+}
+
 fn repo_without_preci() -> Clone {
     let c = Clone::new("version: 1\n");
     git(c.path(), &["rm", "-q", ".preci.yml"]);
@@ -2750,7 +2787,7 @@ fn git_2_30_is_enough() {
     let red = repo_with_a_red_check();
     let green = Clone::new(&format!("version: 1\nchecks:\n{}", check("test", 0)));
     for who in ["git", "claude"] {
-        assert_eq!(with_old(&c, who), (true, String::new()), "{who}");
+        goes_without_checks(who, &with_old(&c, who));
         let (passes, said) = with_old(&red, who);
         assert!(!passes && said.contains("test"), "{who}: {said}");
         assert!(!said.contains("nothing could be checked"), "{who}: {said}");
@@ -2806,7 +2843,7 @@ fn a_broken_helper_file_of_git_holds_nothing() {
             break_it(c);
         }
         for who in ["git", "claude"] {
-            assert_eq!(c.passes(who, |_| {}), (true, String::new()), "{i} {who}");
+            goes_without_checks(who, &c.passes(who, |_| {}));
             let (passes, said) = red.passes(who, |_| {});
             assert!(!passes && said.contains("test"), "{i} {who}: {said}");
             assert!(!said.contains("nothing could be"), "{i} {who}: {said}");
@@ -2997,11 +3034,11 @@ fn without_any_policy_a_push_goes_ahead_and_says_that_nothing_was_checked() {
     assert!(org.submitted().is_empty());
 }
 
-/// There is no org and there are no checks: that is known, so nothing changes here.
+/// There is no org and there are no checks: that is known, so nothing holds a push here.
 #[test]
 fn a_repo_without_org_and_checks_is_as_before() {
     let c = Clone::new("version: 1\n");
     let said = c.verify(0, &[]);
     assert!(said.contains("no checks to run here"), "{said}");
-    assert_eq!(c.hook(0), "");
+    goes_without_checks("claude", &(true, c.hook(0)));
 }

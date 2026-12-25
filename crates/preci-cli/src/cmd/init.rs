@@ -3,7 +3,9 @@
 use clap::Args;
 use dialoguer::{Confirm, Input};
 use preci_core::config::{CheckDef, CheckKind, Config, Trigger, Where, parse_config};
-use preci_discover::{DiscoveredCheck, NotHere, Note, Why};
+use preci_discover::{
+    DiscoveredCheck, NotHere, Note, Offer, Source, Why, grouped, offers, pick, refused,
+};
 use serde::Serialize;
 
 use super::setup::cannot_ask_now;
@@ -21,6 +23,11 @@ pub struct InitArgs {
     /// Replace an existing `.preci.yml` with the detected checks.
     #[arg(long)]
     pub force: bool,
+    /// Also run this check on this computer. preci lists those that it found but does not run by
+    /// itself, each with the number of its text. The pick only counts for the text that was shown.
+    /// Can be given several times.
+    #[arg(long, value_name = "NAME@NUMBER")]
+    pub pick: Vec<String>,
     /// Also use the shared checks of this repo, given as `owner/name` or `host/owner/name`.
     #[arg(long, value_name = "REPO")]
     pub shared: Option<String>,
@@ -46,19 +53,67 @@ pub fn init(args: InitArgs) -> i32 {
         }
     };
     let target = repo.root.join(".preci.yml");
-    if target.exists() && !args.force {
+    let adds = target.exists() && !args.force && !args.pick.is_empty();
+    if target.exists() && !args.force && !adds {
         return fail(
             ".preci.yml already exists in this repo, so preci left it alone. Edit it by hand, or replace it with the checks preci detects by running `preci init --force`.",
         );
     }
-    let found = match preci_discover::discover_detected(&repo) {
+    let mut found = match preci_discover::discover_detected(&repo) {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
     if found.is_empty() && shared.is_none() {
         return fail(
-            "preci found no checks to run here. It looked for a CI entry point (bin/ci, `make ci`, `npm run ci`), GitHub workflow steps, package.json scripts, Makefile targets, and cargo, go and pytest projects. Add a script such as `npm run test` or a Makefile target, then run `preci init` again.",
+            "preci found no checks to run here, so a push from this repo is not checked. It looked for a CI entry point (bin/ci, `make ci`, `npm run ci`), GitHub workflow steps, package.json scripts, Makefile targets, and the usual tools of the language. Add a script such as `npm run test` or a Makefile target, then run `preci init` again.",
         );
+    }
+
+    let before = found.clone();
+    let in_file = adds
+        .then(|| std::fs::read_to_string(&target).ok())
+        .flatten();
+    let in_file = in_file.and_then(|text| parse_config(&text).ok());
+    let mut picked = vec![];
+    for wanted in &args.pick {
+        let (name, mark) = match wanted.split_once('@') {
+            Some((name, mark)) => (name, Some(mark)),
+            None => (wanted.as_str(), None),
+        };
+        let runs = |c: &DiscoveredCheck| c.name == name && runs_here(c);
+        let there = in_file.as_ref().and_then(|c| c.checks.get(name));
+        let already = match adds {
+            true => there.is_some_and(|c| c.r#where != Where::Remote),
+            false => found.iter().any(runs),
+        };
+        if already {
+            println!("`{name}` runs here already, so there is nothing to pick.");
+            continue;
+        }
+        // A yes is for a text. Without its number nobody knows which one was read.
+        let now = offers(&found).into_iter().find(|o| o.name == name);
+        if let Some(now) = now.filter(|now| mark != Some(now.mark.as_str())) {
+            let why = match mark {
+                Some(_) => "runs something else now than what was shown, so preci did not pick it",
+                None => "needs the number of its text behind the name, so preci did not pick it",
+            };
+            return fail(format!(
+                "`{name}` {why}. This is the text now:\n\n{}\n{CAN_START_MORE} If it should run before each push:\n\n    {}",
+                text_of_offer(&now, terminal_width()),
+                pick_command(&now)
+            ));
+        }
+        if !found.iter().any(runs) && !pick(&mut found, name) {
+            return fail(preci_discover::without_keys(&cannot_pick(name, &found)));
+        }
+        picked.push(name.to_string());
+    }
+
+    if adds {
+        return match picked.is_empty() {
+            true => 0,
+            false => add_to(&target, &before, &found, &picked),
+        };
     }
 
     if !found.is_empty() {
@@ -108,12 +163,13 @@ pub fn init(args: InitArgs) -> i32 {
         true => "version: 1\n".to_string(),
         false => render_yml(&found),
     };
+    let saved = grouped(found.clone());
     if let Some(name) = &shared {
         yml = repo_file::with_shared(&yml, &shown(name));
     }
     // What gets written must read back as exactly the checks that were shown.
     match parse_config(&yml) {
-        Ok(config) if same_checks(&config, &found) && config.shared == shared => {}
+        Ok(config) if same_checks(&config, &saved) && config.shared == shared => {}
         Ok(_) | Err(_) => {
             return fail(
                 "preci could not write these checks in a form it reads back exactly, so it saved nothing. This is a preci bug: define the checks by hand in .preci.yml (see schemas/preci.schema.json) and run `preci doctor`.",
@@ -136,6 +192,83 @@ pub fn init(args: InitArgs) -> i32 {
     0
 }
 
+/// Adds the checks `names` of `found` to the file that is there, and leaves the rest of it as it is.
+/// `before` is what preci found before anything was picked.
+fn add_to(
+    target: &std::path::Path,
+    before: &[DiscoveredCheck],
+    found: &[DiscoveredCheck],
+    names: &[String],
+) -> i32 {
+    let path = preci_core::paths::shown(target);
+    let old = match std::fs::read_to_string(target) {
+        Ok(text) => text,
+        Err(e) => return fail(format!("could not read {path} ({e}). Run `preci doctor`.")),
+    };
+    let mut config = match parse_config(&old) {
+        Ok(config) => config,
+        Err(e) => return fail(format!("{e}\nNothing was added. Run `preci doctor`.")),
+    };
+    let mut text = old;
+    for check in found.iter().filter(|c| names.contains(&c.name)) {
+        let mut def = check.def.clone();
+        def.depends_on
+            .retain(|name| config.checks.contains_key(name));
+        let mut only_where = false;
+        if let Some(there) = config.checks.get(&check.name) {
+            // The command is the one that preci showed. All else in the entry is the person's.
+            let command = |d: &CheckDef| (d.run.clone(), d.shell, d.cwd.clone());
+            let hosted = before.iter().find(|c| c.name == check.name);
+            let known = hosted.is_some_and(|c| command(&c.def) == command(there));
+            if !known && command(there) != command(&def) {
+                return fail(format!(
+                    "`{}` in {path} has another command than the one that preci found, so preci left it alone. To run it on this computer, delete its `where: remote` line in the file. Then run `preci doctor`.",
+                    check.name
+                ));
+            }
+            let mut own = there.clone();
+            own.r#where = Where::Local;
+            own.env.retain(|_, value| !value.contains("${{"));
+            only_where = command(there) == command(&def) && own.env == there.env;
+            (own.run, own.shell, own.cwd) = command(&def);
+            def = own;
+        }
+        let mut block = String::new();
+        render_check(&mut block, &check.name, &def, None);
+        let new = match only_where {
+            true => repo_file::without_field(&text, &check.name, "where"),
+            false => repo_file::with_check(&text, &check.name, &block),
+        };
+        let change = |c: &mut Config| {
+            c.checks.shift_remove(&check.name);
+            c.checks.insert(check.name.clone(), def.clone());
+            // `required: true` is what holds without the line, so preci doesn't write it.
+            if !only_where && def.required {
+                c.required_set.remove(&check.name);
+            }
+        };
+        match repo_file::checked(&text, new, change) {
+            Some(new) => text = new,
+            None => {
+                return fail(format!(
+                    "preci can't add to {path}, because the file is laid out in an unusual way. Nothing was changed. Add this below `checks:` yourself, then run `preci doctor`:\n\n{block}"
+                ));
+            }
+        }
+        config.checks.insert(check.name.clone(), def);
+    }
+    if let Err(e) = preci_core::atomic::write_users(target, &text) {
+        return fail(format!(
+            "could not write {path} ({e}). Check that you can write to this folder, then run `preci doctor`."
+        ));
+    }
+    println!(
+        "✓ .preci.yml has {} now. Commit it so your team and CI share it. Try it now: `preci run`.",
+        names.join(", ")
+    );
+    0
+}
+
 fn not_answered(e: dialoguer::Error) -> i32 {
     match e {
         dialoguer::Error::IO(e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -146,6 +279,48 @@ fn not_answered(e: dialoguer::Error) -> i32 {
             "could not ask the question ({e}). Run `preci init --yes` to save without asking."
         )),
     }
+}
+
+/// Most commands that are offered on the screen.
+const MOST_CHOICES: usize = 10;
+/// Most commands of another kind that are listed.
+const MOST_LISTED: usize = 5;
+
+/// `j/test: npm test (needs the database or container of its job)`
+fn offer_line(offer: &Offer) -> String {
+    let folder = offer.cwd.as_ref();
+    let folder = folder.map_or(String::new(), |dir| format!(" in {}", dir.display()));
+    let command = cut(&offer.command, usize::MAX);
+    format!("{}: {command}{folder} ({})", offer.name, offer.why.text())
+}
+
+fn cannot_pick(name: &str, found: &[DiscoveredCheck]) -> String {
+    let offers = offers(found);
+    if let Some(reason) = refused(found, name)
+        && let Some(check) = found.iter().find(|c| c.name == name)
+    {
+        let mut def = check.def.clone();
+        def.r#where = Where::Local;
+        def.depends_on.clear();
+        let mut block = String::new();
+        render_check(&mut block, name, &def, None);
+        return format!(
+            "`{name}` can't be picked, because it {}: `{}`. As a check it would do that on each push. Better pick or write a script that only checks. If a person wants this one all the same, they can add it below `checks:` in .preci.yml by hand:\n\n{block}\nThen run `preci doctor`.",
+            reason.why.text(),
+            cut(&reason.line, 300)
+        );
+    }
+    let Some(first) = offers.first() else {
+        return format!(
+            "`{name}` is no check that preci could run here, and it found no other one to pick. Write your test command into .preci.yml. To make that file, run `preci init --yes`."
+        );
+    };
+    let names: Vec<&str> = offers.iter().map(|o| o.name.as_str()).collect();
+    format!(
+        "`{name}` is no check that preci could run here. Those to pick from are: {}. The first one:\n\n    {}",
+        names.join(", "),
+        pick_command(first)
+    )
 }
 
 fn same_checks(config: &Config, found: &[DiscoveredCheck]) -> bool {
@@ -175,13 +350,13 @@ fn saved_line(found: &[DiscoveredCheck]) -> String {
         .filter(|c| !runs_here(c) && c.is_check())
         .count();
     if here == 0 && !found.is_empty() {
-        let or = match hosted {
-            0 => "",
-            _ => ", or delete the `where: remote` line of a check that can run here",
-        };
-        return format!(
-            "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: open it and add your test command{or}. Then try it: `preci run`."
-        );
+        if let Some(offer) = offers(found).first() {
+            return format!(
+                "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: pick a check, and pushes are checked:\n\n    {}",
+                pick_command(offer)
+            );
+        }
+        return "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: open it and add your test command. Until then no push is checked. Then try it: `preci run`.".to_string();
     }
     let others = match hosted {
         0 => String::new(),
@@ -208,10 +383,16 @@ fn terminal_width() -> usize {
 fn overview(found: &[DiscoveredCheck], width: usize) -> String {
     let (here, not_here): (Vec<_>, Vec<_>) = found.iter().partition(|c| runs_here(c));
     let mut out = String::new();
+    let offered = offers(found);
     if here.is_empty() {
-        out.push_str(
-            "preci found no check that it can run on this computer. Next: save the file and add your test\ncommand to it.\n",
-        );
+        let pick = if offered.is_empty() {
+            ""
+        } else {
+            "pick one below, or "
+        };
+        out.push_str(&format!(
+            "preci found no check that it can run on this computer, so a push is not checked yet.\nNext: {pick}save the file and add your test command to it.\n",
+        ));
     } else {
         out.push_str("Checks preci found:\n\n");
         let rows = here
@@ -229,11 +410,39 @@ fn overview(found: &[DiscoveredCheck], width: usize) -> String {
             }
         }
     }
+    out.push_str(&to_pick(found, width));
+    let (out_of_reach, not_here): (Vec<_>, Vec<_>) =
+        not_here.into_iter().partition(|c| stays_out(c).is_some());
+    if !out_of_reach.is_empty() {
+        out.push_str("\nThese stay out, because they do more than check:\n\n");
+        let rows = out_of_reach
+            .iter()
+            .take(shown_of(out_of_reach.len(), MOST_LISTED));
+        let rows = rows.filter_map(|c| {
+            let reason = stays_out(c)?;
+            Some([
+                c.name.clone(),
+                reason.line.clone(),
+                reason.why.text().to_string(),
+            ])
+        });
+        out.push_str(&table(["NAME", "WHAT IT DOES", "WHY"], rows, width));
+        match out_of_reach.len() - shown_of(out_of_reach.len(), MOST_LISTED) {
+            0 => {}
+            n => out.push_str(&format!("  and {n} more\n")),
+        }
+    }
     let (hosted, steps): (Vec<_>, Vec<_>) = not_here.into_iter().partition(|c| c.is_check());
     let counts = counted(&steps);
     let own: Vec<String> = hosted
         .iter()
-        .filter_map(|c| Some(format!("  {}: {}", c.name, own_check(c)?)))
+        .filter_map(|c| Some((c, own_check(c)?)))
+        .filter(|(c, own)| {
+            !offered
+                .iter()
+                .any(|o| o.name == c.name || o.command == *own)
+        })
+        .map(|(c, own)| format!("  {}: {own}", c.name))
         .collect();
     // What the heads, the empty lines and the counts need is not there for the rows.
     let taken = [hosted.len(), own.len(), counts.len()].map(|n| if n > 0 { 3 } else { 0 });
@@ -259,7 +468,7 @@ fn overview(found: &[DiscoveredCheck], width: usize) -> String {
         out.push_str(&and_more(hosted.len(), for_hosted));
     }
     if !own.is_empty() {
-        out.push_str("\nOf these, preci can run a part or another form here. Add the command as a check of its own:\n\n");
+        out.push_str("\nOf these, preci can run a part or another form here:\n\n");
         for line in own.iter().take(shown_of(own.len(), for_own)) {
             out.push_str(&format!("{}\n", cut_line(line, width)));
         }
@@ -267,7 +476,8 @@ fn overview(found: &[DiscoveredCheck], width: usize) -> String {
     }
     let maybe =
         |c: &&DiscoveredCheck| matches!(&c.note, Some(Note::NotHere(n)) if n.why.may_be_a_check());
-    if hosted.iter().any(maybe) {
+    let own_entries = grouped(found.to_vec()).len() == found.len();
+    if own_entries && hosted.iter().any(maybe) {
         out.push_str(
             "\nIf one of them can run here, delete its `where: remote` line in .preci.yml.\n",
         );
@@ -277,6 +487,95 @@ fn overview(found: &[DiscoveredCheck], width: usize) -> String {
         for line in &counts {
             out.push_str(&format!("{}\n", cut_line(line, width)));
         }
+    }
+    out
+}
+
+/// Why a script of the repo that looks like a check is none.
+fn stays_out(check: &DiscoveredCheck) -> Option<&NotHere> {
+    match &check.note {
+        Some(Note::NotHere(n)) if check.source != Source::Workflow && n.why.does_harm() => Some(n),
+        _ => None,
+    }
+}
+
+/// The command of an offer and what preci could read behind it.
+fn text_of_offer(offer: &Offer, width: usize) -> String {
+    let command = preci_discover::without_keys(&offer.command);
+    wrapped(command.lines(), width) + &scripts_of(offer, width)
+}
+
+/// Said about every offer. Nobody can tell from a text all that it starts.
+pub(super) const CAN_START_MORE: &str =
+    "preci shows what it could read. It can start more than that, so look into the files first.";
+
+/// The command that saves an offer with exactly this text.
+pub(super) fn pick_command(offer: &Offer) -> String {
+    format!("preci init --yes --pick {}@{}", offer.name, offer.mark)
+}
+
+/// The scripts that an offer runs, as far as preci could read them.
+fn scripts_of(offer: &Offer, width: usize) -> String {
+    wrapped(offer.script.iter().flat_map(|s| s.lines()), width)
+}
+
+/// Each line below the one before, a longer one on several. A word is never cut.
+fn wrapped<'a>(texts: impl Iterator<Item = &'a str>, width: usize) -> String {
+    let width = width.saturating_sub(6).max(20);
+    let mut lines: Vec<String> = vec![];
+    for text in texts {
+        let mut line = String::new();
+        for word in text.split(' ') {
+            let long = console::measure_text_width(&line) + console::measure_text_width(word);
+            if !line.is_empty() && long + 1 > width {
+                lines.push(std::mem::take(&mut line));
+                line.push_str("  ");
+            } else if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    lines.iter().map(|line| format!("    {line}\n")).collect()
+}
+
+/// The checks that preci found and runs only when a person says so.
+fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
+    let offers = offers(found);
+    if offers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\nThese can run here too, if you pick them:\n\n");
+    let rows = offers.iter().take(shown_of(offers.len(), MOST_CHOICES));
+    let rows = rows.map(|o| [o.name.clone(), o.command.clone(), o.why.text().to_string()]);
+    out.push_str(&table(["NAME", "COMMAND", "WHY NOT YET"], rows, width));
+    match offers.len() - shown_of(offers.len(), MOST_CHOICES) {
+        0 => {}
+        n => out.push_str(&format!("  and {n} more\n")),
+    }
+    let shown = offers.iter().take(shown_of(offers.len(), MOST_CHOICES));
+    let shown: Vec<&Offer> = shown
+        .filter(|o| !o.script.is_empty() || o.command.contains('\n'))
+        .collect();
+    if !shown.is_empty() {
+        out.push_str("\nWhat they run:\n\n");
+    }
+    for offer in shown {
+        let why = format!("{} (not yet because of: {})", offer.name, offer.line);
+        out.push_str(&format!("  {}\n", cut(&why, width.saturating_sub(2))));
+        if offer.command.contains('\n') {
+            out.push_str(&text_of_offer(offer, width));
+        } else {
+            out.push_str(&scripts_of(offer, width));
+        }
+    }
+    out.push_str(&format!(
+        "\n{CAN_START_MORE}\nTo run one on each push, use its line:\n\n"
+    ));
+    // Each on a line of its own, because nobody can use half a command.
+    for offer in offers.iter().take(shown_of(offers.len(), MOST_CHOICES)) {
+        out.push_str(&format!("  {}\n", pick_command(offer)));
     }
     out
 }
@@ -292,7 +591,7 @@ fn shown_of(all: usize, room: usize) -> usize {
 fn and_more(all: usize, room: usize) -> String {
     match all - shown_of(all, room) {
         0 => String::new(),
-        n => format!("  and {n} more, all in .preci.yml\n"),
+        n => format!("  and {n} more, all in the workflows\n"),
     }
 }
 
@@ -349,6 +648,7 @@ fn command_of(check: &DiscoveredCheck) -> String {
 /// `text` on one line of at most `width` columns. Of a text with several lines it is the first,
 /// with `…` for the others.
 fn cut(text: &str, width: usize) -> String {
+    let text = preci_discover::without_keys(text);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let mut line: String = lines
         .next()
@@ -506,6 +806,7 @@ pub(crate) fn render_check(out: &mut String, name: &str, def: &CheckDef, note: O
     if def.r#where != Where::Local {
         let why = match note {
             Some(Note::NotHere(n)) => format!("   # {}", n.why.text()),
+            Some(Note::Steps(n)) => format!("   # {n} steps that only hosted CI runs"),
             _ => String::new(),
         };
         field("where", word(&def.r#where) + &why);
@@ -522,6 +823,8 @@ pub(crate) fn render_check(out: &mut String, name: &str, def: &CheckDef, note: O
 /// The text of a `.preci.yml` for these checks. It has the settings preci uses for detected
 /// checks, so saving the file changes nothing about what blocks.
 pub(crate) fn render_yml(found: &[DiscoveredCheck]) -> String {
+    let offers = offers(found);
+    let found = grouped(found.to_vec());
     let mut out = String::new();
     out.push_str("# The checks that preci runs on your computer before a push. Edit freely. Get preci: https://github.com/manaspros/preci\n");
     let checks = found.iter().filter(|c| c.is_check());
@@ -531,6 +834,18 @@ pub(crate) fn render_yml(found: &[DiscoveredCheck]) -> String {
     });
     for c in checks {
         render_check(&mut out, &c.name, &c.def, c.note.as_ref());
+    }
+    // Those with an entry of their own say it there.
+    let own = |o: &&Offer| !found.iter().any(|c| c.is_check() && c.name == o.name);
+    let more: Vec<&Offer> = offers.iter().filter(own).take(MOST_LISTED).collect();
+    if let Some(first) = more.first() {
+        out.push_str(&format!(
+            "  # These can run here too. To pick one: `{}`\n",
+            pick_command(first)
+        ));
+        for offer in &more {
+            out.push_str(&format!("  #   {}\n", cut(&offer_line(offer), usize::MAX)));
+        }
     }
     let triggers: Vec<String> = [Trigger::Push, Trigger::Pr].iter().map(word).collect();
     out.push_str(&format!("triggers: {}\n", flow(&triggers)));
@@ -638,11 +953,10 @@ mod tests {
         let mut check = found(name, def(&[run]));
         check.def.r#where = Where::Remote;
         check.def.shell = true;
+        check.source = Source::Workflow;
         check.note = Some(Note::NotHere(NotHere {
-            why,
-            line: run.lines().last().unwrap().into(),
-            check: None,
             is_check: why != Why::Publishes,
+            ..NotHere::new(why, run.lines().last().unwrap())
         }));
         check
     }
@@ -675,8 +989,8 @@ mod tests {
             not_here("ship", "npm publish", Why::Publishes),
         ];
         // The reason is what the reader needs most.
-        let narrow = overview(&[not_here(&"n".repeat(60), "x", Why::JobWrites)], 80);
-        assert!(narrow.contains(Why::JobWrites.text()), "{narrow}");
+        let narrow = overview(&[not_here(&"n".repeat(60), "x", Why::EndToEnd)], 80);
+        assert!(narrow.contains(Why::EndToEnd.text()), "{narrow}");
         // Nobody is told how to publish from here.
         assert!(!overview(&only_harm, 100).contains("where: remote"));
     }
@@ -689,13 +1003,38 @@ mod tests {
             n.check = Some("pytest -q".into());
         }
         let step = [step];
-        assert!(overview(&step, 100).contains("\n  t: pytest -q\n"));
+        let shown = overview(&step, 100);
+        let pick = pick_command(&offers(&step)[0]);
+        assert!(pick.starts_with("preci init --yes --pick t@"), "{pick}");
+        assert!(shown.contains("pytest -q "), "{shown}");
+        assert!(shown.contains(&format!("\n  {pick}\n")), "{shown}");
+        // Once is enough.
+        assert!(!shown.contains("t: pytest -q"), "{shown}");
         let yml = render_yml(&step);
         assert!(
             yml.contains("    # This can run here, as a check of its own: pytest -q\n"),
             "{yml}"
         );
         assert!(same_checks(&parse_config(&yml).unwrap(), &step));
+    }
+
+    /// With the longest names that preci gives, only a command is wider than the screen.
+    #[test]
+    fn a_long_name_keeps_the_screen_and_the_command_whole() {
+        let name = format!("{}/{}", "j".repeat(40), "s".repeat(40));
+        let long = format!("npx jest {}", "--with-an-option value ".repeat(12));
+        for command in [long.clone(), format!("{long}\n{long}")] {
+            let step = [not_here(&name, &command, Why::Unclear)];
+            let offer = &offers(&step)[0];
+            let pick = pick_command(offer);
+            let shown = overview(&step, 100);
+            assert!(shown.contains(CAN_START_MORE), "{shown}");
+            let alone = shown.lines().filter(|l| l.trim() == pick).count();
+            assert_eq!(alone, 1, "{shown}");
+            for line in shown.lines().filter(|l| l.trim() != pick) {
+                assert!(line.chars().count() <= 100, "{line}");
+            }
+        }
     }
 
     /// However many there are, about 25 lines follow the first table.
@@ -711,7 +1050,7 @@ mod tests {
             Why::Outside,
             Why::Repo,
             Why::ReleaseJob,
-            Why::JobWrites,
+            Why::EndToEnd,
             Why::Condition,
             Why::Shell,
         ];
@@ -721,7 +1060,7 @@ mod tests {
                 let mut step = not_here(&format!("s{i}"), "npm test", *why);
                 if let Some(Note::NotHere(n)) = &mut step.note {
                     n.is_check = i % 5 < 3;
-                    n.check = (i % 5 == 0).then(|| "npm test".into());
+                    n.check = (i % 5 == 0).then(|| format!("npx prettier --check {i}"));
                 }
                 all.push(step);
             }
@@ -730,8 +1069,8 @@ mod tests {
             assert!(rest.lines().count() <= most, "{text}");
             // No table is empty.
             assert!(rest.contains("  s0    npm test"), "{text}");
-            assert!(rest.contains("  s0: npm test"), "{text}");
-            assert!(rest.matches(" more, all in .preci.yml").count() == 2);
+            assert!(rest.contains("  s0: npx prettier"), "{text}");
+            assert!(rest.matches(" more, all in the workflows").count() == 2);
         }
     }
 

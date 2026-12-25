@@ -22,19 +22,68 @@ pub(crate) fn with_shared(text: &str, name: &str) -> String {
     }
 }
 
+/// `text` with the check `name`, whose lines are `block`, as the first one below `checks:` and in
+/// place of an entry with that name.
+pub(crate) fn with_check(text: &str, name: &str, block: &str) -> String {
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let block = block.replace('\n', end);
+    let mut out = String::new();
+    let mut there = false;
+    for line in without(text, Some("checks"), name).split_inclusive('\n') {
+        out.push_str(line);
+        if !there && line.trim_end() == "checks:" && line.ends_with('\n') {
+            out.push_str(&block);
+            there = true;
+        }
+    }
+    if !there {
+        if !out.ends_with('\n') {
+            out.push_str(end);
+        }
+        out.push_str(&format!("checks:{end}{block}"));
+    }
+    out
+}
+
+fn depth(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// Whether an entry with this key starts in the line. The key may be in quotes.
+fn is(line: &str, key: &str) -> bool {
+    let line = line.trim_start_matches(' ');
+    let quoted = [key.to_string(), format!("\"{key}\""), format!("'{key}'")];
+    quoted.iter().any(|key| {
+        let rest = line.strip_prefix(key.as_str());
+        rest.is_some_and(|rest| rest.trim_start().starts_with(':'))
+    })
+}
+
+/// `text` without the line `field` of the check `name`. All other lines stay, with their comments.
+pub(crate) fn without_field(text: &str, name: &str, field: &str) -> String {
+    let mut out = String::new();
+    // The depths of the names of the checks, of the entry and of its fields.
+    let (mut inside, mut child, mut entry, mut fields) = (false, None, false, None);
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim();
+        if !bare.is_empty() && !bare.starts_with('#') {
+            let at = depth(line);
+            if at == 0 {
+                (inside, child, entry) = (is(line, "checks"), None, false);
+            } else if inside && at <= *child.get_or_insert(at) {
+                (entry, fields) = (is(line, name), None);
+            } else if entry && at == *fields.get_or_insert(at) && is(line, field) {
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// `text` without the entry `key`, at the top level or right below the entry `within`. An entry
 /// ends where the next one starts, and comments above it stay.
 pub(crate) fn without(text: &str, within: Option<&str>, key: &str) -> String {
-    let depth = |line: &str| line.len() - line.trim_start_matches(' ').len();
-    let is = |line: &str, key: &str| {
-        let line = line.trim_start_matches(' ');
-        let quoted = [
-            format!("{key}:"),
-            format!("\"{key}\":"),
-            format!("'{key}':"),
-        ];
-        quoted.iter().any(|start| line.starts_with(start.as_str()))
-    };
     let mut kept = String::new();
     // The depth of the entry that is left out now, and whether we are in `within`.
     let mut skipping: Option<usize> = None;
@@ -471,6 +520,25 @@ mod tests {
         ] {
             assert_eq!(set(odd, "run", Some("[n]")), None, "{odd}");
         }
+    }
+
+    #[test]
+    fn a_check_is_added_and_the_rest_stays() {
+        let block = "  unit:\n    run: [u]\n";
+        let more = with_check(FILE, "unit", block);
+        assert_eq!(
+            more,
+            FILE.replace("checks:\n", &format!("checks:\n{block}"))
+        );
+        let other = with_check(FILE, "score", "  score:\n    run: [s]\n");
+        assert!(!other.contains("run: [b]") && other.contains("run: [s]"));
+        assert!(other.contains("  # Quick\n  lint:"), "{other}");
+        assert_eq!(
+            with_check("version: 1", "unit", block),
+            format!("version: 1\nchecks:\n{block}")
+        );
+        let windows = with_check("version: 1\r\nchecks:\r\n", "unit", block);
+        assert!(!windows.replace("\r\n", "").contains('\n'), "{windows:?}");
     }
 
     #[test]

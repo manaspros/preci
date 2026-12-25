@@ -857,7 +857,7 @@ fn home_of(repo: &Repo, main: &Main, approved: Option<&str>) -> Result<Home> {
 }
 
 /// Precedence without an org: `.preci.yml` on the default branch (`at_base`), then the repo's CI entry point,
-/// then workflow `run:` steps, then scripts and conventions (the last three come from
+/// then workflow `run:` steps, with the scripts of the repo for what these lack (both come from
 /// `preci_discover`).
 ///
 /// A working-copy `.preci.yml` that differs from the base one runs instead, marked
@@ -1719,6 +1719,7 @@ fn not_compared(
 
 /// As in the file that `preci init` writes.
 fn detected(found: Vec<preci_discover::DiscoveredCheck>) -> Config {
+    let found = preci_discover::grouped(found);
     let checks = found.into_iter().filter(|c| c.is_check());
     let checks: IndexMap<_, _> = checks.map(|c| (c.name, c.def)).collect();
     Config {

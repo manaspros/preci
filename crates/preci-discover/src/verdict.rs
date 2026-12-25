@@ -1,70 +1,43 @@
-//! Whether a workflow's step may run on a person's own computer.
+//! Why a command is not for a person's own computer, and what a step is about.
 //!
-//! Workflow steps are written for a machine that is thrown away. So a step runs here only if
-//! *every* command in it is known to be a check, or known to do no harm. Everything else is listed
-//! but not run. The lists of harmful commands below only choose the reason that the user reads: a
-//! command that is missing there is still not run, because it isn't on the list of checks either.
-//!
-//! A known command isn't enough. [`arguments`] holds for all of them: a path outside the repo, a
-//! variable, or a word about publishing or installing in any argument makes the step remote. A
-//! program that runs another one is judged by that one. In a script's or task's name every word has
-//! to be known, and its arguments have to be such names too.
-//!
-//! The limit: a script is judged by its name. A `make test` that publishes something is not seen.
-//! Only the scripts in a `package.json` are read, by [`crate::package`].
+//! Nothing here lets a command run. That is up to [`crate::known`], which knows every word of what
+//! runs unasked. These lists choose the reason that a person reads, and what is not even offered:
+//! what publishes, installs, deletes data or changes the machine. A command that is missing in them
+//! is still not run. It is offered with its text.
 
 use std::collections::BTreeMap;
 
 use preci_core::config::CheckKind;
 
 use crate::shell::{self, Command};
-use crate::{NotHere, Why};
+use crate::{NotHere, Why, shows};
 
-/// What the rule for one command has to know about its step.
-#[derive(Clone, Copy)]
-struct Step {
-    /// Its job may write to GitHub, so the repo's own scripts don't count as checks.
-    job_writes: bool,
-    /// The step compares the working copy with the commit, so `go generate` belongs to a check.
-    compares: bool,
-    /// How many folders below the root of the repo the command runs.
-    depth: i32,
-}
+/// More programs than this that start each other are not followed.
+const MOST_DEEP: u8 = 20;
 
-/// `Ok` when the step may run here. `dir` is the folder that it starts in.
-pub(crate) fn judge(text: &str, dir: Option<&str>, job_writes: bool) -> Result<(), NotHere> {
-    judge_but(text, dir, job_writes, &[])
+/// `Err` with the reason when something in the step does harm, needs what isn't here or can't be run
+/// as it is. `Ok` doesn't mean that it may run: only [`crate::known`] says so. `dir` is the folder
+/// that it starts in.
+pub(crate) fn judge(text: &str, dir: Option<&str>) -> Result<(), NotHere> {
+    judge_but(text, dir, &[])
 }
 
 /// [`judge`] for a machine that is thrown away, where the reasons in `fine` are no harm.
-pub(crate) fn judge_but(
-    text: &str,
-    dir: Option<&str>,
-    job_writes: bool,
-    fine: &[Why],
-) -> Result<(), NotHere> {
+pub(crate) fn judge_but(text: &str, dir: Option<&str>, fine: &[Why]) -> Result<(), NotHere> {
     let mut worst: Option<NotHere> = None;
     let mut add = |why: Why, line: String| {
         if fine.contains(&why) {
             return;
         }
         if worst.as_ref().is_none_or(|w| rank(why) > rank(w.why)) {
-            worst = Some(NotHere {
-                why,
-                line,
-                check: None,
-                is_check: false,
-            });
+            worst = Some(NotHere::new(why, line));
         }
     };
     let mut check = None;
-    let mut step = Step {
-        job_writes,
-        compares: false,
-        depth: 0,
-    };
+    // How many folders below the root of the repo the commands run.
+    let mut depth = 0;
     if let Some(dir) = dir
-        && let Err(why) = change_folder(dir, &mut step.depth)
+        && let Err(why) = change_folder(dir, &mut depth)
     {
         add(why, format!("working-directory: {dir}"));
     }
@@ -78,20 +51,20 @@ pub(crate) fn judge_but(
     if let Some(line) = shell::differs_in_cmd(text) {
         add(Why::Shell, line.to_string());
     }
+    if let Some((why, line)) = harm_anywhere(text, fine) {
+        add(why, line);
+    }
     match shell::commands(text) {
         Some(commands) => {
-            step.compares = commands
-                .iter()
-                .any(|c| c.words.starts_with(&["git".into(), "diff".into()]));
             // A `cd` in a subshell ends with it.
             let mut depths = vec![];
             for command in &commands {
                 match command.scope {
-                    1 => depths.push(step.depth),
-                    -1 => step.depth = depths.pop().unwrap_or(step.depth),
+                    1 => depths.push(depth),
+                    -1 => depth = depths.pop().unwrap_or(depth),
                     _ => {}
                 }
-                if let Err(why) = one(command, &mut step) {
+                if let Err(why) = one(command, &mut depth) {
                     let mut line = command.words.join(" ");
                     for file in &command.writes {
                         line.push_str(&format!(" > {file}"));
@@ -107,14 +80,13 @@ pub(crate) fn judge_but(
                 }
             }
         }
-        // Not understood, so not run. Its lines can still say what it is.
+        // Not understood. Its lines can still say what it is.
         None => {
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let words: Vec<&str> = line.split_whitespace().collect();
-                add(
-                    run(&words, step).err().unwrap_or(Why::Unclear),
-                    line.to_string(),
-                );
+            for piece in text.lines().chain(pieces(text)) {
+                let words: Vec<&str> = piece.split_whitespace().collect();
+                if let Err(why) = run(&words, depth) {
+                    add(why, piece.trim().to_string());
+                }
             }
             // Also when each line alone would be fine.
             add(
@@ -126,17 +98,30 @@ pub(crate) fn judge_but(
     worst.map_or(Ok(()), |not_here| Err(NotHere { check, ..not_here }))
 }
 
+/// The parts of a text that no rule can read, each of which may be a command: those of a `case`, a
+/// function or a here document.
+pub(crate) fn pieces(text: &str) -> impl Iterator<Item = &str> {
+    let parts = text.split(['\n', ';', '&', '|', ')', '(', '`']);
+    parts.map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// Whether a name says that data goes away: `db:reset`, `drop-database`.
+pub(crate) fn resets_data(name: &str) -> bool {
+    has(name, "reset drop wipe truncate purge fresh")
+        && (has(name, STORES) || has(name, "data schema tables env dotenv"))
+}
+
 /// The same for the variables that the workflow sets for a step.
 pub(crate) fn judge_env(env: &BTreeMap<String, String>) -> Result<(), NotHere> {
     env.iter().try_for_each(|(name, value)| {
         // What GitHub works out is not known here. That case has a rule of its own.
         let known = if value.contains("${{") { "" } else { value };
-        variable(name, known).map_err(|why| NotHere {
-            why,
-            line: format!("{name}: {value}"),
-            check: None,
-            is_check: false,
-        })
+        // The check gets the value exactly as it stands here, whatever characters it has.
+        let result = match only_odd(name, known) && !known.contains(['$', '`']) {
+            true => Ok(()),
+            false => variable(name, known),
+        };
+        result.map_err(|why| NotHere::new(why, format!("{name}: {value}")))
     })
 }
 
@@ -145,6 +130,10 @@ fn check_in(command: &Command) -> Option<String> {
     let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
     let words = strip_keywords(&words).ok()?;
     if listed(HARMLESS, words.first()?) || words.iter().any(|w| w.contains('$')) {
+        return None;
+    }
+    // `cp .env.test .env` has the word, but checks nothing.
+    if prepares_or_publishes(words) {
         return None;
     }
     let quoted = words.iter().map(|w| match w.contains(char::is_whitespace) {
@@ -164,16 +153,16 @@ fn rank(why: Why) -> u8 {
     }
 }
 
-fn one(command: &Command, step: &mut Step) -> Result<(), Why> {
+fn one(command: &Command, depth: &mut i32) -> Result<(), Why> {
     let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
     let mut result = match strip_keywords(&words) {
-        Ok(["cd" | "pushd", to]) => change_folder(to, &mut step.depth),
+        Ok(["cd" | "pushd", to]) => change_folder(to, depth),
         // Back to wherever it was. The root is the strictest guess.
         Ok(["popd"]) => {
-            step.depth = 0;
+            *depth = 0;
             Ok(())
         }
-        Ok(words) => run(words, *step),
+        Ok(words) => run(words, *depth),
         Err(why) => Err(why),
     };
     for file in &command.writes {
@@ -181,7 +170,7 @@ fn one(command: &Command, step: &mut Step) -> Result<(), Why> {
             continue;
         }
         // Also a file in the repo: a step that writes `.env` would replace the user's own.
-        let why = inside(file, step.depth).err().unwrap_or(Why::Unclear);
+        let why = inside(file, *depth).err().unwrap_or(Why::Unclear);
         if result.err().is_none_or(|r| rank(why) > rank(r)) {
             result = Err(why);
         }
@@ -189,24 +178,15 @@ fn one(command: &Command, step: &mut Step) -> Result<(), Why> {
     result
 }
 
-/// Whether one command may run on a person's own computer. `dir` is the folder it starts in.
-pub(crate) fn may_run(command: &Command, dir: &str) -> bool {
-    let mut step = Step {
-        job_writes: false,
-        compares: false,
-        depth: 0,
-    };
-    change_folder(dir, &mut step.depth).is_ok() && one(command, &mut step).is_ok()
-}
-
-/// Whether a command that may run is a build, a test or a lint, and not one that only looks at
-/// something: `ls tests`, `git diff`, `npm ls`.
+/// Whether a command is a build, a test or a lint by its program and the names in it, and not one
+/// that only looks at something: `ls tests`, `git diff`, `npm ls`. It says nothing about harm.
 pub(crate) fn works_on_the_project(words: &[&str], kind: CheckKind) -> bool {
-    const RUNNERS: &str = "\
-        npx bunx pnpx uv uvx python python3 py node bundle mvn mvnw tox nox go";
     // Heavy ones that `infer_kind` has no name for.
     const ALSO: &str = "check vet verify validate assemble e2e integration compile bench";
-    let words = started(words);
+    let inner = innermost(words);
+    if inner.len() != words.len() && works_on_the_project(inner, kind) {
+        return true;
+    }
     let [program, args @ ..] = words else {
         return false;
     };
@@ -236,7 +216,7 @@ pub(crate) fn works_on_the_project(words: &[&str], kind: CheckKind) -> bool {
                 )
         }
         _ if listed(TASK_RUNNERS, name) || listed(SUBCOMMANDS, name) => named,
-        _ => named && (listed(RUNNERS, name) || program.contains('/')),
+        _ => named && listed("mvn mvnw tox nox", name),
     }
 }
 
@@ -249,7 +229,11 @@ pub(crate) fn endless(words: &[&str]) -> bool {
         start-server-and-test pm2 forever";
     // For others it is the number of workers, or the root of the workspace.
     const SHORT: &str = "tsc webpack rollup esbuild mocha tsup babel sass parcel vue-tsc";
-    let words = started(without_keywords(words));
+    let words = without_keywords(words);
+    let inner = innermost(words);
+    if inner.len() != words.len() && endless(inner) {
+        return true;
+    }
     let [program, args @ ..] = words else {
         return false;
     };
@@ -336,6 +320,25 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
 /// A name that programs read as code or as options is remote. Any other name may have a plain value
 /// that no rule objects to.
 fn variable(name: &str, value: &str) -> Result<(), Why> {
+    known_variable(name, value)?;
+    match plain_value(value) {
+        true => Ok(()),
+        false => Err(Why::Unclear),
+    }
+}
+
+/// Whether nothing but unusual characters speaks against a variable: JSON, a `#` or a quote. An
+/// option or the name of a script is more than that.
+fn only_odd(name: &str, value: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || " _-.:,/=@+*?".contains(c);
+    let same: String = value
+        .chars()
+        .map(|c| if plain(c) { c } else { '_' })
+        .collect();
+    known_variable(name, value).is_ok() && !plain_value(value) && plain_value(&same)
+}
+
+fn known_variable(name: &str, value: &str) -> Result<(), Why> {
     let upper = name.to_ascii_uppercase();
     if upper.starts_with("NPM_CONFIG_") {
         return Err(Why::Settings);
@@ -344,6 +347,9 @@ fn variable(name: &str, value: &str) -> Result<(), Why> {
         return Err(Why::Installs);
     }
     harmful(name)?;
+    if crate::values::real_key(name, value) {
+        return Err(Why::RealUsers);
+    }
     harmful(value)?;
     // How a web app is built, not where it runs. For anything but a build see [`production`].
     if ["NODE_ENV", "BABEL_ENV"].contains(&name) && value == "production" {
@@ -355,7 +361,11 @@ fn variable(name: &str, value: &str) -> Result<(), Why> {
     if starts_code(&upper) {
         return Err(Why::Unclear);
     }
-    real_users(value)?;
+    match crate::values::is_a_secret(name) {
+        // A project's own secret often says what it is not for.
+        true => real_users(&crate::values::without_denials(value))?,
+        false => real_users(value)?,
+    }
     empties(name, value)?;
     let options = ["FLAGS", "OPTS", "OPTIONS", "ARGS"];
     if options.iter().any(|end| upper.ends_with(end)) {
@@ -374,17 +384,18 @@ fn variable(name: &str, value: &str) -> Result<(), Why> {
     {
         return Err(Why::Unclear);
     }
-    other_computer(value, names_an_address(&upper))?;
+    other_computer(value, names_an_address(&upper))
+}
+
+fn plain_value(value: &str) -> bool {
     let plain = |c: char| c.is_alphanumeric() || " _-.:,/=@+*?".contains(c);
     let script = |w: &str| {
         w.rsplit_once('.').is_some_and(|(_, end)| {
             listed("sh bash js cjs mjs ts py rb pl php ps1 bat cmd exe", end)
         })
     };
-    match value.chars().all(plain) && !value.starts_with('-') && !value.split(' ').any(script) {
-        true => Ok(()),
-        false => Err(Why::Unclear),
-    }
+    let looks_plain = !value.starts_with('-') || harmless_options(value);
+    value.chars().all(plain) && looks_plain && !value.split(' ').any(script)
 }
 
 /// `RESET_DB=1`, `DROP_TABLES=true`, `DRY_RUN=false`. A seed with another number is for the tests.
@@ -437,7 +448,7 @@ fn other_computer(value: &str, named: bool) -> Result<(), Why> {
 
 /// Whether programs take the value of this variable for code, for a program to start, or for the
 /// place where they find one.
-fn starts_code(upper: &str) -> bool {
+pub(crate) fn starts_code(upper: &str) -> bool {
     const NAMES: &str = "\
         ENV BASH_ENV BASHOPTS SHELLOPTS IFS PS4 PATH PATHEXT SHELL COMSPEC EDITOR VISUAL PAGER \
         BROWSER HOME USERPROFILE PYTHONSTARTUP PYTHONHOME PERL5LIB PERL5OPT RUBYOPT RUBYLIB \
@@ -603,6 +614,7 @@ fn rewrites(name: &str, args: &[&str]) -> Option<Rewrites> {
             "fmt" => add("fmt", "--check"),
             _ => add("format", "--check"),
         },
+        ("oxfmt", _) if missing(&["--check", "--list-different"]) => add("oxfmt", "--check"),
         ("dprint", "fmt") => Some(Rewrites {
             drop: &["fmt"],
             add: Some(("dprint", "check")),
@@ -663,6 +675,10 @@ fn rewrites(name: &str, args: &[&str]) -> Option<Rewrites> {
 
 /// The command that only checks: `prettier --check .` for `prettier --write .`
 pub(crate) fn checking_form(words: &[&str]) -> Option<String> {
+    // Nobody writes such a command, and each word is compared with all others.
+    if words.len() > 500 {
+        return None;
+    }
     let mut all = words.iter().enumerate().filter_map(|(i, word)| {
         let name = tool_name(word);
         let name = name
@@ -728,9 +744,6 @@ const HARMLESS: &str = "\
     whoami id which type basename dirname realpath readlink sha256sum shasum md5sum printenv \
     nproc df du for select";
 
-/// The same, but they can also write a file.
-const HARMLESS_IN_THE_REPO: &str = "sort uniq jq seq mkdir";
-
 /// Every word after the options has to name a check: `make lint test`, `./gradlew check`.
 const TASK_RUNNERS: &str = "\
     make gmake just task rake invoke inv gradle gradlew turbo nx lerna sbt ninja mage ant zig \
@@ -765,14 +778,6 @@ const SETTINGS: &str = "\
     usermod groupadd chown mount umount locale-gen xcode-select security iptables crontab \
     ssh-add ssh-keyscan";
 
-/// Maven's phases up to `verify`, and goals of plugins that only look.
-const MAVEN_GOALS: &str = "\
-    clean validate compile test-compile test package verify integration-test spotless:check \
-    checkstyle:check checkstyle:checkstyle pmd:check pmd:cpd-check spotbugs:check \
-    enforcer:enforce jacoco:report jacoco:check surefire:test failsafe:verify \
-    failsafe:integration-test dependency:analyze dependency:tree formatter:validate \
-    license:check javadoc:javadoc";
-
 /// The name of a script or task has to have one of these.
 const CHECK_WORDS: &str = "\
     test tests testing runtests spec specs ci check checks lint linter linters linting format \
@@ -781,16 +786,6 @@ const CHECK_WORDS: &str = "\
     analyse analysis style clippy vet quality qa jest vitest pytest mypy ruff rspec rubocop \
     phpunit phpstan cypress playwright assemble credo dialyzer unittest breaking spotless \
     checkstyle classes ktlint detekt";
-
-/// Its other words have to be among these. `build:s3` is not known to be a check.
-const PLAIN_WORDS: &str = "\
-    a all and app apps api backend bash browser browsers changed chrome cjs cli client code \
-    component components core css debug default dev doc docs dts esm example examples fast \
-    file files firefox for frontend full go headless host html in java js json jsx kotlin lib \
-    libs linux local macos main markdown md module modules no node of only parallel php project \
-    projects py python quick race report ruby run rs rust sh shell short source src strict \
-    suite suites system the ts tsx ubuntu ui verbose wasm web windows with workspace workspaces yaml \
-    yml";
 
 /// In a job's name.
 const PUBLISH_WORDS: &str = "\
@@ -810,7 +805,7 @@ const HARMFUL_WORDS: &str = "\
     jib s3 gs gcs sonar sonarqube dockerhub pypi pastebin sign bump";
 
 /// The words of `test:unit`, `type-check` and `testDebugUnitTest`, in lower case.
-fn words_of(name: &str) -> Vec<String> {
+pub(crate) fn words_of(name: &str) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut lower_before = false;
     for c in name.chars() {
@@ -839,6 +834,61 @@ pub(crate) fn surely_no_check(text: &str) -> bool {
             prepares_or_publishes(&words)
         })
     })
+}
+
+/// `echo "all good"`
+pub(crate) fn says_only(text: &str) -> bool {
+    shell::commands(text).is_some_and(|commands| {
+        commands.iter().all(|c| {
+            let words: Vec<&str> = c.words.iter().map(String::as_str).collect();
+            let words = without_keywords(&words);
+            c.writes.is_empty()
+                && match words {
+                    [] | ["git", "status", ..] => true,
+                    [first, ..] => listed("echo printf true : set", first),
+                }
+        })
+    })
+}
+
+/// `echo "add a changelog"; exit 1`: its condition is all that it knows.
+pub(crate) fn only_fails(text: &str) -> bool {
+    let commands = shell::commands(text).unwrap_or_default();
+    let words = commands
+        .iter()
+        .filter_map(|c| c.words.first())
+        .map(String::as_str);
+    let words: Vec<&str> = words.collect();
+    words
+        .iter()
+        .all(|w| listed("echo printf set exit false", w))
+        && words.iter().any(|w| listed("exit false", w))
+}
+
+/// `test -f dist/index.html`, `test "$(uname -m)" = x86_64`: it looks at files or at the computer
+/// with the words of the shell, and starts nothing that knows the project.
+pub(crate) fn only_looks(text: &str) -> bool {
+    const LOOKS: &str = "\
+        test [ [[ echo printf true false : set exit find grep ls cat head tail wc sort uniq jq seq for \
+        uname arch";
+    let commands = shell::commands(text).unwrap_or_default();
+    !commands.is_empty()
+        && commands.iter().all(|c| {
+            let words: Vec<&str> = c.words.iter().map(String::as_str).collect();
+            match without_keywords(&words) {
+                [] => true,
+                ["git", what, ..] => listed("status diff", what),
+                [first, ..] => listed(LOOKS, first),
+            }
+        })
+}
+
+/// `echo`, `test -f x`, `cd web`: what stands between the checks of a step.
+pub(crate) fn is_glue(words: &[&str]) -> bool {
+    match words {
+        [] => true,
+        [name, ..] => listed(HARMLESS, name) || listed("cd pushd popd", name),
+    }
 }
 
 pub(crate) fn prepares_or_publishes(words: &[&str]) -> bool {
@@ -1014,7 +1064,7 @@ fn reads_source(words: &[&str]) -> bool {
         ("npx" | "bunx" | "pnpx" | "uvx", rest)
         | ("npm" | "pnpm" | "yarn" | "bun", ["exec" | "x" | "dlx", rest @ ..])
         | ("uv" | "poetry" | "pdm" | "pipenv" | "rye", ["run", rest @ ..])
-        | ("bundle", ["exec", rest @ ..])
+        | ("bundle", ["exec" | "exe" | "ex" | "e", rest @ ..])
         | ("python" | "python3" | "py", ["-m", rest @ ..]) => inner(rest),
         // A script of that name is nearly always the tool itself.
         ("yarn" | "pnpm", [tool, ..]) => listed(READS, tool),
@@ -1042,7 +1092,7 @@ const STORES: &str = "\
     database db postgres postgresql pg mysql mariadb redis mongo mongodb rabbitmq amqp kafka \
     elasticsearch opensearch memcached minio mssql sqlserver clickhouse cassandra neo4j valkey";
 
-fn names_a_store(name: &str) -> bool {
+pub(crate) fn names_a_store(name: &str) -> bool {
     has(name, STORES) || name.starts_with("PG")
 }
 
@@ -1106,7 +1156,9 @@ pub(crate) fn local_store(text: &str, env: &BTreeMap<String, String>) -> Option<
     let local = |name: &str, value: &str| {
         let kind = value.split_once("://").map_or("", |(kind, _)| kind);
         let here = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"];
-        (names_a_store(name) || has(kind, STORES)) && here.iter().any(|h| value.contains(h))
+        !crate::values::dummy_store(value)
+            && (names_a_store(name) || has(kind, STORES))
+            && here.iter().any(|h| value.contains(h))
     };
     let from_job = env.iter().find(|(name, value)| local(name, value));
     from_job
@@ -1139,10 +1191,11 @@ pub(crate) fn production(text: &str, env: &BTreeMap<String, String>) -> Option<N
             .is_none_or(|w| exports || listed(HARMLESS, w) || *w == "cd");
         if (set || everywhere) && !glue && !builds(words) && !reads_source(words) {
             return Some(NotHere {
-                why: Why::RealUsers,
-                line: format!("NODE_ENV=production {}", words.join(" ")),
-                check: None,
                 is_check: true,
+                ..NotHere::new(
+                    Why::RealUsers,
+                    format!("NODE_ENV=production {}", words.join(" ")),
+                )
             });
         }
     }
@@ -1166,7 +1219,12 @@ fn builds(words: &[&str]) -> bool {
         .get(1)
         .is_some_and(|w| listed("ci clean-install install i", w));
     !said.iter().any(|w| has(w, tests))
-        && (said.iter().any(|w| has(w, build)) || (installs && listed(PACKAGE_MANAGERS, said[0])))
+        && (said.iter().any(|w| has(w, build))
+            || (installs
+                && listed(
+                    "npm pnpm yarn bun cargo poetry pdm pipenv composer rye",
+                    said[0],
+                )))
 }
 
 /// The command itself, without `if` or `NAME=value` in front. Nothing is judged.
@@ -1180,59 +1238,324 @@ pub(crate) fn without_keywords<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str
     words
 }
 
-/// Why a command in a script of the `package.json` keeps the script from running here. It only finds
-/// what surely changes files or publishes: most scripts start a program that no list knows.
-pub(crate) fn script_harm(words: &[&str]) -> Option<Why> {
-    // These only look, or work on something local.
-    const LOOKS: &str = "\
-        build check types typegen status diff synth lint validate ls package emulators:exec";
-    let (program, args) = started(words).split_first()?;
-    let name = tool_name(program);
-    let name = name
-        .split('@')
-        .next()
-        .filter(|n| !n.is_empty())
-        .unwrap_or(name);
-    if rewrites(name, args).is_some() {
-        return Some(Why::Rewrites);
+/// Whether some word of a text starts something that surely does harm, whatever stands before it:
+/// `doppler run -- vercel deploy`, `execFileSync("vercel", ["deploy"])`. The text may be of any
+/// language, so only programs together with their own words count.
+const MOST_WORDS: usize = 2000;
+
+pub(crate) fn harm_anywhere(text: &str, fine: &[Why]) -> Option<(Why, String)> {
+    let comment = |l: &&str| l.starts_with(['#', '*']) || l.starts_with("//");
+    let lines = text.lines().map(str::trim).filter(|l| !comment(l));
+    lines.flat_map(|line| line.split("; ")).find_map(|line| {
+        let loads = has(line, "curl wget")
+            && [
+                "| sh", "| bash", "|sh", "|bash", "| sudo", "<(curl", "<(wget",
+            ]
+            .iter()
+            .any(|s| line.contains(s));
+        if loads && !fine.contains(&Why::Installs) {
+            return Some((Why::Installs, line.to_string()));
+        }
+        pieces(line).find_map(|piece| {
+            // A line that is longer than this is too long to show as well.
+            let mut words = shows::words_in(piece);
+            words.truncate(MOST_WORDS);
+            if words
+                .first()
+                .is_some_and(|w| listed("echo printf console.log", w))
+            {
+                return None;
+            }
+            let mut harm = (0..words.len()).filter_map(|at| surely_harmful(&words[at..]));
+            let why = harm.find(|why| !fine.contains(why))?;
+            Some((why, piece.to_string()))
+        })
+    })
+}
+
+fn surely_harmful(words: &[&str]) -> Option<Why> {
+    // What belongs to a program stands near it. A line can have thousands of words.
+    const NEAR: usize = 40;
+    let words = &words[..words.len().min(NEAR)];
+    const ACTS: &str = "\
+        deploy publish push apply destroy sync up rollout upload delete rm release promote rollback";
+    const SYSTEM: &str = "apt apt-get brew choco winget scoop snap dnf yum apk pacman";
+    let (program, args) = words.split_first()?;
+    let name = program_name(program);
+    // `yarn publish` doesn't know the option.
+    if dry_run(args) && name != "yarn" {
+        return None;
     }
     let said = plain(args, &[]);
     let first = said.first().copied().unwrap_or("");
-    let sends = match name {
-        _ if dry_run(args) => false,
-        _ if listed(PUBLISHERS, name) => !listed(LOOKS, first),
-        "npm" | "pnpm" | "yarn" | "bun" | "cargo" | "poetry" | "uv" | "lerna" | "nx" => {
-            said.iter()
-                .take(2)
-                .any(|w| ["publish", "unpublish"].contains(w))
-                && !said.iter().take(1).any(|w| w.starts_with("run"))
+    let says = |list: &str| said.iter().take(3).any(|w| listed(list, w));
+    let option = |list: &str| args.iter().any(|a| listed(list, a));
+    let lower = program.to_ascii_lowercase();
+    let next = first.to_ascii_lowercase();
+    let removes = says("rm rmdir shred") || option("-delete");
+    let outside =
+        |a: &&str| a.starts_with(['/', '~']) || a.starts_with("$HOME") || a.starts_with("..");
+    let publishes = match name {
+        "npm" | "pnpm" | "yarn" | "bun" | "cargo" | "poetry" | "uv" | "lerna" => {
+            listed("publish unpublish", first)
         }
         "git" | "docker" | "podman" | "helm" => first == "push",
-        "gh" => first == "release" && said.get(1).is_some_and(|w| !listed("view list", w)),
-        _ => false,
+        "cypress" => option("--record"),
+        "gh" => {
+            first == "signoff" || (listed("release pr", first) && says("create merge upload edit"))
+        }
+        "terraform" | "tofu" | "terragrunt" | "sst" => listed("apply destroy deploy", first),
+        _ => listed(PUBLISHERS, name) && (says(ACTS) || option("--prod --production")),
     };
-    sends.then_some(Why::Publishes)
+    let global = option("-g --global") && says("install i add");
+    let installs = match name {
+        "sudo" | "doas" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => global,
+        "pip" | "pip3" | "gem" | "pipx" => first == "install",
+        _ => listed(SYSTEM, name) && says("install upgrade remove"),
+    };
+    let data = lower.contains("dropdatabase")
+        || (lower == "drop" && listed("database table schema", &next))
+        || (lower == "truncate" && next == "table")
+        || listed("flushall flushdb dropdb", &lower)
+        || (listed("find xargs", name) && removes)
+        || (program.contains('/') && resets_data(program) && !has(program, "test tests spec"))
+        || crate::needs::loses_data(name, &said, args);
+    match () {
+        _ if publishes => Some(Why::Publishes),
+        _ if installs => Some(Why::Installs),
+        _ if data => Some(Why::Data),
+        _ if listed("rm rmdir mv", name) && args.iter().any(outside) => Some(Why::Outside),
+        _ => None,
+    }
 }
 
-/// What `npx`, `pnpm exec` or `cross-env CI=1` starts.
-pub(crate) fn started<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
-    let rest = match words {
-        [
-            "npx" | "bunx" | "pnpx" | "cross-env" | "env" | "dotenv",
-            rest @ ..,
-        ]
-        | [
-            "npm" | "pnpm" | "yarn" | "bun",
-            "exec" | "x" | "dlx",
-            rest @ ..,
-        ] => rest,
-        ["yarn" | "pnpm" | "bun", tool, ..] if listed(CHECK_TOOLS, tool) => &words[1..],
-        _ => return words,
+/// What a launcher starts: a program with its arguments, or a text for the shell.
+pub(crate) enum Inner<'a, 'b> {
+    Words(&'a [&'b str]),
+    Text,
+}
+
+/// The programs that run another one: `yarn x`, `pnpm --filter y exec`, `dotenv -e f --`, `sh -c`,
+/// `uv run --group g`. This takes off one of them, and is the only place that knows them. The `bool`
+/// says that the program may start in another folder.
+pub(crate) fn launched<'a, 'b>(words: &'a [&'b str]) -> Option<(Inner<'a, 'b>, bool)> {
+    let (program, args) = words.split_first()?;
+    let some = |rest: Option<&'a [&'b str]>| rest.map(|rest| (Inner::Words(rest), false));
+    // The package that is run: `npx -p x y`, `npx -c "x && y"`.
+    let package = |args: &'a [&'b str], moved: bool| {
+        if let Some(i) = args.iter().position(|a| *a == "-c" || *a == "--call")
+            && args[..i].iter().all(|a| a.starts_with('-'))
+        {
+            return Some((Inner::Text, moved));
+        }
+        let rest = rest_from(args, &["-p", "--package", "--from", "--with", "--python"])?;
+        Some((Inner::Words(rest), moved))
     };
-    let start = rest
-        .iter()
-        .position(|w| !w.starts_with('-') && assignment(w).is_none());
-    start.map_or(words, |i| started(&rest[i..]))
+    let after_dashes =
+        |args: &'a [&'b str], valued: &[&str]| match args.iter().position(|a| *a == "--") {
+            Some(i) => Some(&args[i + 1..]).filter(|rest| !rest.is_empty()),
+            None => rest_from(args, valued),
+        };
+    const PROJECT: &[&str] = &[
+        "--with",
+        "--extra",
+        "--group",
+        "--python",
+        "-p",
+        "--only-group",
+        "--package",
+        "--env-file",
+        "--directory",
+        "--project",
+        "-e",
+        "--environment",
+    ];
+    match tool_name(program) {
+        "npx" | "bunx" | "pnpx" | "uvx" => package(args, false),
+        manager @ ("npm" | "pnpm" | "yarn" | "bun") => {
+            let valued = match manager {
+                "npm" => &MOVES[..],
+                _ => &MOVES[..MOVES.len() - 1],
+            };
+            let rest = rest_from(args, valued)?;
+            let moved = args[..args.len() - rest.len()]
+                .iter()
+                .any(|a| MOVES.contains(&a.split('=').next().unwrap_or(a)) || *a == "-r");
+            match rest {
+                ["exec" | "x" | "dlx", rest @ ..] => package(rest, moved),
+                ["workspace", _, "exec", rest @ ..] if manager == "yarn" => package(rest, true),
+                // `yarn workspace a b` is `yarn b` in that folder.
+                ["workspace", _, rest @ ..] if manager == "yarn" => {
+                    let own = rest.first().is_some_and(|w| !listed(MANAGERS_OWN, w));
+                    own.then_some((Inner::Words(rest), true))
+                }
+                // A script or a program. The caller has looked for the script.
+                [tool, ..] if manager != "npm" && !listed(MANAGERS_OWN, tool) => {
+                    Some((Inner::Words(rest), moved))
+                }
+                _ => None,
+            }
+        }
+        "cross-env" | "env" | "cross-env-shell" => {
+            let start = args
+                .iter()
+                .position(|w| !w.starts_with('-') && assignment(w).is_none())?;
+            let rest = &args[start..];
+            match (tool_name(program), rest) {
+                ("cross-env-shell", [text]) if text.contains(' ') => Some((Inner::Text, false)),
+                _ => some(Some(rest)),
+            }
+        }
+        "dotenv" | "dotenvx" | "env-cmd" | "doppler" | "infisical" | "op" => {
+            let valued = [
+                "-e",
+                "-f",
+                "-v",
+                "--file",
+                "--environments",
+                "-p",
+                "-c",
+                "--config",
+            ];
+            let rest = after_dashes(args, &valued)?;
+            match rest {
+                ["run", rest @ ..] => some(rest_from(rest, &valued)),
+                rest => some(Some(rest)),
+            }
+        }
+        "bash" | "sh" | "zsh" | "dash" => {
+            let flags = args
+                .iter()
+                .take_while(|a| a.starts_with(['-', '+']))
+                .count();
+            let runs = args[..flags]
+                .iter()
+                .any(|a| !a.starts_with("--") && a.contains('c'));
+            args.get(flags).filter(|_| runs)?;
+            Some((Inner::Text, false))
+        }
+        "firebase" if args.contains(&"emulators:exec") => {
+            args.last().filter(|t| **t != "emulators:exec")?;
+            Some((Inner::Text, false))
+        }
+        "cmd" if matches!(args, ["/c" | "/C", _, ..]) => some(Some(&args[1..])),
+        "uv" => match rest_from(args, PROJECT)? {
+            ["run", rest @ ..] => some(rest_from(rest, PROJECT)),
+            ["tool", "run", rest @ ..] => package(rest, false),
+            _ => None,
+        },
+        "poetry" | "pdm" | "pipenv" | "rye" | "hatch" => match rest_from(args, PROJECT)? {
+            ["run", rest @ ..] => some(rest_from(rest, PROJECT)),
+            _ => None,
+        },
+        "bundle" => match args {
+            ["exec" | "exe" | "ex" | "e", rest @ ..] => some(rest_from(rest, &[])),
+            _ => None,
+        },
+        "timeout" => {
+            let rest = rest_from(args, &["-k", "-s", "--signal", "--kill-after"])?;
+            some(rest_from(&rest[1..], &[]))
+        }
+        "nice" => some(rest_from(args, &["-n"])),
+        "xvfb-run" => some(rest_from(args, &["-s", "-n", "--server-args", "-e"])),
+        "time" | "nohup" | "exec" | "command" | "stdbuf" | "setsid" => some(rest_from(args, &[])),
+        "sudo" | "doas" => some(rest_from(args, &["-u", "-g"])),
+        "c8" | "nyc" => {
+            let valued = [
+                "-r",
+                "--reporter",
+                "-x",
+                "--exclude",
+                "-n",
+                "--include",
+                "-o",
+            ];
+            let rest = rest_from(args, &valued)?;
+            (!listed("report check-coverage merge", rest[0])).then_some((Inner::Words(rest), false))
+        }
+        "xargs" => some(rest_from(args, &["-n", "-P", "-I", "-L", "-d"])),
+        "coverage" if matches!(args, ["run", ..]) => some(
+            rest_from(&args[1..], &["-m"]).or(args
+                .iter()
+                .position(|a| *a == "-m")
+                .and_then(|i| args.get(i + 1..))),
+        ),
+        "python" | "python3" | "py" => {
+            let start = args
+                .iter()
+                .position(|a| *a == "-m" || !a.starts_with('-'))?;
+            match &args[start..] {
+                ["-m", rest @ ..] if !rest.is_empty() => some(Some(rest)),
+                ["manage.py" | "./manage.py", ..] => some(Some(&args[start..])),
+                _ => None,
+            }
+        }
+        "php" | "ruby" => {
+            let rest = rest_from(args, &["-d"])?;
+            let own =
+                listed("artisan bin/rails bin/rake", rest[0]) || rest[0].contains("vendor/bin/");
+            own.then_some((Inner::Words(rest), false))
+        }
+        _ => None,
+    }
+    .filter(|(inner, _)| !matches!(inner, Inner::Words([])))
+}
+
+/// The commands of a package manager itself, which can't name a script unless `run` stands before.
+const MANAGERS_OWN: &str = "\
+    add audit bin cache config create dedupe deploy dist-tag dlx exec fetch import info init install \
+    i link list login logout ls node npm outdated owner pack patch plugin prune publish rebuild \
+    remove rm root run run-script self-update set setup store t tag team test tst uninstall unlink \
+    unplug up update upgrade version versions why workspace workspaces x ci pm global";
+
+/// `yarn audit`, `pnpm add`: no script of that name runs.
+pub(crate) fn is_own_command(word: &str) -> bool {
+    listed(MANAGERS_OWN, word)
+}
+
+/// Whether a command only reads the source. `None` for one that only prepares or prints.
+pub(crate) fn source_only(words: &[&str]) -> Option<bool> {
+    match words {
+        [] => None,
+        [name, ..] if listed(HARMLESS, name) => None,
+        words => Some(reads_source(words) || reads_source(innermost(words))),
+    }
+}
+
+/// Options of the package managers that name another folder or package. The last one is only npm's.
+pub(crate) const MOVES: [&str; 8] = [
+    "--prefix",
+    "-C",
+    "--dir",
+    "--cwd",
+    "--filter",
+    "-F",
+    "--workspace",
+    "-w",
+];
+
+/// What is started in the end, behind all launchers. A text for the shell is not looked into.
+pub(crate) fn innermost<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str] {
+    for _ in 0..MOST_DEEP {
+        match launched(words) {
+            Some((Inner::Words(rest), _)) => words = without_keywords(rest),
+            _ => break,
+        }
+    }
+    words
+}
+
+/// `biome` of `@biomejs/biome@1`, and `jest` of `./node_modules/.bin/jest`.
+pub(crate) fn program_name(program: &str) -> &str {
+    let name = match program.starts_with('@') {
+        true => program.rsplit('/').next().unwrap_or(program),
+        false => tool_name(program),
+    };
+    name.split('@')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(name)
 }
 
 /// Whether the title that a person gave a step names a check: `Check install.sh`, but not
@@ -1270,15 +1593,13 @@ pub(crate) fn action_is_no_check(uses: &str) -> bool {
     listed(KNOWN, &name)
 }
 
-pub(crate) fn is_check_tool(name: &str) -> bool {
-    listed(CHECK_TOOLS, name)
-}
-
 pub(crate) fn listed(list: &str, word: &str) -> bool {
-    list.split_whitespace().any(|w| w == word)
+    // This is asked a million times for a big repo. The lists are ASCII, so bytes are enough.
+    let mut words = list.as_bytes().split(|b| b.is_ascii_whitespace());
+    !word.is_empty() && words.any(|w| w == word.as_bytes())
 }
 
-fn has(name: &str, list: &str) -> bool {
+pub(crate) fn has(name: &str, list: &str) -> bool {
     words_of(name).iter().any(|w| listed(list, w))
 }
 
@@ -1294,7 +1615,8 @@ pub(crate) fn names_a_check(name: &str) -> bool {
 
 /// An error for a word that says that something is published or installed.
 fn harmful(text: &str) -> Result<(), Why> {
-    let lower = text.to_ascii_lowercase();
+    // The name of a hook of git.
+    let lower = text.to_ascii_lowercase().replace("pre-push", "");
     if PUBLISH_PARTS.iter().any(|part| lower.contains(part)) || has(text, HARMFUL_WORDS) {
         Err(Why::Publishes)
     } else if lower.contains("install") || lower.contains("copy-bins") {
@@ -1302,36 +1624,6 @@ fn harmful(text: &str) -> Result<(), Why> {
     } else {
         Ok(())
     }
-}
-
-/// Whether every word is known, also if none of them names a check: `py312`.
-fn plain_name(name: &str) -> Result<(), Why> {
-    harmful(name)?;
-    let known = |w: &String| {
-        let stem = w.trim_end_matches(|c: char| c.is_ascii_digit());
-        stem.is_empty() || listed(CHECK_WORDS, w) || listed(PLAIN_WORDS, stem)
-    };
-    match name.is_ascii() && !name.contains('$') && words_of(name).iter().all(known) {
-        true => Ok(()),
-        false => Err(Why::Unclear),
-    }
-}
-
-/// The rule for the name of a script or task: every word is known, and one names a check.
-fn named(name: &str) -> Result<(), Why> {
-    plain_name(name)?;
-    match has(name, CHECK_WORDS) {
-        true => Ok(()),
-        false => Err(Why::Unclear),
-    }
-}
-
-/// Each of these has to name a check, and there has to be one.
-fn every(names: &[&str]) -> Result<(), Why> {
-    if names.is_empty() {
-        return Err(Why::Unclear);
-    }
-    names.iter().try_for_each(|n| named(n))
 }
 
 /// Whether a path stays in the repo, seen from `depth` folders below its root.
@@ -1364,7 +1656,17 @@ fn drive(path: &str) -> bool {
 /// The same for every path in an argument: `-o/x`, `--out=/x`, `a:/x`, `'w /x'`.
 fn paths(argument: &str, depth: i32) -> Result<(), Why> {
     let apart = |c: char| c.is_whitespace() || "=,;\"'()[]{}|<>@".contains(c);
+    let mut end = 0;
     for piece in argument.split(apart) {
+        let start = end;
+        end = start + piece.len();
+        let before = argument[..start].chars().next_back();
+        end += argument[end..].chars().next().map_or(0, char::len_utf8);
+        // `{src,test}/**/*.ts` starts in `src`.
+        let piece = match before {
+            Some('}') => piece.trim_start_matches('/'),
+            _ => piece,
+        };
         // An address is no path, but `file:///x` is.
         if piece.contains("://") && !piece.starts_with("file:") {
             continue;
@@ -1381,371 +1683,6 @@ fn paths(argument: &str, depth: i32) -> Result<(), Why> {
         }
     }
     Ok(())
-}
-
-/// The rule for the arguments of every known command.
-fn arguments(name: &str, args: &[&str], step: Step) -> Result<(), Why> {
-    if rewrites(name, args).is_some() {
-        return Err(Why::Rewrites);
-    }
-    let first = args.iter().position(|a| !a.starts_with('-'));
-    // Found last, so that a more telling reason comes first.
-    let mut unknown = false;
-    for (i, arg) in args.iter().enumerate() {
-        // What `sed` does with its first argument was read in `only_prints`.
-        if name == "sed" && first == Some(i) {
-            continue;
-        }
-        // `//web:test` is a target of Bazel, and `cmake ..` only reads that folder.
-        let no_path = (name.starts_with("bazel") && arg.starts_with("//"))
-            || (name == "cmake" && *arg == "..");
-        let before = i.checked_sub(1).map(|i| args[i]);
-        // How many jobs: `make -j$(nproc)`
-        let jobs = *arg == "-j$()" || (*arg == "$()" && before == Some("-j"));
-        let jobs = jobs && listed(TASK_RUNNERS, name);
-        if !no_path && !jobs {
-            paths(arg, step.depth)?;
-        }
-        if arg.contains('$') && !jobs {
-            return Err(Why::Unclear);
-        }
-        option(arg)?;
-        if !known_option(name, arg) {
-            unknown = true;
-        }
-        let is_first = first == Some(i);
-        if is_first && ["watch", "serve"].contains(arg) {
-            return Err(Why::Unclear);
-        }
-        let release = |value: &str| {
-            ["release", "relwithdebinfo", "minsizerel"]
-                .contains(&value.to_ascii_lowercase().as_str())
-        };
-        let excused = match name {
-            // A build with optimizations.
-            "cargo" if ["--release", "--profile=release"].contains(arg) => true,
-            "cargo" if *arg == "release" && before == Some("--profile") => true,
-            "dotnet" | "swift" if arg.eq_ignore_ascii_case("release") => {
-                matches!(before, Some("-c" | "--configuration"))
-            }
-            "dotnet" => arg.eq_ignore_ascii_case("--configuration=release"),
-            // Django looks at its settings.
-            "manage.py" => *arg == "--deploy",
-            "cmake" | "ctest" => match arg.strip_prefix("-DCMAKE_BUILD_TYPE=") {
-                Some(kind) => release(kind),
-                None => release(arg) && matches!(before, Some("--config" | "-C")),
-            },
-            // It only reads the chart, whose folder is often called `deploy`.
-            "helm" => !arg.starts_with('-'),
-            // Its own rule has allowed it.
-            _ => is_first && listed(PACKAGE_MANAGERS, name),
-        };
-        let excused = excused || (is_first && name == "cargo");
-        if !excused {
-            harmful(arg)?;
-        }
-    }
-    places(name, args)?;
-    odd_options(name, args)?;
-    values_that_load(name, args)?;
-    results(name, args)?;
-    match unknown {
-        true => Err(Why::Unclear),
-        false => Ok(()),
-    }
-}
-
-/// Options that start another program, send something or don't end.
-fn option(arg: &str) -> Result<(), Why> {
-    let Some(name) = arg.strip_prefix('-') else {
-        return Ok(());
-    };
-    let name = name.split('=').next().unwrap_or(name);
-    let name = name.trim_start_matches('-').to_ascii_lowercase();
-    const STARTS: [&str; 11] = [
-        "-cmd",
-        "onsuccess",
-        "onfailure",
-        "exec",
-        "globalsetup",
-        "eval",
-        "vettool",
-        "renderer",
-        "run_under",
-        "wrapper",
-        "script-shell",
-    ];
-    if ["record", "scan"].contains(&name.as_str()) {
-        Err(Why::Publishes)
-    } else if name == "global" || name == "system" {
-        Err(Why::Installs)
-    } else if STARTS.iter().any(|o| name.contains(o))
-        || name.ends_with("command")
-        || name.ends_with("program")
-        || ["open", "override"].contains(&name.as_str())
-        || name.starts_with("serve")
-        || (name.contains("watch") && !name.starts_with("no-") && !arg.ends_with("=false"))
-    {
-        Err(Why::Unclear)
-    } else {
-        Ok(())
-    }
-}
-
-/// Options that only change what a check looks at, how fast it is or what it prints. Any other one
-/// could start a program, send something or write somewhere, so it makes the step remote.
-const OPTIONS: &str = "\
-    affected against all all-extras all-features all-files all-groups all-targets allow-all \
-    allow-dirty allow-read audit audit-level auto-servernum b backend bail base benches bin bins \
-    branches browser build build-tests cache check check-formatted check-only checkstyle ci clean \
-    color colors compiler-options concurrency config config-file config-settings configuration \
-    configfile coverage cov cov-branch cov-config cov-fail-under cov-report coverageReporters \
-    count cover covermode coverpkg coverprofile cover-profile cpu cpus daemon debug depth \
-    deny-warnings detect-leaks detectOpenHandles diff dir directory disable-warnings \
-    display-warnings doc document-private-items doctest doctest-modules dry-run durations \
-    each-feature engine-strict error-exitcode error-on-warnings eslint-config examples exclude \
-    exclude-task excludes exit exit-code exit-first exit-non-zero-on-fix expand explain ext \
-    extensions extra extras fail-fast fail-level fail-on fail-on-warning fail-under failed \
-    failfast failfast-skip fatal-infos fatal-warnings feature-powerset features file files filter \
-    find-links flake8 follow-imports forbid-only force-exclude forceExit forked form format \
-    formatter frozen frozen-lockfile full-trace fullyParallel function get group groups hash head \
-    headed headless help hidden hidden-only hoist html hygiene if-present ignore ignore-exit-code \
-    ignore-missing-imports ignore-path ignore-pattern ignore-rust-version ignore-scripts \
-    ignore-submodules ignore-unknown ignored immutable immutable-cache import-mode \
-    include include-ignored info inline init-hidden install-links interaction isolate isolated \
-    isolatedModules jobs json jsx junit-xml junitxml jvm keep-going keep-runtime-typing \
-    keepalive keyword label language legacy-peer-deps level lib line-length lines list \
-    list-different locked lockfile log log-cli-level log-level loglevel mapping maintenance \
-    manifest-path marker max-diff-size max-failures max-line-length max-old-space-size \
-    max-warnings max-workers maxfail maxWorkers maxworkers memory merge-reports message-format \
-    message-style minimum-coverage minimum-level minify mode modules-only name name-only \
-    name-status namespace-packages native nightly nocapture node noEmit noemit \
-    non-interactive offline only only-changed only-group only-show-errors optimize-autoloader \
-    options out-dir outdir outDir outfile outFile outputFile output output-document output-file \
-    output-format output-on-failure package packages parallel parallelism passWithNoTests path \
-    pedantic platform plain pool porcelain prefer-dist prefer-offline pretty preset \
-    preserve-symlinks prettier printWidth problem-matcher processes production profile progress \
-    project projects property python python-version quick quiet quiet-warnings race raise random \
-    randomize-ordering range recursive report report-unused-disable-directives reporter \
-    reporters reporter-options require-hashes rerun-tasks resolve retries root rootDir rule \
-    rulesdir runInBand runinband runTestsByPath run-ignored schema select seed severity shard \
-    short shortstat show-capture show-deps show-error-codes show-error-context show-trace \
-    shuffle silent since single-run single-threaded skip skip-existing skip-files skip-string-normalization \
-    slow slowest sort source sources spec stacktrace stage stat staged statistics strict strict-config \
-    strict-markers strict-peer-dependencies summary suite tag tags target target-dir target-version targets task \
-    tb test test-dir test-threads testNamePattern testPathPattern tests testsuite testTimeout \
-    threads threshold time timeout timing timings trace transfer-progress triple \
-    tsconfig type typecheck ui-tests unit untracked-files use-system-libs utc \
-    verbose verbosity verify verify-no-changes version vm warn-unused-ignores \
-    warning-mode warnings warnings-as-errors watch watchman with without workers workspace workspaces \
-    yes scan emptyOutDir basetemp noinput noinspection debug-mode exact \
-    nologo restore logger settings blame no-restore vv vvv rf ra cc sS x86 ast unshallow \
-    first-parent oneline abbrev abbrev-ref show-toplevel cached others max-count merge-base \
-    exit-zero max-complexity max-doc-length extend-ignore extend-select extend-exclude \
-    changed changed-since findRelatedTests ci-build-id spec-pattern no-daemon stats \
-    deps prefix show-source p1 list-tests list-files compact-output glob matrix os arch stdin \
-    stdin-filename relative-path fast tests-only \
-    default-features dev omit pager watchAll show-diff-on-failure dist coverage-text coverage-html \
-    coverage-clover memory-limit collect enable-code-coverage test_output set-exit-if-changed \
-    batch-mode cache-dir cache-location from to check-only test unified";
-
-/// Whether an option is known. Letters are judged in [`odd_options`], and so is what they mean.
-fn known_option(name: &str, arg: &str) -> bool {
-    let Some(option) = arg.strip_prefix('-') else {
-        return true;
-    };
-    // `--collect:"XPlat Code Coverage"`
-    let option = option.split(['=', ':']).next().unwrap_or(option);
-    let Some(long) = option.strip_prefix('-') else {
-        // `-race` of Go, or letters: `-Bq`, `-j4`, `-Dname`.
-        let letters = option.chars().take(1).all(|c| c.is_ascii_alphanumeric());
-        return letters
-            && (option.len() <= 3
-                || listed(OPTIONS, option)
-                || option.starts_with(['D', 'P', 'p', 'I', 'W', 'X', 'j', 'm', 'n', 'T'])
-                || option.contains(':')
-                || name == "find");
-    };
-    // `--`, and `--no-emit`
-    let positive = long.strip_prefix("no-").unwrap_or(long);
-    let configures = name.ends_with("configure") || name == "cmake";
-    // Only in these programs is it harmless.
-    let own = match name {
-        "manage.py" => long == "deploy",
-        "cargo" => long == "release",
-        "mvn" | "mvnw" => long == "update-snapshots",
-        _ => false,
-    };
-    long.is_empty()
-        || own
-        || listed(OPTIONS, positive)
-        || listed(OPTIONS, long)
-        || (configures
-            && ["enable-", "disable-", "with-"]
-                .iter()
-                .any(|p| long.starts_with(p)))
-}
-
-/// Options of single programs that start something, send something, don't end or delete files.
-fn odd_options(name: &str, args: &[&str]) -> Result<(), Why> {
-    let starts = |options: &[&str]| {
-        args.iter()
-            .any(|a| options.iter().any(|o| a.starts_with(o)))
-    };
-    let bad = match name {
-        "tox" => starts(&["-x", "--override"]),
-        "cargo" => starts(&["--config"]),
-        "ctest" => starts(&[
-            "-D",
-            "-S",
-            "-M",
-            "-T",
-            "--dashboard",
-            "--script",
-            "--test-model",
-            "--test-action",
-        ]),
-        "cmake" => args.iter().any(|a| a.starts_with("-C")),
-        "bazel" | "bazelisk" => starts(&["--bes", "--remote", "--config=remote"]),
-        "knip" => starts(&["--fix", "--allow-remove"]),
-        "go" => starts(&["-fuzz=", "--fuzz="]) && !starts(&["-fuzztime", "--fuzztime"]),
-        "karma" => !starts(&["--single-run"]),
-        "uniq" => plain(args, &["-f", "-s", "-w"]).len() > 1,
-        "python" | "python3" | "py" => starts(&["--clear", "--upgrade"]),
-        "uv" => starts(&["--clear"]),
-        "playwright" => starts(&["--debug", "--ui"]),
-        "pytest" => {
-            let known = |p: &&str| {
-                p.starts_with("no:") || listed("xdist randomly pytester asyncio pytest_cov", p)
-            };
-            starts(&["-f", "--looponfail"]) || !values(args, "-p", &[]).iter().all(known)
-        }
-        name if name.starts_with("gradle") => {
-            starts(&["-I", "--init-script", "-c", "--settings-file"])
-        }
-        "make" | "gmake" | "just" | "ninja" => {
-            let file = |f: &&str| {
-                let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-                ["makefile", "gnumakefile", "justfile", "build.ninja"].contains(&base.as_str())
-                    || named(base.trim_end_matches(".mk")).is_ok()
-            };
-            !values(args, "-f", &["--file", "--justfile"])
-                .iter()
-                .all(file)
-        }
-        "git" => starts(&["-O", "--open-files", "--output", "--ext-diff", "--textconv"]),
-        _ => false,
-    };
-    // Goes on until somebody stops it. In a package manager it names a workspace.
-    let bundler = ["rollup", "webpack", "tsup", "tsc", "esbuild"].contains(&name);
-    let letters =
-        |a: &&str| *a == "-w" || (bundler && a.len() == 3 && a.starts_with('-') && a.contains('w'));
-    let waits = args.iter().any(letters)
-        && (listed(CHECK_TOOLS, name) || listed(SUBCOMMANDS, name))
-        && !["shfmt", "gofmt", "gofumpt", "goimports", "typos"].contains(&name);
-    match bad || waits {
-        true => Err(Why::Unclear),
-        false => Ok(()),
-    }
-}
-
-/// An error for an option that writes to something that doesn't look like a result. Such a file or
-/// folder can be the user's own: `--outDir .`, `-o .env`.
-fn results(name: &str, args: &[&str]) -> Result<(), Why> {
-    const RESULTS: &str = "\
-        dist build out output outputs coverage cov target report reports result results tmp temp \
-        public www site bin junit artifacts bundle cache next storybook static log logs venv \
-        turbo cover profile sarif";
-    for (i, arg) in args.iter().enumerate() {
-        let (option, value) = match arg.split_once('=') {
-            Some((option, value)) => (option, Some(value)),
-            None => (*arg, args.get(i + 1).copied()),
-        };
-        let lower = option.trim_start_matches('-').to_ascii_lowercase();
-        let named = [
-            "basetemp",
-            "emptyoutdir",
-            "junitxml",
-            "junit-xml",
-            "coverprofile",
-            "cover-profile",
-            "coverage-html",
-            "coverage-clover",
-            "cov-report",
-            "cache-dir",
-            "cache-location",
-        ];
-        // `-o` has another meaning in these: `pytest -o key=value`, `jest -o`.
-        let letter_o = option == "-o" && !["jest", "pytest", "vitest"].contains(&name);
-        let sorts = name == "sort" && !option.starts_with("--") && option.ends_with('o');
-        let letter_d = option == "-d" && ["tsup", "coverage", "rollup"].contains(&name);
-        let out =
-            lower.starts_with("out") && !lower.ends_with("format") && lower != "output-on-failure";
-        let writes = option.starts_with('-')
-            && (out || named.contains(&lower.as_str()) || letter_o || sorts || letter_d);
-        // `--cov-report=xml:coverage.xml`
-        let value = match (lower.as_str(), value) {
-            ("cov-report", Some(value)) => value
-                .split_once(':')
-                .filter(|(kind, _)| !kind.starts_with("term"))
-                .map(|(_, file)| file),
-            (_, value) => value,
-        };
-        if name == "pytest" && option == "-o" && value.is_some_and(|v| v.contains("addopts")) {
-            return Err(Why::Unclear);
-        }
-        let Some(value) = value.filter(|v| writes && !v.starts_with('-')) else {
-            continue;
-        };
-        // `--output json`
-        let format = !value.contains(['/', '.']) && lower == "output";
-        let first = value
-            .trim_start_matches("./")
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if value == "/dev/null" {
-            continue;
-        }
-        let looks_good = has(value, RESULTS) || has(first, CHECK_WORDS) || first.contains("cache");
-        if !format && (!looks_good || first.starts_with(".env")) {
-            return Err(Why::Unclear);
-        }
-    }
-    Ok(())
-}
-
-/// An error for an option that makes the program load a file or start another program.
-fn values_that_load(name: &str, args: &[&str]) -> Result<(), Why> {
-    let mut long = vec![
-        "--browser",
-        "--formatter",
-        "--reporter",
-        "--reporters",
-        "--require",
-    ];
-    // `eslint -f ./x.js`, `mocha -r ./x.js`
-    let letters: &[&str] = match name {
-        "eslint" | "stylelint" | "rubocop" => &["-f"],
-        "mocha" | "rspec" | "node" | "nyc" | "c8" => &["-r"],
-        _ => &[],
-    };
-    if name == "gradlew" {
-        long.clear();
-    }
-    let mut found = values(args, "\0", &long);
-    for letter in letters {
-        found.extend(values(args, letter, &[]));
-    }
-    let file = |v: &&str| {
-        v.starts_with('.')
-            || v.rsplit_once('.')
-                .is_some_and(|(_, end)| listed("js cjs mjs ts rb exe sh", end))
-    };
-    match found.iter().any(file) {
-        true => Err(Why::Unclear),
-        false => Ok(()),
-    }
 }
 
 /// The words that are no options. An option in `valued` takes the word after it along.
@@ -1782,135 +1719,197 @@ fn rest_from<'a, 'b>(args: &'a [&'b str], valued: &[&str]) -> Option<&'a [&'b st
     None
 }
 
-/// The values of an option: `-e a,b`, `-ea`, `--env a`, `--env=a`.
-fn values<'a>(args: &[&'a str], short: &str, long: &[&str]) -> Vec<&'a str> {
-    let mut out = vec![];
-    for (i, arg) in args.iter().enumerate() {
-        if *arg == short || long.contains(arg) {
-            out.extend(args.get(i + 1));
-        } else if let Some((option, value)) = arg.split_once('=')
-            && long.contains(&option)
-        {
-            out.push(value);
-        } else if !arg.starts_with("--")
-            && let Some(value) = arg.strip_prefix(short)
-        {
-            out.push(value);
-        }
-    }
-    out.iter().flat_map(|v| v.split(',')).collect()
-}
-
-/// The rule for one command of the shell.
-fn run(words: &[&str], step: Step) -> Result<(), Why> {
-    let words = strip_keywords(words)?;
-    match words {
+/// Why one command of the shell isn't for this computer, if there is a reason.
+fn run(words: &[&str], depth: i32) -> Result<(), Why> {
+    match strip_keywords(words)? {
         [] => Ok(()),
         // The programs get these variables, so their values have to be there.
         ["export" | "local" | "readonly" | "declare", set @ ..] => {
-            set.iter().try_for_each(|word| match assignment(word) {
-                Some((name, value)) => variable(name, value),
-                None => Err(Why::Unclear),
-            })
-        }
-        ["set", flags @ ..]
-            if flags
-                .iter()
-                .any(|f| *f == "allexport" || (f.starts_with('-') && f.contains('a'))) =>
-        {
-            Err(Why::Unclear)
-        }
-        [program, "--version" | "-V"] if !program.contains('/') => Ok(()),
-        ["tail", args @ ..] if args.iter().any(|a| ["-f", "-F", "--follow"].contains(a)) => {
-            Err(Why::Unclear)
+            let mut set = set.iter().filter_map(|word| assignment(word));
+            set.try_for_each(|(name, value)| variable(name, value))
         }
         ["date", args @ ..]
             if args
                 .iter()
-                .any(|a| a.starts_with("-s") || a.starts_with("--set")) =>
+                .any(|a| a.starts_with(['-']) && a.contains("-s")) =>
         {
             Err(Why::Settings)
         }
-        ["sleep", time, ..] if !time.starts_with(|c: char| c.is_ascii_digit()) => Err(Why::Unclear),
         [name, ..] if listed(HARMLESS, name) => Ok(()),
-        words => tool(words, step),
-    }
-}
-
-/// The rule for a program that is no part of the shell. What `npx test` runs isn't `test`.
-fn tool(words: &[&str], step: Step) -> Result<(), Why> {
-    look(words, step).map_err(|no| match no {
-        No::Unknown(why) | No::Rule(why) => why,
-    })
-}
-
-/// Why a program doesn't run here.
-enum No {
-    /// No rule knows the program. It may be a script of the project with that name.
-    Unknown(Why),
-    /// Its own rule says so. That is final: nothing may look for a second opinion.
-    Rule(Why),
-}
-
-fn look(words: &[&str], step: Step) -> Result<(), No> {
-    let [program, args @ ..] = words else {
-        return Err(No::Unknown(Why::Unclear));
-    };
-    let name = tool_name(program);
-    let mut unknown = false;
-    let own = known(program, name, args, step, &mut unknown).map_err(|why| match unknown {
-        true => No::Unknown(why),
-        false => No::Rule(why),
-    })?;
-    arguments(name, &args[..own], step).map_err(No::Rule)
-}
-
-/// A program, or if no rule knows it, a script of the project: `uv run pytest`, `yarn lint`.
-fn tool_or_script(words: &[&str], step: Step) -> Result<(), Why> {
-    match look(words, step) {
-        Ok(()) => Ok(()),
-        Err(No::Rule(why)) => Err(why),
-        Err(No::Unknown(_)) => {
-            named(words[0])?;
-            script_arguments(&words[1..])?;
-            arguments(words[0], &words[1..], step)
+        words => {
+            // What a launcher starts, and the launcher itself: `sudo npm test`.
+            // Nobody reads a line of this length either.
+            if words.len() > MOST_WORDS {
+                return Err(Why::Unclear);
+            }
+            match innermost(words) {
+                inner if inner.len() < words.len() => {
+                    program(&words[..words.len() - inner.len()], depth)?;
+                    program(inner, depth)
+                }
+                _ => program(words, depth),
+            }
         }
     }
 }
 
-/// Options whose value is no name of a task.
-const VALUED: &[&str] = &[
-    "--reporter",
-    "--reporters",
-    "--testNamePattern",
-    "-t",
-    "--grep",
-    "-g",
-    "--maxWorkers",
-    "--project",
-    "--shard",
-    "--browser",
-    "--config",
-    "-c",
-    "--dist",
-    "--tb",
-    "-k",
-    "-m",
-    "-n",
-    "--filter",
-    "--format",
-];
-
-/// What a script of the project gets: options, files and folders, and words that are all known.
-fn script_arguments(args: &[&str]) -> Result<(), Why> {
-    if args.contains(&"-u") {
+/// The same for a program that is no part of the shell.
+fn program(words: &[&str], depth: i32) -> Result<(), Why> {
+    let [first, args @ ..] = words else {
+        return Ok(());
+    };
+    let name = program_name(first);
+    let said = plain(args, &["-C", "-R", "--repo", "--prefix", "--filter", "-F"]);
+    let command = said.first().copied().unwrap_or("");
+    let is = |list: &str| listed(list, command);
+    let when = |bad: bool, why: Why| if bad { Err(why) } else { Ok(()) };
+    if rewrites(name, args).is_some() {
         return Err(Why::Rewrites);
     }
-    let file = |a: &str| a.contains(['/', '.']) && !a.contains(':');
-    plain(args, VALUED)
-        .iter()
-        .filter(|a| !file(a))
-        .try_for_each(|a| plain_name(a))
+    if name == "firebase" && command.starts_with("emulators:") {
+        return Err(Why::Services);
+    }
+    // These only look, or work on something local.
+    let looks = is("build check types typegen status diff synth lint validate ls package");
+    match name {
+        _ if listed(INSTALLERS, name) => return Err(Why::Installs),
+        _ if listed(SETTINGS, name) => return Err(Why::Settings),
+        _ if listed(PUBLISHERS, name) && !looks => return Err(Why::Publishes),
+        "git" => git(args)?,
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            when(
+                is("publish unpublish deprecate dist-tag owner access") && !dry_run(args),
+                Why::Publishes,
+            )?;
+            when(is("global link"), Why::Installs)?;
+            when(is("login adduser logout token config set"), Why::Settings)?;
+            when(is("version"), Why::Repo)?;
+        }
+        "pip" | "pip3" | "gem" => when(is("install uninstall update"), Why::Installs)?,
+        "uv" => when(
+            is("pip tool python") && said.get(1) == Some(&"install"),
+            Why::Installs,
+        )?,
+        // Browsers, into the folder of the person, and with an option packages of the system.
+        "playwright" | "cypress" => when(command == "install", Why::Installs)?,
+        "make" | "gmake" | "ninja" => when(is("install"), Why::Installs)?,
+        "bundle" => when(command.is_empty() || command == "install", Why::Installs)?,
+        "cargo" => {
+            when(is("install binstall uninstall"), Why::Installs)?;
+            when(
+                is("publish yank owner login release") && !dry_run(args),
+                Why::Publishes,
+            )?;
+        }
+        "go" => {
+            when(command == "install", Why::Installs)?;
+            let sets = args.contains(&"-w") || args.contains(&"-u");
+            when(command == "env" && sets, Why::Settings)?;
+        }
+        "dotnet" => when(
+            command == "tool" && !said.contains(&"restore"),
+            Why::Installs,
+        )?,
+        "pre-commit" | "lefthook" | "husky" => when(command == "install", Why::Repo)?,
+        "docker" | "podman" => {
+            let pushes = args.iter().any(|a| a.starts_with("--push"));
+            when(is("push login") || pushes, Why::Publishes)?;
+        }
+        "terraform" | "tofu" | "terragrunt" => {
+            when(
+                !is("fmt validate version init plan show output"),
+                Why::Publishes,
+            )?;
+        }
+        "helm" => when(!is("lint template version"), Why::Publishes)?,
+        "gh" => {
+            let acts = "create comment merge close edit review run upload delete";
+            let acts = said.get(1).is_some_and(|w| listed(acts, w));
+            when(is("release signoff") || acts, Why::Publishes)?;
+        }
+        "curl" | "wget" => {
+            let sends = |a: &&str| {
+                let long = [
+                    "--data",
+                    "--post",
+                    "--upload",
+                    "--form",
+                    "--json",
+                    "--request",
+                ];
+                long.iter().any(|o| a.starts_with(o))
+                    || ["-d", "-F", "-T", "-X"].iter().any(|o| a.starts_with(o))
+            };
+            when(args.iter().any(sends), Why::Publishes)?;
+        }
+        // `curl ... | sh`
+        "bash" | "sh" | "zsh" | "dash" if matches!(command, "" | "$()") => {
+            when(!args.contains(&"-c"), Why::Installs)?;
+        }
+        "rm" | "rmdir" | "mv" | "cp" | "ln" | "tee" | "touch" | "chmod" | "dd" | "truncate"
+        | "tar" | "unzip" => {
+            let leaves = |a: &&str| paths(a, depth) == Err(Why::Outside);
+            return when(args.iter().any(leaves), Why::Outside);
+        }
+        // What `sed` does with its first argument is no path.
+        "sed" => return Ok(()),
+        _ => {}
+    }
+    if listed(CHECK_TOOLS, name) {
+        let sends = args.contains(&"--record");
+        when(sends, Why::Publishes)?;
+    } else {
+        says_harm(name, first, args)?;
+    }
+    for arg in args {
+        // `//web:test` is a target of Bazel, and `cmake ..` only reads that folder.
+        let no_path = (name.starts_with("bazel") && arg.starts_with("//"))
+            || (name == "cmake" && *arg == "..");
+        // What the shell works out is no reason of its own.
+        if !no_path && paths(arg, depth) == Err(Why::Outside) {
+            return Err(Why::Outside);
+        }
+    }
+    places(name, args)
+}
+
+/// An error for a word that says that something is published or installed: `npm run deploy`,
+/// `./scripts/publish.sh`. Some say it and mean something else.
+fn says_harm(name: &str, program: &str, args: &[&str]) -> Result<(), Why> {
+    harmful(program)?;
+    let first = args.iter().position(|a| !a.starts_with('-'));
+    for (i, arg) in args.iter().enumerate() {
+        let before = i.checked_sub(1).map_or("", |i| args[i]);
+        let value = arg.split_once('=').map_or(*arg, |(_, value)| value);
+        let release = ["release", "relwithdebinfo", "minsizerel"]
+            .contains(&value.to_ascii_lowercase().as_str());
+        let excused = match name {
+            // A build with optimizations.
+            "cargo" => {
+                *arg == "--release" || (release && arg.contains("profile")) || before == "--profile"
+            }
+            "dotnet" | "swift" => {
+                release
+                    && (arg.contains('=')
+                        || before.starts_with("-c")
+                        || before == "--configuration")
+            }
+            "cmake" | "ctest" => release,
+            // Django looks at its settings.
+            "manage.py" => *arg == "--deploy",
+            // Into the database of the settings, which has a reason of its own.
+            "prisma" | "drizzle-kit" => *arg == "push",
+            // It only reads the chart, whose folder is often called `deploy`.
+            "helm" => !arg.starts_with('-'),
+            // `npm ci`, `composer install`: into the project. Other installs have their rule.
+            _ => first == Some(i) && listed("install i sync clean-install", arg),
+        };
+        let excused = excused || (dry_run(args) && arg.contains("publish"));
+        if !excused {
+            harmful(arg)?;
+        }
+    }
+    Ok(())
 }
 
 /// `eslint` of `./node_modules/.bin/eslint`, and `gradlew` of `./gradlew.bat`. Another program with
@@ -1949,665 +1948,6 @@ pub(crate) fn tool_name(program: &str) -> &str {
     }
 }
 
-/// The rule for each program. `Ok` has how many of the arguments are its own. The others belong to
-/// a program that it runs, and are judged already.
-fn known(
-    program: &str,
-    name: &str,
-    args: &[&str],
-    step: Step,
-    unknown: &mut bool,
-) -> Result<usize, Why> {
-    let all = args.len();
-    let first = plain(args, &[]).first().copied().unwrap_or("");
-    let script = |path: &str, args: &[&str]| owned(path, args, step).map(|()| all);
-    let inner = |rest: Option<&[&str]>| match rest {
-        Some(rest) => tool(rest, step).map(|()| all - rest.len()),
-        None => Err(Why::Unclear),
-    };
-    let when = |good: bool, why: Why| if good { Ok(all) } else { Err(why) };
-    match name {
-        // Programs that run another one.
-        "env" => {
-            let set = args.iter().take_while(|a| assignment(a).is_some()).count();
-            run(args, step).map(|()| set)
-        }
-        "command" => match args {
-            // Only looks for a program.
-            ["-v" | "-V", ..] => Ok(0),
-            _ => inner(Some(args)),
-        },
-        "timeout" => {
-            let valued = ["-k", "-s", "--signal", "--kill-after"];
-            inner(rest_from(args, &valued).map(|rest| &rest[1..]))
-        }
-        "xvfb-run" => inner(rest_from(args, &[])),
-        "npx" | "bunx" | "pnpx" | "uvx" => package(args, step),
-        "c8" | "nyc" => {
-            let valued = ["-r", "--reporter", "-x", "--exclude", "-n", "--include"];
-            match rest_from(args, &valued) {
-                None | Some(["report" | "check-coverage" | "merge", ..]) => Ok(all),
-                rest => inner(rest),
-            }
-        }
-        "coverage" => match args {
-            // Prints its help. As `yarn coverage` it is a script of the project.
-            [] => Ok(0),
-            ["run", rest @ ..] => {
-                let start = rest.iter().position(|a| *a == "-m" || !a.starts_with('-'));
-                let start = start.ok_or(Why::Unclear)?;
-                tool(&[&["python"], &rest[start..]].concat(), step)?;
-                Ok(1 + start)
-            }
-            [
-                "report" | "xml" | "html" | "json" | "lcov" | "combine" | "erase",
-                ..,
-            ] => Ok(all),
-            _ => Err(Why::Unclear),
-        },
-        "tox" | "nox" => {
-            let commands = ["", "run", "r", "p", "run-parallel"];
-            let valued = ["-e", "-s", "--session", "--sessions", "-p", "-c", "-f"];
-            let command = plain(args, &valued).first().copied().unwrap_or("");
-            let mut names = values(args, "-e", &["--env"]);
-            names.extend(values(args, "-s", &["--session", "--sessions"]));
-            names.extend(values(args, "-t", &["--tags"]));
-            names.iter().try_for_each(|n| plain_name(n))?;
-            if let Some(end) = args.iter().position(|a| *a == "--") {
-                script_arguments(&args[end + 1..])?;
-            }
-            when(commands.contains(&command), Why::Unclear)
-        }
-        // Only for tools whose arguments can't change what they do.
-        "xargs" => match rest_from(args, &["-n", "-P", "-I", "-L", "-d"]) {
-            Some([tool, ..]) if listed(CHECK_TOOLS, tool) => Ok(all),
-            Some(rest) => Err(tool(rest, step).err().unwrap_or(Why::Unclear)),
-            None => Err(Why::Unclear),
-        },
-
-        "npm" | "pnpm" | "yarn" | "bun" => js_packages(name, args, step),
-        "python" | "python3" | "py" => {
-            let mut rest = args;
-            loop {
-                rest = match rest {
-                    ["-u" | "-B" | "-I" | "-b" | "-bb", rest @ ..] => rest,
-                    ["-W" | "-X", _, rest @ ..] => rest,
-                    [warnings, rest @ ..] if warnings.starts_with("-W") => rest,
-                    _ => break,
-                };
-            }
-            match rest {
-                ["-m", "venv" | "virtualenv" | "build", ..] => Ok(all),
-                ["-m", module @ ..] => inner(Some(module)),
-                ["manage.py" | "./manage.py", rest @ ..] => {
-                    let good = matches!(rest, ["test" | "check", ..])
-                        || matches!(rest, ["makemigrations", "--check", ..]);
-                    arguments("manage.py", rest, step)?;
-                    when(good, Why::Unclear).map(|_| all - rest.len())
-                }
-                [path, rest @ ..] if !path.starts_with('-') => script(path, rest),
-                _ => Err(Why::Unclear),
-            }
-        }
-        "pip" | "pip3" => match first {
-            "check" | "list" | "freeze" | "show" => Ok(all),
-            "install" | "uninstall" => Err(Why::Installs),
-            _ => Err(Why::Unclear),
-        },
-        "uv" => match split(args, &["--directory", "--project"]) {
-            Some(("sync" | "lock" | "venv" | "build", _)) => Ok(all),
-            Some(("run", rest)) => {
-                let valued = [
-                    "--with",
-                    "--extra",
-                    "--group",
-                    "--python",
-                    "-p",
-                    "--only-group",
-                    "--package",
-                ];
-                in_project(rest, &valued, step).map(|own| all - rest.len() + own)
-            }
-            Some(("tool", ["run", rest @ ..])) => {
-                package(rest, step).map(|own| all - rest.len() + own)
-            }
-            Some(("pip" | "tool" | "python", _)) => Err(Why::Installs),
-            Some(("publish", _)) => Err(Why::Publishes),
-            _ => Err(Why::Unclear),
-        },
-        "hatch" if first == "run" => match split(args, &[]) {
-            // `hatch run +py=3.12 test:cov`
-            Some((_, rest)) => {
-                let start = rest.iter().position(|a| !a.starts_with('+'));
-                let start = start.ok_or(Why::Unclear)?;
-                named(rest[start])?;
-                script_arguments(&rest[start + 1..]).map(|()| all)
-            }
-            None => Err(Why::Unclear),
-        },
-        "poetry" | "pdm" | "pipenv" | "rye" if matches!(first, "run" | "install" | "sync") => {
-            match split(args, &[]) {
-                Some(("run", rest)) => {
-                    in_project(rest, &[], step).map(|own| all - rest.len() + own)
-                }
-                // Into an environment of the project, and only what the project names.
-                Some((_, rest)) => {
-                    let valued = [
-                        "-G",
-                        "--group",
-                        "--with",
-                        "--without",
-                        "--only",
-                        "-E",
-                        "--extras",
-                        "-r",
-                        "--python",
-                        "-p",
-                    ];
-                    let global = rest
-                        .iter()
-                        .any(|a| ["-g", "--global", "--system"].contains(a));
-                    match (global, plain(rest, &valued).is_empty()) {
-                        (true, _) => Err(Why::Installs),
-                        (false, good) => when(good, Why::Unclear),
-                    }
-                }
-                None => Err(Why::Unclear),
-            }
-        }
-        "bundle" => match args {
-            ["exec", rest @ ..] => inner(Some(rest)),
-            ["check", ..] => Ok(all),
-            _ if first == "install" || args.is_empty() => Err(Why::Installs),
-            _ => Err(Why::Unclear),
-        },
-        "gem" => match first {
-            "install" | "update" | "uninstall" => Err(Why::Installs),
-            "push" | "yank" => Err(Why::Publishes),
-            _ => Err(Why::Unclear),
-        },
-
-        "cargo" => match args {
-            [toolchain, rest @ ..] if toolchain.starts_with('+') => {
-                cargo(rest, step)?;
-                arguments(name, rest, step).map(|()| 1)
-            }
-            args => cargo(args, step).map(|()| all),
-        },
-        "go" => match args {
-            ["test" | "vet" | "build" | "fmt" | "list" | "version", ..] => Ok(all),
-            ["mod", "verify" | "tidy" | "download" | "graph", ..] => Ok(all),
-            // It rewrites files, which is a check if the next command compares them.
-            ["generate", ..] => when(step.compares, Why::Unclear),
-            ["env", rest @ ..] => when(
-                !rest.iter().any(|a| ["-w", "-u"].contains(a)),
-                Why::Settings,
-            ),
-            ["install", ..] => Err(Why::Installs),
-            ["run", path, rest @ ..] if !path.starts_with('-') => match path.split_once('@') {
-                Some((path, _)) => {
-                    let base = path.rsplit('/').next().unwrap_or(path);
-                    tool(&[&[base], rest].concat(), step).map(|()| 1)
-                }
-                None => script(path, rest),
-            },
-            ["tool", rest @ ..] => inner(Some(rest)),
-            _ => Err(Why::Unclear),
-        },
-        "node" | "tsx" | "ts-node" => match args {
-            ["--test" | "--check" | "-c", ..] => Ok(all),
-            [path, rest @ ..] if !path.starts_with('-') => script(path, rest),
-            _ => Err(Why::Unclear),
-        },
-        "php" => match args {
-            ["-l", ..] => Ok(all),
-            [
-                "artisan" | "vendor/bin/phpunit" | "vendor/bin/phpstan" | "vendor/bin/pest",
-                ..,
-            ] => inner(Some(args)),
-            [path, rest @ ..] if !path.starts_with('-') => script(path, rest),
-            _ => Err(Why::Unclear),
-        },
-        "ruby" => {
-            // `-Itest` only says where files are found.
-            let start = args.iter().position(|a| !a.starts_with("-I"));
-            match &args[start.unwrap_or(all)..] {
-                [path, rest @ ..] if !path.starts_with('-') => script(path, rest),
-                _ => Err(Why::Unclear),
-            }
-        }
-        "bash" | "sh" | "zsh" | "dash" => {
-            let flags = args
-                .iter()
-                .take_while(|a| a.starts_with('-') && !a.starts_with("--"));
-            // Reads the script and doesn't run it.
-            if flags.clone().any(|a| *a == "-n") {
-                return Ok(all);
-            }
-            if flags.clone().any(|a| a.contains('c')) {
-                return Err(Why::Unclear);
-            }
-            match split(args, &["-o", "-eo", "-euo", "-exo", "-euxo"]) {
-                Some((path, rest)) if path != "$()" => script(path, rest),
-                // `curl ... | sh`
-                _ => Err(Why::Installs),
-            }
-        }
-        "source" | "." => when(first.ends_with("/activate"), Why::Unclear),
-        "./configure" => Ok(all),
-
-        "git" => git(args).map(|()| all),
-        "docker" | "podman" => match first {
-            "push" | "login" => Err(Why::Publishes),
-            _ if args.iter().any(|a| a.starts_with("--push")) => Err(Why::Publishes),
-            _ => Err(Why::Unclear),
-        },
-        "terraform" | "tofu" | "terragrunt" => match first {
-            "fmt" | "validate" | "version" => Ok(all),
-            "init" if args.contains(&"-backend=false") => Ok(all),
-            "init" | "plan" | "show" | "output" => Err(Why::Unclear),
-            _ => Err(Why::Publishes),
-        },
-        "helm" => when(
-            ["lint", "template", "version"].contains(&first),
-            Why::Publishes,
-        ),
-        "gh" => match plain(args, &["-R", "--repo"]).as_slice() {
-            ["release", ..]
-            | [
-                _,
-                "create" | "comment" | "merge" | "close" | "edit" | "review" | "run",
-                ..,
-            ] => Err(Why::Publishes),
-            _ => Err(Why::Unclear),
-        },
-        "curl" | "wget" => {
-            let sends = args.iter().any(|a| {
-                [
-                    "--data",
-                    "--post",
-                    "--upload",
-                    "--form",
-                    "--json",
-                    "--request",
-                ]
-                .iter()
-                .any(|o| a.starts_with(o))
-                    || ["-d", "-F", "-T", "-X"].iter().any(|o| a.starts_with(o))
-            });
-            Err(if sends { Why::Publishes } else { Why::Unclear })
-        }
-        "cmake" => {
-            // `-E` and `-P` run commands and scripts.
-            let other = |a: &&str| {
-                ["-E", "-P", "--install", "--open", "--workflow"]
-                    .iter()
-                    .any(|o| a.starts_with(o))
-            };
-            values(args, "-t", &["--target"])
-                .iter()
-                .filter(|t| **t != "all")
-                .try_for_each(|t| named(t))?;
-            // `cmake --build build --target test flash`, `cmake --build build -- flash`
-            if args.contains(&"--build") {
-                let valued = ["--build", "-j", "--parallel", "--config", "-t", "--target"];
-                let more = plain(args, &valued);
-                more.iter().try_for_each(|t| named(t))?;
-            }
-            when(!args.iter().any(other), Why::Unclear)
-        }
-        "zig" if ["test", "fmt", "ast-check"].contains(&first) => Ok(all),
-        "nix" => when(
-            matches!(args, ["flake", "check", ..] | ["build", ..]),
-            Why::Unclear,
-        ),
-        "mvn" | "mvnw" => {
-            let valued = ["-pl", "-P", "-s", "-f", "-rf", "--file", "-T"];
-            let said = plain(args, &valued);
-            said.iter().try_for_each(|w| harmful(w))?;
-            when(
-                !said.is_empty() && said.iter().all(|goal| listed(MAVEN_GOALS, goal)),
-                Why::Unclear,
-            )
-        }
-
-        "sed" => when(only_prints(args), Why::Unclear),
-        "find" => {
-            let acts = |a: &&str| {
-                ["-exec", "-ok", "-delete", "-fprint", "-fls"]
-                    .iter()
-                    .any(|o| a.starts_with(o))
-            };
-            when(!args.iter().any(acts), Why::Unclear)
-        }
-        "rm" | "rmdir" | "mv" | "cp" | "ln" | "tee" | "touch" | "chmod" | "install" | "dd"
-        | "truncate" | "tar" | "unzip" => {
-            let leaves = |a: &&str| paths(a, step.depth) == Err(Why::Outside);
-            match args.iter().any(leaves) {
-                true => Err(Why::Outside),
-                // Also in the repo: the files here are the user's own.
-                false => Err(Why::Unclear),
-            }
-        }
-
-        "prisma" => when(["validate", "format"].contains(&first), Why::Unclear),
-        "pre-commit" if first == "install" => Err(Why::Repo),
-        "pre-commit" | "cypress" if first == "run" => Ok(all),
-        "meson" if first == "setup" => Ok(all),
-        "nx" | "turbo" | "lerna" | "moon" => {
-            let mut said = plain(args, &["--base", "--head", "--parallel"]);
-            said.retain(|w| !["run", "affected", "run-many"].contains(w));
-            said.extend(values(args, "-t", &["--target", "--targets"]));
-            every(&said).map(|()| all)
-        }
-        // They get what the project needs, and keep it in the project or in a cache.
-        "composer" if first == "install" => Ok(all),
-        "composer" if first == "global" => Err(Why::Installs),
-        "dotnet" if first == "restore" => Ok(all),
-        "dotnet" if first == "tool" => when(args.starts_with(&["tool", "restore"]), Why::Installs),
-        // Only collects the files in a folder.
-        "dotnet" if first == "publish" => Err(Why::Unclear),
-        "mix" if first == "deps.get" => Ok(all),
-        "mix" if first.starts_with("local.") => Err(Why::Installs),
-        "flutter" | "dart" if first == "pub" => match args {
-            ["pub", "get", ..] => Ok(all),
-            ["pub", "global", ..] => Err(Why::Installs),
-            _ => Err(Why::Unclear),
-        },
-
-        _ if listed(CHECK_TOOLS, name) || listed(HARMLESS_IN_THE_REPO, name) => Ok(all),
-        _ if listed(TASK_RUNNERS, name) => tasks(name, args).map(|()| all),
-        // Rails writes this step for every new app. It only touches the database of the tests.
-        "rails" if first == "db:test:prepare" => {
-            let words = plain(args, &[]);
-            let known = |w: &str| {
-                if w == "db:test:prepare" {
-                    Ok(())
-                } else {
-                    named(w)
-                }
-            };
-            words.iter().try_for_each(|w| known(w)).map(|()| all)
-        }
-        _ if listed(SUBCOMMANDS, name) => {
-            let (_, rest) = split(args, &[]).ok_or(Why::Unclear)?;
-            let words = plain(rest, &[]);
-            match first {
-                // What runs has to come next. Behind an option it could be its value.
-                "run" | "task" => match rest {
-                    [inner, rest @ ..] if !inner.starts_with('-') => {
-                        named(inner)?;
-                        script_arguments(rest)?;
-                    }
-                    _ if name == "cypress" => {}
-                    _ => return Err(Why::Unclear),
-                },
-                _ => named(first)?,
-            }
-            // `rails test db:reset`
-            let tasks = words.iter().filter(|w| w.contains(':') && !w.contains('/'));
-            tasks.copied().try_for_each(named)?;
-            Ok(all)
-        }
-        _ if listed(INSTALLERS, name) => Err(Why::Installs),
-        _ if listed(PUBLISHERS, name) => Err(Why::Publishes),
-        _ if listed(SETTINGS, name) => Err(Why::Settings),
-        _ if program.contains('/') => script(program, args),
-        // Unknown. Its words can still say what it does.
-        _ => {
-            *unknown = true;
-            let harm = harmful(name).and_then(|()| harmful(first));
-            Err(harm.err().unwrap_or(Why::Unclear))
-        }
-    }
-}
-
-/// `make lint test`, `./gradlew :app:check`
-fn tasks(name: &str, args: &[&str]) -> Result<(), Why> {
-    let gradle = name.starts_with("gradle");
-    let valued: &[&str] = match gradle {
-        true => &["-x", "-p", "-P", "-b"],
-        false => &["-C", "-f", "--file"],
-    };
-    let mut said = plain(args, valued);
-    said.retain(|w| !w.chars().all(|c| c.is_ascii_digit()));
-    for word in &said {
-        if let Some((variable_name, value)) = assignment(word) {
-            variable(variable_name, value)?;
-            if !["V", "VERBOSE"].contains(&variable_name) {
-                return Err(Why::Unclear);
-            }
-        }
-    }
-    said.retain(|w| assignment(w).is_none());
-    // The number of jobs.
-    said.retain(|w| *w != "$()");
-    if said.len() > 1 {
-        // Removes what a build made.
-        said.retain(|w| *w != "clean");
-    }
-    // On their own these build, or run the tests.
-    if said.is_empty() && ["make", "gmake", "rake", "ninja"].contains(&name) {
-        return Ok(());
-    }
-    every(&said)
-}
-
-fn cargo(args: &[&str], step: Step) -> Result<(), Why> {
-    let Some((command, rest)) = split(args, &[]) else {
-        return Err(Why::Unclear);
-    };
-    let next = plain(
-        rest,
-        &[
-            "--manifest-path",
-            "--config",
-            "--ignore",
-            "-D",
-            "--deny",
-            "--file",
-            "-f",
-            "--target",
-        ],
-    )
-    .first()
-    .copied();
-    match command {
-        // Their other commands change files.
-        "audit" if !matches!(next, None | Some("bin")) => Err(Why::Unclear),
-        "deny" if !matches!(next, None | Some("check" | "list" | "fetch")) => Err(Why::Unclear),
-        "vet" if !matches!(next, None | Some("check")) => Err(Why::Unclear),
-        "test" | "t" | "check" | "c" | "build" | "b" | "clippy" | "fmt" | "doc" | "d"
-        | "nextest" | "deny" | "audit" | "bench" | "udeps" | "machete" | "tree" | "metadata"
-        | "semver-checks" | "msrv" | "vet" | "fetch" | "sort" | "shear" | "tarpaulin" => Ok(()),
-        // They run another command of cargo.
-        "hack" | "miri" | "careful" | "llvm-cov" | "insta" => {
-            match rest_from(
-                rest,
-                &["--features", "--skip", "--depth", "-p", "--package"],
-            ) {
-                Some(rest) => cargo(rest, step),
-                None if command == "llvm-cov" => Ok(()),
-                None => Err(Why::Unclear),
-            }
-        }
-        // The repo's own program. Its name has to be there.
-        "run" | "r" => {
-            let long = ["--bin", "--package", "--example"];
-            let names = values(rest, "-p", &long);
-            let xtask = names == ["xtask"];
-            if !xtask {
-                every(&names)?;
-            }
-            let start = rest.iter().position(|a| *a == "--").map(|i| i + 1);
-            let said = &rest[start.unwrap_or(rest.len())..];
-            if xtask || !said.is_empty() {
-                every(said)?;
-            }
-            let extra = plain(
-                &rest[..start.unwrap_or(rest.len())],
-                &["-p", "--bin", "--package", "--example", "--features"],
-            );
-            match (extra.is_empty(), step.job_writes) {
-                (false, _) => Err(Why::Unclear),
-                (true, true) => Err(Why::JobWrites),
-                (true, false) => Ok(()),
-            }
-        }
-        "xtask" => match step.job_writes {
-            true => Err(Why::JobWrites),
-            false => every(rest),
-        },
-        "publish" if dry_run(rest) => Ok(()),
-        "publish" | "yank" | "owner" | "login" | "release" => Err(Why::Publishes),
-        "install" | "binstall" | "uninstall" => Err(Why::Installs),
-        _ => Err(Why::Unclear),
-    }
-}
-
-/// `sed` with nothing but `s/a/b/`, `1d` or `2p`. Its other commands can write files and run
-/// programs.
-fn only_prints(args: &[&str]) -> bool {
-    let prints = |script: &str| {
-        // `$` at the end of a pattern or as the last line, but no variable.
-        let mut after = script.split('$').skip(1);
-        if after.any(|s| s.starts_with(|c: char| c.is_ascii_alphanumeric() || "_({".contains(c))) {
-            return false;
-        }
-        let mut chars = script.chars();
-        if chars.next() == Some('s')
-            && let Some(mark) = chars.next()
-        {
-            let parts: Vec<&str> = script[1..].split(mark).collect();
-            return parts.len() == 4
-                && parts[3]
-                    .chars()
-                    .all(|c| "gpI".contains(c) || c.is_ascii_digit());
-        }
-        script.strip_suffix(['d', 'p']).is_some_and(|lines| {
-            lines
-                .chars()
-                .all(|c| c.is_ascii_digit() || "$,".contains(c))
-        })
-    };
-    let flags = args.iter().filter(|a| a.starts_with('-'));
-    let script = args.iter().find(|a| !a.starts_with('-'));
-    flags.clone().all(|f| ["-n", "-E", "-r"].contains(f)) && script.is_some_and(|s| prints(s))
-}
-
-/// What `uv run` or `poetry run` starts: a program, or a script of the project.
-fn in_project(args: &[&str], valued: &[&str], step: Step) -> Result<usize, Why> {
-    let rest = rest_from(args, valued).ok_or(Why::Unclear)?;
-    match step.job_writes {
-        true => tool(rest, step)?,
-        false => tool_or_script(rest, step)?,
-    }
-    Ok(args.len() - rest.len())
-}
-
-/// The program of a package: `npx --yes prettier@3 --check .`, `npx @biomejs/biome ci`. `Ok` has
-/// how many arguments stand before it.
-fn package(args: &[&str], step: Step) -> Result<usize, Why> {
-    const FLAGS: &[&str] = &[
-        "-y",
-        "--yes",
-        "--no",
-        "--no-install",
-        "-q",
-        "--quiet",
-        "--bun",
-        "--",
-    ];
-    let start = args.iter().position(|a| !FLAGS.contains(a));
-    let Some((spec, rest)) = start.and_then(|i| args[i..].split_first()) else {
-        return Err(Why::Unclear);
-    };
-    harmful(spec)?;
-    // `user/eslint` and `https://...` are somebody's repo, not the package of that name.
-    if spec.contains(':') || (spec.contains('/') && !spec.starts_with('@')) {
-        return Err(Why::Unclear);
-    }
-    let name = spec.rsplit('/').next().unwrap_or(spec);
-    let name = name.split('@').next().unwrap_or(name);
-    tool(&[&[name], rest].concat(), step)?;
-    // `--no-install` is no installation, so these flags are not looked at again.
-    Ok(0)
-}
-
-fn js_packages(manager: &str, args: &[&str], step: Step) -> Result<usize, Why> {
-    let mut valued = vec![
-        "--prefix",
-        "-C",
-        "--dir",
-        "--cwd",
-        "--filter",
-        "-F",
-        "--workspace",
-    ];
-    if manager == "npm" {
-        valued.push("-w");
-    }
-    let all = args.len();
-    let global = args
-        .iter()
-        .any(|a| *a == "-g" || a.starts_with("--global") || a.starts_with("--location"));
-    let Some((command, rest)) = split(args, &valued) else {
-        // `yarn` alone installs, `npm` alone prints its help.
-        return Ok(all);
-    };
-    let nested = |rest: &[&str], own: usize| Ok(all - rest.len() + own);
-    let packages = !plain(rest, &valued).is_empty();
-    match command {
-        _ if global && command != "test" => Err(Why::Installs),
-        // Into the `node_modules` of the repo.
-        "ci" | "clean-install" => Ok(all),
-        "install" | "i" if !packages => Ok(all),
-        "install" | "i" | "add" | "remove" | "update" | "upgrade" | "up" => Err(Why::Unclear),
-        "global" | "link" => Err(Why::Installs),
-        "audit" if rest.contains(&"fix") || rest.contains(&"--fix") => Err(Why::Unclear),
-        "test" | "t" => script_arguments(rest).map(|()| all),
-        "audit" | "ls" | "list" | "outdated" | "why" => Ok(all),
-        "run" | "run-script" => match split(rest, &valued) {
-            Some((script, rest)) => {
-                named(script)?;
-                arguments(script, rest, step)?;
-                script_arguments(rest)?;
-                Ok(all)
-            }
-            None => Err(Why::Unclear),
-        },
-        "exec" | "x" | "dlx" => nested(rest, package(rest, step)?),
-        "workspace" if manager == "yarn" => match rest {
-            [_, rest @ ..] => nested(rest, js_packages(manager, rest, step)?),
-            _ => Err(Why::Unclear),
-        },
-        "workspaces" if manager == "yarn" => match rest {
-            ["foreach", rest @ ..] => {
-                let rest = rest_from(rest, &["--from", "--include", "--exclude", "-j"])
-                    .ok_or(Why::Unclear)?;
-                nested(rest, js_packages(manager, rest, step)?)
-            }
-            _ => Err(Why::Unclear),
-        },
-        // yarn 1 doesn't know the option, and publishes.
-        "publish" if manager != "yarn" && dry_run(rest) => Ok(all),
-        "pack" if dry_run(rest) => Ok(all),
-        "publish" | "unpublish" | "deprecate" | "dist-tag" | "owner" | "access" => {
-            Err(Why::Publishes)
-        }
-        "npm" if manager == "yarn" => Err(Why::Publishes),
-        // Makes a commit and a tag.
-        "version" => Err(Why::Repo),
-        "login" | "adduser" | "logout" | "token" | "config" | "set" => Err(Why::Settings),
-        // `yarn lint` and `yarn eslint .`, a script or a program. npm has neither.
-        name if manager != "npm" => {
-            tool_or_script(&[&[name], rest].concat(), step)?;
-            Ok(all - rest.len() - 1)
-        }
-        _ => Err(Why::Unclear),
-    }
-}
-
 /// `--dry-run`, and nothing that takes it back: `--dry-run false`, `--no-dry-run`.
 fn dry_run(args: &[&str]) -> bool {
     let others = |a: &&&str| a.contains("dry") || **a == "false";
@@ -2640,34 +1980,10 @@ fn git(args: &[&str]) -> Result<(), Why> {
     }
 }
 
-/// A script of the repo. Its name and each of its arguments have to name a check.
-fn owned(path: &str, args: &[&str], step: Step) -> Result<(), Why> {
-    harmful(path)?;
-    args.iter().try_for_each(|a| harmful(a))?;
-    if inside(path, step.depth).is_err() {
-        return Err(Why::Unclear);
-    }
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    // `test/all.rb` is a check because of its folder.
-    let tests = path
-        .split('/')
-        .rev()
-        .skip(1)
-        .any(|dir| ["test", "tests", "spec"].contains(&dir));
-    match tests && !words_of(stem).is_empty() {
-        true => plain_name(stem)?,
-        false => named(stem)?,
-    }
-    args.iter().try_for_each(|a| named(a))?;
-    match step.job_writes {
-        true => Err(Why::JobWrites),
-        false => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     /// A tool that changes files doesn't run, and the user is told how it only checks them.
@@ -2707,17 +2023,17 @@ mod tests {
             ("go fmt ./...", None),
         ];
         for (text, form) in cases {
-            let not_here = judge(text, None, false).unwrap_err();
+            let not_here = judge(text, None).unwrap_err();
             assert_eq!(not_here.why, Why::Rewrites, "{text}");
             assert_eq!(not_here.check.as_deref(), form, "{text}");
             // The form itself may run here.
             if let Some(form) = form {
-                assert!(judge(form, None, false).is_ok(), "{form}");
+                assert!(judge(form, None).is_ok(), "{form}");
             }
         }
     }
 
-    /// Runs here.
+    /// Checks and what comes with them. Whether they run unasked is up to [`crate::known`].
     const HERE: &[&str] = &[
         "cargo test --workspace",
         "cargo +nightly fmt --all -- --check",
@@ -2795,7 +2111,7 @@ mod tests {
         "git config --get user.name",
     ];
 
-    /// Does not run here, and says why.
+    /// Does not run here unasked, and says why.
     const NOT_HERE: &[(Why, &[&str])] = &[
         (
             Why::Publishes,
@@ -2915,15 +2231,19 @@ mod tests {
         ),
         (
             // preci starts a step with `cmd` on Windows, where `'` and `#` mean nothing.
-            Why::Shell,
+            // They do no harm, but preci can't tell, and then it's careful.
+            Why::Publishes,
             &[
                 "echo 'a & npm publish'",
                 "npm test # x & npm publish",
-                "echo a\\&b",
                 "echo \"a\\\" & npm publish\"",
                 "echo \"$(echo \"a & npm publish\")\"",
-                "pytest --junitxml=%USERPROFILE%/x.xml",
             ],
+        ),
+        (
+            // Text for which `cmd` and `sh` differ.
+            Why::Shell,
+            &["echo a\\&b", "pytest --junitxml=%USERPROFILE%/x.xml"],
         ),
         (
             Why::Repo,
@@ -3001,19 +2321,23 @@ mod tests {
     ];
 
     #[test]
-    fn checks_run_here() {
-        let held = HERE.iter().filter_map(|t| judge(t, None, false).err());
+    fn a_check_has_no_reason_against_it() {
+        let held = HERE.iter().filter_map(|t| judge(t, None).err());
         assert_eq!(held.collect::<Vec<_>>(), []);
     }
 
     #[test]
-    fn the_rest_does_not_and_says_why() {
+    fn the_rest_is_never_known_and_most_of_it_has_a_reason() {
         let mut wrong = vec![];
         for (why, texts) in NOT_HERE {
             for text in *texts {
-                let got = judge(text, None, false).map_err(|n| n.why);
-                if got != Err(*why) {
-                    wrong.push((text, got, why));
+                if crate::known::step(Path::new("no-such-folder"), None, text).is_some() {
+                    wrong.push((text, "runs unasked", why));
+                }
+                let anywhere = harm_anywhere(text, &[]).map(|(why, _)| why);
+                let got = anywhere.map_or_else(|| judge(text, None).map_err(|n| n.why), Err);
+                if got != Err(*why) && *why != Why::Unclear {
+                    wrong.push((text, got.map_or_else(|w| w.text(), |()| "no reason"), why));
                 }
             }
         }
@@ -3022,13 +2346,13 @@ mod tests {
 
     #[test]
     fn the_reason_names_the_command() {
-        let got = judge("npm ci\nnpm test\nnpm publish --tag next", None, false).unwrap_err();
+        let got = judge("npm ci\nnpm test\nnpm publish --tag next", None).unwrap_err();
         assert_eq!(got.line, "npm publish --tag next");
     }
 
     #[test]
     fn a_check_in_a_step_that_also_does_something_else_is_named() {
-        let check = |text| judge(text, None, false).unwrap_err().check;
+        let check = |text| judge(text, None).unwrap_err().check;
         let pytest = Some("pytest -k \"a b\"".to_string());
         assert_eq!(
             check("pip install -r requirements.txt\npytest -k 'a b'"),
@@ -3040,20 +2364,5 @@ mod tests {
         );
         assert_eq!(check("echo test\nnpm ci\nnpm publish"), None);
         assert_eq!(check("pip install pytest"), None);
-    }
-
-    #[test]
-    fn a_job_that_may_write_runs_only_tools_that_are_known() {
-        for text in ["npm test", "cargo clippy", "npm run lint"] {
-            assert_eq!(judge(text, None, true), Ok(()), "{text}");
-        }
-        for text in [
-            "./scripts/ci.sh",
-            "python tools/check.py",
-            "cargo run --bin check",
-        ] {
-            let got = judge(text, None, true).map_err(|n| n.why);
-            assert_eq!(got, Err(Why::JobWrites), "{text}");
-        }
     }
 }
