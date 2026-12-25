@@ -481,6 +481,12 @@ impl Ran {
 /// See [`Repo::files_id`].
 const NO_FILES_ID: &str = "git could not tell which files this run is about, so signoff and the Stop hook don't count it. To see why, run `git status`";
 
+/// Whether this is the second try after a lack of memory. The first one can have ended for a reason of
+/// its own, so a pass of the second isn't kept as proof for the next run.
+fn retried(resources: Option<&ResourceUse>) -> bool {
+    resources.is_some_and(|r| r.retried)
+}
+
 impl Ctx<'_> {
     fn run_options(&self) -> RunOptions {
         RunOptions {
@@ -801,7 +807,7 @@ impl Ctx<'_> {
                 }
                 progress.hear(&e);
                 if let RunEvent::Finished(done) = &e {
-                    if done.status == CheckStatus::Passed {
+                    if done.status == CheckStatus::Passed && !retried(done.resources.as_deref()) {
                         passes.add(&done.name);
                     }
                     let _ = tell.send(Some(done.clone()));
@@ -960,11 +966,8 @@ impl Ctx<'_> {
         ran.extend(from_hosts.ran);
         ran.sort_by_key(|r| self.selected.get_index_of(&r.name));
         for entry in &ran {
-            // Without enough memory the first try can have ended for a reason of its own, so a pass
-            // of the second one isn't proof for the next run.
-            let retried = entry.resources.as_ref().is_some_and(|r| r.retried);
             if entry.clean_pass
-                && !retried
+                && !retried(entry.resources.as_ref())
                 && self.opts.at.is_none()
                 && let Some(hash) = hashes.get(&entry.name)
                 && let Some(now) = &after
