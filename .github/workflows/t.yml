@@ -1,0 +1,13 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+jobs:
+  test:
+    if: github.run_attempt > 1 || (github.base_ref != '' && github.base_ref != 'try/base') || !contains(vars[format('PRECI_PASSED_{0}', github.event.pull_request.head.sha || github.sha)], format('{0}:{1}:t.yml/test;', github.event_name, github.head_ref || github.ref))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f red.txt
