@@ -2,11 +2,15 @@
 //! to start, and where its structured report ends up.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use preci_core::config::{CheckDef, ReportFormat, ReportSpec};
 use preci_core::git::Repo;
 use preci_core::inside;
 use preci_core::report::NotStarted;
+use sha2::{Digest, Sha256};
+
+use crate::trust::quoted;
 
 /// A check ready to execute, plus the report it will leave behind (if we know of one).
 pub struct Prepared {
@@ -14,6 +18,76 @@ pub struct Prepared {
     pub report: Option<ReportSpec>,
     /// Set when a program the check needs is known to be missing; `def` then only says so.
     pub not_started: Option<NotStarted>,
+    /// A config names the report's path. preci only reads there.
+    pub named: bool,
+}
+
+/// What was at a named report's path before a try of the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Before {
+    Nothing,
+    File(Stamp),
+    /// It couldn't be looked at, and why.
+    Unknown(&'static str),
+}
+
+/// What tells a file that was written again from one that was left as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    modified: Option<SystemTime>,
+    size: u64,
+    hash: Option<[u8; 32]>,
+}
+
+/// Above this, time and size tell enough.
+const HASHED: u64 = 64 << 20;
+
+fn stamp(path: &Path) -> Result<Option<Stamp>, &'static str> {
+    const UNSEEN: &str = "can't be looked at";
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNSEEN),
+    };
+    if !meta.is_file() {
+        return Err("is not a file");
+    }
+    let hash = (meta.len() <= HASHED)
+        .then(|| std::fs::read(path).map(|bytes| Sha256::digest(bytes).into()))
+        .transpose()
+        .map_err(|_| UNSEEN)?;
+    Ok(Some(Stamp {
+        modified: meta.modified().ok(),
+        size: meta.len(),
+        hash,
+    }))
+}
+
+/// Note what is at the named path of `spec` now, before the check starts.
+pub fn look(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Before {
+    let found = inside::readable(repo, def.cwd.as_deref(), &spec.path).and_then(|p| stamp(&p));
+    match found {
+        Ok(Some(stamp)) => Before::File(stamp),
+        Ok(None) => Before::Nothing,
+        Err(why) => Before::Unknown(why),
+    }
+}
+
+/// The file at the named path of `spec`, if the check wrote it: it is new, or not as it was
+/// `before`. The error says why preci can't tell or may not read it.
+pub fn written_by_check(
+    repo: &Repo,
+    def: &CheckDef,
+    spec: &ReportSpec,
+    before: &Before,
+) -> Result<Option<PathBuf>, &'static str> {
+    if let Before::Unknown(why) = before {
+        return Err(why);
+    }
+    let path = inside::readable(repo, def.cwd.as_deref(), &spec.path)?;
+    let now = stamp(&path)?;
+    let same = matches!((before, &now), (Before::File(old), Some(now)) if old == now);
+    Ok((now.is_some() && !same).then_some(path))
 }
 
 /// The directory a check runs in.
@@ -48,6 +122,7 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
         def,
         report,
         not_started,
+        named: orig.report.is_some(),
     }
 }
 
@@ -62,6 +137,7 @@ pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
         def,
         report: None,
         not_started: looked_up.err(),
+        named: false,
     }
 }
 
@@ -70,10 +146,9 @@ pub fn report_file(repo: &Repo, def: &CheckDef, spec: &ReportSpec) -> Option<Pat
     inside::scratch_file(repo, def.cwd.as_deref(), &spec.path).ok()
 }
 
-/// preci keeps its hands off a report that it may not change: see [`inside::scratch_file`]. The
-/// check runs, and its output is read instead. The line says what to change, unless preci chose the
-/// path itself, as it does for a tool whose report format it knows. `file` is the one that names the
-/// check.
+/// Say so when a report can't be used: one that a config names and preci may not read, or preci's
+/// own name for one, taken by a file that git tracks. The check runs, and its output is read. `file`
+/// is the one that names the check.
 pub fn guard_report(
     repo: &Repo,
     name: &str,
@@ -82,9 +157,11 @@ pub fn guard_report(
     p: &mut Prepared,
 ) -> Option<String> {
     let spec = p.report.clone()?;
-    let may_not = |path: &Path| inside::scratch_file(repo, p.def.cwd.as_deref(), path).err();
-    let why = may_not(&spec.path)?;
-    if orig.report.is_none() {
+    let cwd = p.def.cwd.clone();
+    let cwd = cwd.as_deref();
+    if !p.named {
+        let may_not = |path: &Path| inside::scratch_file(repo, cwd, path).err();
+        let why = may_not(&spec.path)?;
         // Another name of preci's own, or else the command as it was.
         let old = spec.path.to_string_lossy().into_owned();
         let free = (1..10).find_map(|n| {
@@ -94,33 +171,60 @@ pub fn guard_report(
             ));
             may_not(&new).is_none().then_some(new)
         });
-        match free {
-            Some(new) => {
-                let text = new.to_string_lossy().replace('\\', "/");
-                for arg in &mut p.def.run {
-                    *arg = arg.replace(&old, &text);
-                }
-                p.report = Some(ReportSpec { path: new, ..spec });
-                p.def.report = p.report.clone();
-            }
-            None => *p = prepare_plain(&repo.root, orig),
+        let Some(new) = free else {
+            *p = prepare_plain(&repo.root, orig);
+            return Some(format!(
+                "preci's report file for `{}`, {}, {why}: preci reads the output instead",
+                quoted(name),
+                quoted(&old)
+            ));
+        };
+        let text = new.to_string_lossy().replace('\\', "/");
+        for arg in &mut p.def.run {
+            *arg = arg.replace(&old, &text);
         }
+        p.report = Some(ReportSpec { path: new, ..spec });
+        p.def.report = p.report.clone();
         return None;
     }
-    // preci writes a go report itself, from the output. Without a path, it reads the output.
-    p.report = (spec.format == ReportFormat::GoTestJson).then(|| ReportSpec {
-        path: PathBuf::new(),
-        ..spec.clone()
-    });
-    p.def.report = p.report.clone();
+    let why = inside::readable(repo, cwd, &spec.path).err()?;
+    let go = spec.format == ReportFormat::GoTestJson;
+    // preci reads go's report from the output, whatever its path says.
+    if !go {
+        p.report = None;
+        p.def.report = None;
+    }
+    // Advice only where it would not be refused in turn.
+    let usable =
+        quoted(name) == name && inside::readable(repo, cwd, Path::new(".preci/out")).is_ok();
+    let advice = match (usable, go) {
+        (false, _) => String::new(),
+        (true, true) => format!(". Use `path: .preci/out/{name}.json`"),
+        (true, false) => {
+            let ext = match spec.format {
+                ReportFormat::Junit => "xml",
+                _ => "json",
+            };
+            format!(". Use `path: .preci/out/{name}.{ext}`, and let the command write there")
+        }
+    };
     Some(format!(
-        "`report.path: {}` of `{name}` in {file} {why}: preci leaves it alone and reads the output. Use `path: .preci/out/{name}.xml`",
-        spec.path.display()
+        "{} in {file} {why}: preci leaves it alone and reads the output{advice}",
+        named_in(name, &spec.path)
     ))
 }
 
-/// Make the report's folder, and remove a report left by an earlier run so it is never read as
-/// this run's.
+/// The key that names a report, for a message.
+pub fn named_in(check: &str, path: &Path) -> String {
+    format!(
+        "`report.path: {}` of `{}`",
+        quoted(&path.to_string_lossy()),
+        quoted(check)
+    )
+}
+
+/// For a report that preci named itself: make its folder, and remove one left by an earlier run so
+/// that it is never read as this run's.
 pub fn clear_report(repo: &Repo, def: &CheckDef, spec: &ReportSpec) {
     let Some(path) = report_file(repo, def, spec) else {
         return;

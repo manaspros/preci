@@ -173,7 +173,7 @@ fn config_md(schema: &Value) -> Result<String> {
     out.push_str(&fields(schema, defs)?);
     out.push_str("\n## A check (`checks.<name>`)\n\n");
     out.push_str(&fields(&defs["RawCheck"], defs)?);
-    out.push_str("\n## `report`\n\nThe format of the report, and where the check writes it. preci deletes the file before the check and writes it for `go-test-json`, only when it is inside the repo, outside git's folders and not a file that git tracks. Else the check runs, and preci reads its output.\n\n");
+    out.push_str("\n## `report`\n\nThe format of the report, and where the check writes it. preci never deletes, empties or writes a file at this path: it reads the file when the check wrote it, inside the repo and outside git's folders, and reads the check's output otherwise. For `go-test-json` it reads the output.\n\n");
     out.push_str(&fields(&defs["ReportSpec"], defs)?);
     out.push_str("\n## `org`\n\nThe org server, and the keys its policy must be signed with.\n\n");
     out.push_str(&fields(&defs["OrgRef"], defs)?);

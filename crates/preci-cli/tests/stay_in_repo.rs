@@ -194,7 +194,7 @@ fn a_report_path_that_git_tracks_is_not_deleted() {
         world.check(&report("src/keep.txt").replace("junit", format));
         let (code, said) = world.run();
         kept(&world.repo().join("src/keep.txt"));
-        left_alone(&said, code, &["src/keep.txt", "git tracks"]);
+        assert_eq!(code, Some(0), "{said}");
     }
 }
 
@@ -209,7 +209,7 @@ fn a_tracked_report_is_kept_when_git_reads_pathspecs_literally() {
         cmd.current_dir(world.repo()).arg("run").env(name, "1");
         let out = cmd.output().unwrap();
         kept(&world.repo().join("src/keep.txt"));
-        left_alone(&text(&out), out.status.code(), &["git tracks"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     }
 }
 
@@ -245,9 +245,9 @@ fn a_report_that_preci_may_not_delete_is_not_read_either() {
     assert!(!said.contains("from_long_ago"), "{said}");
 }
 
-/// preci writes this file itself for go, so without it the output is read as it is.
+/// preci would write go's report itself, so at a named path it writes nothing and reads the output.
 #[test]
-fn go_tests_are_read_from_the_output_when_their_report_can_not_be_written() {
+fn go_tests_are_read_from_the_output_and_nothing_is_written_at_a_named_path() {
     let world = World::new();
     world.write("src/keep.txt", "secret\n");
     world.write(
@@ -268,7 +268,6 @@ fn go_tests_are_read_from_the_output_when_their_report_can_not_be_written() {
         said.contains("p.TestOdd") || said.contains("TestOdd"),
         "{said}"
     );
-    assert!(said.contains("report.path"), "{said}");
 }
 
 /// A replacement ref of this clone must not change what the base branch's `.preci.yml` says.
@@ -407,4 +406,212 @@ fn a_person_is_told_about_a_report_that_is_left_alone() {
     let said = text(&out);
     kept(&file);
     left_alone(&said, out.status.code(), &["../home/id_key", "leads out"]);
+}
+
+/// A report with one failing test, `name`.
+fn junit(name: &str) -> String {
+    format!(
+        "<testsuite tests=\"1\" failures=\"1\"><testcase name=\"{name}\"><failure message=\"m\"/></testcase></testsuite>\n"
+    )
+}
+
+impl World {
+    /// Commit a `.preci.yml` whose one check is the fake tool with `args`, and has `more`.
+    fn tool_check(&self, args: &str, more: &str) {
+        let yml = format!(
+            "version: 1\nchecks:\n  unit:\n    run: [{}, {args}]\n{more}",
+            tool()
+        );
+        self.write(".preci.yml", &yml);
+        git(&self.repo(), &["add", "-A"]);
+        git(&self.repo(), &["commit", "-q", "-m", "base"]);
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.repo().join(path)).ok()
+    }
+}
+
+/// The reviewer's inputs: files that a person wrote, which git can't bring back.
+#[test]
+fn a_named_file_of_a_person_is_still_there_with_the_same_content() {
+    for format in ["junit", "go-test-json"] {
+        for (path, ignored) in [(".env", true), ("notes.txt", false)] {
+            let world = World::new();
+            if ignored {
+                world.write(".gitignore", ".env\n");
+            }
+            world.check(&report(path).replace("junit", format));
+            world.write(path, "secret\n");
+            let (code, said) = world.run();
+            assert_eq!(code, Some(0), "{said}");
+            assert_eq!(world.read(path).as_deref(), Some("secret\n"), "{said}");
+        }
+        let world = World::new();
+        world.write("kept.txt", "secret\n");
+        world.check(&report("kept.txt").replace("junit", format));
+        git(&world.repo(), &["rm", "-q", "--cached", "kept.txt"]);
+        let (_, said) = world.run();
+        assert_eq!(
+            world.read("kept.txt").as_deref(),
+            Some("secret\n"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_tracked_file_behind_a_folder_with_its_own_git_is_kept() {
+    let world = World::new();
+    world.write("sub/keep.txt", "secret\n");
+    world.check(&report("sub/keep.txt"));
+    git(&world.repo().join("sub"), &["init", "-q"]);
+    let (_, said) = world.run();
+    assert_eq!(
+        world.read("sub/keep.txt").as_deref(),
+        Some("secret\n"),
+        "{said}"
+    );
+}
+
+#[test]
+fn other_git_folders_inside_the_repo_are_neither_read_nor_changed() {
+    let world = World::new();
+    world.write(".gitignore", "mirror.git\nnested\nngd\n");
+    world.check("");
+    git(&world.repo(), &["clone", "-q", "--bare", ".", "mirror.git"]);
+    git(
+        &world.repo(),
+        &["init", "-q", "--separate-git-dir=ngd", "nested"],
+    );
+    for path in ["mirror.git/config", "ngd/config"] {
+        let before = world.read(path);
+        world.check(&report(path));
+        let (code, said) = world.run();
+        assert_eq!(world.read(path), before, "{said}");
+        left_alone(&said, code, &[path, "git's own folder"]);
+    }
+}
+
+#[test]
+fn a_report_that_the_check_writes_is_read() {
+    let write = "--write-file, out.xml, --from, seed.xml, --exit, \"1\"";
+    for (before, tracked) in [
+        (None, false),
+        (Some(junit("from_long_ago")), false),
+        // Written again with the same content: it is this run's all the same.
+        (Some(junit("fresh_fail")), false),
+        (Some(junit("from_long_ago")), true),
+    ] {
+        let world = World::new();
+        world.write("seed.xml", &junit("fresh_fail"));
+        if let Some(before) = &before {
+            world.write("out.xml", before);
+        }
+        if !tracked {
+            world.write(".gitignore", "out.xml\n");
+        }
+        world.tool_check(write, &report("out.xml"));
+        let (_, said) = world.run();
+        assert!(said.contains("fresh_fail"), "tracked {tracked}: {said}");
+    }
+}
+
+/// A test count that the base branch has and this run doesn't is not passed over.
+#[test]
+fn tests_that_are_not_counted_any_more_are_flagged() {
+    let world = World::new();
+    world.write(
+        "seed.xml",
+        &junit("a").replace("<failure message=\"m\"/>", ""),
+    );
+    world.write(".gitignore", "out.xml\n");
+    let write = "--write-file, out.xml, --from, seed.xml";
+    world.tool_check(write, &format!("    kind: test\n{}", report("out.xml")));
+    let (code, said) = world.run();
+    assert_eq!(code, Some(0), "{said}");
+    git(&world.repo(), &["switch", "-q", "-c", "work"]);
+    world.tool_check(
+        "--exit, \"0\"",
+        &format!("    kind: test\n{}", report("out.xml")),
+    );
+    let (code, said) = world.run();
+    assert_ne!(code, Some(0), "{said}");
+    assert!(said.contains("weren't counted"), "{said}");
+}
+
+#[test]
+fn a_path_can_not_put_lines_of_its_own_into_the_report() {
+    let world = World::new();
+    world.check("    report: { format: junit, path: \"../x\\e[2K\" }\n");
+    let (_, said) = world.run();
+    assert!(said.contains("report.path"), "{said}");
+    assert!(!said.contains('\u{1b}'), "{said:?}");
+}
+
+/// Advice that would be refused again is none.
+#[test]
+fn no_path_is_advised_to_a_check_that_works_outside_the_repo() {
+    let world = World::new();
+    world.outside();
+    world.check(&format!("    cwd: ../home\n{}", report("unit.xml")));
+    let (code, said) = world.run();
+    left_alone(&said, code, &["unit.xml"]);
+    assert!(!said.contains("Use `path:"), "{said}");
+}
+
+#[test]
+fn no_folder_is_made_inside_git_s_folder() {
+    let world = World::new();
+    world.check("    cwd: .git\n");
+    let (_, said) = world.run();
+    assert!(!world.repo().join(".git/.preci").exists(), "{said}");
+}
+
+/// The path is fine when preci looks first, and leaves the repo while the check runs.
+#[test]
+fn a_report_that_can_not_be_read_after_the_check_is_said() {
+    let world = World::new();
+    let file = world.outside();
+    let target = file.parent().unwrap().display().to_string();
+    // The report's own name: preci makes the folders above it before the check.
+    let run = match cfg!(windows) {
+        true => format!(
+            "[cmd, /C, mklink, /J, out, '{}']",
+            target.replace('/', "\\")
+        ),
+        false => format!("[ln, -s, '{target}', out]"),
+    };
+    let yml = format!(
+        "version: 1\nchecks:\n  unit:\n    run: {run}\n{}",
+        report("out")
+    );
+    world.write(".preci.yml", &yml);
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "base"]);
+    let (code, said) = world.run();
+    kept(&file);
+    left_alone(&said, code, &["report.path: out", "link"]);
+}
+
+/// A bad path on the base branch holds nobody's push, so the repair can be sent.
+#[test]
+fn a_push_goes_through_while_the_base_branch_has_a_bad_path() {
+    let world = World::new();
+    world.check(&report("../home/id_key"));
+    let bare = world.tmp.path().join("remote.git");
+    fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    let address = bare.display().to_string().replace('\\', "/");
+    git(&world.repo(), &["remote", "add", "origin", &address]);
+    git(&world.repo(), &["push", "-q", "-u", "origin", "main"]);
+    let mut add = preci_command();
+    let added = add.current_dir(world.repo()).args(["add", "git-hook"]);
+    let added = added.output().unwrap();
+    assert!(added.status.success(), "{}", text(&added));
+    git(&world.repo(), &["switch", "-q", "-c", "work"]);
+    world.write("code.txt", "x\n");
+    git(&world.repo(), &["add", "-A"]);
+    git(&world.repo(), &["commit", "-q", "-m", "code"]);
+    git(&world.repo(), &["push", "-q", "origin", "work"]);
 }

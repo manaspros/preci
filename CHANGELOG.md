@@ -4,8 +4,9 @@
 
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
   approvals stay. Each eval now needs an approval of its own.
-- preci leaves a `report.path` alone when it leads out of the repo, into a git folder or to a file that git tracks. The
-  check still runs, preci reads its output, and says which key to change.
+- preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;
+  otherwise preci reads the output. A test check whose tests are no longer counted, though the base branch had a count, is
+  flagged.
 - A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
 
 ## 0.1.0

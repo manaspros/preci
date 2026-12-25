@@ -1081,9 +1081,8 @@
 
 - Date: 2026-12-25
 - Problem: a config names files that preci deletes and writes, and a git server names the branch that preci fetches. Both were taken as they came.
-- Decision: preci writes, empties or deletes a report only when the file is inside the repo, outside git's folders and not tracked by git, with links and junctions followed. When that isn't so, or can't be told, the check runs, preci leaves the file alone, reads the output, and says which key to change. A bad path never makes a config invalid and never holds a push.
-- Decision: a tracked file under a report name that preci chose itself gets another name of preci's own.
+- Decision: preci never deletes, empties, renames or writes a file at a path that a config names. It notes time, size and a hash before each try of the check, and reads the file only when it is new or changed, inside the repo and outside git folders. Otherwise it reads the output, and a test count that the base branch had and this run has not is a guard flag. A bad path never makes a config invalid and never holds a push.
+- Decision: the files that preci names itself below `.preci/` it writes and deletes as before. One that git tracks gets another name of preci's own.
 - Decision: what a person approves also holds a check's report format and path, `where`, and for an eval its tool, output, trials, budget, prices and the server its model calls go through. Each eval needs an approval of its own. An approved eval also covers the same one with equal or lower trials, tokens and dollars; each limit is compared by itself, no limit counts as unlimited, and changed prices ask again.
-- Changelog: preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other approvals stay. A `report.path` outside the repo or on a tracked file is no longer written or deleted.
+- Changelog: preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other approvals stay. preci no longer deletes or writes a file at a path that a config names.
 - Decision: a name from a server becomes part of a git command only if it is a branch by git's own rules, and a fetch of it writes no ref. Every git call of preci ignores replacement refs and the `GIT_*_PATHSPECS` variables.
-- Limit: a `report.path` that names an untracked file inside the repo, such as `.env`, is still deleted once the command with it is approved or is the person's own.
