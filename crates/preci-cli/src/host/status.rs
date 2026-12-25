@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use preci_client::state::{Saved, read_json};
+use preci_core::lock::LockFile;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -45,20 +46,21 @@ fn file(folder: &Path) -> PathBuf {
     folder.join("status.json")
 }
 
-fn lock_file(folder: &Path) -> std::io::Result<File> {
+fn lock_file(folder: &Path) -> std::io::Result<LockFile> {
     std::fs::create_dir_all(folder)?;
     File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(folder.join("host.lock"))
+        .map(LockFile::new)
 }
 
 /// Keeps the status file of the one host that may run for this server here.
 pub(super) struct Board {
     folder: PathBuf,
     now: Mutex<HostStatus>,
-    _lock: File,
+    _lock: LockFile,
 }
 
 impl Board {

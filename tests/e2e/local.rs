@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use machine::Machine;
+use preci_testkit::install_program;
 use serde_json::{Value, json};
 
 const CENTRAL: &str = "acme/ci-checks";
@@ -104,7 +105,7 @@ impl Laptop {
         let (mut machine, _) = Machine::install();
         let root = machine.root.path();
         let gh = format!("gh{}", std::env::consts::EXE_SUFFIX);
-        fs::copy(preci_stubs::gh_path(), root.join("bin").join(gh)).expect("install the stub gh");
+        install_program(preci_stubs::gh_path(), root.join("bin").join(gh));
         let forge = format!("file:///{}/", slashes(forge).trim_start_matches('/'));
         let config = format!(
             "[core]\n\tautocrlf = false\n[user]\n\tname = Dev\n\temail = dev@example.com\n\
