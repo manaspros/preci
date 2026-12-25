@@ -41,7 +41,28 @@ const DRIVERS: &str = "\
     npgsql npgsql.entityframeworkcore.postgresql mysqlconnector mysql.data \
     pomelo.entityframeworkcore.mysql microsoft.data.sqlclient system.data.sqlclient \
     microsoft.entityframeworkcore.sqlserver mongodb.driver stackexchange.redis \
-    postgrex myxql tds redix mongodb_driver";
+    postgrex myxql tds redix mongodb_driver \
+    @mikro-orm/postgresql @mikro-orm/mysql @mikro-orm/mariadb @mikro-orm/mongodb @mikro-orm/mssql \
+    @payloadcms/db-postgres @payloadcms/db-vercel-postgres @payloadcms/db-mongodb slonik massive pgtyped \
+    @databases/pg @databases/mysql @prisma/adapter-neon @prisma/adapter-planetscale @prisma/adapter-mssql \
+    @prisma/adapter-mariadb postgres-pool pg-cursor pg-query-stream mysql-pool mongojs monk connect-mongo \
+    @nestjs/mongoose @nestjs/bull @nestjs/bullmq @typegoose/typegoose agenda redis-om bee-queue \
+    @keyv/postgres @keyv/mysql @keyv/mongo @keyv/redis @adonisjs/redis @auth/pg-adapter \
+    @elastic/transport @clickhouse/client-web arangojs couchbase \
+    psycopg-c psycopg-pool aioodbc aiomysql pymongo-async motor-asyncio redis-py-cluster rq \
+    github.com/redis/rueidis github.com/jackc/pgconn github.com/uptrace/bun/driver/pgdriver \
+    r2d2_redis deadpool-redis bb8-redis r2d2_mysql mysql_common redis-client sequel_pg \
+    @aws-sdk/client-dynamodb @aws-sdk/lib-dynamodb dynamoose dynamodb-toolbox electrodb \
+    @google-cloud/firestore @google-cloud/datastore @google-cloud/spanner @google-cloud/bigquery \
+    @firebase/firestore firebase firebase-admin @azure/cosmos google-cloud-firestore google-cloud-datastore \
+    google-cloud-spanner azure-cosmos pynamodb cloud.google.com/go/firestore cloud.google.com/go/datastore \
+    cloud.google.com/go/spanner github.com/aws/aws-sdk-go-v2/service/dynamodb aws-sdk-dynamodb firestore \
+    kreait/firebase-php google/cloud-firestore dynamoid";
+
+/// They also have the packages that others bring along: `@acme/orm` with its `pg`.
+const LOCKS: &str = "\
+    package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb poetry.lock uv.lock \
+    pdm.lock pipfile.lock gemfile.lock go.sum cargo.lock composer.lock";
 
 /// Libraries for several kinds of databases, whose driver is a word next to them: a feature of
 /// `sqlx`, the `provider` of Prisma.
@@ -58,6 +79,7 @@ pub(crate) fn is_a_source(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let ends = |ends: &[&str]| ends.iter().any(|e| name.ends_with(e));
     listed(NAMES, &name)
+        || listed(LOCKS, &name)
         || is_compose(&name)
         || is_example(&name)
         || ends(&[".prisma", ".gemspec", ".csproj", ".fsproj"])
@@ -91,8 +113,14 @@ pub(crate) fn evidence(root: &Path) -> Option<String> {
     let mut files = walked.sources.iter();
     let found = of_package.or_else(|| {
         files.find_map(|file| {
+            let name = file.rsplit('/').next().unwrap_or(file).to_ascii_lowercase();
+            let text = match listed(LOCKS, &name) {
+                // It can be bigger than anything else that is read.
+                true => std::fs::read_to_string(root.join(file)).ok(),
+                false => text_of(root, file),
+            };
             // One that can't be read may have a driver in it.
-            let Some(text) = text_of(root, file) else {
+            let Some(text) = text else {
                 return Some(format!("{file}: preci can't read it"));
             };
             Some(format!("{file}: {}", in_file(file, &text)?))
@@ -122,10 +150,97 @@ fn in_package_json(package: &Value) -> Option<String> {
     found.map(|(name, _)| name.clone())
 }
 
+/// Only the packages that the lock file really has. What another one could use, if it were there,
+/// stands in many of these files, too.
+fn in_lock(file: &str, text: &str) -> Option<String> {
+    // Older ones have only names. In newer ones a name without the folder is one that could be used.
+    let folders = text.contains("\"node_modules/");
+    let mut installed = !file.starts_with("pnpm");
+    text.lines().find_map(|line| {
+        let words = line.trim_start();
+        let indent = line.len() - words.len();
+        // Without the version: `@scope/pg@8.1.0`, `/pg@8.1.0(x)`, `/pg/8.1.0`
+        let bare = |name: &str| {
+            let name = name
+                .trim_matches(['"', '\'', ' ', ','])
+                .trim_start_matches('/');
+            let end = name.char_indices().skip(1).find(|(_, c)| "@(".contains(*c));
+            let name = end.map_or(name, |(i, _)| &name[..i]);
+            let old = name
+                .rsplit_once('/')
+                .filter(|(_, v)| v.starts_with(|c: char| c.is_ascii_digit()));
+            old.map_or(name, |(name, _)| name).to_ascii_lowercase()
+        };
+        let names: Vec<String> = match file {
+            "package-lock.json" | "npm-shrinkwrap.json" => {
+                let key = words.strip_suffix(": {").map(|k| k.trim_matches('"'));
+                let key = key.filter(|k| !folders || k.contains("node_modules/"));
+                let name = key.map(|k| k.rsplit("node_modules/").next().unwrap_or(k));
+                name.map(bare).into_iter().collect()
+            }
+            "pnpm-lock.yaml" => {
+                if indent == 0 && !words.is_empty() {
+                    installed = words.starts_with("packages:") || words.starts_with("snapshots:");
+                }
+                let key = words.trim_end().trim_end_matches("{}").trim_end();
+                let key = key.strip_suffix(':').filter(|_| installed && indent == 2);
+                key.map(bare).into_iter().collect()
+            }
+            "yarn.lock" => {
+                let key = words.strip_suffix(':').filter(|_| indent == 0);
+                key.into_iter()
+                    .flat_map(|k| k.split(", "))
+                    .map(bare)
+                    .collect()
+            }
+            // `"pg": ["pg@8.1.0", …`
+            "bun.lock" => {
+                let real = words.split_once(": [").map(|(_, list)| list);
+                let real = real.and_then(|l| l.split(',').next());
+                real.map(bare).into_iter().collect()
+            }
+            "pipfile.lock" => {
+                let key = words.strip_suffix(": {").filter(|_| indent == 8);
+                key.map(bare).into_iter().collect()
+            }
+            "gemfile.lock" => {
+                let name = words.split(' ').next().filter(|_| indent == 4);
+                name.map(bare).into_iter().collect()
+            }
+            "go.sum" => {
+                let mut parts = words.split(' ');
+                let (name, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let main = name
+                    .rsplit_once("/v")
+                    .filter(|(_, n)| n.parse::<u8>().is_ok());
+                let name = main.map_or(name, |(main, _)| main);
+                let code = !version.ends_with("/go.mod");
+                code.then(|| name.to_ascii_lowercase())
+                    .into_iter()
+                    .collect()
+            }
+            // `name = "pg"` and `"name": "a/pg"`
+            _ => {
+                let name = words
+                    .strip_prefix("name = ")
+                    .or(words.strip_prefix("\"name\": "));
+                let name = name.map(|n| n.trim_matches(['"', ',', ' ']).to_ascii_lowercase());
+                name.into_iter().collect()
+            }
+        };
+        names
+            .into_iter()
+            .find(|name| listed(DRIVERS, name) || listed(DRIVERS, &name.replace('_', "-")))
+    })
+}
+
 fn in_file(file: &str, text: &str) -> Option<String> {
     let name = file.rsplit('/').next().unwrap_or(file).to_ascii_lowercase();
     let comment =
         |l: &&str| l.starts_with(['#', ';']) || l.starts_with("//") || l.starts_with("<!--");
+    if listed(LOCKS, &name) {
+        return in_lock(&name, text);
+    }
     let lines = || text.lines().map(str::trim).filter(|l| !comment(l));
     let shown = |line: &str| {
         crate::without_keys(line)
