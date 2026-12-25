@@ -582,13 +582,13 @@ fn job_checks(
                     let is_check = n.check.is_some()
                         || verdict::title_names_a_check(title)
                         || !verdict::surely_no_check(&text);
-                    let mut shown = (read.script.clone(), read.whole, read.sum);
+                    let mut shown = (read.script.clone(), read.sum);
                     // The part that can run here has to be fine through every level, too.
                     let check = n.check.filter(|part| {
                         let part = shows::read(root, dir.as_deref(), part);
                         let good = part.held.as_ref().is_none_or(|n| !n.why.does_harm());
                         if good {
-                            shown = (part.script.clone(), part.whole, part.sum);
+                            shown = (part.script.clone(), part.sum);
                         }
                         good
                     });
@@ -596,8 +596,7 @@ fn job_checks(
                         is_check,
                         check,
                         script: shown.0,
-                        whole: shown.1,
-                        sum: shown.2,
+                        sum: shown.1,
                         setting: setting.clone(),
                         ..n
                     }

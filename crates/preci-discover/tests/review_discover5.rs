@@ -347,8 +347,6 @@ fn a_script_that_is_not_known_to_be_harmless_is_offered() {
         assert!(!found.iter().any(is_here), "{step}: {scripts:?}");
         let offers = preci_discover::offers(&found);
         assert_eq!(offers.len(), 1, "{step}");
-        // A build alone is offered, and never ticked: it is no check that most people want.
-        assert!(!offers[0].sensible, "{step}: {offers:?}");
     }
 }
 

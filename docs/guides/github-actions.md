@@ -95,9 +95,8 @@ and not saved. If a step installs something and then runs a check, such as `pip 
 name and the lines that run when the file is read; scripts of composer and tasks of deno; the settings of tox,
 pre-commit and lefthook; and script files in any language.
 
-If preci can't follow one of the commands to its end, can't find a text, or all of it is too long for the screen, the
-offer says "preci can't see what this starts" and isn't ticked. Then look into the files yourself before you pick it by
-name.
+That is what preci could read. A command can start more than that, so look into the files before you pick one. An offer
+never runs by itself.
 
 preci looks for harmful commands at every word of these texts, also behind another program, as in
 `retry 3 vercel deploy`. What it finds isn't offered. It can miss something, so read the text before you say yes.

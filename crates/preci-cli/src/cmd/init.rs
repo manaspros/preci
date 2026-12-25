@@ -1,10 +1,10 @@
 //! `preci init`: show the checks preci detected and offer to save them as `.preci.yml`.
 
 use clap::Args;
-use dialoguer::{Confirm, Input, MultiSelect};
+use dialoguer::{Confirm, Input};
 use preci_core::config::{CheckDef, CheckKind, Config, Trigger, Where, parse_config};
 use preci_discover::{
-    DiscoveredCheck, NotHere, Note, Offer, Source, Why, grouped, leave_out, offers, pick, refused,
+    DiscoveredCheck, NotHere, Note, Offer, Source, Why, grouped, offers, pick, refused,
 };
 use serde::Serialize;
 
@@ -98,7 +98,7 @@ pub fn init(args: InitArgs) -> i32 {
                 None => "needs the number of its text behind the name, so preci did not pick it",
             };
             return fail(format!(
-                "`{name}` {why}. This is the text now:\n\n{}\nRead it. If it should run before each push: `{}`.",
+                "`{name}` {why}. This is the text now:\n\n{}\n{CAN_START_MORE} If it should run before each push:\n\n    {}",
                 text_of_offer(&now, terminal_width()),
                 pick_command(&now)
             ));
@@ -131,11 +131,6 @@ pub fn init(args: InitArgs) -> i32 {
             return 0;
         }
         theme::init();
-        if args.pick.is_empty()
-            && let Err(e) = ask_which(&repo, &mut found)
-        {
-            return not_answered(e);
-        }
         let answer = Confirm::with_theme(&theme::theme())
             .with_prompt(copy::SAVE_QUESTION)
             .default(true)
@@ -286,66 +281,10 @@ fn not_answered(e: dialoguer::Error) -> i32 {
     }
 }
 
-/// Most commands that are offered on the screen and in the question.
+/// Most commands that are offered on the screen.
 const MOST_CHOICES: usize = 10;
 /// Most commands of another kind that are listed.
 const MOST_LISTED: usize = 5;
-
-/// Asks which of all checks run before each push. Ticked are those that run unasked, and tests and
-/// linters whose whole text is on the screen. An answer is for that text: what differs by the time
-/// of the answer is shown again.
-fn ask_which(
-    repo: &preci_core::git::Repo,
-    found: &mut Vec<DiscoveredCheck>,
-) -> Result<(), dialoguer::Error> {
-    loop {
-        let mut choices = offers(found);
-        // No other ones than those on the screen.
-        choices.truncate(shown_of(choices.len(), MOST_CHOICES));
-        // What isn't on the screen whole takes more than one key.
-        choices.retain(|o| o.whole);
-        if choices.is_empty() {
-            return Ok(());
-        }
-        let here: Vec<&DiscoveredCheck> = found.iter().filter(|c| runs_here(c)).collect();
-        let width = terminal_width().saturating_sub(8);
-        let own = here
-            .iter()
-            .map(|c| (cut(&format!("{}: {}", c.name, command_of(c)), width), true));
-        let others = choices
-            .iter()
-            .map(|o| (cut(&offer_line(o), width), o.sensible));
-        let items: Vec<(String, bool)> = own.chain(others).collect();
-        let answer = MultiSelect::with_theme(&theme::theme())
-            .with_prompt(copy::PICK_QUESTION)
-            .items_checked(items)
-            .interact_on(&console::Term::stdout())?;
-        let here: Vec<String> = here.iter().map(|c| c.name.clone()).collect();
-        let now = preci_discover::discover_detected(repo).unwrap_or_default();
-        let marks = |found: &[DiscoveredCheck]| -> Vec<(String, String)> {
-            offers(found)
-                .into_iter()
-                .map(|o| (o.name, o.mark))
-                .collect()
-        };
-        if marks(&now) != marks(found) {
-            println!("The scripts have changed since they were shown. This is what they do now:");
-            *found = now;
-            print!("{}", overview(found, terminal_width()));
-            println!();
-            continue;
-        }
-        for (i, name) in here.iter().enumerate() {
-            if !answer.contains(&i) {
-                leave_out(found, name);
-            }
-        }
-        for i in answer.into_iter().filter(|i| *i >= here.len()) {
-            pick(found, &choices[i - here.len()].name);
-        }
-        return Ok(());
-    }
-}
 
 /// `j/test: npm test (needs the database or container of its job)`
 fn offer_line(offer: &Offer) -> String {
@@ -378,7 +317,7 @@ fn cannot_pick(name: &str, found: &[DiscoveredCheck]) -> String {
     };
     let names: Vec<&str> = offers.iter().map(|o| o.name.as_str()).collect();
     format!(
-        "`{name}` is no check that preci could run here. Those to pick from are: {}. Run `{}`.",
+        "`{name}` is no check that preci could run here. Those to pick from are: {}. The first one:\n\n    {}",
         names.join(", "),
         pick_command(first)
     )
@@ -413,7 +352,7 @@ fn saved_line(found: &[DiscoveredCheck]) -> String {
     if here == 0 && !found.is_empty() {
         if let Some(offer) = offers(found).first() {
             return format!(
-                "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: pick a check, and pushes are checked: `{}`.",
+                "✓ Saved .preci.yml. Nothing in it runs on this computer yet. Next: pick a check, and pushes are checked:\n\n    {}",
                 pick_command(offer)
             );
         }
@@ -560,28 +499,31 @@ fn stays_out(check: &DiscoveredCheck) -> Option<&NotHere> {
     }
 }
 
-/// All that an offer runs, so that nobody picks what they haven't seen.
+/// The command of an offer and what preci could read behind it.
 fn text_of_offer(offer: &Offer, width: usize) -> String {
-    let mut out = String::new();
-    for line in preci_discover::without_keys(&offer.command).lines() {
-        out.push_str(&format!("    {line}\n"));
-    }
-    out + &scripts_of(offer, width)
+    let command = preci_discover::without_keys(&offer.command);
+    wrapped(command.lines(), width) + &scripts_of(offer, width)
 }
 
-/// Said about an offer that starts something which isn't on the screen.
-pub(super) const CANT_SEE: &str = "preci can't see what this starts";
+/// Said about every offer. Nobody can tell from a text all that it starts.
+pub(super) const CAN_START_MORE: &str =
+    "preci shows what it could read. It can start more than that, so look into the files first.";
 
 /// The command that saves an offer with exactly this text.
 pub(super) fn pick_command(offer: &Offer) -> String {
     format!("preci init --yes --pick {}@{}", offer.name, offer.mark)
 }
 
-/// The scripts that an offer runs, in whole.
+/// The scripts that an offer runs, as far as preci could read them.
 fn scripts_of(offer: &Offer, width: usize) -> String {
+    wrapped(offer.script.iter().flat_map(|s| s.lines()), width)
+}
+
+/// Each line below the one before, a longer one on several. A word is never cut.
+fn wrapped<'a>(texts: impl Iterator<Item = &'a str>, width: usize) -> String {
     let width = width.saturating_sub(6).max(20);
     let mut lines: Vec<String> = vec![];
-    for text in offer.script.iter().flat_map(|s| s.lines()) {
+    for text in texts {
         let mut line = String::new();
         for word in text.split(' ') {
             let long = console::measure_text_width(&line) + console::measure_text_width(word);
@@ -595,25 +537,15 @@ fn scripts_of(offer: &Offer, width: usize) -> String {
         }
         lines.push(line);
     }
-    let mut out = String::new();
-    for line in &lines {
-        out.push_str(&format!("    {line}\n"));
-    }
-    if !offer.whole {
-        out.push_str(&format!(
-            "    {CANT_SEE}. Look into the files first. Then: `{}`\n",
-            pick_command(offer)
-        ));
-    }
-    out
+    lines.iter().map(|line| format!("    {line}\n")).collect()
 }
 
 /// The checks that preci found and runs only when a person says so.
 fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
     let offers = offers(found);
-    let Some(first) = offers.first() else {
+    if offers.is_empty() {
         return String::new();
-    };
+    }
     let mut out = String::from("\nThese can run here too, if you pick them:\n\n");
     let rows = offers.iter().take(shown_of(offers.len(), MOST_CHOICES));
     let rows = rows.map(|o| [o.name.clone(), o.command.clone(), o.why.text().to_string()]);
@@ -624,7 +556,7 @@ fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
     }
     let shown = offers.iter().take(shown_of(offers.len(), MOST_CHOICES));
     let shown: Vec<&Offer> = shown
-        .filter(|o| !o.script.is_empty() || o.command.contains('\n') || !o.whole)
+        .filter(|o| !o.script.is_empty() || o.command.contains('\n'))
         .collect();
     if !shown.is_empty() {
         out.push_str("\nWhat they run:\n\n");
@@ -639,9 +571,12 @@ fn to_pick(found: &[DiscoveredCheck], width: usize) -> String {
         }
     }
     out.push_str(&format!(
-        "\nTo run one on each push: `{}`.\n",
-        pick_command(first)
+        "\n{CAN_START_MORE}\nTo run one on each push, use its line:\n\n"
     ));
+    // Each on a line of its own, because nobody can use half a command.
+    for offer in offers.iter().take(shown_of(offers.len(), MOST_CHOICES)) {
+        out.push_str(&format!("  {}\n", pick_command(offer)));
+    }
     out
 }
 
@@ -905,8 +840,8 @@ pub(crate) fn render_yml(found: &[DiscoveredCheck]) -> String {
     let more: Vec<&Offer> = offers.iter().filter(own).take(MOST_LISTED).collect();
     if let Some(first) = more.first() {
         out.push_str(&format!(
-            "  # These can run here too. To pick one: `preci init --yes --pick {}`\n",
-            first.name
+            "  # These can run here too. To pick one: `{}`\n",
+            pick_command(first)
         ));
         for offer in &more {
             out.push_str(&format!("  #   {}\n", cut(&offer_line(offer), usize::MAX)));
@@ -1069,10 +1004,10 @@ mod tests {
         }
         let step = [step];
         let shown = overview(&step, 100);
-        assert!(
-            shown.contains("pytest -q ") && shown.contains("--pick t`"),
-            "{shown}"
-        );
+        let pick = pick_command(&offers(&step)[0]);
+        assert!(pick.starts_with("preci init --yes --pick t@"), "{pick}");
+        assert!(shown.contains("pytest -q "), "{shown}");
+        assert!(shown.contains(&format!("\n  {pick}\n")), "{shown}");
         // Once is enough.
         assert!(!shown.contains("t: pytest -q"), "{shown}");
         let yml = render_yml(&step);
@@ -1081,6 +1016,25 @@ mod tests {
             "{yml}"
         );
         assert!(same_checks(&parse_config(&yml).unwrap(), &step));
+    }
+
+    /// With the longest names that preci gives, only a command is wider than the screen.
+    #[test]
+    fn a_long_name_keeps_the_screen_and_the_command_whole() {
+        let name = format!("{}/{}", "j".repeat(40), "s".repeat(40));
+        let long = format!("npx jest {}", "--with-an-option value ".repeat(12));
+        for command in [long.clone(), format!("{long}\n{long}")] {
+            let step = [not_here(&name, &command, Why::Unclear)];
+            let offer = &offers(&step)[0];
+            let pick = pick_command(offer);
+            let shown = overview(&step, 100);
+            assert!(shown.contains(CAN_START_MORE), "{shown}");
+            let alone = shown.lines().filter(|l| l.trim() == pick).count();
+            assert_eq!(alone, 1, "{shown}");
+            for line in shown.lines().filter(|l| l.trim() != pick) {
+                assert!(line.chars().count() <= 100, "{line}");
+            }
+        }
     }
 
     /// However many there are, about 25 lines follow the first table.

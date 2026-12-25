@@ -124,23 +124,23 @@ fn a_pick_is_for_the_text_that_was_shown() {
             String::from_utf8_lossy(&said).into_owned(),
         )
     };
-    script("cross-env CI=1 jest");
+    script("acme-lint && jest");
     let shown = offer();
-    assert_eq!(shown["shown_whole"], true, "{shown}");
-    assert_eq!(shown["note"], serde_json::Value::Null, "{shown}");
+    // Nothing says that this is all.
+    let note = shown["note"].as_str().unwrap();
+    assert!(note.contains("can start more than that"), "{shown}");
+    for claim in ["shown_whole", "sensible"] {
+        assert!(shown.get(claim).is_none(), "{shown}");
+    }
     let command = shown["pick"].as_str().unwrap();
 
-    // Nobody knows what that one starts.
     script("other-tool --all && jest");
-    let other = offer();
-    assert_eq!(other["shown_whole"], false, "{other}");
-    assert_eq!(other["note"], "preci can't see what this starts", "{other}");
     let (good, said) = pick(command);
     assert!(!good, "{said}");
     assert!(said.contains("other-tool --all"), "{said}");
     assert!(!dir.join(".preci.yml").exists());
 
-    script("cross-env CI=1 jest");
+    script("acme-lint && jest");
     let (good, said) = pick(command);
     assert!(good, "{said}");
     let saved = std::fs::read_to_string(dir.join(".preci.yml")).unwrap();
@@ -159,8 +159,6 @@ fn a_text_that_is_cut_says_so() {
     );
     let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
     let offer = &v["found"]["can_pick"][0];
-    assert_eq!(offer["shown_whole"], false, "{offer}");
-    assert_eq!(offer["sensible"], false, "{offer}");
     assert!(offer["runs"].to_string().contains("too long"), "{offer}");
 }
 

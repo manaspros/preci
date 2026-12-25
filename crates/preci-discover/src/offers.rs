@@ -26,17 +26,11 @@ pub struct Offer {
     pub why: Why,
     /// The part of it that is the reason.
     pub line: String,
-    /// All that it runs from the scripts of the repo, each as `name: text`.
+    /// What preci could read of the scripts that it runs, each as `name: text`. It can start more.
     pub script: Vec<String>,
-    /// Whether `script` and `command` are all that is started. For another one a person has to look
-    /// into the files first.
-    pub whole: bool,
-    /// Tests, linters and type checks of which a person has seen the whole text: a sensible answer to
-    /// the question.
-    pub sensible: bool,
     /// What it checks, by its command or its scripts.
     pub kinds: Vec<CheckKind>,
-    /// Stands for the text that is shown here.
+    /// Stands for the text that is shown here, and for nothing else that it starts.
     pub mark: String,
 }
 
@@ -123,10 +117,7 @@ fn offer_of(check: &DiscoveredCheck) -> Option<(Offer, u8)> {
         .filter(|(name, value)| !known::variable(name, value));
     let unknown = unknown.map(|(name, value)| format!("{name}: {value}"));
     script.extend(unknown.filter(|line| *line != reason.line));
-    let unclear = reason.why == Why::Unclear;
     let offer = Offer {
-        whole: reason.whole,
-        sensible: reason.whole && unclear && !kinds.is_empty(),
         kinds,
         mark: format!("{:08x}", (sum >> 32) ^ (sum & 0xffff_ffff)),
         name: check.name.clone(),
@@ -148,14 +139,6 @@ pub fn refused<'a>(found: &'a [DiscoveredCheck], name: &str) -> Option<&'a NotHe
         Some(Note::NotHere(n)) if c.name == name && n.why.does_harm() => Some(n),
         _ => None,
     })
-}
-
-/// A person doesn't want the check called `name` here. Hosted CI goes on with it if it has it.
-pub fn leave_out(found: &mut Vec<DiscoveredCheck>, name: &str) {
-    found.retain(|c| c.name != name || c.source == Source::Workflow);
-    for check in found.iter_mut().filter(|c| c.name == name) {
-        check.def.r#where = Where::Remote;
-    }
 }
 
 /// Makes the offer called `name` a check that runs here. `false` when there is none.

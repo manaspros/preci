@@ -42,7 +42,7 @@ use std::time::Duration;
 use preci_core::config::{CheckDef, CheckKind, ConfigError, Where, parse_config};
 use preci_core::git::Repo;
 
-pub use offers::{Offer, grouped, leave_out, offers, pick, refused};
+pub use offers::{Offer, grouped, offers, pick, refused};
 pub use values::without_keys;
 
 /// Where a discovered check came from. Variants are in precedence order, highest first.
@@ -97,8 +97,6 @@ pub struct NotHere {
     pub is_check: bool,
     /// The scripts of the repo that it runs, each as `name: text`.
     pub script: Vec<String>,
-    /// Whether nothing is started that isn't in `script` or in the command itself.
-    pub whole: bool,
     /// Stands for all of the text, also for the part that is too long to show.
     pub sum: u64,
     /// The secret, the setting or the service that hosted CI gives the step. The other tests of the
@@ -114,7 +112,6 @@ impl NotHere {
             check: None,
             is_check: false,
             script: vec![],
-            whole: false,
             sum: 0,
             setting: None,
         }
@@ -336,7 +333,7 @@ fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, D
 /// The gate that every check goes through, wherever it was found.
 fn only_known(root: &Path, found: &mut [DiscoveredCheck]) {
     let mut database = None;
-    // Tests that are only offered may use the database just as well, so nobody finds them ticked.
+    // Tests that are only offered may use the database just as well, so the offer says why.
     for check in found.iter_mut() {
         let command = check.def.run.join(" ");
         let Some(Note::NotHere(reason)) = &mut check.note else {
@@ -360,7 +357,7 @@ fn only_known(root: &Path, found: &mut [DiscoveredCheck]) {
                 None => continue,
             },
         };
-        // What it runs, for the person who decides.
+        // What preci could read of what it runs, for the person who decides.
         let dir = check
             .def
             .cwd
@@ -371,7 +368,6 @@ fn only_known(root: &Path, found: &mut [DiscoveredCheck]) {
         check.note = Some(Note::NotHere(NotHere {
             is_check: true,
             script: shown.script.clone(),
-            whole: shown.whole,
             sum: shown.sum,
             ..reason
         }));

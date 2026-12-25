@@ -13,7 +13,11 @@ These can run here too, if you pick them:
   test/test    cargo test --workspace --all-features --no-fail-f…  needs values that only GitHub has
   test/python  python -m pytest -q                                 installs software on the computer
 
-To run one on each push: `preci init --yes --pick test/test`.
+preci shows what it could read. It can start more than that, so look into the files first.
+To run one on each push, use its line:
+
+  preci init --yes --pick test/test@71911261
+  preci init --yes --pick test/python@379d1169
 
 Only hosted CI runs these:
 

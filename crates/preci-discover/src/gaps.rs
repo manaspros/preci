@@ -198,7 +198,6 @@ fn best(
             held.map(|n| NotHere {
                 is_check: false,
                 script: read.script.clone(),
-                whole: read.whole,
                 sum: read.sum,
                 ..n
             }),
