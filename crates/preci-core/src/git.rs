@@ -355,6 +355,18 @@ impl Repo {
                 .is_ok_and(|out| out.code == 0)
     }
 
+    /// Whether git knows the file at `path`, relative to the root, or files below it.
+    pub fn knows(&self, path: &str) -> Result<bool> {
+        // Where the file system doesn't tell `A` from `a`, neither may this.
+        let magic = if cfg!(any(windows, target_os = "macos")) {
+            ":(literal,icase)"
+        } else {
+            ":(literal)"
+        };
+        let spec = format!("{magic}{path}");
+        Ok(!self.git_ok(&["ls-files", "-z", "--", &spec])?.is_empty())
+    }
+
     /// The commit id `HEAD` points at. Errors in a repo with no commits yet.
     pub fn head(&self) -> Result<String> {
         Ok(self.git_ok(&["rev-parse", "HEAD"])?.trim().to_string())

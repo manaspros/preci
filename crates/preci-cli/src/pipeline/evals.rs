@@ -168,6 +168,7 @@ impl Ctx<'_> {
             log_path: self.log_of(name),
             not_started: None,
             resources: None,
+            alone_for: None,
         }
     }
 }

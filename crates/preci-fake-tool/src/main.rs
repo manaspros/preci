@@ -24,6 +24,7 @@
 //!                           name in the command as a choice of the user
 //! --say TEXT                print TEXT to stderr
 //! --append-to PATH          add a line to PATH once started
+//! --only-first PATH         --say and --exit count only while PATH is not there; it is made then
 //! --count-in DIR            while running, count the tools that do the same in DIR, and keep the
 //!                           highest number in DIR/most
 //! --beat PATH               with --sleep-ms: add a byte to PATH every 50 ms
@@ -65,6 +66,7 @@ struct Opts {
     child_allocate_mb: Option<usize>,
     print_env: Option<String>,
     say: Option<String>,
+    only_first: Option<String>,
     append_to: Option<String>,
     count_in: Option<String>,
     beat: Option<String>,
@@ -166,6 +168,7 @@ fn parse(args: &[String]) -> Opts {
             "--child-allocate-mb" => o.child_allocate_mb = Some(num(a, it.next())),
             "--print-env" => o.print_env = Some(text(a, it.next())),
             "--say" => o.say = Some(text(a, it.next())),
+            "--only-first" => o.only_first = Some(text(a, it.next())),
             "--append-to" => o.append_to = Some(text(a, it.next())),
             "--count-in" => o.count_in = Some(text(a, it.next())),
             "--beat" => o.beat = Some(text(a, it.next())),
@@ -240,7 +243,7 @@ fn main() {
     {
         upload_pack_head(name, repo);
     }
-    let o = parse(&raw);
+    let mut o = parse(&raw);
     // Jest skips every file whose path has such a folder in it, wherever its own root is.
     if o.like_jest
         && std::env::current_dir().is_ok_and(|d| d.components().any(|c| c.as_os_str() == ".git"))
@@ -276,6 +279,11 @@ fn main() {
             "{name}={}",
             std::env::var(&name).unwrap_or_default()
         );
+    }
+    if let Some(path) = &o.only_first
+        && fs::File::create_new(path).is_err()
+    {
+        (o.say, o.exit) = (None, 0);
     }
     if let Some(words) = &o.say {
         eprintln!("{words}");

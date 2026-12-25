@@ -1092,3 +1092,13 @@
 - Decision: what a person approves also holds a check's report format and path, `where`, and for an eval its tool, output, trials, budget, prices and the server its model calls go through. Each eval needs an approval of its own. An approved eval also covers the same one with equal or lower trials, tokens and dollars; each limit is compared by itself, no limit counts as unlimited, and changed prices ask again.
 - Changelog: preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other approvals stay. preci no longer deletes or writes a file at a path that a config names.
 - Decision: a name from a server becomes part of a git command only if it is a branch by git's own rules, and a fetch of it writes no ref. Every git call of preci ignores replacement refs and the `GIT_*_PATHSPECS` variables.
+
+## A file that was there for a moment
+
+- Date: 2026-12-25
+- Problem: checks run at the same time in one folder. A test tool can write a file beside its config for a few milliseconds; a linter lists it, fails to open it, and is red for nothing.
+- Decision: a check runs once more, alone, when it failed, another check of the run ran at the same time, and every file that its output calls missing is inside the repo, not there now and not known to git. That result counts, and the answer says so in one line.
+- Decision: never for a failed test or a finding with a place of its own. No tool is named in the code.
+- Decision: one second try for one check. A check that ran again for memory is not run again for this, and `rerun_failed` adds none after this.
+- Limit: a file missing outside the repo, or in a folder that is missing too, stays a failure.
+- Affects: `preci_runner::RunOptions::vanished`, `preci-cli/src/gone.rs`, `Repo::knows`.

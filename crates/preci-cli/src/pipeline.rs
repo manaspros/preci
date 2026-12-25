@@ -639,28 +639,50 @@ impl Ctx<'_> {
         // What the first try of a check said. A second one writes the report file again.
         let first_reads: Arc<Mutex<HashMap<String, CheckOutput>>> = Arc::default();
         let reads = Arc::clone(&first_reads);
+        let read_now = Arc::new(move |exec: &CheckExecution| {
+            readers.get(&exec.name).map(|(def, report, named)| {
+                let before = before_of(&stamps, &exec.name, *named);
+                read_check(
+                    &at,
+                    &at.root,
+                    &exec.name,
+                    def,
+                    report.as_ref(),
+                    before.as_ref(),
+                    exec,
+                )
+            })
+        });
+        let read_too = Arc::clone(&read_now);
+        let in_repo = self.repo.clone();
+        let cwds: HashMap<String, PathBuf> = prepared
+            .iter()
+            .map(|(name, p)| (name.clone(), prep::cwd_of(&self.repo.root, &p.def)))
+            .collect();
         let options = RunOptions {
             findings: Some(Arc::new(move |exec| {
-                readers
-                    .get(&exec.name)
-                    .map_or_else(Findings::default, |(def, report, named)| {
-                        let before = before_of(&stamps, &exec.name, *named);
-                        let read = read_check(
-                            &at,
-                            &at.root,
-                            &exec.name,
-                            def,
-                            report.as_ref(),
-                            before.as_ref(),
-                            exec,
-                        );
-                        let found = crate::machine::findings(&read.failures);
-                        if let Ok(mut reads) = reads.lock() {
-                            reads.entry(exec.name.clone()).or_insert(read);
-                        }
-                        found
-                    })
+                let Some(read) = read_now(exec) else {
+                    return Findings::default();
+                };
+                let found = crate::machine::findings(&read.failures);
+                if let Ok(mut reads) = reads.lock() {
+                    reads.entry(exec.name.clone()).or_insert(read);
+                }
+                found
             })),
+            vanished: Some({
+                let reads = Arc::clone(&first_reads);
+                Arc::new(move |exec| {
+                    // A check that names a failed test or a finding stands as it is.
+                    if read_too(exec)?.failures.iter().any(crate::gone::is_finding) {
+                        return None;
+                    }
+                    let file = crate::gone::file(&in_repo, cwds.get(&exec.name)?, &exec.log_path)?;
+                    // The second try is read anew.
+                    reads.lock().ok()?.remove(&exec.name);
+                    Some(file)
+                })
+            }),
             ..self.run_options()
         };
         let local = execute(&plan, &options, move |e| {
@@ -727,6 +749,13 @@ impl Ctx<'_> {
         // Step 7 (and the fingerprints of step 8): read what each check produced.
         let mut ran: Vec<Ran> = Vec::new();
         for exec in executions {
+            if let Some(file) = &exec.alone_for {
+                left_alone.push(format!(
+                    "`{}` ran once more, alone: it missed `{file}` beside another check, and that \
+                     file is not there and not known to git. This result counts",
+                    exec.name
+                ));
+            }
             let name = exec.name.clone();
             let planned = skip.get(&name).copied();
             let status = match planned {
@@ -821,7 +850,9 @@ impl Ctx<'_> {
                 continue;
             };
             let attempts = self.selected[&entry.name].rerun_failed;
-            if entry.status != CheckStatus::Failed
+            // One second try for one check.
+            if entry.exec.alone_for.is_some()
+                || entry.status != CheckStatus::Failed
                 || !valid
                 || attempts == 0
                 || !entry.structured
@@ -2096,6 +2127,7 @@ mod tests {
             log_path: "no-such.log".into(),
             not_started: None,
             resources,
+            alone_for: None,
         };
         let flaky = Failure {
             check: "unit".into(),

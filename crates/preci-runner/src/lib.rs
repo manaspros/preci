@@ -22,12 +22,12 @@ mod watch;
 #[cfg(windows)]
 mod win32;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -67,6 +67,9 @@ pub struct RunOptions {
     /// Asked about a check that failed and seems to have lacked memory or disk space. Without it
     /// only the lines of the output say whether something else is wrong.
     pub findings: Option<ReadFindings>,
+    /// Asked about a check that failed while another one ran: the file that was there only for a
+    /// moment, if that is what it failed on. Such a check runs once more, alone.
+    pub vanished: Option<ReadVanished>,
 }
 
 impl RunOptions {
@@ -91,6 +94,7 @@ pub struct Findings {
 }
 
 pub type ReadFindings = Arc<dyn Fn(&CheckExecution) -> Findings + Send + Sync>;
+pub type ReadVanished = Arc<dyn Fn(&CheckExecution) -> Option<String> + Send + Sync>;
 
 impl Default for RunOptions {
     fn default() -> Self {
@@ -100,6 +104,7 @@ impl Default for RunOptions {
             env: None,
             governed: None,
             findings: None,
+            vanished: None,
         }
     }
 }
@@ -115,6 +120,9 @@ pub struct CheckExecution {
     /// Set when the command could not be started at all.
     pub not_started: Option<NotStarted>,
     pub resources: Option<Box<ResourceUse>>,
+    /// The check missed this file beside another check, ran once more, alone, and this is that
+    /// result.
+    pub alone_for: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +167,7 @@ pub async fn execute(
                 log_path: log_path(&plan.run_dir, name),
                 not_started: None,
                 resources: None,
+                alone_for: None,
             };
             on_event(RunEvent::Finished(exec.clone()));
             results.insert(name.to_string(), exec);
@@ -173,24 +182,77 @@ pub async fn execute(
     }
 
     let jobs = opts.jobs.max(1);
+    // Which checks run now, and which ran while another one did.
+    let company = Mutex::new((HashSet::new(), HashSet::new()));
+    let heard = |event: RunEvent| {
+        if let RunEvent::Started(name) = &event
+            && let Ok(mut company) = company.lock()
+        {
+            let (now, beside) = &mut *company;
+            now.insert(name.clone());
+            if now.len() > 1 {
+                beside.extend(now.iter().cloned());
+            }
+        }
+        on_event(event);
+    };
+    let heard = &heard;
     let mut running = FuturesUnordered::new();
+    let start = |name: String, alone: bool| {
+        let (key, def) = plan
+            .checks
+            .get_key_value(&name)
+            .expect("a check of the plan");
+        let get = |var: &str| opts.var(var);
+        let turn = opts
+            .governed
+            .as_ref()
+            .map(|by| Turn::join(by, key, def, &plan.repo_root, get));
+        run_in_turn(name, def, plan, opts, turn, alone, heard)
+    };
+    // Checks that run once more when no other one runs, and the one that does so now.
+    let mut held: VecDeque<(String, String)> = VecDeque::new();
+    let mut alone: Option<(String, String)> = None;
     loop {
-        while running.len() < jobs {
+        while alone.is_none() && running.len() < jobs {
             let Some(name) = ready.pop_front() else { break };
             if results.contains_key(&name) {
                 continue;
             }
-            let def = &plan.checks[&name];
-            let get = |var: &str| opts.var(var);
-            let turn = opts
-                .governed
-                .as_ref()
-                .map(|by| Turn::join(by, &name, def, &plan.repo_root, get));
-            running.push(run_in_turn(name, def, plan, opts, turn, on_event));
+            running.push(start(name, false));
         }
-        let Some(done) = running.next().await else {
+        if running.is_empty()
+            && let Some((name, file)) = held.pop_front()
+        {
+            let log = log_path(&plan.run_dir, &name);
+            let _ = std::fs::rename(&log, log.with_extension("first.log"));
+            let why =
+                format!("`{file}` is missing and git doesn't know it. It runs once more, alone");
+            on_event(RunEvent::Waiting(name.clone(), why));
+            running.push(start(name.clone(), true));
+            alone = Some((name, file));
+        }
+        let Some((mut done, twice)) = running.next().await else {
             break;
         };
+        let beside = company.lock().is_ok_and(|mut company| {
+            company.0.remove(&done.name);
+            company.1.contains(&done.name)
+        });
+        if alone.as_ref().is_some_and(|(name, _)| *name == done.name) {
+            done.alone_for = alone.take().map(|(_, file)| file);
+        } else if beside
+            && !twice
+            && done.status == CheckStatus::Failed
+            && done.exit_code.is_some()
+            && done.not_started.is_none()
+            && done.resources.as_ref().is_none_or(|r| r.shortage.is_none())
+            && let Some(file) = opts.vanished.as_ref().and_then(|read| read(&done))
+        {
+            held.push_back((done.name, file));
+            continue;
+        }
+        on_event(RunEvent::Finished(done.clone()));
         let blocks = matches!(done.status, CheckStatus::Failed | CheckStatus::TimedOut);
         let settled = dag.settle(&done.name, blocks);
         results.insert(done.name.clone(), done);
@@ -228,26 +290,21 @@ fn log_path(run_dir: &Path, check: &str) -> PathBuf {
 /// its parent and keeps the pipe open must not hold the check up; the tree is killed after this.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Run a check when its turn comes, and once more if it ran out of memory.
+/// Run a check when its turn comes, and once more if it ran out of memory, unless this is its
+/// second try already (`last`). Also returns whether it ran twice.
 async fn run_in_turn(
     name: String,
     def: &CheckDef,
     plan: &ExecPlan,
     opts: &RunOptions,
     turn: Option<Turn>,
+    last: bool,
     on_event: &(impl Fn(RunEvent) + Send + Sync),
-) -> CheckExecution {
-    let finish = |exec: CheckExecution| {
-        on_event(RunEvent::Finished(exec.clone()));
-        exec
-    };
+) -> (CheckExecution, bool) {
     let Some(mut turn) = turn else {
         let none = Share::default();
-        return finish(
-            run_check(&name, def, plan, opts, &none, None, on_event)
-                .await
-                .0,
-        );
+        let (exec, _) = run_check(&name, def, plan, opts, &none, None, on_event).await;
+        return (exec, false);
     };
     let get = |var: &str| opts.var(var);
     let log = log_path(&plan.run_dir, &name);
@@ -263,7 +320,7 @@ async fn run_in_turn(
                 "{why}. {then}, but preci measured no shortage the first time, so that failure counts"
             ));
         }
-        finish(first)
+        (first, true)
     };
     // Why the check runs a second time.
     let mut again: Option<String> = None;
@@ -278,7 +335,7 @@ async fn run_in_turn(
                 let _ = std::fs::write(&log, format!("preci: not run: {}\n", shortage.why));
                 let mut resources = turn.report(0, &tame::Limits::default());
                 resources.shortage = Some(shortage);
-                return finish(CheckExecution {
+                let exec = CheckExecution {
                     name,
                     status: CheckStatus::Failed,
                     exit_code: None,
@@ -286,7 +343,9 @@ async fn run_in_turn(
                     log_path: log,
                     not_started: None,
                     resources: Some(Box::new(resources)),
-                });
+                    alone_for: None,
+                };
+                return (exec, false);
             }
         };
         // Said now, when the number of workers is known.
@@ -355,7 +414,9 @@ async fn run_in_turn(
                 Resource::Disk => "disk space",
             };
             let why = format!("it may have run out of {of}: {}", guess.why);
-            if guess.of == Resource::Memory && turn.again(share.workers, said == Some(Said::JsHeap))
+            if guess.of == Resource::Memory
+                && !last
+                && turn.again(share.workers, said == Some(Said::JsHeap))
             {
                 let _ = std::fs::rename(&log, &first_log);
                 again = Some(why.clone());
@@ -373,7 +434,7 @@ async fn run_in_turn(
             let memory = shortage.of == Resource::Memory;
             let why = shortage.why.clone();
             let title = shortage.title();
-            if memory && turn.again(share.workers, said == Some(Said::JsHeap)) {
+            if memory && !last && turn.again(share.workers, said == Some(Said::JsHeap)) {
                 // The first log is worth keeping: the second try may pass.
                 let _ = std::fs::rename(&log, &first_log);
                 again = Some(format!("{title}: {why}"));
@@ -384,8 +445,9 @@ async fn run_in_turn(
             turn.learn(passed, peak, exec.duration_ms, share.workers);
         }
         turn.leave();
+        let twice = resources.retried;
         exec.resources = Some(Box::new(resources));
-        return finish(exec);
+        return (exec, twice);
     }
 }
 
@@ -421,6 +483,7 @@ async fn run_check(
             log_path: log_path.clone(),
             not_started: None,
             resources: None,
+            alone_for: None,
         };
         (exec, Ended::default())
     };

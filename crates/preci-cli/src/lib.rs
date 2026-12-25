@@ -11,6 +11,7 @@ pub mod cmd;
 pub mod evals;
 mod fix;
 mod foreign;
+mod gone;
 mod hint;
 pub mod host;
 mod install_state;
