@@ -250,7 +250,8 @@ fn a_second_try_that_breaks_off_proves_nothing() {
 fn a_second_try_without_names_passes_without_a_label() {
     let env = Env::new(CI);
     let test = Some(junit(&[("a.test.js", "adds", Some("expected 1"))]));
-    env.tries(&[(test, 1), (None, 0)]);
+    // A report that the second try writes anew. An old one would say nothing about it.
+    env.tries(&[(test, 1), (Some(junit(&[])), 0)]);
     env.commit();
     let check = env.check();
     assert_eq!(check["status"], "passed", "{check:#}");
@@ -266,7 +267,7 @@ fn a_second_try_without_names_passes_without_a_label() {
 fn a_pass_on_the_second_try_is_said_in_words_and_nothing_is_new() {
     let env = Env::new(CI);
     let test = Some(junit(&[("a.test.js", "adds", Some("expected 1"))]));
-    env.tries(&[(test.clone(), 1), (None, 0)]);
+    env.tries(&[(test.clone(), 1), (Some(junit(&[])), 0)]);
     env.commit();
     let check = env.check();
     assert_eq!(check["status"], "passed", "{check:#}");

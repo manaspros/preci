@@ -701,6 +701,10 @@ fn layout<'a>(
                 _ => u.body.clone(),
             };
             text = format!("{label:<width$}✗ {body}");
+        }
+        // Under the title of a list, and under all that is quoted.
+        let quoted = matches!(u.more, More::Quote(_));
+        if !quoted {
             for e in &u.extra {
                 text.push_str(&format!("\n{:<indent$}{e}", ""));
             }
@@ -712,6 +716,14 @@ fn layout<'a>(
             match u.more {
                 More::Quote(_) => text.push_str(line),
                 _ => text.push_str(&format!("{:<indent$}{line}", "")),
+            }
+        }
+        if quoted {
+            for e in &u.extra {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("{:<indent$}{e}", ""));
             }
         }
         *sizes.entry(u.check).or_default() += 1 + text.chars().count();
@@ -1442,7 +1454,7 @@ fn quote_unit<'a>(c: &'a CheckResult, quote: &'a Quote) -> Unit<'a> {
         label,
         // The longer of the two.
         body: quote.title(false),
-        extra: Vec::new(),
+        extra: about_the_run(c),
         full: None,
         more: More::Quote(quote),
         count: 1,
@@ -1691,14 +1703,18 @@ fn units_for<'a>(c: &'a CheckResult, report: &RunReport) -> Vec<Unit<'a>> {
             });
         }
     }
-    if let (Some(hint), Some(first)) = (crate::shortage::hint(c), units.first_mut()) {
-        first.extra.push(clip(hint, MAX_SHORTAGE_CHARS));
-    }
-    if let (Some(host), Some(first)) = (&c.ran_on, units.first_mut()) {
-        let host = clip(host, MAX_HOST_CHARS);
-        first.extra.push(format!("on the build host {host}"));
+    if let Some(first) = units.first_mut() {
+        first.extra.extend(about_the_run(c));
     }
     units
+}
+
+/// What preci knows about how the check ran, whether its failures are listed or quoted.
+fn about_the_run(c: &CheckResult) -> Vec<String> {
+    let hint = crate::shortage::hint(c).map(|hint| clip(hint, MAX_SHORTAGE_CHARS));
+    let host = c.ran_on.as_ref();
+    let host = host.map(|host| format!("on the build host {}", clip(host, MAX_HOST_CHARS)));
+    hint.into_iter().chain(host).collect()
 }
 
 fn failure_unit<'a>(

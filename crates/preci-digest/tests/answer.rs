@@ -870,3 +870,21 @@ fn a_word_like_error_does_not_hide_what_npm_says() {
         &["Missing script", "only warnings"],
     );
 }
+
+/// A quoted output is shorter than a list, and still says what preci knows about the run.
+#[test]
+fn a_quoted_output_keeps_the_hint_and_the_build_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    for text in ["MemoryError\n", "MemoryError\nsomething else\n"] {
+        std::fs::write(&log, text).unwrap();
+        let mut ran = check(CheckKind::Test, &log, None, "/none");
+        let hint = "it may have run out of memory: little was left";
+        ran.resources = Some(serde_json::from_value(serde_json::json!({"hint": hint})).unwrap());
+        ran.ran_on = Some("bigbox".into());
+        let report = run(vec![ran]);
+        for shown in [render_agent_with_logs(&report), render_agent(&report)] {
+            says(&shown, &["may have run out of memory", "bigbox"]);
+        }
+    }
+}

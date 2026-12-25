@@ -71,7 +71,7 @@ A check that passes on the second try passes, and preci says that it did. Nothin
 
 A test counts as passed only when the output or the report of that run names it. A tool that prints a dot for a
 test that passes doesn't do that. Then there is no `FLAKY`, but a check whose own command passes in the second try
-still passes.
+still passes. Where the check names a report, that try must write it anew: an old report makes it prove nothing.
 
 A test that has failed in three runs on the same files, and never passed, isn't tried again.
 
