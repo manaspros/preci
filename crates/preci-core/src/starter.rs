@@ -555,9 +555,16 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let found = process(child.id())
-            .unwrap()
-            .folder_and(&["PRECI_TEST_WORD"]);
+        // For a moment a program that was just started has no environment to read yet.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let look = || process(child.id())?.folder_and(&["PRECI_TEST_WORD"]);
+        let mut found = look();
+        while found.as_ref().is_none_or(|(_, words)| words.is_empty())
+            && std::time::Instant::now() < limit
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            found = look();
+        }
         // For a look at a system that isn't here.
         #[cfg(all(unix, not(target_os = "linux")))]
         {
