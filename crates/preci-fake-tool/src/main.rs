@@ -130,6 +130,21 @@ fn work(million_steps: u64) {
     }
 }
 
+/// The shell takes the place of this process. Rust has a handler of its own for signal 11, and a
+/// signal that was only sent doesn't end a program that has one.
+#[cfg(unix)]
+fn end_by(signal: u32) {
+    use std::os::unix::process::CommandExt;
+    let script = format!("kill -{signal} $$; sleep 10");
+    let e = Command::new("sh").args(["-c", &script]).exec();
+    die(&format!("start sh: {e}"));
+}
+
+#[cfg(not(unix))]
+fn end_by(_signal: u32) {
+    die("--die-by works on Unix only");
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("preci-fake-tool: {msg}");
     exit(64);
@@ -343,10 +358,7 @@ fn main() {
     }
     std::hint::black_box(&held);
     if let Some(signal) = o.die_by {
-        let _ = Command::new("kill")
-            .args([format!("-{signal}"), std::process::id().to_string()])
-            .status();
-        sleep(Duration::from_secs(10));
+        end_by(signal);
     }
     exit(o.exit);
 }

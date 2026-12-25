@@ -477,8 +477,8 @@ fn greedy(desk: &Desk) -> Vec<String> {
 #[test]
 fn too_much_is_stopped_with_three_lines_and_an_unknown_command_never_runs_twice() {
     let desk = Desk::new();
-    // Room for both of them.
-    desk.computer(8_000, 100_000);
+    // Room for both of them, also when the first one is planned with every core of this computer.
+    desk.computer(10_000, 100_000);
     let args = greedy(&desk);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let big = piped(&mut desk.tool(&args));
@@ -494,7 +494,7 @@ fn too_much_is_stopped_with_three_lines_and_an_unknown_command_never_runs_twice(
     until("both run", || {
         desk.path("up").exists() && desk.path("small").exists()
     });
-    desk.computer(8_000, 40);
+    desk.computer(10_000, 40);
     let out = big.wait_with_output().unwrap();
     let text = err(&out);
     assert_eq!(out.status.code(), Some(3), "{text}");
@@ -523,8 +523,9 @@ fn too_much_is_stopped_with_three_lines_and_an_unknown_command_never_runs_twice(
 fn a_known_command_runs_again_with_fewer_workers_and_passes() {
     let desk = Desk::new();
     desk.computer(2_000, 100_000);
-    // 200 MB with all workers, and 50 with a quarter of them. preci stops nothing below 64.
-    let each = (200 / cores()).max(1).to_string();
+    // Up to 200 MB with all workers, and at most 50 with a quarter of them. preci stops nothing below
+    // 64. A single worker must stay below that too, on a computer with only three.
+    let each = (200 / cores()).clamp(1, 50).to_string();
     let mut run = desk
         .pytest(&[
             "--append-to",
@@ -697,7 +698,7 @@ fn short_of_memory(
     [stdin, stdout, stderr]: [Stdio; 3],
 ) -> (Option<i32>, String, usize) {
     desk.computer(2_000, 100_000);
-    let each = (200 / cores()).max(1).to_string();
+    let each = (200 / cores()).clamp(1, 50).to_string();
     let (starts, up) = (desk.text("starts"), desk.text("up"));
     let args = [
         "--append-to",
@@ -1000,6 +1001,8 @@ fn an_abandoned_command_says_so_and_has_no_result() {
         quoted(fake_tool_path()),
         quoted(&beat)
     );
+    // What comes last keeps this shell from being replaced by preci, as the `sh` of macOS does.
+    let line = format!("{line} {} echo over", if cfg!(windows) { "&" } else { ";" });
     let mut cmd = in_shell(&desk, &line);
     cmd.stdout(Stdio::null());
     cmd.stderr(std::fs::File::create(&said).unwrap());
