@@ -655,6 +655,7 @@ fn a_pick_keeps_what_a_person_wrote_into_the_entry() {
         ".github/workflows/ci.yml",
         "on: push\njobs:\n  j:\n    services: { db: { image: 'postgres:16' } }\n    steps:\n      - run: npm test\n",
     );
+    let shown = as_shown(&text_of(&env.preci(dir, &["init"])), "j/npm-test");
     for key in [
         "j/npm-test",
         "\"j/npm-test\"",
@@ -670,7 +671,7 @@ fn a_pick_keeps_what_a_person_wrote_into_the_entry() {
             ".preci.yml",
             &entry("    where: remote   # needs a database\n"),
         );
-        let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+        let out = env.preci(dir, &["init", "--yes", "--pick", &shown]);
         assert_eq!(out.status.code(), Some(0), "{key}: {}", text_of(&out));
         let file = fs::read_to_string(dir.join(".preci.yml")).unwrap();
         assert_eq!(file, entry(""), "{key}");
@@ -678,7 +679,7 @@ fn a_pick_keeps_what_a_person_wrote_into_the_entry() {
     // The person's own command stays, and so does the entry.
     let own = "version: 1\nchecks:\n  j/npm-test:\n    run: [\"npm test -- --quick\"]\n    shell: true\n    where: remote\n";
     fx.write(".preci.yml", own);
-    let out = env.preci(dir, &["init", "--yes", "--pick", "j/npm-test"]);
+    let out = env.preci(dir, &["init", "--yes", "--pick", &shown]);
     assert_eq!(out.status.code(), Some(1), "{}", text_of(&out));
     assert!(text_of(&out).contains("where: remote"), "{}", text_of(&out));
     assert_eq!(fs::read_to_string(dir.join(".preci.yml")).unwrap(), own);
