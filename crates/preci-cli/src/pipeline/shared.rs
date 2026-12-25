@@ -61,6 +61,7 @@ pub(super) async fn join(repo: &Repo, resolved: &Resolved, opts: &mut PipelineOp
     let note = dir.join(format!("{key}.run"));
     let mut told = false;
     let mut waited = false;
+    let mut says_so = None;
     loop {
         let open = OpenOptions::new()
             .create(true)
@@ -88,6 +89,13 @@ pub(super) async fn join(repo: &Repo, resolved: &Resolved, opts: &mut PipelineOp
             Err(TryLockError::Error(_)) => return Shared::Run(None),
         }
         waited = true;
+        if says_so.is_none()
+            && let Some(mine) = &opts.run_id
+            && let Ok(other) = std::fs::read_to_string(&note)
+        {
+            let run_dir = paths.runs.join(mine);
+            says_so = Some(super::progress::WaitsFor::run(run_dir, &other));
+        }
         if !told
             && let Some(tell) = &opts.on_event
             && let Ok(id) = std::fs::read_to_string(&note)
@@ -228,6 +236,7 @@ fn hash_of(
     let mut only = opts.only.clone();
     only.sort();
     add(&only.join(","));
+    add(if opts.all { "all" } else { "" });
     for (name, def) in &resolved.config.checks {
         add(name);
         // With the files and with what the check reads of the environment.
