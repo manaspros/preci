@@ -20,8 +20,8 @@ use preci_core::paths::{CheckDir, PreciPaths};
 use preci_core::policy::Effective;
 use preci_core::repo_name::RepoName;
 use preci_core::report::{
-    CheckResult, CheckStatus, Chosen, EvalResult, Failure, GuardFlag, GuardRule, InputChanges, NotStarted,
-    Novelty, OffCheck, ResourceUse, RunId, RunReport, SkipReason,
+    CheckResult, CheckStatus, Chosen, EvalResult, Failure, GuardFlag, GuardRule, InputChanges,
+    NotStarted, Novelty, OffCheck, ResourceUse, RunId, RunReport, SkipReason,
 };
 use preci_digest::{ParseInput, fallback_failures, missing_program, parse_in, real_failures};
 use preci_flaky::{History, fingerprint};
@@ -620,7 +620,12 @@ impl Ctx<'_> {
             skip: skip.clone(),
         };
         let sink = self.opts.on_event.clone();
-        let progress = progress::Progress::new(&self.run_dir, prepared.len());
+        let progress = Arc::new(progress::Progress::new(
+            &self.run_dir,
+            prepared.len(),
+            on_hosts.clone(),
+        ));
+        let heard = Arc::clone(&progress);
         let readers: HashMap<String, (CheckDef, Option<ReportSpec>, bool)> = prepared
             .iter()
             .map(|(name, p)| (name.clone(), (p.def.clone(), p.report.clone(), p.named)))
@@ -667,12 +672,17 @@ impl Ctx<'_> {
             {
                 stamps.insert(name.clone(), before);
             }
-            progress.hear(&e);
+            heard.hear(&e);
             if let Some(f) = &sink {
                 f(e);
             }
         });
-        let (executions, from_hosts) = tokio::join!(local, self.run_on_hosts(&on_hosts));
+        let hosts = async {
+            let answered = self.run_on_hosts(&on_hosts).await;
+            progress.hosts_done();
+            answered
+        };
+        let (executions, from_hosts) = tokio::join!(local, hosts);
         // The results below are evidence for `before` only if those files are still there. An
         // agent often keeps editing while a background run is going.
         let after = if prepared.is_empty() && on_hosts.is_empty() {

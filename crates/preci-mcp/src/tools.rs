@@ -63,7 +63,7 @@ pub fn list(ci: bool) -> Vec<Value> {
             "description": format!("Run the checks again now and return the digest. Pass check to run one check. {HOW_TO_USE}"),
             "inputSchema": {"type":"object","properties":{
                 "check": {"type":"string","description":"Run only this check, also when its `paths` didn't change. Defaults to the checks that the change needs."},
-                "all": {"type":"boolean","description":"Run every check, also those whose `paths` didn't change. Not needed to check your change. Not with check. Defaults to false."},
+                "all": {"type":"boolean","description":"Run every check that can run here, also those whose `paths` didn't change. One that is off, has a false `when`, is for another operating system or another machine, or waits for approval doesn't run, and the answer names it. Not needed to check your change. Not with check. Defaults to false."},
                 "fresh": {"type":"boolean","description":"Also run checks that passed before with the same files. Use it after a change git doesn't see, such as in .env or of an installed tool. Defaults to false."},
                 "tests": {"type":"array","items":{"type":"string"},
                     "description":"Test names the agent cares about; the whole check still runs."},

@@ -17,8 +17,8 @@ use std::collections::HashMap;
 
 use preci_core::config::CheckKind;
 use preci_core::report::{
-    CheckResult, CheckStatus, EvalResult, EvalVerdict, Failure, GuardFlag, GuardRule, Novelty,
-    OffCheck, RunReport, count_of,
+    CheckResult, CheckStatus, Chosen, EvalResult, EvalVerdict, Failure, GuardFlag, GuardRule,
+    Novelty, OffCheck, RunReport, SkipReason, count_of,
 };
 
 use crate::budget::{MAX_CHARS, clip};
@@ -137,7 +137,7 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
         .flat_map(|c| units_for(c, report))
         .collect();
 
-    let left = left_out_line(report);
+    let left = skipped_line(report);
 
     if failed == 0
         && units.is_empty()
@@ -283,6 +283,32 @@ pub fn render_agent_within(report: &RunReport, max: usize) -> String {
     out.push_str(&footer);
     // The header, guard line and footer are all bounded, so this only guards against surprises.
     clip(&out, max)
+}
+
+/// What was skipped: after `--all` or `--only` each check with its reason, else how many `paths`
+/// left out.
+fn skipped_line(report: &RunReport) -> Option<String> {
+    if report.checks_chosen == Chosen::Changed {
+        return left_out_line(report);
+    }
+    let skipped: Vec<String> = report
+        .checks
+        .iter()
+        .filter_map(|c| {
+            let why = match c.status {
+                CheckStatus::Skipped(SkipReason::RemoteOnly) => "only in hosted CI",
+                CheckStatus::Skipped(SkipReason::Condition) => "its `when` is false",
+                CheckStatus::Skipped(SkipReason::OsMismatch) => "for another operating system",
+                CheckStatus::Skipped(SkipReason::DependencyFailed) => {
+                    "a check it needs did not pass"
+                }
+                _ => return None,
+            };
+            Some(format!("{} ({why})", c.name))
+        })
+        .collect();
+    let line = format!("skipped: {}", skipped.join("; "));
+    (!skipped.is_empty()).then(|| clip(&line, MAX_REMARK_CHARS))
 }
 
 /// That `paths` left checks out. It must not lead an agent to run everything each time.

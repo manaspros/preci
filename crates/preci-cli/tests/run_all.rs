@@ -341,3 +341,74 @@ fn the_mcp_tool_has_the_same_choice() {
     );
     assert_eq!(answers[3]["result"]["isError"], true);
 }
+
+#[test]
+fn after_all_or_only_an_agent_hears_what_was_skipped_and_why() {
+    let other = if cfg!(windows) { "linux" } else { "windows" };
+    let config = format!(
+        "{CONFIG}  win:\n    run: [git, --version]\n    os: [{other}]\n  never:\n    run: [git, --version]\n    when: \"files.exists(f, f.startsWith('nowhere/'))\"\n",
+    );
+    let fx = repo_changing(&config, "api/b.txt");
+    let out = run(&fx, &["--all", "--agent"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = "skipped: hosted (only in hosted CI); win (for another operating system); never (its `when` is false)";
+    assert!(text.lines().any(|l| l == line), "{text}");
+    let out = run(&fx, &["--only", "hosted", "--agent"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = "skipped: hosted (only in hosted CI)";
+    assert!(text.lines().any(|l| l == line), "{text}");
+}
+
+#[test]
+fn one_check_left_out_is_one() {
+    let fx = repo_changing(CONFIG, "web/a.txt");
+    let out = preci(&fx, &["run"])
+        .env("PRECI_HUMAN", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line =
+        "- 1 check left out, none of its `paths` changed. `preci run --all` runs every check.";
+    assert!(text.lines().any(|l| l == line), "{text}");
+}
+
+/// Such a run has no checks of its own to count, and no file yet that says when it started.
+#[test]
+fn a_run_that_waits_for_another_one_says_so() {
+    let dir = TempDir::new().unwrap();
+    let (up, go) = (dir.path().join("up"), dir.path().join("go"));
+    let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let config = format!(
+        "version: 1\nchecks:\n  slow:\n    run: [{}, --touch-file, {}, --wait-for-file, {}]\n",
+        json!(slash(&fake_tool_path())),
+        json!(slash(&up)),
+        json!(slash(&go)),
+    );
+    let fx = repo_changing(&config, "api/b.txt");
+    let start = || {
+        preci(&fx, &["run", "--json"])
+            .env("PRECI_TEST_QUIET_MS", "1100")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = start();
+    let end = Instant::now() + Duration::from_secs(60);
+    while !up.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let second = start();
+    std::thread::sleep(Duration::from_secs(8));
+    std::fs::File::create(&go).unwrap();
+    first.wait_with_output().unwrap();
+    let said = second.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&said.stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("still going")).collect();
+    assert!(
+        lines.iter().any(|l| l.contains(": waits for run r_")),
+        "{text}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("after 0s")), "{text}");
+}

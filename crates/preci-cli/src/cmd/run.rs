@@ -21,7 +21,9 @@ pub struct RunArgs {
     /// Run only these checks (comma-separated names), also when their `paths` didn't change.
     #[arg(long, value_delimiter = ',')]
     pub only: Vec<String>,
-    /// Run every check, also those whose `paths` didn't change.
+    /// Run every check that can run here, also those whose `paths` didn't change. One that is off,
+    /// has a false `when`, is for another operating system or another machine, or waits for approval
+    /// doesn't run, and the answer names it.
     #[arg(long)]
     pub all: bool,
     /// Run the checks also when they passed before with the same files. Use it after a change that

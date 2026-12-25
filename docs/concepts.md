@@ -100,10 +100,11 @@ A check with `paths` runs only when your change touches one of them. When the ba
 or there is no base, preci cannot tell what your change is, so every check runs. A skipped check is
 never counted as passed. If every check was skipped, the run says that nothing needed to run.
 
-`preci run --all` runs every check, whatever changed, and a check that you name with `--only` runs too.
-What passed before with the same files still counts, unless you add `--fresh`. Checks that are off or
-only for hosted CI don't run, and commands that wait for your approval still wait. A push runs only
-what its changed files need.
+`preci run --all` runs every check that can run here, whatever changed, and a check that you name with
+`--only` runs too. What passed before with the same files still counts, unless you add `--fresh`. A check
+doesn't run if it is off, has a false `when`, is for another operating system, or runs only in hosted CI
+or on a build host that isn't there. Commands that wait for your approval still wait. The answer names
+what didn't run. A push runs only what its changed files need.
 
 Your `.preci.yml` is compared with the one on the base. If they differ, `preci run` uses your copy and
 the run is marked `modified`. A push is checked with the one on the base.

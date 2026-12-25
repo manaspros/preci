@@ -132,8 +132,9 @@ pub fn render_human(report: &RunReport, color: bool) -> String {
 
     let left = report.left_out_by_paths();
     if left > 0 {
+        let their = if left == 1 { "its" } else { "their" };
         out.push(format!(
-            "{} {} left out, none of their `paths` changed. `preci run --all` runs every check.",
+            "{} {} left out, none of {their} `paths` changed. `preci run --all` runs every check.",
             p.dim("-"),
             count_of(left, "check")
         ));
