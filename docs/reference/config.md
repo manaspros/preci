@@ -70,7 +70,7 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 
 ## `report`
 
-The format of the report, and where the check writes it.
+The format of the report, and where the check writes it. preci never deletes, empties or writes a file at this path: it reads the file when the check wrote it, inside the repo and outside git's folders, and reads the check's output otherwise. For `go-test-json` it reads the output. A tool that skips unchanged work (Gradle, Turborepo) may write no new report: preci then reads the output, says that the tests weren't counted, and holds nothing for that.
 
 | Key | Value | Default | What it does |
 |---|---|---|---|
