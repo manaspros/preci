@@ -158,6 +158,10 @@ impl Desk {
                 desk.write(&format!("bin/{tool}.cmd"), &text);
             }
         }
+        if cfg!(target_os = "macos") {
+            // It has none of its own.
+            desk.program("bin/timeout", "#!/bin/sh\nshift\nexec \"$@\"\n");
+        }
         desk.write("work/.env", "SECRET=1\n");
         desk.write(
             "work/package.json",
