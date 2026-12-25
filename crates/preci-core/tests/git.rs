@@ -644,3 +644,44 @@ fn a_file_under_a_new_name_is_found_when_nothing_in_it_changed() {
     let expected = [("c.txt".to_string(), "a.txt".to_string())];
     assert_eq!(renamed.into_iter().collect::<Vec<_>>(), expected);
 }
+
+/// git says the same about an object that isn't there and about one whose pack it can't open.
+#[test]
+fn a_repo_surely_lacks_an_object_only_when_every_pack_can_be_read() {
+    let other = init_repo();
+    git(
+        other.path(),
+        &["commit", "-q", "--allow-empty", "-m", "two"],
+    );
+    let id = Repo::discover(other.path()).unwrap().unwrap();
+    let id = id.head().unwrap();
+    let dir = init_repo();
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    assert!(repo.surely_lacks(&id).unwrap());
+    assert!(!repo.surely_lacks(&repo.head().unwrap()).unwrap());
+
+    // The other repo as a second place for objects.
+    let objects = other.path().join(".git/objects");
+    let borrowed = objects.to_str().unwrap().replace('\\', "/");
+    let alternates = dir.path().join(".git/objects/info/alternates");
+    std::fs::write(&alternates, format!("{borrowed}\n")).unwrap();
+    {
+        let _held = preci_testkit::hold(&objects.join(&id[..2]).join(&id[2..]));
+        assert!(!repo.surely_lacks(&id).unwrap());
+    }
+    git(other.path(), &["repack", "-adq"]);
+    assert!(!repo.surely_lacks(&id).unwrap());
+    for end in ["idx", "pack"] {
+        let files = std::fs::read_dir(objects.join("pack")).unwrap().flatten();
+        let mut files = files.map(|file| file.path());
+        let file = files.find(|file| file.extension().is_some_and(|e| e == end));
+        let _held = preci_testkit::hold(&file.unwrap());
+        assert!(!repo.surely_lacks(&id).unwrap(), "{end}");
+    }
+    assert!(repo.surely_lacks(&"1".repeat(40)).unwrap());
+    std::fs::write(&alternates, format!("\"{borrowed}\"\n")).unwrap();
+    assert!(!repo.surely_lacks(&"1".repeat(40)).unwrap());
+    // git can't send what is in a folder that is gone.
+    std::fs::write(&alternates, "/no/such/folder\n").unwrap();
+    assert!(repo.surely_lacks(&id).unwrap());
+}

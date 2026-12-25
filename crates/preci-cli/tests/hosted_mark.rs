@@ -1108,6 +1108,49 @@ fn an_old_mark_that_nobody_can_look_for_holds_the_push() {
     assert_eq!(w.mark(&head), None, "{said}");
 }
 
+/// git says the same about a commit that isn't there and about one whose pack is locked.
+#[test]
+fn only_a_commit_that_is_surely_not_here_has_no_old_mark() {
+    use std::io::Write;
+    let w = World::new();
+    // Of another branch: about those of this one there are earlier questions.
+    w.git(&["checkout", "-q", "-b", "side"]);
+    let commit = w.commit("a.txt", "a");
+    w.git(&["checkout", "-q", "-"]);
+    let git = FailingGit::new(0, (0, ""));
+    let (code, said) = w.hook("git", &"1".repeat(40), &git);
+    assert_eq!(code, Some(0), "{said}");
+
+    let objects = w.fx.dir.path().join(".git/objects");
+    let mut pack = preci_testkit::sandboxed("git");
+    let mut pack = w
+        .env(pack.args(["pack-objects", "-q", ".git/objects/pack/pack"]))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = pack.stdin.take().unwrap();
+    stdin.write_all(format!("{commit}\n").as_bytes()).unwrap();
+    drop(stdin);
+    assert!(pack.wait().unwrap().success());
+    fs::remove_file(objects.join(&commit[..2]).join(&commit[2..])).unwrap();
+    let packs = fs::read_dir(objects.join("pack")).unwrap().flatten();
+    let files: Vec<_> = packs.map(|f| f.path()).collect();
+    let of = |end: &str| {
+        files
+            .iter()
+            .find(|f| f.extension().is_some_and(|e| e == end))
+    };
+    for end in ["idx", "pack"] {
+        let _held = preci_testkit::hold(of(end).unwrap());
+        let (code, said) = w.hook("git", &commit, &git);
+        assert_eq!(code, Some(1), "{end}: {said}");
+        assert!(said.contains("an old mark"), "{end}: {said}");
+    }
+    let (code, said) = w.hook("git", &commit, &git);
+    assert_eq!(code, Some(0), "{said}");
+}
+
 #[test]
 fn an_old_mark_that_stays_holds_a_push_that_did_not_pass() {
     let (w, head) = marked_and_now_red();

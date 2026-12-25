@@ -356,8 +356,12 @@ pub(crate) fn forget(
     let unsure = |e: GitError| not_sure(&e.in_short());
     let mut asking = Vec::new();
     for commit in commits {
-        if asks(repo, commit).map_err(unsure)? {
-            asking.push(commit.clone());
+        match asks(repo, commit) {
+            Ok(true) => asking.push(commit.clone()),
+            Ok(false) => {}
+            // Nobody marked it from here, and git can't push it either.
+            Err(_) if repo.surely_lacks(commit).map_err(unsure)? => {}
+            Err(e) => return Err(unsure(e)),
         }
     }
     if asking.is_empty() {
