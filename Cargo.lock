@@ -2738,6 +2738,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "jsonwebtoken",
+ "preci-testkit",
  "rsa 0.9.10",
  "serde_json",
  "serde_norway",
