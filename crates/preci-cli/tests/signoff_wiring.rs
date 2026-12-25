@@ -88,8 +88,8 @@ fn stub(dir: &Path, name: &str) {
     #[cfg(unix)]
     {
         preci_testkit::write_program(
-            &dir.join(name),
-            &format!("#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/{name}-calls.txt\"\n"),
+            dir.join(name),
+            format!("#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/{name}-calls.txt\"\n"),
         );
     }
 }
