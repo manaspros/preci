@@ -237,7 +237,7 @@ impl Rules {
                     self.allow.push(text);
                     continue;
                 }
-                let commands = pattern::read(&text, tool != "Bash");
+                let commands = pattern::read(&text, tool != "Bash")?;
                 if !commands.is_empty() {
                     let list = if name == "deny" {
                         &mut self.deny

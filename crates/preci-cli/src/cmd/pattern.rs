@@ -10,6 +10,15 @@ const ANY: char = '\u{e000}';
 /// The same, and it starts as the path of a home or of the root does.
 const PLACE: char = '\u{e001}';
 
+/// What ends a command or sends its output away. Each has a letter that stands for it between quotes.
+const OPERATORS: [(char, char); 5] = [
+    ('|', '\u{e002}'),
+    ('&', '\u{e003}'),
+    (';', '\u{e004}'),
+    ('<', '\u{e005}'),
+    ('>', '\u{e006}'),
+];
+
 /// One command of a rule.
 #[derive(Debug)]
 pub(super) struct Pattern {
@@ -23,13 +32,47 @@ pub(super) struct Pattern {
 
 /// The commands that the text in the brackets of a rule is about. None for a rule about all commands,
 /// and for one about an operator, as `* | sh`: Claude Code sees the line that has the operator.
-pub(super) fn read(text: &str, of_powershell: bool) -> Vec<Pattern> {
-    let commands = commands_in(&expand(text));
+/// `None` when nobody can say where a command in it ends.
+pub(super) fn read(text: &str, of_powershell: bool) -> Option<Vec<Pattern>> {
+    let commands = commands_in(&expand(&hide_quoted(text, of_powershell)?));
     let alone = commands.len() == 1;
-    let commands = commands.iter();
-    commands
-        .map(|command| Pattern::new(command, alone, of_powershell))
-        .collect()
+    let commands = commands.iter().map(|command| {
+        let shown = |c| OPERATORS.iter().find(|(_, hidden)| *hidden == c);
+        let command = command.chars().map(|c| shown(c).map_or(c, |(c, _)| *c));
+        Pattern::new(&command.collect::<String>(), alone, of_powershell)
+    });
+    Some(commands.collect())
+}
+
+/// `text` with other letters for the operators between quotes: those don't end a command. `None` when
+/// there is one behind a quote that never closes.
+fn hide_quoted(text: &str, of_powershell: bool) -> Option<String> {
+    let escape = if of_powershell { '`' } else { '\\' };
+    let mut out = String::new();
+    let (mut open, mut hidden) = (None, false);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            _ if c == escape && open != Some('\'') => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '"' | '\'' if open == Some(c) => open = None,
+            '"' | '\'' if open.is_none() => (open, hidden) = (Some(c), false),
+            _ => {}
+        }
+        let operator = OPERATORS.iter().find(|(operator, _)| *operator == c);
+        out.push(match (open, operator) {
+            (Some(_), Some((_, other))) => {
+                hidden = true;
+                *other
+            }
+            (Some(_), None) if c == '\n' => ' ',
+            _ => c,
+        });
+    }
+    (open.is_none() || !hidden).then_some(out)
 }
 
 impl Pattern {
@@ -394,7 +437,8 @@ mod tests {
 
     fn about(rule: &str, command: &str) -> bool {
         let forms = [command.to_string()];
-        read(rule, false).iter().any(|p| p.is_about(&forms))
+        let patterns = read(rule, false).unwrap();
+        patterns.iter().any(|p| p.is_about(&forms))
     }
 
     #[test]
@@ -476,7 +520,7 @@ mod tests {
             assert_eq!(commands_in(rule), commands, "{rule}");
         }
         for rule in ["*", ":*", "*;*", "> /dev/sda*", "$(*", "", " & *"] {
-            assert!(read(rule, true).is_empty(), "{rule}");
+            assert!(read(rule, true).unwrap().is_empty(), "{rule}");
         }
     }
 
@@ -484,7 +528,8 @@ mod tests {
     fn powershell_has_more_names_for_a_command() {
         let about = |rule: &str, command: &str| {
             let forms = [command.to_string()];
-            read(rule, true).iter().any(|p| p.is_about(&forms))
+            let patterns = read(rule, true).unwrap();
+            patterns.iter().any(|p| p.is_about(&forms))
         };
         assert!(about("Remove-Item *", "rm -rf x"));
         assert!(about("rmdir *", "Remove-Item x"));

@@ -634,8 +634,6 @@ fn what_the_shell_changes_first_still_counts() {
         ("Bash(tool packag?.json)", "preci -- tool packag?.json"),
         ("Bash(tool \\*)", "preci -- tool \\*"),
         ("Bash(tool $'a')", "preci -- tool $'a'"),
-        ("Bash(tool -rf /*)", "preci -- tool -rf /tmp/zz"),
-        ("Bash(/usr/bin/env *)", "preci -- /usr/bin/env tool x"),
     ];
     if cfg!(windows) {
         cases.push(("Bash(tool -rf /*)", "preci -- tool -rf /c/Users/zz"));
@@ -651,10 +649,13 @@ fn what_the_shell_changes_first_still_counts() {
             false => Err(format!("{rule} names a line that it doesn't stop: {said}")),
         }
     });
-    // Here the rule still fits what the shell made of it.
+    // Here the rule still fits what the shell made of it. The last two only outside of Windows, where
+    // Git Bash rewrites them.
     let same = [
         ("Bash(tool ./*)", "preci -- tool ./*"),
         ("Bash(tool 'a  b')", "preci -- tool 'a  b'"),
+        ("Bash(tool -rf /*)", "preci -- tool -rf /tmp/zz"),
+        ("Bash(/usr/bin/env *)", "preci -- /usr/bin/env tool x"),
     ];
     each(&same, |desk, (rule, text)| stops(desk, Bash, rule, text));
     // Safety rules of this kind are common, and stay about what they say.
@@ -736,6 +737,53 @@ fn a_rule_about_an_operator_is_not_about_every_command() {
     each(&rules, |desk, rule| {
         lets(desk, Bash, rule, "preci -- npm test")
     });
+}
+
+/// Between quotes or behind a backslash it is a letter like any other.
+#[test]
+fn a_quoted_operator_does_not_end_a_command() {
+    let shell = if cfg!(windows) { PowerShell } else { Bash };
+    let cases = [
+        (Bash, r#"Bash(tool "a|b" *)"#, r#"preci -- tool "a|b" x"#),
+        (
+            Bash,
+            r#"Bash(curl -d "a=1&b=2" *)"#,
+            r#"preci -- curl -d "a=1&b=2" http://h"#,
+        ),
+        (shell, "PowerShell(tool 'a|b' *)", "preci -- tool 'a|b' x"),
+        (
+            Bash,
+            r#"Bash(psql -c "DROP TABLE x; COMMIT")"#,
+            r#"preci -- psql -c "DROP TABLE x; COMMIT""#,
+        ),
+        (Bash, r"Bash(tool a\|b *)", r"preci -- tool a\|b x"),
+        (
+            Bash,
+            r#"Bash(tool "a > b" *)"#,
+            r#"preci -- tool "a > b" x"#,
+        ),
+        (
+            Bash,
+            r#"Bash(tool "a\"|b" *)"#,
+            r#"preci -- tool "a\"|b" x"#,
+        ),
+        // It can close in what the `*` stands for.
+        (Bash, r#"Bash(tool -m "*)"#, r#"preci -- tool -m "x""#),
+        // Nobody can say where this one ends.
+        (Bash, r#"Bash(tool "a | b)"#, "preci -- npm test"),
+    ];
+    each(&cases, |desk, (shell, rule, text)| {
+        for tool in ["curl", "psql"] {
+            desk.tool(tool);
+        }
+        stops(desk, *shell, rule, text)
+    });
+    let free = [
+        (r#"Bash(tool "a|b" *)"#, "preci -- tool c"),
+        (r#"Bash(tool "a|b" | sh)"#, "preci -- npm test"),
+        (r#"Bash(tool -m "*)"#, "preci -- npm test"),
+    ];
+    each(&free, |desk, (rule, text)| lets(desk, Bash, rule, text));
 }
 
 /// As in the docs of Claude Code: `Bash(ls *)` isn't about `lsof`.
