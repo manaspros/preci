@@ -588,7 +588,14 @@ pub fn built_server() -> PathBuf {
 /// Works from any crate's tests: the path comes from cargo's artifact output, not from guessing
 /// the target layout.
 pub fn fake_tool_path() -> PathBuf {
-    cargo_bin("preci-fake-tool", "preci-fake-tool", None)
+    tool_path("preci-fake-tool", "preci-fake-tool")
+}
+
+/// The binary `bin` of `package`, which stands in for a tool in tests. With cargo-nextest it is built
+/// once in a run: cargo puts the file there anew on macOS with each build, also when nothing changed,
+/// and a test that starts it at that moment finds none.
+pub fn tool_path(package: &str, bin: &str) -> PathBuf {
+    cargo_bin(package, bin, None)
 }
 
 #[cfg(test)]

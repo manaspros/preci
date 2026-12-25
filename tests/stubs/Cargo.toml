@@ -12,6 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
+preci-testkit.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["net"] }
 ureq.workspace = true
