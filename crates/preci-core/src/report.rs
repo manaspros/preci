@@ -470,9 +470,22 @@ pub struct RunReport {
     /// could not tell. Nothing takes such a run for one of a commit or of the files as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    /// The same at the end of the run, when the checks wrote files that git doesn't ignore.
+    /// What was not committed when the run started. `None` in reports saved before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_changes: Option<OpenChanges>,
+    /// The same as `tree` at the end of the run, when the checks wrote files that git doesn't ignore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_after: Option<String>,
+}
+
+/// How the files that a run started with differ from its commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenChanges {
+    /// A file of the commit was edited or deleted, also one that git was told not to look at. A file
+    /// that a sparse checkout leaves out is neither.
+    pub edited: bool,
+    /// There were files that the commit doesn't have and git doesn't ignore.
+    pub added: bool,
 }
 
 /// `1 check`, `2 checks`: a count with its noun in the right form.

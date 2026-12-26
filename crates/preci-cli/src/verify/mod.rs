@@ -253,9 +253,11 @@ struct Envs {
 
 impl Envs {
     fn here(repo: &Repo, config: &Config) -> Result<Envs> {
-        let (pass, waiting) = passed_names(repo, config);
+        let branch = repo.default_branch().ok().flatten();
+        let (pass, waiting) = passed_names(repo, config, branch.as_deref());
         let mut env = CleanEnv::of_this_process(&OwnFolders::of_all(&[Some(repo)])?, &pass);
         env.waiting = waiting;
+        env.no_default = branch.is_none();
         Ok(Envs {
             checks: env.checks.clone(),
             setup: env.setup.clone(),
@@ -376,6 +378,7 @@ pub(crate) async fn run_clean(
     if nothing_failed(&outcome.report) {
         tree.keep();
     }
+    tree.drop_old();
     Ok(outcome)
 }
 
@@ -421,6 +424,10 @@ pub(crate) fn missed(
     let first = names.first()?;
     // A reader may cut the line, so what to do is short and comes last.
     let what = match names.iter().find(|name| !env.waiting.contains(*name)) {
+        _ if env.no_default => {
+            "`pass_env` needs one, and preci finds no default branch: no origin/HEAD, main or master"
+                .to_string()
+        }
         Some(name) => format!("If it needs one, put `pass_env: [{name}]` on the default branch"),
         None => format!("`pass_env` has {first} on the default branch, but not in this run"),
     };
@@ -433,9 +440,12 @@ pub(crate) fn missed(
 /// The names in `pass_env` that count, and those that wait. Only names on the default branch count, so
 /// that no branch can ask for a secret of whoever runs it. `config` is what this run was admitted
 /// with: a name that isn't in there waits for a person, or for this branch to be up to date.
-fn passed_names(repo: &Repo, config: &Config) -> (Vec<String>, BTreeSet<String>) {
-    let branch = repo.default_branch().ok().flatten();
-    let text = branch.and_then(|branch| repo.show(&branch, ".preci.yml").ok().flatten());
+fn passed_names(
+    repo: &Repo,
+    config: &Config,
+    branch: Option<&str>,
+) -> (Vec<String>, BTreeSet<String>) {
+    let text = branch.and_then(|branch| repo.show(branch, ".preci.yml").ok().flatten());
     let there = text.and_then(|text| preci_core::config::parse_config(&text).ok());
     let there = there.map_or_else(Vec::new, |config| config.pass_env);
     let (count, wait) = there
@@ -572,6 +582,7 @@ async fn run_on_copy(
         if nothing_failed(&outcome.report) {
             tree.keep();
         }
+        tree.drop_old();
         predicate.tree = worktree::tree_of(worktree::git(&tree.dir), commit)?;
         let result = result_of(&outcome.report, &checks, &may_skip);
         (outcome, result)
@@ -984,6 +995,7 @@ fn setup_failed(
         worktree: None,
         // Signoff looks for the newest run of the files, and must not find an older pass.
         tree: repo.tree_of(commit).ok().flatten(),
+        open_changes: None,
         tree_after: None,
         clean: true,
         base_pushed: false,

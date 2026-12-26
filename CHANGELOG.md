@@ -14,6 +14,12 @@
 - Changed: checks in `preci verify` and on build hosts run with `CI=true`.
 - When there is no test count of the base to compare with, `preci run` and `preci explain` say so. With `guard: block` a push
   says it too, and goes ahead.
+- Fixed: the test guard could be passed by running the same branch twice. preci 0.1.0 found fewer tests in the first run, and
+  not in the second one, which took the result from the cache: with `guard: block` the push then went through, and with
+  `guard: warn` the warning was gone. A run on `main` with deleted tests that were not committed was passed the same way.
+- Fixed: one check whose tests preci can't count, here or on the base branch, turned off the comparison for all other
+  checks. So did `preci run --only <check>` on the base branch. Checks that were not compared are named now.
+- When fewer tests come from a cached check, the message names `preci run --fresh`, which counts them again.
 - Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
   in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
 - Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed

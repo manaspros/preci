@@ -4,7 +4,7 @@ use std::process::Command;
 use preci_core::config::{CheckDef, parse_config};
 use preci_core::git::Changed;
 use preci_core::paths::PreciPaths;
-use preci_runner::cache::{PassCache, affected, input_hash};
+use preci_runner::cache::{Counted, PassCache, affected, input_hash};
 use preci_testkit::fixture;
 
 fn check(yaml_paths: &str) -> CheckDef {
@@ -79,7 +79,7 @@ fn cache_hit_after_pass() {
     let cache = PassCache::open(&paths);
     let h = input_hash(&fx.repo, &c, &no_env()).unwrap();
     assert!(!cache.hit("t", &h));
-    cache.record_pass("t", &h);
+    cache.record_pass("t", &h, &Counted::default());
     assert!(cache.hit("t", &h));
     assert!(!cache.hit("other", &h));
     // Survives reopening.
@@ -103,7 +103,7 @@ fn cache_shared_across_worktrees() {
     let c = check("");
 
     let h_main = input_hash(&fx.repo, &c, &no_env()).unwrap();
-    PassCache::open(&PreciPaths::for_repo(&fx.repo)).record_pass("t", &h_main);
+    PassCache::open(&PreciPaths::for_repo(&fx.repo)).record_pass("t", &h_main, &Counted::default());
 
     let h_wt = input_hash(&wt_repo, &c, &no_env()).unwrap();
     assert_eq!(h_main, h_wt);
