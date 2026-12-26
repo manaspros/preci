@@ -8,6 +8,8 @@
 //! a cancelled run leaves nothing behind: `KillOnDrop` alone only signals the leader on Unix.
 //! The outcome of a check is decided by the leader's exit, on every OS (see [`Tree::wait`]).
 
+#[cfg(unix)]
+use crate::own;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
@@ -203,6 +205,15 @@ fn start_tree(
     let limited = share.inside.is_some()
         && crate::win32::priority_is_limited()
             .unwrap_or_else(|| std::env::var_os(crate::budget::INSIDE).is_some());
+    // What tells the check's processes apart from all others, also once they have left its group.
+    #[cfg(unix)]
+    let mark = own::new_mark();
+    #[cfg(unix)]
+    {
+        let around = std::env::var(own::TREE).unwrap_or_default();
+        wrap.command_mut()
+            .env(own::TREE, own::value_of_tree(&around, &mark));
+    }
     #[cfg(unix)]
     match group {
         Group::Own => wrap.wrap(process_wrap::tokio::ProcessGroup::leader()),
@@ -219,15 +230,20 @@ fn start_tree(
         crate::win32::hold_low(job.job_handle(), limited);
     }
     #[cfg(unix)]
-    let guard = child.id().and_then(|group| {
+    let own = child.id().map(|group| own::Own { group, mark });
+    #[cfg(unix)]
+    let guard = own.as_ref().and_then(|own| {
         if share.inside.is_some() {
-            lower_priority(group);
+            lower_priority(own.group);
         }
-        OrphanGuard::start(group)
+        OrphanGuard::start(own)
     });
     Ok(Tree {
         child,
         settled: false,
+        #[cfg(unix)]
+        own,
+        ended: Vec::new(),
         #[cfg(unix)]
         _guard: guard,
     })
@@ -288,11 +304,8 @@ fn lower_priority(group: u32) {
     }
 }
 
-/// Kills the process group of a check when preci is killed and can't do it itself. On Windows the
-/// job object does that.
-///
-/// It is a shell that reads from a pipe which only preci holds: a line means that all is well, and
-/// the end of the pipe that preci is gone.
+/// Kills the processes of a check when preci is killed and can't do it itself, also with Ctrl+C.
+/// On Windows the job object does that. It is a shell that runs [`own::GUARD`].
 #[cfg(unix)]
 struct OrphanGuard {
     shell: std::process::Child,
@@ -300,12 +313,12 @@ struct OrphanGuard {
 
 #[cfg(unix)]
 impl OrphanGuard {
-    fn start(group: u32) -> Option<OrphanGuard> {
+    fn start(own: &own::Own) -> Option<OrphanGuard> {
         use std::os::unix::process::CommandExt;
         let mut cmd = preci_core::proc::command("/bin/sh");
-        // Without `--` before the group: the `kill` of dash takes it for a process.
-        cmd.args(["-c", "read -r line || kill -9 \"-$1\"", "preci-guard"])
-            .arg(group.to_string())
+        cmd.args(["-c", own::GUARD, "preci-guard"])
+            .arg(own.group.to_string())
+            .arg(&own.mark)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -331,6 +344,10 @@ pub(crate) struct Tree {
     child: Box<dyn ChildWrapper>,
     /// Set once the tree has been killed on purpose; then `Drop` has nothing to do.
     settled: bool,
+    #[cfg(unix)]
+    own: Option<own::Own>,
+    /// What a stop has to say in the check's log.
+    ended: Vec<String>,
     #[cfg(unix)]
     _guard: Option<OrphanGuard>,
 }
@@ -369,7 +386,7 @@ impl Tree {
                 .map_or(Meter::Nothing, |job| Meter::Job(job.job_handle().clone()))
         }
         #[cfg(unix)]
-        self.child.id().map_or(Meter::Nothing, Meter::Group)
+        self.own.clone().map_or(Meter::Nothing, Meter::Group)
     }
 
     /// Wait for the leader to exit, killing the tree after `limit`.
@@ -414,17 +431,37 @@ impl Tree {
         self.settled = true;
     }
 
-    /// Kill whatever is left of the tree (best effort) and mark it settled.
+    /// Stop the check: kill all of its processes (best effort) and mark it settled.
     pub fn kill(&mut self) {
+        #[cfg(unix)]
+        if !self.settled
+            && let Some(own) = &self.own
+        {
+            self.ended.extend(own::end(own));
+        }
         let _ = self.child.start_kill();
         self.settled = true;
+    }
+
+    /// What the stop of the check ended beyond its group.
+    pub fn ended(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ended)
+    }
+
+    /// The check has ended by itself: end what it left in its group, or on Windows in its job. On
+    /// Linux and macOS, what it put outside of the group, such as the daemon of a build tool, lives on.
+    pub fn clear(&mut self) {
+        if !self.settled {
+            let _ = self.child.start_kill();
+            self.settled = true;
+        }
     }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
         if !self.settled {
-            let _ = self.child.start_kill();
+            self.kill();
         }
     }
 }

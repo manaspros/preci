@@ -19,6 +19,9 @@ pub struct CiOnlyArgs {
     /// Run it on this computer again.
     #[arg(long)]
     pub undo: bool,
+    /// Change nothing: it stays here, and preci doesn't offer to leave it to hosted CI again.
+    #[arg(long, conflicts_with = "undo")]
+    pub keep: bool,
 }
 
 pub fn ci_only(args: CiOnlyArgs) -> i32 {
@@ -50,6 +53,16 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
     let Some(def) = config.checks.get(name) else {
         return Err(unknown(&repo, name, &config));
     };
+    if args.keep && def.r#where == Where::Remote {
+        return Ok(format!(
+            "`{name}` is left to hosted CI already, so nothing changed. To run it here again, run `preci ci-only {name} --undo`."
+        ));
+    }
+    if args.keep {
+        return crate::heavy::keep(&repo, name)
+            .map(|()| format!("✓ `{name}` stays on this computer, and preci won't offer to leave it to hosted CI."))
+            .map_err(|e| format!("could not save that ({e}). Run `preci doctor`."));
+    }
     let wanted = match args.undo {
         true => Where::Local,
         false => Where::Remote,
@@ -76,6 +89,10 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
             "could not write {CONFIG} ({e}). Check that you can write to this folder, then run the command again."
         )
     })?;
+    // Taking it back is a no to the offer, too.
+    if args.undo {
+        let _ = crate::heavy::keep(&repo, name);
+    }
     let mut said = match args.undo {
         true => format!("✓ `{name}` runs on this computer again."),
         false => format!("✓ `{name}` is left to hosted CI. A push no longer waits for it."),
@@ -88,9 +105,13 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
     } else {
         said.push_str(&format!(" Commit {CONFIG} to share it."));
     }
-    if !args.undo && !has_workflow(&repo.root) {
+    if !args.undo && !crate::heavy::hosted(&repo, def) {
+        let workflow = match has_workflow(&repo.root) {
+            true => "preci found no step in a workflow that is sure to run it on each change.",
+            false => "This repo has no GitHub workflow.",
+        };
         said.push_str(&format!(
-            "\nThis repo has no GitHub workflow. If no other CI runs `{name}`, nothing does now. To take it back, run `preci ci-only {name} --undo`."
+            "\n{workflow} If no other CI runs `{name}`, nothing does now. To take it back, run `preci ci-only {name} --undo`."
         ));
     }
     Ok(said)

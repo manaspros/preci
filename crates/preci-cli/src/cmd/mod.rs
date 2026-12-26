@@ -13,6 +13,7 @@ pub mod approve;
 pub mod ci;
 pub mod ci_only;
 pub mod clean;
+pub mod cores;
 pub mod digest;
 pub mod doctor;
 pub mod explain;
@@ -103,6 +104,8 @@ pub enum Commands {
     Init(init::InitArgs),
     /// Choose what preci sets up (the same as running `preci` with no command).
     Setup(setup::SetupArgs),
+    /// Limit the cores that checks may use on this computer.
+    Cores(cores::CoresArgs),
     /// Check the install and fix what is wrong.
     Doctor(doctor::DoctorArgs),
     /// Add a part of preci: a coding agent, a git hook, shared checks and more.
@@ -184,6 +187,7 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Logout => login::logout(),
         Commands::Verify(args) => verify::verify(args),
         Commands::Clean => clean::clean(),
+        Commands::Cores(args) => cores::cores(args),
         Commands::Propose(args) => propose::propose(args),
         Commands::Policy(args) => policy::policy(args),
         Commands::Host(args) => host::host(args),
@@ -210,13 +214,92 @@ pub(crate) fn open_repo() -> anyhow::Result<Option<Repo>> {
 }
 
 pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    // A thread for each core of a large host is more than a sandbox with a limit on processes
+    // gives, and preci mostly waits.
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(preci_runner::machine::cores().min(8))
         .enable_all()
         .build()
         .expect("the tokio runtime starts")
 }
 
+/// A sandbox that allows no more threads makes Rust panic, in words that say little to a person.
+pub fn say_when_threads_run_out() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Which thread, where and why stays. A panic of a thread beside the main one does not end
+        // preci.
+        before(info);
+        let payload = info.payload();
+        let text = payload.downcast_ref::<String>().map(String::as_str);
+        let text = text.or_else(|| payload.downcast_ref::<&str>().copied());
+        let ends = std::thread::current().name() == Some("main");
+        if let Some(say) = no_threads(text, ends) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{say}");
+        }
+    }));
+}
+
+fn no_threads(panic: Option<&str>, ends_preci: bool) -> Option<String> {
+    let text = panic?;
+    let refused = text.contains("WouldBlock") || text.contains("Resource temporarily unavailable");
+    let so = if ends_preci {
+        ", so there is no result"
+    } else {
+        ""
+    };
+    (refused && text.contains("thread")).then(|| {
+        format!(
+            "preci: the system refused to start another thread{so}. Raise the limit on processes \
+             of this sandbox (`docker run --pids-limit`, `ulimit -u`), then run the same command \
+             again"
+        )
+    })
+}
+
 /// What went wrong, and `preci doctor` as the next step when the text has none.
 pub(crate) fn with_doctor(e: &anyhow::Error) -> String {
     preci_core::git::with_next_step(&format!("{e:#}"), "Run `preci doctor`.")
+}
+
+#[cfg(test)]
+mod no_threads_tests {
+    use super::no_threads;
+
+    /// What std and tokio say at a limit on processes, and nothing else.
+    #[test]
+    fn a_panic_for_lack_of_threads_reads_as_one_sentence() {
+        for text in [
+            "failed to spawn thread: Os { code: 11, kind: WouldBlock, message: \"Resource temporarily unavailable\" }",
+            "OS can't spawn worker thread: Resource temporarily unavailable (os error 11)",
+        ] {
+            let said = no_threads(Some(text), true).unwrap();
+            assert!(
+                said.contains("no result") && said.contains("then run"),
+                "{said}"
+            );
+            // preci goes on, and may well have a result.
+            let said = no_threads(Some(text), false).unwrap();
+            assert!(!said.contains("no result"), "{said}");
+        }
+        assert_eq!(no_threads(Some("index out of bounds"), true), None);
+        assert_eq!(no_threads(None, true), None);
+    }
+
+    /// The panic itself, with its place, is still printed.
+    #[test]
+    fn the_first_hook_still_hears_a_panic() {
+        static HEARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        const TEXT: &str = "failed to spawn thread: WouldBlock";
+        std::panic::set_hook(Box::new(|info| {
+            if info.payload_as_str() == Some(TEXT) {
+                HEARD.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        super::say_when_threads_run_out();
+        assert!(std::thread::spawn(|| panic!("{}", TEXT)).join().is_err());
+        drop(std::panic::take_hook());
+        assert!(HEARD.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }

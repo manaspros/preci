@@ -110,6 +110,7 @@ fn report(checks: Vec<CheckResult>) -> RunReport {
         own_notes: Vec::new(),
         tests_not_compared: None,
         base_pushed: false,
+        hosted: Vec::new(),
     }
 }
 
@@ -246,4 +247,20 @@ fn the_next_step_never_repairs_what_is_old() {
     assert!(!said.contains("next: preci fix  "), "{said}");
     let human = render_human(&report(vec![old("lint")]), false);
     assert!(!human.contains("next: preci fix"), "{human}");
+}
+
+#[test]
+fn the_slowest_is_offered_to_hosted_ci_only_where_a_workflow_is_known_to_run_it() {
+    let mut cut = unfinished("e2e");
+    cut.duration_ms = 1_800_000;
+    let mut r = report(vec![cut]);
+    let text = render_agent(&r);
+    assert!(text.contains("Slowest: e2e (30 min)"), "{text}");
+    assert!(!text.contains("ci-only"), "{text}");
+    r.hosted = vec!["e2e".into()];
+    let text = render_agent(&r);
+    assert!(
+        text.contains("Left to hosted CI it counts as hosted minutes: `preci ci-only e2e`. If you are an agent, ask the user first."),
+        "{text}"
+    );
 }

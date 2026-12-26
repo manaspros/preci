@@ -2588,6 +2588,9 @@ dependencies = [
 [[package]]
 name = "preci-fake-tool"
 version = "0.1.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "preci-flaky"
@@ -2664,6 +2667,7 @@ dependencies = [
  "globset",
  "hex",
  "indexmap 2.15.0",
+ "libc",
  "memory-stats",
  "num_cpus",
  "os_pipe",

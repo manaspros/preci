@@ -1416,6 +1416,7 @@ impl Ctx<'_> {
             commit: self.head.clone(),
             base: self.base_display(),
             base_pushed,
+            hosted: crate::heavy::hosted_unfinished(self.repo, &checks),
             started_at,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             checks_notes: {
@@ -3121,6 +3122,7 @@ mod tests {
             own_notes: Vec::new(),
             tests_not_compared: None,
             base_pushed: false,
+            hosted: Vec::new(),
         }
     }
 

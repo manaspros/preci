@@ -410,6 +410,29 @@ fn others_note(names: &[String]) -> Option<String> {
 
 struct CliBackend;
 
+/// The result that the offer to leave a check to hosted CI is about, kept until all else that the
+/// answer says is there: the repo, the report, and whether an agent reads it.
+static OFFER: std::sync::Mutex<Option<(Repo, RunReport, bool)>> = std::sync::Mutex::new(None);
+
+pub(super) fn offer_later(repo: &Repo, report: &RunReport, agent: bool) {
+    let mut offer = OFFER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *offer = Some((repo.clone(), report.clone(), agent));
+}
+
+/// `text` with the line under it, where there is one and room for it.
+pub(super) fn with_offer(text: String) -> String {
+    let offer = OFFER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match offer {
+        Some((repo, report, agent)) => crate::heavy::under(&repo, &report, agent, text),
+        None => text,
+    }
+}
+
 /// What the checks of a push ran on.
 enum Checked {
     WorkingCopy(crate::pipeline::RunOutcome),
@@ -418,6 +441,10 @@ enum Checked {
 }
 
 impl HookBackend for CliBackend {
+    fn under(&self, text: String) -> String {
+        with_offer(text)
+    }
+
     fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Applies>, BackendError> {
         let Some(repo) = repo_to_check(cwd)? else {
             return Ok(None);
@@ -896,6 +923,7 @@ impl CliBackend {
                     warned: worth_a_word(&o.report),
                     digest: digest_for_push(&o.report, out, &o.notes),
                 };
+                offer_later(&repo, &o.report, out == OutputMode::Agent);
                 // Without a word to say, a green run stays silent.
                 if summary.warned || summary.exit_code != 0 {
                     crate::main_branch::shown(&repo, &summary.digest);
@@ -931,10 +959,12 @@ impl CliBackend {
                     digest.push_str(line);
                     digest.push('\n');
                 }
+                let warned = worth_a_word(&o.report) || !remarks.is_empty();
+                offer_later(&repo, &o.report, out == OutputMode::Agent);
                 Ok(RunSummary {
                     exit_code: o.exit_code,
                     unchecked: o.report.lets_push_through(),
-                    warned: worth_a_word(&o.report) || !remarks.is_empty(),
+                    warned,
                     digest,
                 })
             }

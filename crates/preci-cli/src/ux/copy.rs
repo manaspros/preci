@@ -18,6 +18,9 @@ pub const MORE: &str =
 /// The question `preci init` asks before it writes `.preci.yml`.
 pub const SAVE_QUESTION: &str = "Save as .preci.yml? (you can edit it later)";
 
+/// Asked by `preci init` about checks that are likely heavy.
+pub const HEAVY_QUESTION: &str = "Leave any of these to hosted CI? There they count as hosted minutes and no longer run before a push (Space to tick, Enter to go on)";
+
 /// The last question of `preci init`.
 pub const SHARED_QUESTION: &str = "Use shared checks from a repo? (owner/name, or Enter for none)";
 

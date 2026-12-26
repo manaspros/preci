@@ -219,6 +219,9 @@ pub struct Shortage {
 }
 
 impl Shortage {
+    /// In `why` of a check that no amount of this computer's memory is enough for.
+    pub const NEVER_FITS: &str = "with a larger one it did not fit either";
+
     /// `not enough memory`, as every view calls it.
     pub fn title(&self) -> &'static str {
         match (self.of, self.proven) {
@@ -442,6 +445,10 @@ pub struct RunReport {
     /// tests ran, and in reports saved before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests_not_compared: Option<String>,
+    /// The checks that did not finish in time and that a workflow surely runs, too. Only those can
+    /// be offered to hosted CI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted: Vec<String>,
     /// Tells apart the worktrees of a repo, by a hash of the folder. `None` when the checks ran on
     /// a clean copy of a commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]

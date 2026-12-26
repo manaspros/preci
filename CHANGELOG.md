@@ -27,6 +27,19 @@
   in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
 - Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed
   to open it, and gave a command that could not help.
+- A check that is long or short of memory here, and that a workflow of this repo runs too, gets one line that offers
+  `preci ci-only`. It is said once, again only for a much longer or shorter time than before, and `--keep` ends it.
+- `preci init` and the setup name checks that are likely heavy.
+- `preci cores half` limits the workers that preci asks the tools of all running checks for; a check that finds no
+  core free waits.
+- In a container or sandbox with little memory, preci measures all of a check on Linux and macOS, also what a package manager
+  starts in a group of its own. Checks on a computer with two cores are no longer twice as slow.
+- In a container too small for a larger heap, a Node.js check that ran out of its own is `not enough memory`, not a
+  failure of your code.
+- Where the system allows no more processes or threads, preci says so.
+- A check that is stopped on Linux and macOS also ends what runs in a process group or session of its own, such as
+  a script of pnpm. It leaves your own browser, editor or app that the check opened, and it names in the check's log
+  what else it ended.
 
 ## 0.1.0 (2026-12-26)
 

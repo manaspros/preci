@@ -27,7 +27,17 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 
 fn governor() -> Arc<Governor> {
     static ONE: OnceLock<Arc<Governor>> = OnceLock::new();
-    Arc::clone(ONE.get_or_init(|| Governor::new(folder().cloned())))
+    Arc::clone(ONE.get_or_init(|| {
+        let most = chosen_cores().map(|c| c.of(preci_runner::machine::cores()));
+        Governor::limited(None, folder().cloned(), most)
+    }))
+}
+
+/// What `preci cores` set on this computer. Read only by the `preci` program itself, as
+/// [`enable`] says.
+fn chosen_cores() -> Option<preci_agents::settings::Cores> {
+    folder()?;
+    preci_agents::settings::load_default().cores
 }
 
 /// True when a check of another preci started this one.
