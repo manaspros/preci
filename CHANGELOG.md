@@ -12,6 +12,8 @@
   your working copy, such as `node_modules/.bin` in the `PATH`. If a variable is missing, the run names it. Add it to
   `pass_env`.
 - Changed: checks in `preci verify` and on build hosts run with `CI=true`.
+- Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
+  in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
 - Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed
   to open it, and gave a command that could not help.
 

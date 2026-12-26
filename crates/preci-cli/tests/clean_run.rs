@@ -5,7 +5,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use preci_testkit::{FixtureRepo, fake_tool_path, fixture, preci_command, sandboxed};
+use preci_testkit::{
+    FixtureRepo, fake_tool_path, fixture, preci_command, sandboxed, write_program,
+};
 use serde_json::Value;
 
 fn quoted(path: &Path) -> String {
@@ -775,4 +777,81 @@ fn a_failed_setup_is_a_run_of_these_files() {
     let tree = fx.repo.tree_of(&head).unwrap().unwrap();
     assert_eq!(failed["tree"], tree.as_str(), "{failed}");
     assert_eq!(failed["clean"], true, "{failed}");
+}
+
+// Programs that a config names by a path.
+
+/// The name of a script `tool` for this system.
+const TOOL: &str = if cfg!(windows) { "tool.cmd" } else { "tool" };
+
+/// Writes a script to `dir` that leaves a file `ran.ignored` beside itself and ends with `code`.
+fn script(dir: &Path, code: i32) {
+    std::fs::create_dir_all(dir).unwrap();
+    let text = match cfg!(windows) {
+        true => format!("@echo x> \"%~dp0ran.ignored\"\r\n@exit /b {code}\r\n"),
+        false => format!("#!/bin/sh\necho x > \"$(dirname \"$0\")/ran.ignored\"\nexit {code}\n"),
+    };
+    write_program(dir.join(TOOL), &text);
+}
+
+/// Copies the script in `from` to `node_modules/.bin`, as an install does.
+const LINK: &str = r#"
+    const fs = require("fs");
+    const name = fs.readdirSync("from").find((f) => f.startsWith("tool"));
+    fs.mkdirSync("node_modules/.bin", { recursive: true });
+    fs.copyFileSync("from/" + name, "node_modules/.bin/" + name);
+    fs.chmodSync("node_modules/.bin/" + name, 0o755);
+"#;
+
+/// `setup` makes a tool and starts it by its path, and so does the check. The working copy has none,
+/// or another one of the same name.
+#[test]
+fn a_program_named_by_a_path_is_the_one_in_the_clean_copy() {
+    for (made, theirs) in [(0, None), (0, Some(1)), (1, Some(0))] {
+        let path = format!("[node_modules/.bin/{TOOL}]");
+        let again = if made == 0 { &*format!(", {path}") } else { "" };
+        let fx = repo(&format!(
+            "setup: [[node, link.js]{again}]\nchecks:\n  test: {{ run: {path} }}\n"
+        ));
+        fx.write("link.js", LINK);
+        script(&fx.dir.path().join("from"), made);
+        commit(&fx);
+        let own = fx.dir.path().join("node_modules").join(".bin");
+        if let Some(code) = theirs {
+            script(&own, code);
+        }
+        for args in [&["run", "--clean"][..], &["verify", "--no-submit"]] {
+            let out = preci(&fx, args).output().unwrap();
+            let said = text(&out);
+            assert_eq!(out.status.code(), Some(made), "{theirs:?} {args:?}: {said}");
+            assert!(
+                !own.join("ran.ignored").exists(),
+                "{theirs:?} {args:?}: {said}"
+            );
+        }
+    }
+}
+
+/// The folder that preci is started in says nothing about where the check runs.
+#[test]
+fn a_program_named_by_a_path_is_found_from_a_subfolder() {
+    let fx = repo(&format!(
+        "checks:\n  top: {{ run: [bin/{TOOL}] }}\n  web: {{ run: [./bin/{TOOL}], cwd: web }}\n"
+    ));
+    for (dir, code) in [
+        ("bin", 0),
+        ("web/bin", 0),
+        ("sub/bin", 1),
+        ("web/web/bin", 1),
+    ] {
+        script(&fx.dir.path().join(dir), code);
+    }
+    commit(&fx);
+    for from in ["", "sub", "web"] {
+        for args in [&["run", "--fresh"][..], &["run", "--clean", "--fresh"]] {
+            let mut cmd = preci(&fx, args);
+            let said = says(cmd.current_dir(fx.dir.path().join(from)), 0);
+            assert!(!said.contains("could not start"), "{from}: {said}");
+        }
+    }
 }
