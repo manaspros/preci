@@ -49,6 +49,7 @@ mod text;
 mod thrown;
 mod tsc;
 mod unittest;
+mod vitest;
 
 pub use ran::{RanTests, Seen, TestRun};
 
@@ -114,8 +115,13 @@ pub fn parse(input: &ParseInput) -> Parsed {
 pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
     let cx = Cx::new(input.check, input.kind, root);
     if let Some((format, body)) = input.report
-        && let Some(r) = parse_report(&cx, *format, body)
+        && let Some(mut r) = parse_report(&cx, *format, body)
     {
+        if *format == ReportFormat::Junit
+            && let Some(log) = log_text(input.log)
+        {
+            beside_report(&mut r, vitest::unhandled(&cx, &log));
+        }
         return Parsed {
             failures: r.failures,
             tests_run: r.tests_run,
@@ -125,8 +131,11 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
         };
     }
     if let Some(kind) = input.parser
-        && let Some(r) = parse_text(&cx, *kind, input.log)
+        && let Some(mut r) = parse_text(&cx, *kind, input.log)
     {
+        if let Some(log) = log_text(input.log) {
+            r.failures.splice(0..0, vitest::unhandled(&cx, &log));
+        }
         return Parsed {
             failures: r.failures,
             tests_run: r.tests_run,
@@ -141,6 +150,7 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
             let beside = crate::fallback::beside(input.check, input.kind, &log, &r.failures);
             r.failures.splice(0..0, beside);
         }
+        r.failures.splice(0..0, vitest::unhandled(&cx, &log));
         return Parsed {
             failures: r.failures,
             tests_run: None,
@@ -150,6 +160,23 @@ pub fn parse_in(input: &ParseInput, root: Option<&Path>) -> Parsed {
         };
     }
     Parsed::unreadable()
+}
+
+/// Puts `unhandled` first: it is the reason when no test failed. What a report says about the same
+/// errors goes.
+fn beside_report(report: &mut Report, unhandled: Vec<Failure>) {
+    if unhandled.is_empty() {
+        return;
+    }
+    let same = |id: &str| id.starts_with(vitest::SUITE);
+    report
+        .failures
+        .retain(|f| !f.test_id.as_deref().is_some_and(same));
+    let all = report.tests.len();
+    report.tests.retain(|t| t.suite != vitest::SUITE);
+    let gone = u32::try_from(all - report.tests.len()).unwrap_or(u32::MAX);
+    report.tests_run = report.tests_run.map(|n| n.saturating_sub(gone));
+    report.failures.splice(0..0, unhandled);
 }
 
 /// The end of a log as the text parsers read it: without colours, and of a line that a progress
@@ -468,6 +495,9 @@ pub fn inject_reporter(argv: &[String]) -> Option<(Vec<String>, ReportSpec)> {
             let path = out("vitest-junit.xml");
             (
                 vec![
+                    // Named too, or junit takes the place of what vitest itself says: it is the
+                    // only place for some errors. By name, so no `agent` reporter is picked.
+                    "--reporter=default".into(),
                     "--reporter=junit".into(),
                     format!("--outputFile={}", slashed(&path)),
                 ],

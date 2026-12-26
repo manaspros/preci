@@ -1,0 +1,59 @@
+
+[1m[46m RUN [49m[22m [36mv3.2.7 [39m[90m/w/shop[39m
+
+ [32m✓[39m ok.test.js [2m([22m[2m1 test[22m[2m)[22m[32m 3[2mms[22m[39m
+ [31m❯[39m math.test.js [2m([22m[2m1 test[22m[2m | [22m[31m1 failed[39m[2m)[22m[32m 10[2mms[22m[39m
+[31m   [31m×[31m adds numbers[39m[32m 9[2mms[22m[39m
+[31m     → expected 2 to be 3 // Object.is equality[39m
+ [32m✓[39m late.test.js [2m([22m[2m1 test[22m[2m)[22m[32m 58[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m math.test.js[2m > [22madds numbers
+[31m[1mAssertionError[22m: expected 2 to be 3 // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 3[39m
+[31m+ 2[39m
+
+[36m [2m❯[22m math.test.js:[2m2:17[22m[39m
+    [90m  1| [39m[34mtest[39m([32m'adds numbers'[39m[33m,[39m () [33m=>[39m {
+    [90m  2| [39m  [34mexpect[39m([34m1[39m [33m+[39m [34m1[39m)[33m.[39m[34mtoBe[39m([34m3[39m)[33m;[39m
+    [90m   | [39m                [31m^[39m
+    [90m  3| [39m})[33m;[39m
+    [90m  4| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯[39m[1m[41m Unhandled Errors [49m[22m[31m⎯⎯⎯⎯⎯⎯[39m
+[31m[1m
+Vitest caught 1 unhandled error during the test run.
+This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.[22m[39m
+
+[31m⎯⎯⎯⎯[39m[1m[41m Unhandled Rejection [49m[22m[31m⎯⎯⎯⎯⎯[39m
+[31m[1mTypeError[22m: boom is not defined[39m
+[36m [2m❯[22m Timeout._onTimeout late.test.js:[2m2:35[22m[39m
+    [90m  1| [39m[34mtest[39m([32m'passes'[39m[33m,[39m () [33m=>[39m {
+    [90m  2| [39m  setTimeout(() => Promise.reject(new TypeError('boom is not defined')…
+    [90m   | [39m                                  [31m^[39m
+    [90m  3| [39m  [35mreturn[39m [35mnew[39m [33mPromise[39m((r) [33m=>[39m [34msetTimeout[39m(r[33m,[39m [34m50[39m))[33m;[39m
+    [90m  4| [39m})[33m;[39m
+[90m [2m❯[22m listOnTimeout node:internal/timers:[2m594:17[22m[39m
+[90m [2m❯[22m processTimers node:internal/timers:[2m529:7[22m[39m
+
+[31mThis error originated in "[1mlate.test.js[22m" test file. It doesn't mean the error was thrown inside the file itself, but while it was running.[39m
+[31mThe latest test that might've caused the error is "[1mpasses[22m". It might mean one of the following:
+- The error was thrown, while Vitest was running this test.
+- If the error occurred after the test had been completed, this was the last documented test before it was thrown.[39m
+[31m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m2 passed[39m[22m[90m (3)[39m
+[2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m2 passed[39m[22m[90m (3)[39m
+[2m     Errors [22m [1m[31m1 error[39m[22m
+[2m   Start at [22m 06:31:12
+[2m   Duration [22m 557ms[2m (transform 39ms, setup 0ms, collect 24ms, tests 71ms, environment 1ms, prepare 524ms)[22m
+
+JUNIT report written to /w/shop/report.xml

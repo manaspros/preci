@@ -115,6 +115,30 @@ fn spec_passed(lines: &[&str]) -> Vec<TestRun> {
     tests
 }
 
+/// What node says about an error that came after the test which started it: a comment, and nothing
+/// under the result of the file.
+static LATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(?:Error|Warning): Test "(.*)" at (.+):(\d+):\d+ generated asynchronous activity after the test ended\. This activity created the error "(.*)" and would have"#,
+    )
+    .expect("valid regex")
+});
+
+/// The first such error of `file`, as [`whole_file`] takes it.
+fn late(cx: &Cx, lines: &[&str], file: &str) -> Option<(usize, Thrown)> {
+    lines.iter().enumerate().find_map(|(at, line)| {
+        // A comment in TAP, a note in the `spec` form.
+        let said = comment(line).or_else(|| line.strip_prefix("ℹ ").map(Cow::Borrowed))?;
+        let c = LATE.captures(&said)?;
+        let own = cx.path(&c[2]);
+        (own == file).then(|| {
+            let text = format!("{}, after the test \"{}\" ended", &c[4], &c[1]);
+            let place = c[3].parse().ok().map(|line| (own, line));
+            (at, Thrown { text, place })
+        })
+    })
+}
+
 /// All that node says about a file that fails as a whole. Why, stands in what the file printed.
 const WHOLE_FILE: &str = "test failed";
 
@@ -253,7 +277,8 @@ fn tap(cx: &Cx, lines: &[&str], tests: &mut Vec<TestRun>) -> Vec<preci_core::rep
         if yaml.get("exitCode").is_some() && yaml.get("error") == Some(WHOLE_FILE) {
             // The line with the file's name stands between the two.
             let named = at.checked_sub(1).filter(|&i| SUBTEST.is_match(lines[i]));
-            let error = ended_by(cx, lines, named.unwrap_or(at), comment);
+            let error = ended_by(cx, lines, named.unwrap_or(at), comment)
+                .or_else(|| late(cx, lines, &cx.path(&unescaped(own))));
             let (first, last) = (at as u64 + 1, end as u64 + 1);
             found.push(whole_file(cx, &unescaped(own), error, last, first));
             continue;
@@ -332,6 +357,11 @@ fn spec(cx: &Cx, lines: &[&str]) -> Vec<preci_core::report::Failure> {
                 ended_by(cx, lines, r, |line| Some(Cow::Borrowed(line))).map(|e| (r, e))
             });
             let (to, error) = error.map_or((last, None), |(r, e)| (r as u64 + 1, Some(e)));
+            // Said far above the list at the end, so the lines stay those of the list.
+            let error = error.or_else(|| {
+                let (_, thrown) = late(cx, lines, &cx.path(name))?;
+                Some((at, thrown))
+            });
             found.push(whole_file(cx, name, error, to, at as u64 + 1));
             continue;
         }

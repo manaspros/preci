@@ -1,0 +1,49 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90m/w/shop[39m
+
+[31m⎯⎯⎯⎯⎯⎯[39m[1m[41m Unhandled Errors [49m[22m[31m⎯⎯⎯⎯⎯⎯[39m
+[31m[1m
+Vitest caught 2 unhandled errors during the test run.
+This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯[39m[1m[41m Unhandled Error [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+[31m[1mError[22m: [vitest-pool]: Failed to start threads worker for test files /w/shop/env-a.test.js.[39m
+[90m [2m❯[22m ../../v5/node_modules/vitest/dist/chunks/index.6pLw0FLK.js:[2m6039:94[22m[39m
+[90m [2m❯[22m Pool.schedule ../../v5/node_modules/vitest/dist/chunks/index.6pLw0FLK.js:[2m6039:5[22m[39m
+
+[31m[1mCaused by: TypeError[22m: Cannot read properties of undefined (reading 'bind')[39m
+[90m [2m❯[22m eval ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1080:9[22m[39m
+[90m [2m❯[22m ESModulesEvaluator.runInlinedModule ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1080:186[22m[39m
+[90m [2m❯[22m ModuleRunner.directRequest ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1718:85[22m[39m
+[90m [2m❯[22m ModuleRunner.cachedRequest ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1618:73[22m[39m
+[90m [2m❯[22m ModuleRunner.import ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1527:69[22m[39m
+[90m [2m❯[22m loadEnvironment ../../v5/node_modules/vitest/dist/chunks/init.dGO4K2C0.js:[2m78:62[22m[39m
+[90m [2m❯[22m Object.setupBaseEnvironment [as setup] ../../v5/node_modules/vitest/dist/chunks/base.DCg6Jh4N.js:[2m178:34[22m[39m
+[90m [2m❯[22m MessagePort.onMessage ../../v5/node_modules/vitest/dist/chunks/init.dGO4K2C0.js:[2m297:23[22m[39m
+
+
+[31m⎯⎯⎯⎯⎯⎯[39m[1m[41m Unhandled Error [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+[31m[1mError[22m: [vitest-pool]: Failed to start threads worker for test files /w/shop/env-b.test.js.[39m
+[90m [2m❯[22m ../../v5/node_modules/vitest/dist/chunks/index.6pLw0FLK.js:[2m6039:94[22m[39m
+[90m [2m❯[22m Pool.schedule ../../v5/node_modules/vitest/dist/chunks/index.6pLw0FLK.js:[2m6039:5[22m[39m
+
+[31m[1mCaused by: TypeError[22m: Cannot read properties of undefined (reading 'bind')[39m
+[90m [2m❯[22m eval ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1080:9[22m[39m
+[90m [2m❯[22m ESModulesEvaluator.runInlinedModule ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1080:186[22m[39m
+[90m [2m❯[22m ModuleRunner.directRequest ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1718:85[22m[39m
+[90m [2m❯[22m ModuleRunner.cachedRequest ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1618:73[22m[39m
+[90m [2m❯[22m ModuleRunner.import ../../v5/node_modules/vite/dist/node/module-runner.js:[2m1527:69[22m[39m
+[90m [2m❯[22m loadEnvironment ../../v5/node_modules/vitest/dist/chunks/init.dGO4K2C0.js:[2m78:62[22m[39m
+[90m [2m❯[22m Object.setupBaseEnvironment [as setup] ../../v5/node_modules/vitest/dist/chunks/base.DCg6Jh4N.js:[2m178:34[22m[39m
+[90m [2m❯[22m MessagePort.onMessage ../../v5/node_modules/vitest/dist/chunks/init.dGO4K2C0.js:[2m297:23[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[39m
+
+
+[2m Test Files [22m [2mno tests[22m
+[2m      Tests [22m [2mno tests[22m
+[2m     Errors [22m [1m[31m2 errors[39m[22m
+[2m   Start at [22m 06:31:14
+[2m   Duration [22m 129ms
+
+JUNIT report written to /w/shop/report.xml

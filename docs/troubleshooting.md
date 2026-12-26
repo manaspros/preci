@@ -143,8 +143,8 @@ Only the first push was looked at. Run each `git push` on its own.
 
 A green push is silent in the git hook. If you doubt that anything ran:
 
-1. `preci run` says `no checks to run here` when preci has found none. The hook is silent then, too, and every push
-   goes ahead. [Add your checks](guides/checks.md).
+1. `preci status` lists the checks that preci found. When there are none, every push goes ahead, and the hook says that
+   nothing was checked. [Add your checks](guides/checks.md).
 2. `preci doctor` says whether a hook is installed here, and whether it can find preci.
 3. In **Codex**, open `/hooks` and trust preci's hooks. Codex doesn't run them before that.
 4. If you use husky, lefthook or `core.hooksPath`, add the line that `preci add git-hook` prints.

@@ -41,7 +41,8 @@ preci ✓ 1 check passed (run r_ea004a93, 4s)
 ```
 
 Does it say `no checks to run here`, or is one missing? `preci status` lists what it found. Then
-[add your checks](../guides/checks.md). Without a check every push goes ahead, and the hook says nothing.
+[add your checks](../guides/checks.md). Without a check every push goes ahead, and the
+hook says that nothing was checked.
 
 ## 3. Save them for everyone
 

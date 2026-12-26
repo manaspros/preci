@@ -68,6 +68,23 @@ No. Each worktree has its own runs, and the checks of all of them share [one mem
 that an agent starts by itself is covered with [`preci --` in front](concepts.md#your-own-commands), and in Claude Code
 `preci add memory` adds that to plain builds and tests.
 
+### How many CI runs fit on my laptop at once?
+
+There is no fixed number. Checks start while they fit in the memory that is left, and the rest wait in line. So more runs
+take longer, and one can always run. Measured with the lint, type check and unit tests of `vuejs/core`, each run in a
+worktree of its own:
+
+| Started at once | All done after | Least free memory |
+|---|---|---|
+| 1 | 33 s | 9.4 GB |
+| 2 | 52 s | 6.7 GB |
+| 4 | 2 min 21 s | 4.5 GB |
+| 8 | 3 min 53 s | 3.7 GB |
+
+That was one measurement each, on a Windows laptop with 16 cores and 31 GB, of which about 11 GB were free. No run
+failed. In one of the 8, a test of Vue that measures its own speed was too slow once and passed on the second try.
+`preci status` shows what runs and what waits, and [Memory](guides/memory.md) has the rules.
+
 ### Does it commit or change my files?
 
 Not by itself. Three parts do, when you turn them on and use them: `preci hosted` writes a condition into your
@@ -75,8 +92,9 @@ workflow files, `preci fix` repairs files, and `preci propose` opens a pull requ
 
 ### Why did my push go ahead although nothing was checked?
 
-preci never holds a push for its own mistakes, or when the computer had no memory left. It says so each time:
-[The push went ahead](troubleshooting.md#the-push-went-ahead-but-was-not-checked).
+The computer had no memory left, the repo has no check that runs here, or the checks took longer than 25 minutes. preci
+says so each time: [The push went ahead](troubleshooting.md#the-push-went-ahead-but-was-not-checked). When git can't answer
+or preci itself breaks, the push is held.
 
 ## Teams
 
