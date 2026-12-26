@@ -123,13 +123,68 @@ checks:
     depends_on: [build]
     paths: *rust
     timeout: 20m
-  # Its test files, more than 60 programs that start preci for real: too slow for every push.
-  test-cli:
+  # Its test files start preci for real: about two hours one after another on a busy laptop. So they
+  # are split by what they test, and a group runs when its test files or its own code change. A change
+  # to what all groups share (lib.rs, main.rs, cmd/mod.rs, Cargo.toml, the other crates, the test
+  # kit) starts only the groups that also name it: here test-cli-unit covers it, and ci.yml runs every
+  # test on a pull request. That is Linux and macOS; Windows is run there for a release, or by hand
+  # (gh workflow run ci.yml). xtask/tests/preci_yml.rs holds each test file to one group.
+  # `preci verify` and clean runs. The slowest: about 15 minutes.
+  test-cli-verify:
     kind: test
-    run: ["sh", "tests/run.sh", "--tests", "preci-cli"]
+    run: ["sh", "tests/run.sh", "--test", "clean_run", "--test", "verify", "preci-cli"]
     depends_on: [build]
-    paths: ["crates/preci-cli/tests/**", "tests/run.sh"]
-    timeout: 45m
+    paths: ["crates/preci-cli/tests/{clean_run,verify}.rs", "crates/preci-cli/src/verify/**", "crates/preci-cli/src/cmd/{verify,clean}.rs", "crates/preci-cli/tests/failing_git/**", "crates/preci-client/tests/support/**", "tests/run.sh"]
+    timeout: 40m
+  # Checks from the default branch and from a shared repo.
+  test-cli-sync:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "git_env", "--test", "main_sync", "--test", "propose", "--test", "shared", "--test", "starting", "--test", "stay_in_repo", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/{git_env,main_sync,propose,shared,starting,stay_in_repo}.rs", "crates/preci-cli/src/{main_branch,shared,resolve,repo_file,drift,given}.rs", "crates/preci-cli/src/cmd/propose.rs", "crates/preci-cli/src/pipeline/shared.rs", "tests/run.sh"]
+    timeout: 40m
+  # Hosted CI: `ci`, `ci-only`, `hosted`, signoff and the marks.
+  test-cli-hosted:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "ci", "--test", "ci_only", "--test", "ci_push", "--test", "hosted", "--test", "hosted_mark", "--test", "review_signoff", "--test", "signoff_marks", "--test", "signoff_wiring", "--test", "workflow_filter", "--test", "workflows", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/{ci,ci_only,ci_push,hosted,hosted_mark,review_signoff,signoff_marks,signoff_wiring,workflow_filter,workflows}.rs", "crates/preci-cli/src/{hosted_mark,ci_change}.rs", "crates/preci-cli/src/cmd/{ci,ci_only,hosted,signoff}.rs", "crates/preci-cli/src/cmd/{ci,hosted}/**", "crates/preci-cli/tests/failing_git/**", "tests/run.sh"]
+    timeout: 40m
+  # The org server, policies, evals approvals and build hosts.
+  test-cli-org:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "host", "--test", "org_config", "--test", "phase3_run", "--test", "policy", "--test", "review_f", "--test", "review_g", "--test", "review_g2", "--test", "review_g3", "--test", "review_g3_signed", "--test", "review_g_signed", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/{host,org_config,phase3_run,policy,review_f,review_g,review_g2,review_g3,review_g3_signed,review_g_signed}.rs", "crates/preci-cli/src/host/**", "crates/preci-cli/src/cmd/{host,login,policy,policy_workflows,policies,store,secrets}.rs", "crates/preci-cli/src/pipeline/{hosts,org_proxy}.rs", "crates/preci-cli/tests/{policy,review_e}/**", "crates/preci-client/tests/support/**", "tests/run.sh"]
+    timeout: 40m
+  # Setup, `add`, `remove`, `doctor` and what agents are set up with.
+  test-cli-setup:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "agent_setup", "--test", "any_agent", "--test", "claude_config_dir", "--test", "in_harness", "--test", "install_state", "--test", "mcp", "--test", "permission_rules", "--test", "setup", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/{agent_setup,any_agent,claude_config_dir,in_harness,install_state,mcp,permission_rules,setup}.rs", "crates/preci-cli/src/install_state.rs", "crates/preci-cli/src/cmd/{add,agent_setup,answering_hooks,doctor,in_harness,init,mcp,optional,rules,setup,status,wsl}.rs", "crates/preci-cli/tests/snapshots/**", "tests/run.sh"]
+    timeout: 40m
+  # Hooks, approvals, and runs that are stopped or go on in the background.
+  test-cli-hook:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "agent_approval", "--test", "approve", "--test", "detach", "--test", "githook", "--test", "hook", "--test", "memory_hook", "--test", "second_try", "--test", "stop", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/{agent_approval,approve,detach,githook,hook,memory_hook,second_try,stop}.rs", "crates/preci-cli/src/{agent_yes,approvals,background,trust,alive}.rs", "crates/preci-cli/src/cmd/{agent_approve,approve,hook,question,wait}.rs", "crates/preci-cli/src/cmd/hook/**", "crates/preci-client/tests/support/**", "tests/run.sh"]
+    timeout: 40m
+  # What a run says: failures old and new, the guard, `fix`, reports and evals.
+  test-cli-results:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "bad_config", "--test", "default_blocking", "--test", "evals", "--test", "false_greens", "--test", "final_fix", "--test", "fix", "--test", "hints", "--test", "honest_results", "--test", "last_set", "--test", "old_failures", "--test", "plain_words", "--test", "read", "--test", "review_ci_fix", "--test", "review_fix", "--test", "review_fix2", "--test", "unresolved_names", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/{bad_config,default_blocking,evals,false_greens,final_fix,fix,hints,honest_results,last_set,old_failures,plain_words,read,review_ci_fix,review_fix,review_fix2,unresolved_names}.rs", "crates/preci-cli/src/{output,hint}.rs", "crates/preci-cli/src/fix/**", "crates/preci-cli/src/evals/**", "crates/preci-cli/src/cmd/{digest,explain,fix,log,quarantine,search,words}.rs", "crates/preci-cli/src/pipeline/{evals,known_tool,on_base,passes,quarantine,tries}.rs", "crates/preci-cli/src/pipeline/known_tool/**", "crates/preci-cli/tests/{failing_git,known_tools,review_e}/**", "tests/run.sh"]
+    timeout: 40m
+  # `preci run` itself: what is selected, parts, time, memory and cores.
+  test-cli-run:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "cores", "--test", "cwd_paths", "--test", "earlier_runs", "--test", "fresh", "--test", "gone", "--test", "half_done", "--test", "heavy", "--test", "parts", "--test", "resources", "--test", "run", "--test", "run_all", "--test", "run_command", "--test", "stats", "--test", "test_home", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/{cores,cwd_paths,earlier_runs,fresh,gone,half_done,heavy,parts,resources,run,run_all,run_command,stats,test_home}.rs", "crates/preci-cli/src/{pipeline,select,resolve,parts,repo_parts,prep,heavy,machine,gone,probe}.rs", "crates/preci-cli/src/cmd/{cores,history,run,run_command,stats}.rs", "crates/preci-cli/src/pipeline/{condition,progress}.rs", "tests/run.sh"]
+    timeout: 40m
   # A repo, an agent and a push, from start to end.
   exit-tests:
     kind: test
@@ -148,7 +203,7 @@ checks:
       CARGO_TARGET_DIR=target/preci-testkit cargo run --locked -p xtask -- docs --check --check-commands
       sh tests/run.sh xtask
     depends_on: [build]
-    paths: ["docs/**", "README.md", "CONTRIBUTING.md", "SECURITY.md", "xtask/**", "crates/**", "examples/**", "schemas/**", "templates/**", "tests/stubs/**", "wizard/dist/**", "**/Cargo.toml", "Cargo.lock", "tests/run.sh"]
+    paths: [".preci.yml", "docs/**", "README.md", "CONTRIBUTING.md", "SECURITY.md", "xtask/**", "crates/**", "examples/**", "schemas/**", "templates/**", "tests/stubs/**", "wizard/dist/**", "**/Cargo.toml", "Cargo.lock", "tests/run.sh"]
     timeout: 30m
 triggers: [push]
 mode: block
