@@ -4,9 +4,6 @@
 
 One program, no account and no server. You need git 2.30 or newer.
 
-> The install commands below work from the first release on. Until then,
-> [build it from the source](#build-it-from-the-source).
-
 ## Install
 
 macOS and Linux:
