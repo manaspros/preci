@@ -61,7 +61,7 @@ impl Ctx<'_> {
                 && !self.opts.proves()
                 && let Some(hash) = hashes.get(name)
             {
-                cache.record_pass(name, hash);
+                cache.record_pass(name, hash, &entry.counted());
             }
             ran.push(entry);
         }

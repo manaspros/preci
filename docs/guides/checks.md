@@ -59,6 +59,12 @@ checks:
   again only for `test`.
 - `timeout` stops a check that hangs. Without one it is 30 minutes.
 
+A stop, by the time limit, for memory, with Ctrl+C or because nobody waits for the run any more, ends all that
+the check started, also a build daemon that the check started itself. One that was there before is not
+touched. On Linux and macOS a stop also leaves your own browser, editor or app that a check opened, and it can
+miss a process that left the check and hides where it came from, as redis does when it runs in the background.
+The check's log names what was ended outside of the check's process group.
+
 ## Run only when it matters
 
 ```yaml

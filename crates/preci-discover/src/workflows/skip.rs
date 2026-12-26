@@ -167,6 +167,8 @@ struct Check {
     github: bool,
     /// The first line, and a short hash of everything that the step says.
     says: String,
+    /// Which step of the job it is, from 0.
+    at: usize,
 }
 
 /// What happens to one job.
@@ -381,11 +383,12 @@ fn read_job(root: &Path, id: &str, job: &Job, workflow: &Workflow, raw: &Value) 
             }
         }
     }
-    for (step, raw) in all() {
+    for (at, (step, raw)) in all().enumerate() {
         match read_step(root, step, &raw["with"], &outer, &around) {
             Ok(check) => {
                 // What runs only after a failure is missed by nobody when the checks passed.
-                steps.extend(check.filter(|_| !only_after_a_failure(step)));
+                let check = check.filter(|_| !only_after_a_failure(step));
+                steps.extend(check.map(|check| Check { at, ..check }));
             }
             Err((acts, why)) => {
                 let named = step.run.as_deref().or(step.uses.as_deref());
@@ -516,6 +519,7 @@ fn read_step(
                 shell: None,
                 github,
                 says,
+                at: 0,
             }));
         }
         if !is_setup(&name) {
@@ -563,6 +567,7 @@ fn read_step(
         shell: shell.cloned(),
         dir,
         env,
+        at: 0,
     }))
 }
 
@@ -660,6 +665,20 @@ fn lost(job: &HostedJob, why: &str) -> String {
 }
 
 impl HostedFile {
+    /// What a claim says about each step of `job` that checks something.
+    #[cfg(test)]
+    pub(crate) fn says(&self, job: &str) -> Vec<String> {
+        let jobs = self.jobs.iter().filter(|j| j.id == job);
+        jobs.flat_map(|j| j.steps.iter().map(|s| s.says.clone()))
+            .collect()
+    }
+
+    /// Which step of `job` a claim that says `says` is about, while the step is still that one.
+    pub(crate) fn step_of(&self, job: &str, says: &str) -> Option<usize> {
+        let job = self.jobs.iter().find(|j| j.id == job)?;
+        job.steps.iter().find(|s| s.says == says).map(|s| s.at)
+    }
+
     /// Whether a push or a pull request starts it.
     pub fn starts_by_itself(&self) -> bool {
         self.pulls || !matches!(self.pushes, Pushes::None)

@@ -103,7 +103,7 @@ impl Ctx<'_> {
                 };
                 self.emit(RunEvent::Finished(ran.exec.clone()));
                 if ran.clean_pass && !super::retried(ran.resources.as_ref()) {
-                    passes.add(name);
+                    passes.add(name, ran.counted());
                 }
                 out.ran.push(ran);
             }

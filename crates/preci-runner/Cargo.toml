@@ -28,6 +28,9 @@ tokio = { workspace = true, features = ["signal"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "param", "process"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",

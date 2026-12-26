@@ -25,6 +25,12 @@ No. Your workflows stay. Failing pushes stop before they start a run, and with
 No. preci finds your checks in your scripts and workflows. `preci init` saves them as `.preci.yml`, and you can
 [change the file](guides/checks.md).
 
+### Who is preci not for?
+
+A repo whose checks take longer on your computer than on GitHub, where the money for hosted runners doesn't matter. Then
+preci costs you waiting time and saves nothing that you care about. If only some checks are like that, leave those to
+hosted CI: [Slow checks](guides/slow-tests.md#heavy-checks).
+
 ### Which systems does it run on?
 
 Linux, macOS and Windows. It is new and has mostly been run on Windows so far. On Windows, checks that are written for a

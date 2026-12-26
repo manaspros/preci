@@ -409,6 +409,11 @@ pub trait HookBackend {
     fn only_ci(&self, _cwd: Option<&Path>, _sources: &[String]) -> Option<String> {
         None
     }
+    /// `text`, which is all that the answer says about a run that speaks, with a line that there is
+    /// room for under it. Called last, so that the room is what is really left.
+    fn under(&self, text: String) -> String {
+        text
+    }
     /// What the checks saw that the push (of `sources`, or of the current branch) doesn't send.
     fn left_out(
         &self,
@@ -652,6 +657,7 @@ fn check(
     }
     if !green || summary.warned {
         text.push_str(&summary.digest);
+        text = backend.under(text);
     }
     Ok(match summary.holds(mode) {
         true => Verdict::held(text),

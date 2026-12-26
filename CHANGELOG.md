@@ -14,10 +14,29 @@
 - Changed: checks in `preci verify` and on build hosts run with `CI=true`.
 - When there is no test count of the base to compare with, `preci run` and `preci explain` say so. With `guard: block` a push
   says it too, and goes ahead.
+- Fixed: the test guard could be passed by running the same branch twice. preci 0.1.0 found fewer tests in the first run, and
+  not in the second one, which took the result from the cache: with `guard: block` the push then went through, and with
+  `guard: warn` the warning was gone. A run on `main` with deleted tests that were not committed was passed the same way.
+- Fixed: one check whose tests preci can't count, here or on the base branch, turned off the comparison for all other
+  checks. So did `preci run --only <check>` on the base branch. Checks that were not compared are named now.
+- When fewer tests come from a cached check, the message names `preci run --fresh`, which counts them again.
 - Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
   in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
 - Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed
   to open it, and gave a command that could not help.
+- A check that is long or short of memory here, and that a workflow of this repo runs too, gets one line that offers
+  `preci ci-only`. It is said once, again only for a much longer or shorter time than before, and `--keep` ends it.
+- `preci init` and the setup name checks that are likely heavy.
+- `preci cores half` limits the workers that preci asks the tools of all running checks for; a check that finds no
+  core free waits.
+- In a container or sandbox with little memory, preci measures all of a check on Linux and macOS, also what a package manager
+  starts in a group of its own. Checks on a computer with two cores are no longer twice as slow.
+- In a container too small for a larger heap, a Node.js check that ran out of its own is `not enough memory`, not a
+  failure of your code.
+- Where the system allows no more processes or threads, preci says so.
+- A check that is stopped on Linux and macOS also ends what runs in a process group or session of its own, such as
+  a script of pnpm. It leaves your own browser, editor or app that the check opened, and it names in the check's log
+  what else it ended.
 
 ## 0.1.0 (2026-12-26)
 

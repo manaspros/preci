@@ -49,7 +49,8 @@ fn defaults_are_guard_and_flaky_on_signoff_off() {
             signoff: false,
             ci: false,
             stats: false,
-            fix: false
+            fix: false,
+            cores: None,
         }
     );
 }

@@ -26,6 +26,9 @@ const STAY: [&str; 8] = [
     "TMPDIR",
 ];
 
+/// Settings of git, not places of programs. git doesn't start when one of the counted ones is missing.
+const GIT_SETTINGS: &str = "GIT_CONFIG_";
+
 /// The worktrees of a repo, the working copy among them.
 pub(crate) struct OwnFolders {
     /// Each as git writes it and as it really is, in the form of [`folded`].
@@ -74,7 +77,7 @@ impl OwnFolders {
         let mut empty = Vec::new();
         for (name, value) in env.iter_mut() {
             let upper = name.to_string_lossy().to_ascii_uppercase();
-            if STAY.contains(&upper.as_str()) {
+            if STAY.contains(&upper.as_str()) || upper.starts_with(GIT_SETTINGS) {
                 continue;
             }
             let is_path = upper == "PATH";
