@@ -116,6 +116,9 @@ pub struct Claim {
     pub since: u64,
     pub running: bool,
     pub need: Need,
+    /// `need` is from an earlier run, not a guess before the first one.
+    #[serde(default)]
+    pub measured: bool,
     /// Never start more workers than this.
     pub most_workers: usize,
     /// Nothing may run beside it.
@@ -185,9 +188,13 @@ fn fits(
     machine: &Machine,
 ) -> Option<(usize, u64)> {
     let most = me.most_workers.clamp(1, machine.cores.max(1));
+    // Two at least where there are two and the memory has room: with one, a build takes twice as
+    // long, and checks that wait for one lock, such as two of cargo, take as long as one after the
+    // other.
     let mut workers = machine
         .cores
         .div_ceil(sharers.clamp(1, SHARERS))
+        .max(2)
         .clamp(1, most);
     let promised: u64 = running
         .iter()
@@ -198,11 +205,17 @@ fn fits(
         .saturating_sub(machine.reserve())
         .saturating_sub(promised)
         .saturating_sub(kept);
-    // With nothing beside it, waiting would not make more room. Fewer workers may help.
+    // With nothing beside it, waiting would not make more room. Fewer workers may help. Down to one
+    // only when an earlier run showed that two don't fit: two would end for lack of memory and run
+    // again. A guess is too careful for that, and one worker takes twice the time.
     let fewest = if running.is_empty() {
-        1
+        if me.measured && me.need.with(1) <= free {
+            1
+        } else {
+            workers.min(2)
+        }
     } else {
-        workers.div_ceil(2)
+        workers.div_ceil(2).max(2).min(workers)
     };
     while workers > fewest && me.need.with(workers) > free {
         workers -= 1;
@@ -253,7 +266,23 @@ pub fn decide(me: &Claim, claims: &[Claim], machine: &Machine, now: u64) -> Answ
     let left = |c: &&Claim| c.planned.saturating_sub(c.used);
     let kept: u64 = servers.iter().map(left).sum();
     let before = before(me, claims, now);
-    let sharers = claims.len() - servers.len();
+    // Only those that fit side by side share the cores. One that has to wait takes none.
+    let room = machine
+        .room
+        .saturating_sub(machine.reserve())
+        .saturating_sub(kept);
+    let waiting = claims
+        .iter()
+        .filter(|c| !c.running && c.key() != me.key() && c.ends() != Ends::No);
+    let mut taken: u64 = running.iter().map(left).sum();
+    let beside = std::iter::once(me)
+        .chain(waiting)
+        .take_while(|c| {
+            taken = taken.saturating_add(c.need.with(1));
+            taken <= room
+        })
+        .count();
+    let sharers = running.len() + beside.max(1);
     let fits = |c: &Claim| fits(c, &running, kept, sharers, machine);
     // One that can start does so first, and one that was passed often enough is passed no more.
     let must_wait = before
@@ -641,6 +670,7 @@ mod tests {
                 base: gb * GB,
                 per_worker: 0,
             },
+            measured: false,
             most_workers: usize::MAX,
             alone: false,
             planned: 0,
@@ -937,6 +967,117 @@ mod tests {
             }
         }
         panic!("the big one never started");
+    }
+
+    /// Three builds in a container with 1 GB and 2 cores: only one can run, so it gets both.
+    #[test]
+    fn those_that_cannot_run_beside_it_take_no_share_of_the_cores() {
+        const MB: u64 = 1 << 20;
+        let small = |total: u64| Machine {
+            total: total * MB,
+            available: total * MB,
+            room: total * MB,
+            cores: 2,
+            own_limit: false,
+        };
+        let builds: Vec<Claim> = (1..=3)
+            .map(|n| {
+                let mut c = claim(n, "a", 0);
+                c.need = Need {
+                    base: 750 * MB,
+                    per_worker: 525 * MB,
+                };
+                c
+            })
+            .collect();
+        for total in [1024, 2048, 4096] {
+            let answer = decide(&builds[0], &builds, &small(total), 5);
+            let Answer::Start { workers, .. } = answer else {
+                panic!("{answer:?}")
+            };
+            assert_eq!(workers, 2, "{total} MB");
+        }
+        // With many cores and room for one only, that one gets them all, not a third.
+        let large = Machine {
+            total: 4096 * MB,
+            available: 4096 * MB,
+            room: 2824 * MB,
+            cores: 8,
+            own_limit: false,
+        };
+        let mut lean = builds.clone();
+        for c in &mut lean {
+            c.need = Need {
+                base: 1000 * MB,
+                per_worker: 50 * MB,
+            };
+        }
+        let answer = decide(&lean[0], &lean, &large, 5);
+        let Answer::Start { workers, .. } = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(workers, 8);
+    }
+
+    /// A second worker that does not fit would end in an out of memory kill and a second run.
+    #[test]
+    fn one_worker_when_two_are_measured_not_to_fit_and_one_does() {
+        const MB: u64 = 1 << 20;
+        // 1088 MB free beside the reserve of 1 GB.
+        let small = Machine {
+            total: 4096 * MB,
+            available: 2112 * MB,
+            room: 2112 * MB,
+            cores: 2,
+            own_limit: false,
+        };
+        let mut check = claim(1, "a", 0);
+        check.need = Need {
+            base: 400 * MB,
+            per_worker: 500 * MB,
+        };
+        // On a guess it keeps two. What an earlier run showed counts.
+        for (measured, expected) in [(false, 2), (true, 1)] {
+            check.measured = measured;
+            let answer = decide(&check, std::slice::from_ref(&check), &small, 5);
+            let Answer::Start { workers, .. } = answer else {
+                panic!("{answer:?}")
+            };
+            assert_eq!(workers, expected, "measured: {measured}");
+        }
+    }
+
+    /// One of cargo's would start with one worker, wait for the lock of the other, and then build
+    /// alone at half the speed.
+    #[test]
+    fn a_second_check_on_two_cores_waits_for_two_workers() {
+        const MB: u64 = 1 << 20;
+        let small = Machine {
+            total: 4096 * MB,
+            available: 4096 * MB,
+            room: 4096 * MB,
+            cores: 2,
+            own_limit: false,
+        };
+        let build = |n| {
+            let mut c = claim(n, "a", 0);
+            c.need = Need {
+                base: 750 * MB,
+                per_worker: 525 * MB,
+            };
+            c
+        };
+        let mut first = running(build(1));
+        first.planned = 1600 * MB;
+        let me = build(2);
+        let all = [first.clone(), me.clone()];
+        assert!(!starts(&me, &all, &small, 5), "enough for one worker only");
+        first.used = 1600 * MB;
+        let answer = decide(&me, &[first, me.clone()], &small, 5);
+        assert!(
+            matches!(answer, Answer::Start { workers: 2, .. }),
+            "{answer:?}"
+        );
     }
 
     #[test]

@@ -92,6 +92,53 @@ on_no_resources: block
 A change can't loosen this for itself: the setting on the default branch counts. preci never holds a
 `git commit`.
 
+## In a small sandbox or container
+
+preci reads the memory limit and the share of the cores of the container it runs in (cgroup v1 and v2),
+and plans with those. There is nothing to set.
+
+Measured on 2026-12-26 on GitHub's Linux runners: `docker run --cpus 2`, no swap, no network, no history
+from an earlier run, three rounds each. "Without preci" means the three checks started at once. Times are
+the middle one of three.
+
+[vuejs/core](https://github.com/vuejs/core/tree/2f58b13776679d67f1de87f45e148d72ea73ef9e): Vitest, `tsc`
+and ESLint.
+
+| Memory | Without preci | With preci |
+|---|---|---|
+| 1 GB | 66 s. `tsc` killed in 3 of 3 rounds; also ESLint in 1 and the tests in 1 | 123 s. Tests and ESLint passed 3 of 3; `tsc` was `not enough memory` 3 of 3 |
+| 2 GB | 88 s, all passed | 87 s, all passed |
+| 4 GB | 108 s, all passed | 107 s, all passed |
+
+[sharkdp/bat](https://github.com/sharkdp/bat/tree/25f4f96ea3afb6fe44552f3b38ed8b1540ffa1b3): `cargo clippy`,
+`cargo build` and `cargo test` (without its snapshot tests, which fail there with no limit too).
+
+| Memory | Without preci | With preci |
+|---|---|---|
+| 1 GB | 107 s, all passed | 107 s, all passed |
+| 2 GB | 94 s, all passed | 94 s, all passed |
+| 4 GB | 110 s, all passed | 111 s, all passed |
+
+What this says:
+
+- **Where everything fits, preci changes little.** It is no faster, and it frees no memory that a check needs.
+- **Where it doesn't all fit, preci keeps the others whole.** It runs them one after the other and measures
+  what each needs, which takes longer.
+- **What can't fit stays red.** `tsc` of Vue needs about 1 GB for itself. preci tries once more with a larger
+  Node.js heap, then says `not enough memory` and holds the push. Give the container more, or leave that check
+  to hosted CI with `preci ci-only`.
+- Some tests depend on timing. In two earlier measurements, with older builds, one of Vue's tests failed
+  under preci at 2 GB, in 2 of 6 rounds, and never without it. It did not happen in the last one.
+
+Odd sandboxes, tried as root with no git identity:
+
+| The sandbox | What happens |
+|---|---|
+| No `/sys/fs/cgroup` to read | preci runs, and plans with the memory of the host, not the limit |
+| A limit on processes (`--pids-limit`) | A check that can't start a process fails, with a line that says why. With too few for preci itself, it says so and ends without a result |
+| A tiny `/dev/shm`, a read-only root or `HOME` | preci runs as always |
+| The repo belongs to another user | preci says which `git config --global --add safe.directory` command to run |
+
 ## Next
 
 - The run takes longer than your agent waits: [When an agent is cut off](long-runs.md)

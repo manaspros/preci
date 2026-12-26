@@ -97,6 +97,8 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
         format!(
             "Fix the other problems first. This one says nothing about your code: the computer lacked {what}."
         )
+    } else if s.why.contains(Shortage::NEVER_FITS) {
+        "Commit your work, but the push waits: this check does not fit the memory here. Run it where there is more, such as a larger container, or tell the user, and don't run it again in a loop.".to_string()
     } else {
         format!(
             "Commit your work, but the push waits: the computer still had enough {what}, so the check itself or a limit on it is the reason. Look at what the change makes it do, or tell the user, and don't run it again in a loop."

@@ -184,6 +184,7 @@ impl Turn {
             since: 0,
             running: false,
             need,
+            measured: known.is_some(),
             most_workers: match &self.retry {
                 Some(retry) => retry.workers,
                 None => remembered.unwrap_or(usize::MAX),
@@ -295,7 +296,7 @@ impl Turn {
     }
 
     pub(crate) fn usual_peak(&self) -> Option<u64> {
-        self.known.as_ref().map(|k| k.peak).filter(|p| *p > 0)
+        self.known.as_ref().and_then(Known::usual_peak)
     }
 
     pub(crate) fn beside(&self) -> Vec<String> {
@@ -313,13 +314,8 @@ impl Turn {
             return false;
         }
         self.leave();
-        let js_heap_mb = js_heap.then(Machine::read).flatten().map(|m| {
-            // Node takes 2 to 4 GB by itself, depending on its version and the computer.
-            let mb = |bytes: u64| bytes >> 20;
-            mb(m.available / 4 * 3)
-                .min(mb(m.total / 2))
-                .clamp(2048, 8192)
-        });
+        let machine = js_heap.then(|| self.by.governor.machine.or_else(Machine::read));
+        let js_heap_mb = machine.flatten().map(|m| heap_mb(m.available, m.total));
         self.retry = Some(Retry {
             workers: (workers / 4).max(1),
             js_heap_mb,
@@ -350,7 +346,7 @@ impl Turn {
         if peak == 0 && retry.is_none() {
             return;
         }
-        if !passed && self.usual_peak().is_some_and(|usual| peak < usual) {
+        if !passed && self.known.as_ref().is_some_and(|known| peak < known.peak) {
             // A check that fails early needs less than one that doesn't.
             return;
         }
@@ -383,6 +379,14 @@ impl Turn {
             hint: None,
         }
     }
+}
+
+/// The heap for one Node.js process after it ran out of its own. Node takes up to 4 GB by itself,
+/// depending on its version and the computer, and less in a container.
+fn heap_mb(available: u64, total: u64) -> u64 {
+    let mb = |bytes: u64| bytes >> 20;
+    let heap = mb(available / 4 * 3).min(mb(total / 2));
+    heap.clamp(2048, 8192).min(mb(total / 4 * 3))
 }
 
 fn minutes(d: Duration) -> String {
@@ -467,6 +471,16 @@ mod tests {
     }
 
     #[test]
+    fn a_larger_heap_for_node_stays_inside_the_computer() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(heap_mb(GIB / 2, GIB), 768);
+        assert_eq!(heap_mb(GIB, 2 * GIB), 1536);
+        assert_eq!(heap_mb(3 * GIB, 4 * GIB), 2048);
+        assert_eq!(heap_mb(12 * GIB, 16 * GIB), 8192);
+        assert_eq!(heap_mb(6 * GIB, 16 * GIB), 4608);
+    }
+
+    #[test]
     fn a_night_asleep_is_no_long_wait() {
         assert_eq!(counted(ASK_AGAIN), ASK_AGAIN);
         assert!(counted(Duration::from_secs(8 * 60 * 60)) < WAIT_LIMIT / 10);
@@ -494,6 +508,54 @@ mod tests {
         };
         let turn = Turn::join(&by, "t", &def, dir.path(), None, get);
         assert!(turn.guess.per_worker > 0, "{}", turn.guess.per_worker);
+    }
+
+    /// 2 GB and 2 cores: the guess for cargo says that two workers don't fit. It gets two all the
+    /// same. When that ends for lack of memory, the second try has one, and what it showed decides
+    /// from then on.
+    #[tokio::test]
+    async fn a_guess_keeps_two_workers_until_a_run_shows_better() {
+        let dir = tempfile::tempdir().unwrap();
+        let mb = 1 << 20;
+        let machine = Machine {
+            total: 2048 * mb,
+            available: 2048 * mb,
+            room: 2048 * mb,
+            cores: 2,
+            own_limit: false,
+        };
+        let by = Governed {
+            governor: Governor::on(Some(machine), Some(dir.path().to_path_buf())),
+            run: "r_1".into(),
+            place: "here".into(),
+            scope: "repo".into(),
+        };
+        let def =
+            preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [cargo, test]\n")
+                .unwrap()
+                .checks["x"]
+                .clone();
+        let get = |_: &str| None;
+        let mut first = Turn::join(&by, "t", &def, dir.path(), None, get);
+        let share = first
+            .wait(&def, dir.path(), get, |_| {})
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(share.workers, 2);
+        // It ran out of memory: again, alone.
+        assert!(first.again(share.workers, false));
+        let then = first
+            .wait(&def, dir.path(), get, |_| {})
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(then.workers, 1);
+        first.learn(true, 900 * mb, 1, then.workers);
+        first.leave();
+        let mut next = Turn::join(&by, "t", &def, dir.path(), None, get);
+        let share = next.wait(&def, dir.path(), get, |_| {}).await.ok().unwrap();
+        assert_eq!(share.workers, 1, "history decides");
     }
 
     /// Inside a check of another preci, which said that it gave this one `outer` workers.

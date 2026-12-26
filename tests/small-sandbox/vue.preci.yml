@@ -1,0 +1,5 @@
+version: 1
+checks:
+  test: { run: [pnpm, run, test-unit] }
+  types: { run: [pnpm, run, check] }
+  lint: { run: [pnpm, run, lint] }

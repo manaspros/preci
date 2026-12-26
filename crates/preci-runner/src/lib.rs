@@ -13,6 +13,7 @@ mod dag;
 mod governor;
 pub mod history;
 pub mod machine;
+mod own;
 mod process;
 mod shell;
 #[cfg(windows)]
@@ -518,8 +519,16 @@ async fn run_in_turn(
         let mut resources = turn.report(peak, &share.limits);
         let mut said = None;
         let mut guess = None;
+        let mut never_fits = None;
         if exec.status == CheckStatus::Failed && exec.not_started.is_none() {
             let heard = Heard::read(&log, ended.lost.as_deref().unwrap_or_default());
+            if heard.no_more_processes() {
+                resources.hint = Some(
+                    "the system may have refused to start another process or thread. A sandbox or \
+                     container can limit how many there are (`docker run --pids-limit`, `ulimit -u`)"
+                        .into(),
+                );
+            }
             said = heard
                 .at_the_end()
                 .or(ended.lost.is_some().then_some(Said::Disk));
@@ -541,6 +550,7 @@ async fn run_in_turn(
                 },
                 log_lost: ended.lost.is_some(),
             };
+            never_fits = trouble::never_fits(&evidence);
             // A failure that the shortage doesn't explain is a failure like any other: nothing
             // runs again for memory then, and only `rerun_failed` may call it flaky.
             let found = trouble::judge(&evidence, said).filter(|_| {
@@ -560,9 +570,17 @@ async fn run_in_turn(
                 let then = "It passed when it ran again, alone";
                 return first_stands(first, then);
             }
-            if resources.shortage.is_some() {
-                turn.leave();
-                return first_stands(first, "It ran out of memory when it ran again");
+            if let Some(shortage) = &mut resources.shortage {
+                if !heap_ended_it(&first) {
+                    turn.leave();
+                    return first_stands(first, "It ran out of memory when it ran again");
+                }
+                // Node ended itself at its limit and a larger one did not fit: no result. A limit
+                // of this check, so it holds the push.
+                (shortage.proven, shortage.computer) = (true, false);
+                if let Some(why) = never_fits {
+                    shortage.why = why;
+                }
             }
         }
         if let Some(guess) = guess {
@@ -607,6 +625,12 @@ async fn run_in_turn(
         exec.resources = Some(Box::new(resources));
         return (exec, twice);
     }
+}
+
+/// V8 ends the process by itself at the limit of its heap, with `abort`. Words alone don't count.
+fn heap_ended_it(first: &(CheckExecution, String)) -> bool {
+    matches!(first.0.exit_code, Some(134) | None)
+        && first.1.contains("Node.js reached the memory limit")
 }
 
 /// How a check ended, beyond its status.
@@ -737,6 +761,9 @@ async fn run_check(
             }
         }
     };
+    if stopped.is_some() {
+        tree.kill();
+    }
     // The process is gone. Take what is still in the pipe, but not forever.
     if open {
         let drain = async {
@@ -748,8 +775,8 @@ async fn run_check(
         let _ = tokio::time::timeout(DRAIN_GRACE, drain).await;
     }
     let seen = watcher.map(Watcher::finish).unwrap_or_default();
-    // The leader has exited (or was killed): whatever it left behind goes now.
-    tree.kill();
+    // The leader has exited (or was killed): whatever it left in its group goes now.
+    tree.clear();
     let unterminated = splitter.pending();
     splitter.finish(&mut emit);
     let mut ended = Ended {
