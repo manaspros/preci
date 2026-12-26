@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0
+## 0.1.0 (2026-12-26)
 
 The first release. preci runs your CI checks on your computer before `git push`. A push that fails there never reaches
 GitHub, and your coding agent gets a few lines that say what to fix.
