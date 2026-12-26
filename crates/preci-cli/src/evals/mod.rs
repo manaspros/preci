@@ -11,6 +11,7 @@ pub(crate) mod redact;
 mod store;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
@@ -53,6 +54,8 @@ pub struct EvalRun<'a> {
     /// For all trials together.
     pub limit: Duration,
     pub on_event: Option<EventSink>,
+    /// All variables of the trials, when those are not the ones of this process.
+    pub env: Option<&'a BTreeMap<OsString, OsString>>,
 }
 
 /// Where the model calls of a trial go.
@@ -313,7 +316,7 @@ impl Session<'_> {
             };
             let left = self.time_left()?;
             let exec = self
-                .execute(resolved(root, def), root, "setup", left, None)
+                .execute(resolved(root, def, self.r.env), root, "setup", left, None)
                 .await;
             if exec.status != CheckStatus::Passed {
                 let how = match (exec.status, exec.exit_code) {
@@ -363,7 +366,7 @@ impl Session<'_> {
         } else {
             prepared.argv
         };
-        let mut def = resolved(root, def);
+        let mut def = resolved(root, def, self.r.env);
         if let Some(why) = def.not_started {
             let said = format!("{} on {}. {}", why.reason, side.name(), why.fix);
             self.not_started = Some(why);
@@ -468,6 +471,7 @@ impl Session<'_> {
         };
         let id = r.run_dir.file_name().unwrap_or_default().to_string_lossy();
         let options = RunOptions {
+            env: r.env.cloned(),
             governed: Some(crate::machine::governed(r.repo, &id)),
             ..RunOptions::default()
         };
@@ -643,14 +647,18 @@ impl Session<'_> {
 }
 
 /// The command with its program found, and without the reporter flags that other checks get.
-fn resolved(root: &Path, def: CheckDef) -> prep::Prepared {
+fn resolved(
+    root: &Path,
+    def: CheckDef,
+    env: Option<&BTreeMap<OsString, OsString>>,
+) -> prep::Prepared {
     // A check that names its report gets no flags.
     let mut def = def;
     def.report = Some(ReportSpec {
         format: ReportFormat::Junit,
         path: PathBuf::new(),
     });
-    let mut prepared = prep::prepare(root, &def);
+    let mut prepared = prep::prepare(root, &def, env);
     prepared.def.report = None;
     prepared.report = None;
     prepared

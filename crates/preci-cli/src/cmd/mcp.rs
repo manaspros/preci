@@ -269,6 +269,7 @@ impl Backend for CliBackend {
         let opts = PipelineOpts {
             only: check.map(|c| vec![c.to_string()]).unwrap_or_default(),
             all,
+            clean: false,
             trigger: None,
             agent: true,
             run_id: None,

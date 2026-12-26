@@ -262,7 +262,7 @@ impl HookBackend for Fake {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+    fn start_detached(&self, _: Option<&Path>, _: Trigger) -> Result<String, BackendError> {
         self.calls.lock().unwrap().push("detach");
         Ok("r_abc".into())
     }
@@ -652,7 +652,7 @@ impl HookBackend for Uncommitted {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+    fn start_detached(&self, _: Option<&Path>, _: Trigger) -> Result<String, BackendError> {
         Ok("r_abc".into())
     }
     fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
@@ -720,7 +720,7 @@ impl HookBackend for Greens {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+    fn start_detached(&self, _: Option<&Path>, _: Trigger) -> Result<String, BackendError> {
         self.calls.lock().unwrap().push("detach".into());
         Ok("r_abc".into())
     }
@@ -856,8 +856,8 @@ impl HookBackend for NoPass {
             unchecked: true,
         })
     }
-    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError> {
-        self.0.start_detached(cwd)
+    fn start_detached(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<String, BackendError> {
+        self.0.start_detached(cwd, trigger)
     }
     fn stop_status(&self, cwd: Option<&Path>) -> Result<StopStatus, BackendError> {
         self.0.stop_status(cwd)
@@ -899,7 +899,7 @@ impl HookBackend for NoChecks {
     fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
         panic!("there is nothing to run")
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+    fn start_detached(&self, _: Option<&Path>, _: Trigger) -> Result<String, BackendError> {
         panic!("there is nothing to run")
     }
     fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {

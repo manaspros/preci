@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 use tokio::task::JoinSet;
 
 use super::passes::Passes;
-use super::{Ctx, Ran, quarantine};
+use super::{Ctx, Ran, Why, quarantine};
 use crate::host::{HostAsk, HostDone, HostFailure, run_on_host};
 
 /// Checks that one host can run in one job.
@@ -38,7 +38,7 @@ pub(super) struct FromHosts {
 impl Ctx<'_> {
     /// Whether this process is a build host doing a job. Then `where: host` means here.
     pub(super) fn is_host(&self) -> bool {
-        self.opts.at.as_ref().is_some_and(|at| at.env.is_some())
+        self.opts.at.as_ref().is_some_and(|at| at.why == Why::Host)
     }
 
     /// Have build hosts run `names`, one job after the other.

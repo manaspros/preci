@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use globset::Glob;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::lock::LockFile;
@@ -95,8 +95,8 @@ pub(crate) fn is_manifest(path: &str) -> bool {
         || (python && (name.ends_with(".txt") || name.ends_with(".in")))
 }
 
-/// Folders that package managers fill. They are all that stays of an earlier run. A signed run uses
-/// them only as `setup` left them for the same files, see [`Worktree::only_from_setup`].
+/// Folders that package managers fill. Those that `setup` made stay for the next run. A signed run
+/// uses them only as `setup` left them for the same files, see [`Worktree::only_from_setup`].
 const PACKAGE_FOLDERS: [&str; 6] = [
     "node_modules",
     ".venv",
@@ -105,6 +105,32 @@ const PACKAGE_FOLDERS: [&str; 6] = [
     ".bundle",
     "bower_components",
 ];
+
+/// The package folders of the working copy `root` that the clean copy `dir` doesn't have.
+pub(super) fn lacking(root: &Path, dir: &Path) -> Vec<String> {
+    let here = PACKAGE_FOLDERS
+        .iter()
+        .filter(|name| root.join(name).is_dir());
+    let gone = here.filter(|name| !dir.join(name).exists());
+    gone.map(|name| name.to_string()).collect()
+}
+
+/// How a folder says that a tool can make all of it again, as Cargo's `target` does.
+/// See https://bford.info/cachedir/.
+const CACHE_TAG: (&str, &[u8]) = (
+    "CACHEDIR.TAG",
+    b"Signature: 8a477f597d28d172789f06886806bc55",
+);
+
+/// What stays in a checkout of what earlier runs made there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keep {
+    /// Only the [`PACKAGE_FOLDERS`] that `setup` made. What a signed run says may not come from an
+    /// earlier build.
+    Packages,
+    /// Also the folders with a [`CACHE_TAG`], so that a build doesn't start from nothing.
+    Caches,
+}
 
 /// `<cache folder>/preci/trees`. No name in it may be one that tools skip.
 fn trees_dir() -> Result<PathBuf> {
@@ -273,7 +299,9 @@ async fn lock(home: &Path, key: &str) -> Result<LockFile> {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => {
                 if !told {
-                    eprintln!("preci: waiting for another verified run of this repo to finish");
+                    eprintln!(
+                        "preci: waiting for another run in the clean copy of this repo to finish"
+                    );
                     told = true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -411,7 +439,7 @@ pub(super) fn setup_inputs(
     let mut used: BTreeMap<&str, &str> = BTreeMap::new();
     for glob in globs {
         let matcher = Glob::new(glob)
-            .with_context(|| format!("`setup_inputs` has the bad glob `{glob}`"))?
+            .with_context(|| bad_glob(glob))?
             .compile_matcher();
         let mut found = entries
             .iter()
@@ -425,12 +453,99 @@ pub(super) fn setup_inputs(
     let named: BTreeSet<String> = setup
         .iter()
         .flatten()
-        .map(|word| word.replace('\\', "/"))
-        .map(|word| word.trim_start_matches("./").to_string())
+        .map(|word| plain_path(word))
         .collect();
     let named = entries.iter().filter(|e| named.contains(&e.path));
     used.extend(named.map(|e| (e.path.as_str(), e.id.as_str())));
     Ok(canonical_hash(&used))
+}
+
+/// What `setup` works with. While all of it stays the same, two commits get the same packages, so what
+/// passed with the one can pass with the other.
+///
+/// [`setup_inputs`] is every file unless a policy says otherwise. That is right for running `setup`
+/// once more, but no pass would ever count for a second commit. So these are the files that are known to
+/// matter.
+#[derive(Debug, Clone)]
+pub(crate) struct MadeWith {
+    toolchain: BTreeMap<String, String>,
+    setup: Vec<Vec<String>>,
+    /// `setup_inputs` of the policy.
+    globs: GlobSet,
+    /// The words of the commands, as paths.
+    words: BTreeSet<String>,
+}
+
+impl MadeWith {
+    pub fn new(
+        toolchain: BTreeMap<String, String>,
+        setup: &[Vec<String>],
+        globs: &[String],
+    ) -> Result<MadeWith> {
+        let mut set = GlobSetBuilder::new();
+        for glob in globs {
+            set.add(Glob::new(glob).with_context(|| bad_glob(glob))?);
+        }
+        let words = setup.iter().flatten();
+        let words = words
+            .flat_map(|word| word.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=".contains(c)));
+        Ok(MadeWith {
+            toolchain,
+            setup: setup.to_vec(),
+            globs: set.build()?,
+            words: words.map(plain_path).collect(),
+        })
+    }
+
+    /// Whether the content of the file at `path` can change what `setup` makes.
+    pub fn reads(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let runs = |program: &str| self.words.contains(program);
+        !self.setup.is_empty()
+            && (is_manifest(path)
+                || name.ends_with(".patch")
+                || self.names(path)
+                || self.globs.is_match(path)
+                || (runs("make")
+                    && (name.to_lowercase().ends_with("makefile") || name.ends_with(".mk")))
+                || (runs("just") && name.to_lowercase().ends_with("justfile"))
+                || (runs("task") && name.to_lowercase().starts_with("taskfile."))
+                || (runs("rake") && name == "Rakefile"))
+    }
+
+    /// Whether a command names `path`, from the root or from another folder that it goes to first.
+    fn names(&self, path: &str) -> bool {
+        let below = path.match_indices('/').map(|(at, _)| &path[at + 1..]);
+        std::iter::once(path)
+            .chain(below)
+            .any(|end| self.words.contains(end))
+    }
+
+    /// The same for every commit that `setup` does the same for.
+    pub fn id(&self, repo: &Repo, commit: &str) -> Result<String> {
+        let entries = entries(repo.command(), commit)?;
+        // `setup` can check submodules out.
+        let used = entries.iter().filter(|e| match e.submodule {
+            true => !self.setup.is_empty(),
+            false => self.reads(&e.path),
+        });
+        let files: Vec<[&str; 2]> = used.map(|e| [e.path.as_str(), e.id.as_str()]).collect();
+        Ok(canonical_hash(&(&self.toolchain, &self.setup, files)))
+    }
+}
+
+/// A word of a command, as git writes paths.
+fn plain_path(word: &str) -> String {
+    let word = word.replace('\\', "/");
+    let mut rest = word.as_str();
+    while let Some(more) = rest.strip_prefix("./").or_else(|| rest.strip_prefix("../")) {
+        rest = more;
+    }
+    rest.to_string()
+}
+
+fn bad_glob(glob: &str) -> String {
+    format!("`setup_inputs` has the bad glob `{glob}`")
 }
 
 /// Remove worktree `key`, and the record of it in the repo whose git folder is `common_dir`.
@@ -498,17 +613,19 @@ pub(super) struct Worktree<'a> {
     /// See [`crate::pipeline::VerifiedAt::odd`].
     pub odd: BTreeMap<String, String>,
     ready: Ready,
+    keep: Keep,
     _lock: LockFile,
 }
 
 impl<'a> Worktree<'a> {
     /// Check `commit` out in the worktree `key`, once no other run uses it. Of what earlier runs
-    /// made, only [`PACKAGE_FOLDERS`] stay, and nothing when `fresh`.
+    /// made, only what `keep` says stays, and nothing when `fresh`.
     pub async fn open(
         repo: &'a Repo,
         commit: &str,
         key: String,
         fresh: bool,
+        keep: Keep,
     ) -> Result<Worktree<'a>> {
         let home = folder_of(repo)?;
         let lock = lock(&home, &key).await?;
@@ -522,15 +639,17 @@ impl<'a> Worktree<'a> {
             is_new: false,
             odd: BTreeMap::new(),
             ready: Ready::default(),
+            keep,
             _lock: lock,
         };
         let ready = std::fs::read_to_string(ready_file(&tree.home, &tree.key));
         if let Ok(ready) = ready
             && !fresh
-            && let Ok(odd) = check_out(&tree.dir, commit)
+            && let Ok(ready) = serde_json::from_str::<Ready>(&ready)
+            && let Ok(odd) = check_out_keeping(&tree.dir, commit, keep, &ready.made)
         {
             tree.odd = odd;
-            tree.ready = serde_json::from_str(&ready).unwrap_or_default();
+            tree.ready = ready;
         } else {
             tree.start_over()?;
         }
@@ -584,9 +703,10 @@ impl<'a> Worktree<'a> {
     /// `setup` has just worked here, for `inputs`. `files` is the id of the commit's tree.
     pub fn setup_done(&mut self, inputs: String, files: &str) -> Result<()> {
         let mut made = Vec::new();
-        let stays = only_packages(&self.dir, &self.commit, "", &mut made)?
+        let stays = only_packages(&self.dir, &self.commit, "", self.keep, &mut made)?
             && !changes(&self.dir, &self.commit, &self.odd)?.invalidates();
-        let packages = match stays && self.is_new {
+        // Only a signed run asks for the hash, and to read every package takes a while.
+        let packages = match stays && self.is_new && self.keep == Keep::Packages {
             true => packages(&self.dir, &self.commit)?,
             false => None,
         };
@@ -601,10 +721,21 @@ impl<'a> Worktree<'a> {
         Ok(())
     }
 
+    /// The checks start now. Until [`Worktree::keep`], the next run finds a copy without packages, and
+    /// `setup` has to make them again: a check that failed can have left something in them that lets it
+    /// pass the next time. Caches stay.
+    pub fn checks_start(&self) {
+        self.write(&Ready::default());
+    }
+
+    fn write(&self, ready: &Ready) {
+        let ready = serde_json::to_string(ready).unwrap_or_default();
+        let _ = std::fs::write(ready_file(&self.home, &self.key), ready);
+    }
+
     /// Keep this worktree for later runs, and drop the oldest ones.
     pub fn keep(&self) {
-        let ready = serde_json::to_string(&self.ready).unwrap_or_default();
-        let _ = std::fs::write(ready_file(&self.home, &self.key), ready);
+        self.write(&self.ready);
         let mut others: Vec<(std::time::SystemTime, String)> = keys(&self.home)
             .into_iter()
             .filter(|k| *k != self.key)
@@ -630,13 +761,25 @@ impl<'a> Worktree<'a> {
 
 /// Make `dir` a clean checkout of `commit`. Returns [`crate::pipeline::VerifiedAt::odd`].
 pub(crate) fn check_out(dir: &Path, commit: &str) -> Result<BTreeMap<String, String>> {
+    check_out_keeping(dir, commit, Keep::Packages, &[])
+}
+
+/// `made` is [`Ready::made`]. A package folder that isn't in there is from a check, and a check that needs
+/// it would pass here and nowhere else.
+fn check_out_keeping(
+    dir: &Path,
+    commit: &str,
+    keep: Keep,
+    made: &[String],
+) -> Result<BTreeMap<String, String>> {
     checked(
         git(dir).args(["checkout", "--quiet", "--detach", "--force", commit]),
         "check the commit out",
     )?;
-    remove_untracked(dir, commit)?;
+    remove_untracked(dir, commit, "", keep, made)?;
     for (path, id) in submodules(dir, commit)? {
-        settle_submodule(&dir.join(&path), &id).with_context(|| format!("submodule {path}"))?;
+        settle_submodule(&dir.join(&path), &id, &format!("{path}/"), made)
+            .with_context(|| format!("submodule {path}"))?;
     }
     // git trusts its index about which files it need not look at, and a check can have misled it.
     let left = differing(dir, commit)?;
@@ -686,17 +829,39 @@ fn untracked(dir: &Path, commit: &str) -> Result<(Vec<String>, Vec<String>)> {
     }))
 }
 
-/// Whether all that is in `dir` and not in `commit` is in package folders, submodules included.
-/// Adds those folders and the `.git` of each submodule to `made`, with `prefix` before their names.
-fn only_packages(dir: &Path, commit: &str, prefix: &str, made: &mut Vec<String>) -> Result<bool> {
-    let (packages, others) = untracked(dir, commit)?;
+/// Whether the entry `name` of [`untracked`] is a folder with a [`CACHE_TAG`].
+fn is_cache(dir: &Path, name: &str) -> bool {
+    let Some(folder) = name.strip_suffix('/') else {
+        return false;
+    };
+    let folder = dir.join(folder);
+    let (tag, start) = CACHE_TAG;
+    std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
+        && std::fs::read(folder.join(tag)).is_ok_and(|text| text.starts_with(start))
+}
+
+/// Whether all that is in `dir` and not in `commit` stays there, submodules included: it is in
+/// package folders, or in caches when `keep` says so. Adds those folders and the `.git` of each
+/// submodule to `made`, with `prefix` before their names.
+fn only_packages(
+    dir: &Path,
+    commit: &str,
+    prefix: &str,
+    keep: Keep,
+    made: &mut Vec<String>,
+) -> Result<bool> {
+    let (mut packages, mut others) = untracked(dir, commit)?;
+    // Those in submodules don't stay.
+    if keep == Keep::Caches && prefix.is_empty() {
+        packages.extend(others.extract_if(.., |name| is_cache(dir, name)));
+    }
     made.extend(packages.iter().map(|name| format!("{prefix}{name}")));
     let mut only = others.is_empty();
     for (path, id) in submodules(dir, commit)? {
         let inner = dir.join(&path);
         if inner.join(".git").exists() {
             made.push(format!("{prefix}{path}/.git"));
-            only &= only_packages(&inner, &id, &format!("{prefix}{path}/"), made)?;
+            only &= only_packages(&inner, &id, &format!("{prefix}{path}/"), keep, made)?;
         }
     }
     Ok(only)
@@ -706,7 +871,7 @@ fn only_packages(dir: &Path, commit: &str, prefix: &str, made: &mut Vec<String>)
 /// nobody can tell: a file can't be read, or a link leads to a folder somewhere else.
 fn packages(dir: &Path, commit: &str) -> Result<Option<String>> {
     let mut made = Vec::new();
-    only_packages(dir, commit, "", &mut made)?;
+    only_packages(dir, commit, "", Keep::Packages, &mut made)?;
     // Submodules are compared with their commit.
     made.retain(|name| name.ends_with('/'));
     made.sort();
@@ -797,8 +962,22 @@ fn hash_of(path: &Path) -> Option<String> {
     }
 }
 
-fn remove_untracked(dir: &Path, commit: &str) -> Result<()> {
-    let (_, others) = untracked(dir, commit)?;
+/// `prefix`: what comes before the names in `made` of what is in `dir`.
+fn remove_untracked(
+    dir: &Path,
+    commit: &str,
+    prefix: &str,
+    keep: Keep,
+    made: &[String],
+) -> Result<()> {
+    let goes = || -> Result<Vec<String>> {
+        let (packages, mut others) = untracked(dir, commit)?;
+        others.retain(|name| keep == Keep::Packages || !is_cache(dir, name));
+        let of_setup = |name: &String| made.contains(&format!("{prefix}{name}"));
+        others.extend(packages.into_iter().filter(|name| !of_setup(name)));
+        Ok(others)
+    };
+    let others = goes()?;
     if others.is_empty() {
         return Ok(());
     }
@@ -806,8 +985,7 @@ fn remove_untracked(dir: &Path, commit: &str) -> Result<()> {
         remove_any(&dir.join(name.trim_end_matches('/')));
     }
     // A name that is not UTF-8, or a file that is in use.
-    let (_, left) = untracked(dir, commit)?;
-    if let Some(name) = left.first() {
+    if let Some(name) = goes()?.first() {
         bail!("could not remove {name}");
     }
     Ok(())
@@ -834,7 +1012,7 @@ fn submodules(dir: &Path, commit: &str) -> Result<Vec<(String, String)>> {
 /// Remove what earlier runs left in the submodule in `dir`. An error when it can't be used: it is
 /// at another commit than `id`, or something edited its files. Only a new worktree helps then,
 /// because `git checkout` does not touch submodules.
-fn settle_submodule(dir: &Path, id: &str) -> Result<()> {
+fn settle_submodule(dir: &Path, id: &str, prefix: &str, made: &[String]) -> Result<()> {
     let is_folder = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
     if !is_folder {
         bail!("its folder is gone");
@@ -852,9 +1030,10 @@ fn settle_submodule(dir: &Path, id: &str) -> Result<()> {
     if let Some(name) = edits_in_submodule(dir, id)?.first() {
         bail!("{name} was changed");
     }
-    remove_untracked(dir, id)?;
+    remove_untracked(dir, id, prefix, Keep::Packages, made)?;
     for (path, id) in submodules(dir, id)? {
-        settle_submodule(&dir.join(path), &id)?;
+        let inner = format!("{prefix}{path}/");
+        settle_submodule(&dir.join(path), &id, &inner, made)?;
     }
     Ok(())
 }

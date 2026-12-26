@@ -225,3 +225,26 @@ fn a_path_that_can_not_be_looked_at_is_refused() {
     let said = preci_core::inside::resolve(dir.path(), None, &path);
     assert_eq!(said, Err("can't be looked at"));
 }
+
+#[test]
+fn pass_env_takes_names_only() {
+    let with = |list: &str| {
+        let yml = format!("pass_env: {list}\nchecks: {{ a: {{ run: [x] }} }}\n");
+        parse_config(&yml).map(|config| config.pass_env)
+    };
+    assert_eq!(
+        with("[NPM_TOKEN, B, NPM_TOKEN]").unwrap(),
+        ["NPM_TOKEN", "B"]
+    );
+    assert!(with("[]").unwrap().is_empty());
+    for bad in ["[\"\"]", "[\"A B\"]", "[\"$TOKEN\"]"] {
+        let why = with(bad).unwrap_err().to_string();
+        assert!(why.contains("not the name of a variable"), "{why}");
+    }
+    // Somebody may have put the secret there, so the message doesn't repeat it.
+    let why = with("[\"TOKEN=s3cret\"]").unwrap_err().to_string();
+    assert!(
+        why.contains("only the name") && !why.contains("s3cret"),
+        "{why}"
+    );
+}

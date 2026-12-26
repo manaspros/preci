@@ -31,6 +31,7 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 | Key | Value | Default | What it does |
 |---|---|---|---|
 | `checks` | map of name to check | none | Checks to run, keyed by name. Order is kept. |
+| `clean` | `true` or `false` | `false` | `true`: a push or a pull request checks a clean copy of the commit, as `preci run --clean` does, without files that git doesn't have and variables that only your shell sets. The key counts once it is on the default branch. |
 | `disabled` | list of (map with `check` and `reason`) | `[]` | Checks of this file that do not run, each with a reason. A check that the shared checks or the org policy define can only be turned off there. |
 | `guard` | `block`, `warn` | none | What a test-guard flag does. `block` stops the push, `warn` only shows it. Without it the guard blocks when `mode` is `block` and warns otherwise. |
 | `hosted` | list of (map with `id`, `name` and `os` (optional: `leg`, `runner`, `toolchain`)) | `[]` | The hosted CI jobs that checks can stand in for with `replaces`. |
@@ -38,6 +39,7 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 | `mode` | `block`, `warn`, `async` | `"block"` | What a failing check does. `block` stops the push, `warn` reports it, `async` runs in the background. |
 | `on_no_resources` | any value | `"push"` | What a push does when a check can't run because this computer lacks memory or disk space. `push` lets it go ahead, marked as not checked, so that hosted CI checks it. `block` holds it. A real failure holds the push either way. |
 | `org` | map with `bundle_keys` and `server` | none | The org server this repo belongs to, and the keys that may sign its policy. |
+| `pass_env` | list of string | `[]` | Variables of your shell that `setup` and the checks get on a clean copy, too, such as a login for a private registry. Only names: the values stay on your computer. A person approves each name. The key counts once it is on the default branch. A build host passes none of them. |
 | `setup` | list of (string or list of string) | none | Commands that prepare a clean checkout, such as `npm ci`. Write one as an argument list if it needs quotes or shell characters. |
 | `shared` | string | none | The central git repo whose checks this repo shares, as `owner/name` on github.com or `host/owner/name`. preci reads its default branch with your own git access. The key counts once it is on this repo's default branch. |
 | `triggers` | list of `push`, `pr` | `["push","pr"]` | Agent events that start a run. Defaults to `[push, pr]`. |

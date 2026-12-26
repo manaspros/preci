@@ -54,15 +54,20 @@ const MAY_PASS: &[&str] = &[
     "WINDIR",
     // Where toolchains are.
     "ANDROID_HOME",
+    "ASDF_DATA_DIR",
     "CARGO_HOME",
     "DEVELOPER_DIR",
     "DOTNET_ROOT",
     "GOPATH",
     "GOROOT",
     "JAVA_HOME",
+    "LD_LIBRARY_PATH",
+    "MISE_DATA_DIR",
     "NVM_DIR",
+    "PKG_CONFIG_PATH",
     "PNPM_HOME",
     "PYENV_ROOT",
+    "RBENV_ROOT",
     "RUSTUP_HOME",
     "SDKROOT",
     "VOLTA_HOME",
@@ -71,19 +76,25 @@ const MAY_PASS: &[&str] = &[
 /// `LC_ALL`, `LC_CTYPE` and so on.
 const LOCALE: &str = "LC_";
 
+/// A file with nothing in it.
+pub(crate) const NOTHING: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// The whole environment of a check, from this process's own.
 pub fn for_checks() -> BTreeMap<OsString, OsString> {
-    from(std::env::vars_os())
+    for_checks_from(std::env::vars_os())
 }
 
-fn from(all: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<OsString, OsString> {
+pub(crate) fn for_checks_from(
+    all: impl Iterator<Item = (OsString, OsString)>,
+) -> BTreeMap<OsString, OsString> {
     let mut env: BTreeMap<OsString, OsString> = all
         .filter(|(name, _)| name.to_str().is_some_and(may_pass))
         .collect();
     // git would otherwise find the credential helper of whoever runs the host.
-    let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
     for (name, value) in [
-        ("GIT_CONFIG_GLOBAL", nothing),
+        // A workflow on GitHub has it, and tools do other things then.
+        ("CI", "true"),
+        ("GIT_CONFIG_GLOBAL", NOTHING),
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GCM_INTERACTIVE", "never"),
@@ -120,11 +131,12 @@ mod tests {
             "HTTPS_PROXY",
             "SOME_NAME_NOBODY_THOUGHT_OF",
         ];
-        let env = from(given.iter().map(|n| (OsString::from(n), "x".into())));
+        let env = for_checks_from(given.iter().map(|n| (OsString::from(n), "x".into())));
         let names: Vec<&str> = env.keys().filter_map(|n| n.to_str()).collect();
         assert_eq!(
             names,
             [
+                "CI",
                 "GCM_INTERACTIVE",
                 "GIT_CONFIG_GLOBAL",
                 "GIT_CONFIG_NOSYSTEM",
@@ -138,7 +150,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn case_does_not_matter_on_windows() {
-        let env = from([("Path".into(), "x".into())].into_iter());
+        let env = for_checks_from([("Path".into(), "x".into())].into_iter());
         assert!(env.contains_key(std::ffi::OsStr::new("Path")));
     }
 }

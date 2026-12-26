@@ -175,14 +175,16 @@ impl Index {
         json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
     }
 
-    /// The most recent saved run of exactly `commit` (a full commit id), if there is one.
-    pub fn latest_for_commit(&self, commit: &str) -> Result<Option<RunReport>> {
+    /// The most recent saved run of exactly `commit` (a full commit id), if there is one. `clean`: see
+    /// [`RunReport::clean`].
+    pub fn latest_for_commit(&self, commit: &str, clean: bool) -> Result<Option<RunReport>> {
         let json: Option<String> = self
             .conn()
             .query_row(
                 "SELECT report_json FROM runs WHERE \"commit\" = ?1 AND id NOT LIKE 'gh~_%' ESCAPE '~'
+                 AND COALESCE(json_extract(report_json, '$.clean'), 0) = ?2
                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                [commit],
+                params![commit, clean],
                 |r| r.get(0),
             )
             .optional()?;

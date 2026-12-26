@@ -4,6 +4,7 @@ use std::io::IsTerminal;
 use std::sync::Arc;
 
 use clap::Args;
+use preci_core::config::Trigger;
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_runner::RunEvent;
@@ -30,6 +31,11 @@ pub struct RunArgs {
     /// git doesn't see, such as in `.env` or of an installed tool.
     #[arg(long)]
     pub fresh: bool,
+    /// Check a clean copy of the last commit, as CI does: without files that git doesn't have, your
+    /// uncommitted changes, and variables that only your shell sets. `setup` in .preci.yml installs
+    /// the packages. With `--fresh` nothing of an earlier clean copy is used.
+    #[arg(long)]
+    pub clean: bool,
     /// Start the run in the background, print its id, and return. Use `preci wait` for the result.
     #[arg(long)]
     pub detach: bool,
@@ -49,9 +55,12 @@ pub struct RunArgs {
     /// Used when an agent waits for the background run: it stops when that command is gone.
     #[arg(long, hide = true)]
     pub leashed: bool,
-    /// Used by the pre-push hook under an agent: the run decides about a push.
+    /// Used by the hooks: the run is about a push.
     #[arg(long, hide = true)]
     pub for_push: bool,
+    /// Used by the hooks: the run is about a pull request.
+    #[arg(long, hide = true)]
+    pub for_pr: bool,
     /// Used by the hooks: run the checks of the base branch, not an edit of them.
     #[arg(long, hide = true)]
     pub approved: bool,
@@ -136,6 +145,9 @@ fn in_background(repo: &Repo, args: &RunArgs, patience: std::time::Duration) -> 
     if args.all {
         rest.push("--all".to_string());
     }
+    if args.clean {
+        rest.push("--clean".to_string());
+    }
     if args.approved {
         rest.push("--approved".to_string());
     }
@@ -161,7 +173,12 @@ async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Sa
     let opts = PipelineOpts {
         only: args.only.clone(),
         all: args.all,
-        trigger: args.for_push.then_some(preci_core::config::Trigger::Push),
+        clean: args.clean,
+        trigger: match (args.for_push, args.for_pr) {
+            (true, _) => Some(Trigger::Push),
+            (false, true) => Some(Trigger::Pr),
+            (false, false) => None,
+        },
         agent: mode == OutputMode::Agent,
         run_id: Some(id.to_string()),
         on_event: progress_sink(mode),
@@ -303,6 +320,9 @@ fn detach(repo: &Repo, args: &RunArgs) -> i32 {
     }
     if args.all {
         cmd.arg("--all");
+    }
+    if args.clean {
+        cmd.arg("--clean");
     }
     if args.agent {
         cmd.arg("--agent");
