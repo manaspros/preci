@@ -869,7 +869,7 @@ fn a_test_count_without_a_base_is_not_called_fine() {
         let said = says(&mut preci(&fx, args), 0);
         assert!(said.contains(not), "{said}");
         assert!(
-            said.contains("`preci run --clean` on it makes one"),
+            said.contains("Next time you are on it, run `preci run --clean`"),
             "{said}"
         );
     }
@@ -1155,4 +1155,172 @@ fn deleting_packages_leaves_alone_what_a_link_leads_to() {
     says(&mut preci(&fx, &["clean"]), 0);
     assert!(outside.path().join("mine").exists());
     assert!(fx.dir.path().join("tools/pkg/index.js").exists());
+}
+
+// A pass that comes from the cache.
+
+/// Five tests on `main`, whose count is known for a plain and a clean run, and a branch with `tests`.
+fn counted_base(tests: &str) -> FixtureRepo {
+    let fx = counted();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    says(&mut preci(&fx, &["run"]), 0);
+    says(&mut preci(&fx, &["run", "--clean"]), 0);
+    on_a_branch(&fx, tests);
+    fx
+}
+
+#[test]
+fn lost_tests_are_still_found_when_the_same_run_is_repeated() {
+    for how in [&[][..], &["--clean"]] {
+        let fx = counted_base("3");
+        for (try_, status) in ["passed", "cached", "cached"].iter().enumerate() {
+            let run = report(&fx, how);
+            assert_eq!(run["checks"][0]["status"], *status, "{run}");
+            assert_eq!(run["checks"][0]["tests_run"], 3, "{run}");
+            assert!(drops(&run), "{how:?}, run {try_}: {run}");
+            says(&mut preci(&fx, &[&["run"], how].concat()), 2);
+        }
+        let run = report(&fx, how);
+        let said = says(
+            &mut preci(&fx, &["explain", run["id"].as_str().unwrap()]),
+            0,
+        );
+        assert!(!said.contains("nothing suspicious"), "{said}");
+    }
+}
+
+#[test]
+fn a_push_stays_blocked_when_it_is_repeated() {
+    push_fewer_tests_twice("block");
+}
+
+#[test]
+fn a_push_is_still_warned_about_when_it_is_repeated() {
+    push_fewer_tests_twice("warn");
+}
+
+fn push_fewer_tests_twice(guard: &str) {
+    let check = "{ run: [node, t.js], kind: test, report: { format: junit, path: out/junit.xml } }";
+    for clean in [true, false] {
+        {
+            let (fx, _remote) = pushed(&format!(
+                "guard: {guard}\nclean: {clean}\nchecks:\n  test: {check}\n"
+            ));
+            let dir = fx.dir.path();
+            fx.write(".gitignore", "out/\n");
+            fx.write("t.js", COUNTED);
+            fx.write("tests.txt", "5");
+            commit(&fx);
+            git(dir, &["push", "-q", "--no-verify", "origin", "HEAD:main"]);
+            git(dir, &["fetch", "-q", "origin"]);
+            let how: &[&str] = if clean { &["run", "--clean"] } else { &["run"] };
+            says(&mut preci(&fx, how), 0);
+            git(dir, &["checkout", "-q", "-b", "fewer"]);
+            fx.write("tests.txt", "3");
+            commit(&fx);
+            for try_ in 0..2 {
+                // `warn` lets the first one through, so the second one starts from another branch.
+                git(dir, &["checkout", "-q", "-B", &format!("fewer{try_}")]);
+                let (code, said) = git_push(&fx);
+                let let_through = code == Some(0);
+                assert_eq!(let_through, guard == "warn", "{clean} {try_}: {said}");
+                assert!(said.contains("test count 5 → 3"), "{clean} {try_}: {said}");
+            }
+        }
+    }
+}
+
+/// After a merge the base often has the files that the branch was just checked with.
+#[test]
+fn a_cached_run_of_the_base_has_its_count() {
+    for how in [&[][..], &["--clean"]] {
+        let fx = counted();
+        git(fx.dir.path(), &["checkout", "-q", "main"]);
+        for status in ["passed", "cached"] {
+            let run = report(&fx, how);
+            assert_eq!(run["checks"][0]["status"], status, "{run}");
+        }
+        on_a_branch(&fx, "3");
+        let run = report(&fx, how);
+        assert!(drops(&run), "{how:?}: {run}");
+        assert_eq!(run["tests_not_compared"], Value::Null, "{run}");
+    }
+}
+
+#[test]
+fn an_approved_drop_stays_approved_in_a_cached_run() {
+    let fx = counted_base("3");
+    let first = report(&fx, &[]);
+    let flags =
+        serde_json::from_value::<Vec<preci_core::report::GuardFlag>>(first["guard"].clone())
+            .unwrap();
+    let paths = preci_core::paths::PreciPaths::for_repo(&fx.repo);
+    // What `preci approve` writes, once a person said yes.
+    let meta = paths
+        .runs
+        .join(first["id"].as_str().unwrap())
+        .join("meta.json");
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
+    let hash = meta["input_hash"].as_str().unwrap();
+    let file = paths.state.join("approvals").join(format!("{hash}.json"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let approval = serde_json::json!({
+        "input_hash": hash, "run": first["id"], "approved_at": "2026-12-26T00:00:00Z", "flags": flags,
+    });
+    std::fs::write(file, approval.to_string()).unwrap();
+    let second = report(&fx, &[]);
+    assert_eq!(second["checks"][0]["status"], "cached", "{second}");
+    assert!(!drops(&second), "{second}");
+    assert!(
+        second["approved"].to_string().contains("test_count_drop"),
+        "{second}"
+    );
+}
+
+/// preci 0.1.0 wrote only the name of the check.
+#[test]
+fn a_pass_without_a_word_about_its_tests_is_run_again() {
+    let fx = counted_base("3");
+    report(&fx, &[]);
+    let passes = preci_core::paths::PreciPaths::for_repo(&fx.repo)
+        .cache
+        .join("pass");
+    for pass in std::fs::read_dir(passes).unwrap().flatten() {
+        std::fs::write(pass.path(), "test").unwrap();
+    }
+    let run = report(&fx, &[]);
+    assert_eq!(run["checks"][0]["status"], "passed", "{run}");
+    assert!(drops(&run), "{run}");
+}
+
+/// The check writes no report any more, so nobody can count its tests. Also not the second time.
+#[test]
+fn tests_that_nobody_can_count_any_more_are_still_told_in_a_cached_run() {
+    let fx = counted_base("5");
+    fx.write("t.js", "process.exit(0)");
+    commit(&fx);
+    for status in ["passed", "cached"] {
+        let run = report(&fx, &[]);
+        assert_eq!(run["checks"][0]["status"], status, "{run}");
+        let told = run
+            .to_string()
+            .contains("the tests of `test` weren't counted");
+        assert!(told, "{status}: {run}");
+    }
+}
+
+/// A check whose tests nobody can count, on both sides, says nothing about the other one.
+#[test]
+fn a_check_without_a_count_does_not_hide_the_lost_tests_of_another() {
+    let fx = counted();
+    let yml = std::fs::read_to_string(fx.dir.path().join(".preci.yml")).unwrap();
+    let silent = "  silent: { run: [node, --version], kind: test }\n";
+    fx.write(".preci.yml", &format!("{yml}{silent}"));
+    commit(&fx);
+    says(&mut preci(&fx, &["run"]), 0);
+    on_a_branch(&fx, "3");
+    for _ in 0..2 {
+        let run = report(&fx, &[]);
+        assert!(drops(&run), "{run}");
+    }
 }

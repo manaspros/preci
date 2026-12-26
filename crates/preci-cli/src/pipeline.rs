@@ -28,7 +28,7 @@ use preci_digest::{
 };
 use preci_flaky::{History, fingerprint};
 use preci_index::Index;
-use preci_runner::cache::{PassCache, Snapshot, affected};
+use preci_runner::cache::{Counted, PassCache, Snapshot, affected};
 use preci_runner::{
     CheckExecution, Deadline, ExecPlan, ReadVanished, RunEvent, RunOptions, execute,
 };
@@ -543,6 +543,15 @@ impl Ran {
 }
 
 impl Ran {
+    /// What the next run has to know about the tests of this one, when it takes its pass.
+    fn counted(&self) -> Counted {
+        Counted {
+            tests: self.tests_run,
+            uncounted: self.uncounted.clone(),
+            unwritten: self.unwritten.clone(),
+        }
+    }
+
     /// The whole check ran again, and that run counts. The failures from before stay in the report,
     /// as flaky ones when their tests have passed by name.
     fn take_whole_rerun(&mut self, exec: CheckExecution, read: Read) {
@@ -837,9 +846,12 @@ impl Ctx<'_> {
             None => self.files_id(&mut notes),
         };
         let cache = PassCache::open(self.paths);
+        let settings = preci_agents::settings::load_default();
         let mut skip: HashMap<String, SkipReason> = HashMap::new();
         let mut cached: HashSet<String> = HashSet::new();
         let mut hashes: HashMap<String, String> = HashMap::new();
+        // Read once: another run may drop the pass while this one goes on.
+        let mut counted_before: HashMap<String, Counted> = HashMap::new();
         let mut prepared: HashMap<String, Prepared> = HashMap::new();
         let mut plan_checks: IndexMap<String, CheckDef> = IndexMap::new();
         // These don't go through the runner.
@@ -880,8 +892,14 @@ impl Ctx<'_> {
                 format!("could not hash the inputs of check `{name}`"),
                 "Fix its `paths` globs in .preci.yml, then run `preci doctor`",
             ))?;
+            // The guard compares the number of tests, so a pass without one is no answer to it.
+            let counts = settings.guard && def.kind == CheckKind::Test;
             if !self.opts.proves() && !self.opts.fresh && cache.hit(name, &hash) {
-                cached.insert(name.clone());
+                let counted = cache.counted(name, &hash);
+                if counted.is_some() || !counts {
+                    cached.insert(name.clone());
+                    counted_before.insert(name.clone(), counted.unwrap_or_default());
+                }
             }
             hashes.insert(name.clone(), hash);
         }
@@ -976,7 +994,14 @@ impl Ctx<'_> {
                         && done.alone_for.is_none()
                         && !retried(done.resources.as_deref())
                     {
-                        passes.add(&done.name);
+                        let read = tries.of(done).map(|read| read.output);
+                        let dropped = prepared.get(&done.name).and_then(|p| p.dropped.clone());
+                        let counted = read.map(|out| Counted {
+                            tests: out.tests_run,
+                            uncounted: out.stale.or(dropped),
+                            unwritten: out.unwritten,
+                        });
+                        passes.add(&done.name, counted.unwrap_or_default());
                     }
                     let _ = tell.send(Some(done.clone()));
                 }
@@ -1022,7 +1047,6 @@ impl Ctx<'_> {
         // Storage opened once; history is best effort.
         // `preci remove flaky` turns the flaky-test history off: nothing is read from or written
         // to it, so no failure is ever labelled flaky, new or known-failing.
-        let settings = preci_agents::settings::load_default();
         let index = Index::open(&self.paths.index_db);
         // A signed result is about the files of the commit: a check may change none of them, however
         // often it does.
@@ -1075,10 +1099,18 @@ impl Ctx<'_> {
                 false => Some((p, tries.of(&exec)?)),
             });
             let Some((p, read)) = read else {
-                ran.push(Ran {
+                let mut entry = Ran {
                     status,
                     ..Ran::new(exec)
-                });
+                };
+                if status == CheckStatus::Cached
+                    && let Some(counted) = counted_before.remove(&name)
+                {
+                    entry.tests_run = counted.tests;
+                    entry.uncounted = counted.uncounted;
+                    entry.unwritten = counted.unwritten;
+                }
+                ran.push(entry);
                 continue;
             };
             let mut read = read;
@@ -1146,7 +1178,7 @@ impl Ctx<'_> {
                     .hash_in(now, &self.selected[&entry.name], &env)
                     .is_ok_and(|h| h == *hash)
             {
-                cache.record_pass(&entry.name, hash);
+                cache.record_pass(&entry.name, hash, &entry.counted());
             }
         }
 
@@ -1189,7 +1221,7 @@ impl Ctx<'_> {
             (!report.changed_during_run.invalidates()).then_some(report)
         });
         let saved_base_count = saved_base.as_ref().and_then(|report| {
-            let names = ran_test_checks(&ran, &self.selected);
+            let names = counted_checks(&ran, &self.selected);
             saved_test_count(report, &names)
         });
         let tests_run_base = saved_base_count.or(tests_run_base);
@@ -1256,9 +1288,10 @@ impl Ctx<'_> {
             }
         }
         let looked = settings.guard || self.opts.proves();
-        let counts = (tests_now, tests_run_base);
         let tests_not_compared = looked
-            .then(|| self.not_compared(&ran, saved_base.as_ref(), counts, before.is_clean()))
+            .then(|| {
+                self.not_compared(&ran, saved_base.as_ref(), tests_run_base, before.is_clean())
+            })
             .flatten();
         // Whoever only wants warnings hears of it in `preci explain`.
         let tell = self.opts.trigger.is_none() || self.guard_mode == GuardMode::Block;
@@ -1451,24 +1484,20 @@ impl Ctx<'_> {
         })
     }
 
-    /// Why nobody can tell whether this branch has fewer tests than its base. `counts`: the tests of
-    /// this run and of the base.
+    /// Why nobody can tell whether this branch has fewer tests than its base. `base_count`: the tests
+    /// there.
     fn not_compared(
         &self,
         ran: &[Ran],
         base: Option<&RunReport>,
-        counts: (Option<u32>, Option<u32>),
+        base_count: Option<u32>,
         is_clean: bool,
     ) -> Option<String> {
         let sha = self.base_sha.as_deref()?;
-        let names = ran_test_checks(ran, &self.selected);
+        let names = counted_checks(ran, &self.selected);
         let is_base = sha == self.head && is_clean;
-        // A pass from before was not compared either, when there still is nothing to compare with.
-        let cached = base.is_none()
-            && ran.iter().any(|r| {
-                self.selected[&r.name].kind == CheckKind::Test && r.status == CheckStatus::Cached
-            });
-        if (names.is_empty() && !cached) || counts.1.is_some() || is_base {
+        let has_tests = ran.iter().any(|r| is_result_of_tests(r, &self.selected));
+        if !has_tests || base_count.is_some() || is_base {
             return None;
         }
         let clean = self.opts.at.is_some();
@@ -1477,10 +1506,10 @@ impl Ctx<'_> {
         let why = match base {
             None => {
                 let kind = if clean { "clean run" } else { "run" };
-                format!("the base {short} has no {kind} yet. `{again}` on it makes one")
+                format!(
+                    "the base {short} has no {kind} yet. Next time you are on it, run `{again}`"
+                )
             }
-            // A tool whose tests nobody can count, here or there. See `uncounted_tests`.
-            Some(_) if counts.0.is_none() => return None,
             Some(base) => {
                 let counted = |name: &&str| {
                     let there = base.checks.iter().find(|c| c.name == **name);
@@ -2147,19 +2176,13 @@ impl Ctx<'_> {
             }
         }
 
-        // The base's test count, when every test check was measured there.
-        let test_checks: Vec<&Ran> = ran
-            .iter()
-            .filter(|r| {
-                self.selected[&r.name].kind == CheckKind::Test
-                    && matches!(r.status, CheckStatus::Passed | CheckStatus::Failed)
-            })
-            .collect();
+        // The base's test count, when every check that has one here was measured there.
+        let names = counted_checks(ran, &self.selected);
         let mut total = 0u32;
-        for r in &test_checks {
-            total += counts.get(&r.name).copied().flatten()?;
+        for name in &names {
+            total += counts.get(*name).copied().flatten()?;
         }
-        (!test_checks.is_empty()).then_some(total)
+        (!names.is_empty()).then_some(total)
     }
 }
 
@@ -2548,13 +2571,20 @@ fn read_check(
     }
 }
 
-/// Names of the test checks that actually ran in this run (not cached, not skipped).
-fn ran_test_checks<'a>(ran: &'a [Ran], selected: &IndexMap<String, CheckDef>) -> Vec<&'a str> {
+/// Whether `r` says something about tests: it ran now, or it is a pass from before for the same files.
+fn is_result_of_tests(r: &Ran, selected: &IndexMap<String, CheckDef>) -> bool {
+    selected[&r.name].kind == CheckKind::Test
+        && matches!(
+            r.status,
+            CheckStatus::Passed | CheckStatus::Cached | CheckStatus::Failed
+        )
+}
+
+/// Names of the test checks whose tests are counted. One that nobody can count takes nothing away
+/// from the others. When the base had a count for it, [`uncounted_tests`] says so.
+fn counted_checks<'a>(ran: &'a [Ran], selected: &IndexMap<String, CheckDef>) -> Vec<&'a str> {
     ran.iter()
-        .filter(|r| {
-            selected[&r.name].kind == CheckKind::Test
-                && matches!(r.status, CheckStatus::Passed | CheckStatus::Failed)
-        })
+        .filter(|r| is_result_of_tests(r, selected) && r.tests_run.is_some())
         .map(|r| r.name.as_str())
         .collect()
 }
@@ -2579,8 +2609,8 @@ fn uncounted_tests<'a>(
 ) -> Vec<(&'a str, Option<&'a str>, String)> {
     ran.iter()
         .filter(|r| {
-            selected[&r.name].kind == CheckKind::Test
-                && r.status == CheckStatus::Passed
+            is_result_of_tests(r, selected)
+                && r.status != CheckStatus::Failed
                 && r.tests_run.is_none()
         })
         .filter_map(|r| {
@@ -2596,20 +2626,13 @@ fn uncounted_tests<'a>(
         .collect()
 }
 
-/// Tests that ran in this run, when every test check that ran reported a count.
+/// The tests of all [`counted_checks`] together.
 fn total_tests(ran: &[Ran], selected: &IndexMap<String, CheckDef>) -> Option<u32> {
-    let mut total = 0u32;
-    let mut any = false;
-    for r in ran {
-        if selected[&r.name].kind != CheckKind::Test
-            || !matches!(r.status, CheckStatus::Passed | CheckStatus::Failed)
-        {
-            continue;
-        }
-        total += r.tests_run?;
-        any = true;
-    }
-    any.then_some(total)
+    let counts = ran
+        .iter()
+        .filter(|r| is_result_of_tests(r, selected))
+        .filter_map(|r| r.tests_run);
+    counts.reduce(|a, b| a + b)
 }
 
 pub(crate) fn current_os() -> Os {

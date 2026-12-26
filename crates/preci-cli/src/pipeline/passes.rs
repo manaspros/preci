@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use anyhow::Result;
 use preci_core::config::CheckDef;
 use preci_core::git::Repo;
-use preci_runner::cache::{PassCache, Snapshot};
+use preci_runner::cache::{Counted, PassCache, Snapshot};
 
 /// A check with the hash of its inputs from before the run.
 pub(super) type Inputs = HashMap<String, (CheckDef, String)>;
@@ -33,7 +33,7 @@ pub(super) fn hash_in(
 /// To look at the files takes a while in a large repo, so a thread of its own does it, and the
 /// checks that still run don't wait for it.
 pub(super) struct Passes {
-    done: Option<Sender<String>>,
+    done: Option<Sender<(String, Counted)>>,
     saves: Option<JoinHandle<()>>,
 }
 
@@ -52,18 +52,22 @@ impl Passes {
                 saves: None,
             };
         };
-        let (done, told) = channel::<String>();
+        let (done, told) = channel::<(String, Counted)>();
         let repo = repo.clone();
         let saves = std::thread::spawn(move || {
             while let Ok(first) = told.recv() {
                 // One look is enough for all that are done by now.
-                let names: Vec<String> = std::iter::once(first).chain(told.try_iter()).collect();
+                let all: Vec<(String, Counted)> =
+                    std::iter::once(first).chain(told.try_iter()).collect();
                 let Ok(now) = Snapshot::take(&repo) else {
                     continue;
                 };
-                for (name, (def, hash)) in names.iter().filter_map(|n| inputs.get_key_value(n)) {
+                for (name, counted) in &all {
+                    let Some((def, hash)) = inputs.get(name) else {
+                        continue;
+                    };
                     if hash_in(made.as_deref(), &now, def, &env).is_ok_and(|h| h == *hash) {
-                        cache.record_pass(name, hash);
+                        cache.record_pass(name, hash, counted);
                     }
                 }
             }
@@ -75,9 +79,9 @@ impl Passes {
     }
 
     /// `check` passed on its first try, just now.
-    pub(super) fn add(&self, check: &str) {
+    pub(super) fn add(&self, check: &str, counted: Counted) {
         if let Some(done) = &self.done {
-            let _ = done.send(check.to_string());
+            let _ = done.send((check.to_string(), counted));
         }
     }
 
