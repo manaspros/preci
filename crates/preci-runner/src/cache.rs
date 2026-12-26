@@ -18,6 +18,7 @@ use preci_core::git::{Changed, Repo, Tracked, TreeEntry};
 use preci_core::hash::canonical_hash;
 use preci_core::paths::PreciPaths;
 use preci_core::report::InputChanges;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Compiles `paths`; `None` means "no filter, every file counts".
@@ -180,6 +181,46 @@ impl Snapshot {
         self.dirty.is_empty()
     }
 
+    /// The files of the commit that are not as it has them, also when git was told not to look at them.
+    pub fn edited(&self, repo: &Repo) -> Result<Vec<String>> {
+        let mut edited: Vec<String> = self
+            .dirty
+            .keys()
+            .filter(|path| self.blobs.contains_key(*path))
+            .cloned()
+            .collect();
+        // Without a sparse checkout a person marked the file, and then deleted it.
+        let gone = |(path, state): &(&String, &String)| {
+            *state == "hidden absent" && !self.dirty.contains_key(*path)
+        };
+        let gone: Vec<String> = self
+            .unlisted
+            .iter()
+            .filter(gone)
+            .map(|(p, _)| p.clone())
+            .collect();
+        if !gone.is_empty() && repo.setting("core.sparseCheckout")?.as_deref() != Some("true") {
+            edited.extend(gone);
+        }
+        // git also names a file whose line ends it would write in another way, and nobody can commit
+        // that away.
+        let as_committed = |path: &String| {
+            let id = self.blobs.get(path).and_then(|b| b.strip_prefix("100"));
+            let id = id.and_then(|b| b.split_once(' ')).map(|(_, id)| id);
+            id.is_some_and(|id| {
+                repo.blob_id(path)
+                    .is_ok_and(|now| now.as_deref() == Some(id))
+            })
+        };
+        edited.retain(|path| !as_committed(path));
+        Ok(edited)
+    }
+
+    /// Whether there are files that the commit doesn't have, also staged ones.
+    pub fn has_new_files(&self) -> bool {
+        self.dirty.keys().any(|path| !self.blobs.contains_key(path))
+    }
+
     /// See [`input_hash`].
     pub fn input_hash(&self, check: &CheckDef, env: &BTreeMap<String, String>) -> Result<String> {
         self.hash_for(check, env, env!("CARGO_PKG_VERSION"))
@@ -282,6 +323,18 @@ fn can_match_in(glob: &str, dir: &str) -> bool {
     }
 }
 
+/// What a pass said about its tests, so that the next run, which only looks the pass up, can still
+/// tell that some are gone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counted {
+    /// `None`: nobody could count them.
+    pub tests: Option<u32>,
+    /// Why the report that a config names was not read.
+    pub uncounted: Option<String>,
+    /// That report, from the repo's root, when the check did not write it.
+    pub unwritten: Option<String>,
+}
+
 /// Remembers which `(check, input hash)` pairs passed. Lives under `PreciPaths.cache`, which is
 /// inside the git common dir, so every worktree shares it.
 #[derive(Debug, Clone)]
@@ -311,16 +364,23 @@ impl PassCache {
         self.entry(check, hash).is_some_and(|p| p.is_file())
     }
 
+    /// What that pass said about its tests. `None` for one that preci 0.1.0 saved, which nobody can
+    /// ask any more.
+    pub fn counted(&self, check: &str, hash: &str) -> Option<Counted> {
+        let text = fs::read(self.entry(check, hash)?).ok()?;
+        serde_json::from_slice(&text).ok()
+    }
+
     /// Record a pass. This is the only way to write the cache, so failures are never stored.
     /// Best effort: a cache that cannot be written only costs a re-run.
-    pub fn record_pass(&self, check: &str, hash: &str) {
+    pub fn record_pass(&self, check: &str, hash: &str, counted: &Counted) {
         let Some(path) = self.entry(check, hash) else {
             return;
         };
-        if path.is_file() {
+        if self.counted(check, hash).is_some() {
             return;
         }
-        let _ = preci_core::atomic::write(&path, check);
+        let _ = serde_json::to_vec(counted).map(|text| preci_core::atomic::write(&path, text));
     }
 
     /// `check` is about to run, so an earlier pass counts no more: what changed since can be

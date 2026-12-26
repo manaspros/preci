@@ -39,6 +39,26 @@ pub struct Settings {
     pub stats: bool,
     /// `preci fix`, and the hint at it in digests. Default off.
     pub fix: bool,
+    /// How many of the cores the checks may use. `None`: all.
+    pub cores: Option<Cores>,
+}
+
+/// A limit on the cores, chosen for this computer with `preci cores`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cores {
+    Half,
+    Most(usize),
+}
+
+impl Cores {
+    /// How many that is on a computer with `cores`.
+    pub fn of(self, cores: usize) -> usize {
+        match self {
+            Cores::Half => cores / 2,
+            Cores::Most(n) => n,
+        }
+        .max(1)
+    }
 }
 
 impl Default for Settings {
@@ -50,6 +70,7 @@ impl Default for Settings {
             ci: false,
             stats: false,
             fix: false,
+            cores: None,
         }
     }
 }
@@ -94,8 +115,61 @@ pub fn load_checked(config_dir: &Path) -> (Settings, Option<String>) {
         ci: flag("ci", false),
         stats: flag("stats", false),
         fix: flag("fix", false),
+        cores: cores_of(&doc).unwrap_or(None),
     };
-    (settings, None)
+    let problem = cores_of(&doc).err().map(|()| {
+        format!(
+            "preci does not know the number of cores in {}, so checks may use every core. To set it, run `preci cores half`.",
+            path.display()
+        )
+    });
+    (settings, problem)
+}
+
+const CORES: &str = "cores.most";
+
+/// `Err`: there is a value, and it means nothing.
+fn cores_of(doc: &DocumentMut) -> Result<Option<Cores>, ()> {
+    let Some(cores) = doc.get("cores") else {
+        return Ok(None);
+    };
+    let table = cores.as_table_like().ok_or(())?;
+    let Some(most) = table.get("most") else {
+        return Ok(None);
+    };
+    if most.as_str() == Some("half") {
+        return Ok(Some(Cores::Half));
+    }
+    let n = most.as_integer().and_then(|n| usize::try_from(n).ok());
+    n.filter(|n| *n > 0).map(Cores::Most).map(Some).ok_or(())
+}
+
+/// Set or take back the limit on cores. `None`: all of them.
+pub fn set_cores(config_dir: &Path, cores: Option<Cores>) -> Result<()> {
+    let path = settings_path(config_dir);
+    let before = crate::read_opt(&path)?;
+    let after = match cores {
+        Some(cores) => {
+            let written = match cores {
+                Cores::Half => value("half"),
+                Cores::Most(n) => value(i64::try_from(n).unwrap_or(i64::MAX)),
+            };
+            Some(crate::toml_edit::insert(
+                &path,
+                before.as_deref(),
+                CORES,
+                &written,
+            )?)
+        }
+        None => match before.as_deref() {
+            Some(bytes) => crate::toml_edit::remove(&path, bytes, CORES)?,
+            None => None,
+        },
+    };
+    match after {
+        Some(after) => crate::write_user_file(&path, Some(&after)),
+        None => Ok(()),
+    }
 }
 
 fn problem(path: &Path, detail: &str) -> String {
@@ -228,5 +302,25 @@ impl Part for FlagOnPart {
 
     fn plan(&self, ctx: &InstallCtx) -> Result<Vec<Edit>> {
         Ok(vec![flag_edit(ctx, self.0, true)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_on_cores_is_written_read_and_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path()).cores, None);
+        for cores in [Cores::Half, Cores::Most(3)] {
+            set_cores(dir.path(), Some(cores)).unwrap();
+            assert_eq!(load(dir.path()).cores, Some(cores));
+        }
+        assert_eq!(Cores::Half.of(22), 11);
+        assert_eq!(Cores::Half.of(1), 1);
+        assert_eq!(Cores::Most(3).of(22), 3);
+        set_cores(dir.path(), None).unwrap();
+        assert_eq!(load(dir.path()).cores, None);
     }
 }

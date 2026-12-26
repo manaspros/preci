@@ -219,6 +219,9 @@ pub struct Shortage {
 }
 
 impl Shortage {
+    /// In `why` of a check that no amount of this computer's memory is enough for.
+    pub const NEVER_FITS: &str = "with a larger one it did not fit either";
+
     /// `not enough memory`, as every view calls it.
     pub fn title(&self) -> &'static str {
         match (self.of, self.proven) {
@@ -442,6 +445,10 @@ pub struct RunReport {
     /// tests ran, and in reports saved before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests_not_compared: Option<String>,
+    /// The checks that did not finish in time and that a workflow surely runs, too. Only those can
+    /// be offered to hosted CI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted: Vec<String>,
     /// Tells apart the worktrees of a repo, by a hash of the folder. `None` when the checks ran on
     /// a clean copy of a commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,9 +470,22 @@ pub struct RunReport {
     /// could not tell. Nothing takes such a run for one of a commit or of the files as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    /// The same at the end of the run, when the checks wrote files that git doesn't ignore.
+    /// What was not committed when the run started. `None` in reports saved before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_changes: Option<OpenChanges>,
+    /// The same as `tree` at the end of the run, when the checks wrote files that git doesn't ignore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_after: Option<String>,
+}
+
+/// How the files that a run started with differ from its commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenChanges {
+    /// A file of the commit was edited or deleted, also one that git was told not to look at. A file
+    /// that a sparse checkout leaves out is neither.
+    pub edited: bool,
+    /// There were files that the commit doesn't have and git doesn't ignore.
+    pub added: bool,
 }
 
 /// `1 check`, `2 checks`: a count with its noun in the right form.

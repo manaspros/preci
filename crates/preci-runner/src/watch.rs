@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::machine::{Machine, disk_free, kernel_kills};
+#[cfg(unix)]
+use crate::own::Own;
 use crate::trouble::Stopped;
 
 /// Reading a number of the system is cheap on Windows and Linux. macOS has to start a program.
@@ -29,7 +31,7 @@ pub(crate) enum Meter {
     #[cfg(windows)]
     Job(process_wrap::tokio::JobObjectHandle),
     #[cfg(unix)]
-    Group(u32),
+    Group(Own),
     #[allow(dead_code)]
     Nothing,
 }
@@ -40,7 +42,7 @@ impl Meter {
             #[cfg(windows)]
             Meter::Job(job) => crate::win32::job_now(job),
             #[cfg(unix)]
-            Meter::Group(id) => group_now(*id),
+            Meter::Group(own) => group_now(own),
             Meter::Nothing => None,
         }
     }
@@ -66,34 +68,18 @@ impl Meter {
 }
 
 #[cfg(target_os = "linux")]
-fn group_now(group: u32) -> Option<u64> {
+fn group_now(own: &Own) -> Option<u64> {
     let page = rustix::param::page_size() as u64;
-    let mut sum = 0;
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let read = |file: &str| std::fs::read_to_string(entry.path().join(file)).ok();
-        if read("stat").and_then(|s| group_of_stat(&s)) == Some(group) {
-            sum += read("statm").and_then(|s| own_pages(&s)).unwrap_or(0) * page;
-        }
-    }
-    Some(sum)
+    let pages = crate::own::members(own)?.into_iter().filter_map(|row| {
+        let statm = std::fs::read_to_string(format!("/proc/{}/statm", row.id)).ok()?;
+        own_pages(&statm)
+    });
+    Some(pages.sum::<u64>() * page)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn group_now(group: u32) -> Option<u64> {
-    let mut cmd = preci_core::proc::system("ps");
-    cmd.args(["-axo", "pgid=,rss="]);
-    Some(sum_of_ps(&crate::machine::told_by(&mut cmd)?, group))
-}
-
-/// The process group in `/proc/<pid>/stat`. The name before it may hold spaces and brackets.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn group_of_stat(stat: &str) -> Option<u32> {
-    let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(2)?.parse().ok()
+fn group_now(own: &Own) -> Option<u64> {
+    Some(crate::own::members(own)?.iter().map(|row| row.rss).sum())
 }
 
 /// Resident pages that no other process shares, from `/proc/<pid>/statm`.
@@ -102,17 +88,6 @@ fn own_pages(statm: &str) -> Option<u64> {
     let mut n = statm.split_whitespace().map(|n| n.parse::<u64>().ok());
     let resident = n.nth(1)??;
     Some(resident.saturating_sub(n.next()??))
-}
-
-#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
-fn sum_of_ps(text: &str, group: u32) -> u64 {
-    let kb = |line: &str| {
-        let mut n = line.split_whitespace().map(|n| n.parse::<u64>().ok());
-        let same = n.next()?? == u64::from(group);
-        let rss = n.next()??;
-        same.then_some(rss)
-    };
-    text.lines().filter_map(kb).sum::<u64>() * 1024
 }
 
 #[derive(Debug, Clone, Default)]
@@ -267,10 +242,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_what_linux_and_macos_say_about_a_group() {
-        assert_eq!(group_of_stat("12 (a b) c) S 1 77 77 0 -1"), Some(77));
+    fn reads_what_linux_says_about_a_process() {
         assert_eq!(own_pages("1000 300 120 5 0 80 0"), Some(180));
-        assert_eq!(sum_of_ps("  7  100\n 77 20\n 77   5\n", 77), 25 * 1024);
     }
 
     #[test]

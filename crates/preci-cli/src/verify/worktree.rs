@@ -398,6 +398,8 @@ fn entries(git: Command, commit: &str) -> Result<Vec<Entry>> {
     Ok(names(&listed).into_iter().filter_map(read).collect())
 }
 
+const KEY_LEN: usize = 12;
+
 /// What a worktree is for: another key means another folder, in which nothing is installed yet.
 pub(super) fn key(
     repo: &Repo,
@@ -418,7 +420,7 @@ pub(super) fn key(
         "manifests": of(&|e| !e.submodule && is_manifest(&e.path)),
         "submodules": of(&|e| e.submodule),
     }));
-    Ok(hash[..12].to_string())
+    Ok(hash[..KEY_LEN].to_string())
 }
 
 /// What `setup` works from: all files of `commit`, or those that match `globs` when the org policy
@@ -733,12 +735,18 @@ impl<'a> Worktree<'a> {
         let _ = std::fs::write(ready_file(&self.home, &self.key), ready);
     }
 
-    /// Keep this worktree for later runs, and drop the oldest ones.
+    /// Keep this worktree for later runs.
     pub fn keep(&self) {
         self.write(&self.ready);
+    }
+
+    /// Drop the oldest of the other worktrees.
+    pub fn drop_old(&self) {
         let mut others: Vec<(std::time::SystemTime, String)> = keys(&self.home)
             .into_iter()
             .filter(|k| *k != self.key)
+            // Not a folder that somebody else put there.
+            .filter(|k| k.len() == KEY_LEN && k.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(|k| {
                 let used = std::fs::metadata(ready_file(&self.home, &k)).and_then(|m| m.modified());
                 (used.unwrap_or(std::time::UNIX_EPOCH), k)

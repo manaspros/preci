@@ -42,11 +42,13 @@ fn report(id: &str, checks: Vec<CheckResult>) -> RunReport {
         checks_notes: Vec::new(),
         worktree: None,
         tree: None,
+        open_changes: None,
         tree_after: None,
         clean: false,
         own_notes: Vec::new(),
         tests_not_compared: None,
         base_pushed: false,
+        hosted: Vec::new(),
     }
 }
 

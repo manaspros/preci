@@ -7,6 +7,7 @@ use clap::Args;
 use preci_core::config::Trigger;
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
+use preci_core::report::RunReport;
 use preci_runner::RunEvent;
 
 use crate::background::{self, Ended, Said};
@@ -152,7 +153,12 @@ fn in_background(repo: &Repo, args: &RunArgs, patience: std::time::Duration) -> 
         rest.push("--approved".to_string());
     }
     match background::run(repo, &rest, patience) {
-        Ok(Ended::Said { said, .. }) => said.print(),
+        Ok(Ended::Said { id, mut said }) => {
+            if let Some(report) = report_of(repo, &id) {
+                said.out = crate::heavy::under(repo, &report, true, said.out);
+            }
+            said.print()
+        }
         Ok(Ended::HandedOver { id }) => {
             println!(
                 "preci: the checks take longer than your tool may wait, so run {id} goes on in the background. {}",
@@ -167,6 +173,12 @@ fn in_background(repo: &Repo, args: &RunArgs, patience: std::time::Duration) -> 
             1
         }
     }
+}
+
+/// The report that the run `id` saved, if it did.
+fn report_of(repo: &Repo, id: &str) -> Option<RunReport> {
+    let file = PreciPaths::for_repo(repo).runs.join(id).join("report.json");
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
 async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Said {
@@ -204,6 +216,11 @@ async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Sa
                 // The result of a background run may never be read.
                 if args.run_id.is_none() || args.leashed {
                     crate::main_branch::shown(repo, &said.out);
+                }
+                // A background run can be handed over, and then `preci wait` reads the report.
+                if args.run_id.is_none() {
+                    let agent = mode == OutputMode::Agent;
+                    said.out = crate::heavy::under(repo, &outcome.report, agent, said.out);
                 }
             }
             said

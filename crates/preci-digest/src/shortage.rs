@@ -46,11 +46,19 @@ fn slowest(report: &RunReport) -> Option<String> {
         secs @ 0..=99 => format!("{secs}s"),
         secs => format!("{} min", (secs + 30) / 60),
     };
-    Some(format!(
-        "Slowest: {} ({took}). To leave it to hosted CI from now on, run `{}`.",
-        slow.name,
-        crate::command::ci_only(&slow.name)
-    ))
+    let name = &slow.name;
+    let then = match report.hosted.contains(name) {
+        true => format!(
+            "Left to hosted CI it counts as hosted minutes: `{}`. If you are an agent, ask the user first.",
+            crate::command::ci_only(name)
+        ),
+        // Nothing else would run it.
+        false => {
+            "To make it shorter, give it `paths`, so that it runs only when those files change."
+                .to_string()
+        }
+    };
+    Some(format!("Slowest: {name} ({took}). {then}"))
 }
 
 /// What may lie behind a failure, without a proof. It never replaces the failure.
@@ -97,6 +105,8 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
         format!(
             "Fix the other problems first. This one says nothing about your code: the computer lacked {what}."
         )
+    } else if s.why.contains(Shortage::NEVER_FITS) {
+        "Commit your work, but the push waits: this check does not fit the memory here. Run it where there is more, such as a larger container, or tell the user, and don't run it again in a loop.".to_string()
     } else {
         format!(
             "Commit your work, but the push waits: the computer still had enough {what}, so the check itself or a limit on it is the reason. Look at what the change makes it do, or tell the user, and don't run it again in a loop."

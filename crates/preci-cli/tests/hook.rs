@@ -554,9 +554,9 @@ fn over_the_limit_a_push_goes_ahead_and_names_what_was_not_finished() {
         out.stdout
     );
     assert!(!out.stdout.contains('✓'), "{}", out.stdout);
-    // Which one to do something about, and how.
+    // Which one to do something about. No workflow runs it, so hosted CI is not offered.
     assert!(
-        out.stdout.contains("Slowest: slow (") && out.stdout.contains("preci ci-only slow"),
+        out.stdout.contains("Slowest: slow (") && !out.stdout.contains("preci ci-only"),
         "{}",
         out.stdout
     );
