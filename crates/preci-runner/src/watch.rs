@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::machine::{Machine, disk_free, kernel_kills};
+#[cfg(unix)]
+use crate::own::Own;
 use crate::trouble::Stopped;
 
 /// Reading a number of the system is cheap on Windows and Linux. macOS has to start a program.
@@ -29,7 +31,7 @@ pub(crate) enum Meter {
     #[cfg(windows)]
     Job(process_wrap::tokio::JobObjectHandle),
     #[cfg(unix)]
-    Group(u32),
+    Group(Own),
     #[allow(dead_code)]
     Nothing,
 }
@@ -40,7 +42,7 @@ impl Meter {
             #[cfg(windows)]
             Meter::Job(job) => crate::win32::job_now(job),
             #[cfg(unix)]
-            Meter::Group(id) => group_now(*id),
+            Meter::Group(own) => group_now(own),
             Meter::Nothing => None,
         }
     }
@@ -66,58 +68,18 @@ impl Meter {
 }
 
 #[cfg(target_os = "linux")]
-fn group_now(group: u32) -> Option<u64> {
+fn group_now(own: &Own) -> Option<u64> {
     let page = rustix::param::page_size() as u64;
-    let mut all = Vec::new();
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue;
-        };
-        let stat = std::fs::read_to_string(entry.path().join("stat")).ok();
-        if let Some((parent, group)) = stat.and_then(|s| parent_and_group(&s)) {
-            all.push((id, parent, group));
-        }
-    }
-    let pages = |id: &u32| {
-        let text = std::fs::read_to_string(format!("/proc/{id}/statm")).ok();
-        text.and_then(|s| own_pages(&s)).unwrap_or(0)
-    };
-    Some(of_check(&all, group).iter().map(pages).sum::<u64>() * page)
+    let pages = crate::own::members(own)?.into_iter().filter_map(|row| {
+        let statm = std::fs::read_to_string(format!("/proc/{}/statm", row.id)).ok()?;
+        own_pages(&statm)
+    });
+    Some(pages.sum::<u64>() * page)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn group_now(group: u32) -> Option<u64> {
-    let mut cmd = preci_core::proc::system("ps");
-    cmd.args(["-axo", "pgid=,rss="]);
-    Some(sum_of_ps(&crate::machine::told_by(&mut cmd)?, group))
-}
-
-/// The parent and the process group in `/proc/<pid>/stat`. The name before them may hold spaces
-/// and brackets.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parent_and_group(stat: &str) -> Option<(u32, u32)> {
-    let after = &stat[stat.rfind(')')? + 1..];
-    let mut words = after.split_whitespace().skip(1);
-    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
-}
-
-/// The processes of a check: those of its group, and all that they started, also in a group of its
-/// own, as pnpm does for a script. `all`: each process with its parent and its group.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn of_check(all: &[(u32, u32, u32)], group: u32) -> std::collections::HashSet<u32> {
-    let mut children = std::collections::HashMap::<u32, Vec<u32>>::new();
-    for (id, parent, _) in all {
-        children.entry(*parent).or_default().push(*id);
-    }
-    let mut next: Vec<u32> = all.iter().filter(|p| p.2 == group).map(|p| p.0).collect();
-    let mut found = std::collections::HashSet::new();
-    while let Some(id) = next.pop() {
-        if found.insert(id) {
-            next.extend(children.get(&id).into_iter().flatten());
-        }
-    }
-    found
+fn group_now(own: &Own) -> Option<u64> {
+    Some(crate::own::members(own)?.iter().map(|row| row.rss).sum())
 }
 
 /// Resident pages that no other process shares, from `/proc/<pid>/statm`.
@@ -126,17 +88,6 @@ fn own_pages(statm: &str) -> Option<u64> {
     let mut n = statm.split_whitespace().map(|n| n.parse::<u64>().ok());
     let resident = n.nth(1)??;
     Some(resident.saturating_sub(n.next()??))
-}
-
-#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
-fn sum_of_ps(text: &str, group: u32) -> u64 {
-    let kb = |line: &str| {
-        let mut n = line.split_whitespace().map(|n| n.parse::<u64>().ok());
-        let same = n.next()?? == u64::from(group);
-        let rss = n.next()??;
-        same.then_some(rss)
-    };
-    text.lines().filter_map(kb).sum::<u64>() * 1024
 }
 
 #[derive(Debug, Clone, Default)]
@@ -291,33 +242,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_what_linux_and_macos_say_about_a_group() {
-        assert_eq!(
-            parent_and_group("12 (a b) c) S 1 77 77 0 -1"),
-            Some((1, 77))
-        );
+    fn reads_what_linux_says_about_a_process() {
         assert_eq!(own_pages("1000 300 120 5 0 80 0"), Some(180));
-        assert_eq!(sum_of_ps("  7  100\n 77 20\n 77   5\n", 77), 25 * 1024);
-    }
-
-    /// pnpm starts a script in a process group of its own.
-    #[test]
-    fn a_check_is_all_that_it_started_also_in_another_group() {
-        // (process, parent, group)
-        let all = [
-            (10, 1, 10),
-            (11, 10, 10),
-            (12, 11, 12),
-            (13, 12, 13),
-            (20, 1, 20),
-            (21, 20, 20),
-        ];
-        let mut got: Vec<u32> = of_check(&all, 10).into_iter().collect();
-        got.sort_unstable();
-        assert_eq!(got, [10, 11, 12, 13]);
-        // The leader is gone and another process took its children in: the group still counts.
-        let orphan = [(11, 1, 10), (12, 11, 12)];
-        assert_eq!(of_check(&orphan, 10).len(), 2);
     }
 
     #[test]

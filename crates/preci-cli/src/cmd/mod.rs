@@ -227,26 +227,35 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
 pub fn say_when_threads_run_out() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Which thread, where and why stays. A panic of a thread beside the main one does not end
+        // preci.
+        before(info);
         let payload = info.payload();
         let text = payload.downcast_ref::<String>().map(String::as_str);
-        match no_threads(text.or_else(|| payload.downcast_ref::<&str>().copied())) {
-            Some(say) => {
-                use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "{say}");
-            }
-            None => before(info),
+        let text = text.or_else(|| payload.downcast_ref::<&str>().copied());
+        let ends = std::thread::current().name() == Some("main");
+        if let Some(say) = no_threads(text, ends) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{say}");
         }
     }));
 }
 
-fn no_threads(panic: Option<&str>) -> Option<&'static str> {
+fn no_threads(panic: Option<&str>, ends_preci: bool) -> Option<String> {
     let text = panic?;
     let refused = text.contains("WouldBlock") || text.contains("Resource temporarily unavailable");
-    (refused && text.contains("thread")).then_some(
-        "preci: the system refused to start another thread, so there is no result. Raise the limit \
-         on processes of this sandbox (`docker run --pids-limit`, `ulimit -u`), then run the same \
-         command again",
-    )
+    let so = if ends_preci {
+        ", so there is no result"
+    } else {
+        ""
+    };
+    (refused && text.contains("thread")).then(|| {
+        format!(
+            "preci: the system refused to start another thread{so}. Raise the limit on processes \
+             of this sandbox (`docker run --pids-limit`, `ulimit -u`), then run the same command \
+             again"
+        )
+    })
 }
 
 /// What went wrong, and `preci doctor` as the next step when the text has none.
@@ -265,10 +274,32 @@ mod no_threads_tests {
             "failed to spawn thread: Os { code: 11, kind: WouldBlock, message: \"Resource temporarily unavailable\" }",
             "OS can't spawn worker thread: Resource temporarily unavailable (os error 11)",
         ] {
-            let said = no_threads(Some(text)).unwrap();
-            assert!(said.contains("then run"), "{said}");
+            let said = no_threads(Some(text), true).unwrap();
+            assert!(
+                said.contains("no result") && said.contains("then run"),
+                "{said}"
+            );
+            // preci goes on, and may well have a result.
+            let said = no_threads(Some(text), false).unwrap();
+            assert!(!said.contains("no result"), "{said}");
         }
-        assert_eq!(no_threads(Some("index out of bounds")), None);
-        assert_eq!(no_threads(None), None);
+        assert_eq!(no_threads(Some("index out of bounds"), true), None);
+        assert_eq!(no_threads(None, true), None);
+    }
+
+    /// The panic itself, with its place, is still printed.
+    #[test]
+    fn the_first_hook_still_hears_a_panic() {
+        static HEARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        const TEXT: &str = "failed to spawn thread: WouldBlock";
+        std::panic::set_hook(Box::new(|info| {
+            if info.payload_as_str() == Some(TEXT) {
+                HEARD.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        super::say_when_threads_run_out();
+        assert!(std::thread::spawn(|| panic!("{}", TEXT)).join().is_err());
+        drop(std::panic::take_hook());
+        assert!(HEARD.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

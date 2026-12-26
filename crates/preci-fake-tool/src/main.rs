@@ -11,6 +11,9 @@
 //! --sleep-ms N              sleep N milliseconds before exiting
 //! --spawn-child-sleep-ms N  spawn a grandchild (this same binary) that sleeps N ms
 //! --pid-file PATH           with --spawn-child-sleep-ms: write the grandchild's PID to PATH
+//! --child-away HOW          the grandchild leaves the process group: `group` (one of its own, as
+//!                           pnpm does for a script), `session` (setsid), or `orphan` (setsid, and
+//!                           its parent ends at once). Its PID is added to --pid-file as a line
 //! --write-file PATH --from F  copy file F to PATH
 //! --bytes N                 emit N bytes of noise (includes invalid UTF-8) on stdout
 //! --echo-args               print each argument on its own line (`arg: ...`) to stdout
@@ -60,6 +63,7 @@ struct Opts {
     sleep_ms: u64,
     child_sleep_ms: Option<u64>,
     pid_file: Option<String>,
+    child_away: Option<String>,
     write_file: Option<String>,
     from: Option<String>,
     bytes: usize,
@@ -89,6 +93,47 @@ fn append(path: &str, text: &str) {
     let file = fs::OpenOptions::new().create(true).append(true).open(path);
     file.and_then(|mut f| f.write_all(text.as_bytes()))
         .unwrap_or_else(|e| die(&format!("write {path}: {e}")));
+}
+
+/// A process between this one and the sleeper, which ends at once.
+fn orphan(exe: &std::path::Path, ms: u64, pid_file: Option<&str>) {
+    let mut cmd = Command::new(exe);
+    cmd.args(["--spawn-child-sleep-ms", &ms.to_string()])
+        .args(["--child-away", "session"])
+        .env_remove("PRECI_FAKE_ARGS");
+    if let Some(p) = pid_file {
+        cmd.args(["--pid-file", p]);
+    }
+    if !cmd.status().is_ok_and(|s| s.success()) {
+        die("the process between did not end well");
+    }
+}
+
+/// Leave the group of this process. A session is made by the child itself, see `--setsid`.
+fn away(cmd: &mut Command, how: &str) {
+    match how {
+        "group" => {
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(cmd, 0);
+            // CREATE_NEW_PROCESS_GROUP
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(cmd, 0x200);
+        }
+        "session" => {
+            cmd.arg("--setsid");
+            // DETACHED_PROCESS
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(cmd, 0x8);
+        }
+        other => die(&format!("unknown --child-away `{other}`")),
+    }
+}
+
+fn setsid() {
+    #[cfg(unix)]
+    if let Err(e) = rustix::process::setsid() {
+        die(&format!("setsid: {e}"));
+    }
 }
 
 /// A file for as long as this tool runs.
@@ -178,6 +223,7 @@ fn parse(args: &[String]) -> Opts {
             "--sleep-ms" => o.sleep_ms = num(a, it.next()),
             "--spawn-child-sleep-ms" => o.child_sleep_ms = Some(num(a, it.next())),
             "--pid-file" => o.pid_file = Some(text(a, it.next())),
+            "--child-away" => o.child_away = Some(text(a, it.next())),
             "--write-file" => o.write_file = Some(text(a, it.next())),
             "--from" => o.from = Some(text(a, it.next())),
             "--bytes" => o.bytes = num(a, it.next()),
@@ -206,6 +252,8 @@ fn parse(args: &[String]) -> Opts {
             "--beat" => o.beat = Some(text(a, it.next())),
             "--wait-cap-ms" => o.wait_cap_ms = num(a, it.next()),
             // Internal: the grandchild only sleeps.
+            // Internal: the grandchild of `--child-away session`.
+            "--setsid" => setsid(),
             "--child-sleep" => {
                 sleep(Duration::from_millis(num(a, it.next())));
                 exit(0);
@@ -344,15 +392,25 @@ fn main() {
     if let Some(ms) = o.child_sleep_ms {
         let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("current_exe: {e}")));
         // Deliberately not waited on: the grandchild outlives us unless the whole tree is killed.
-        #[allow(clippy::zombie_processes)]
-        let child = Command::new(exe)
-            .args(["--child-sleep", &ms.to_string()])
-            .env_remove("PRECI_FAKE_ARGS")
-            .spawn()
-            .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
-        if let Some(p) = &o.pid_file {
-            fs::write(p, child.id().to_string())
-                .unwrap_or_else(|e| die(&format!("write {p}: {e}")));
+        if o.child_away.as_deref() == Some("orphan") {
+            orphan(&exe, ms, o.pid_file.as_deref());
+        } else {
+            let mut cmd = Command::new(exe);
+            if let Some(how) = &o.child_away {
+                away(&mut cmd, how);
+            }
+            #[allow(clippy::zombie_processes)]
+            let child = cmd
+                .args(["--child-sleep", &ms.to_string()])
+                .env_remove("PRECI_FAKE_ARGS")
+                .spawn()
+                .unwrap_or_else(|e| die(&format!("spawn child: {e}")));
+            match &o.pid_file {
+                Some(p) if o.child_away.is_some() => append(p, &format!("{}\n", child.id())),
+                Some(p) => fs::write(p, child.id().to_string())
+                    .unwrap_or_else(|e| die(&format!("write {p}: {e}"))),
+                None => {}
+            }
         }
     }
     if let Some(path) = &o.leave_beating {

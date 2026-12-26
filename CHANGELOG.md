@@ -2,15 +2,18 @@
 
 ## Unreleased
 
-- A check that is long or short of memory here, and that hosted CI runs too, gets one line that offers
+- A check that is long or short of memory here, and that a workflow of this repo runs too, gets one line that offers
   `preci ci-only`. It is said once, and `--keep` ends it.
 - `preci init` and the setup name checks that are likely heavy.
 - `preci cores half` limits the workers that preci asks the tools of all running checks for; a check that finds no
   core free waits.
-- In a container or sandbox with little memory, preci measures all of a check on Linux, also what a package manager
+- In a container or sandbox with little memory, preci measures all of a check on Linux and macOS, also what a package manager
   starts in a group of its own. Checks on a computer with two cores are no longer twice as slow.
-- A Node.js check that fits neither its heap nor the memory is `not enough memory`, not a failure of your code.
+- In a container too small for a larger heap, a Node.js check that ran out of its own is `not enough memory`, not a
+  failure of your code.
 - Where the system allows no more processes or threads, preci says so.
+- A check that is stopped leaves no process behind on Linux and macOS, also not one in a process group or session of
+  its own, such as a script of pnpm.
 
 ## 0.1.0 (2026-12-26)
 

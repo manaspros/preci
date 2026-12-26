@@ -1490,9 +1490,22 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Date: 2026-12-26
 - Problem: nobody had measured preci in a container with 1 to 4 GB. It measured only a part of a check, was twice as slow with cargo, and called a `tsc` that can't fit a failure of the code.
 - Decision: on Linux the memory of a check is that of its process group and of everything those processes started. pnpm gives a script a group of its own, so preci counted 30 MB of 1 GB.
-- Decision: only checks that fit side by side share the cores. A check never gets fewer than two workers where there are two. A second try after a shortage still gets a quarter, at least one.
+- Decision: only checks that fit side by side share the cores. A check gets two workers at least where there are two, down to one when only one fits the memory, and after a shortage or a long wait. A second try after a shortage still gets a quarter, at least one.
 - Decision: when Node.js ended itself at the limit of its heap, and the second try with a larger heap ran out too, there is no result: `not enough memory`, and the push is held. Words alone never do this: the first try must have ended with `abort`. A first failure that only words explain still stands.
+- Decision: on a computer with two cores, every check that fits the memory gets two workers, so several checks start more workers than there are cores. The memory of all of them is counted, so it stays.
+- Decision: a peak that preci 0.1.0 measured may be of a part of the check only. It still says how much to keep free, and never that the change needs more memory.
 - Decision: the larger heap for a second try is at most three quarters of the computer. It was never below 2 GB, also in a container of 1 GB.
 - Decision: a sandbox that allows no more threads or processes gets one sentence that says so, in place of Rust's panic or beside a failed check. preci uses at most 8 threads of its own.
 - Measured, not changed: the first guess of what a cargo check needs is far above what `bat` used. The guess is right for larger builds, and history corrects it after one run.
 - Affects: `watch::of_check`, `budget::decide`, `governor::heap_mb`, `lib::heap_ended_it`, `Shortage::NEVER_FITS`, `cmd::say_when_threads_run_out`.
+
+## What a stop ends on Linux and macOS
+
+- Date: 2026-12-26
+- Problem: a stop killed the process group of the check. pnpm gives a script a group of its own, and whatever calls `setsid` leaves the group too, so these lived on as ghosts. Windows has a job object and had no such gap.
+- Decision: a check's processes are those of its group, those that carry its mark in the variable `PRECI_TREE`, and all that one of these started. Measuring memory and stopping use the same rule, also the shell that stops checks when preci is killed or gets Ctrl+C.
+- Decision: each is stopped with SIGSTOP, the list is taken again, and only what is still on it is killed. So none can start another meanwhile, and a number that the system gave to another program is let go on.
+- Decision: a daemon that was there before, such as a Gradle or Docker daemon that a check only talks to, has no mark and is never touched. A daemon that the check started itself is the check's and ends with a stop, as on Windows.
+- Decision: after a normal end nothing has changed: what stayed in the check's group ends, and on Linux and macOS a daemon outside of it lives on.
+- Limit: a process is missed that left the group, lost its parent and has no mark: it emptied its environment, runs as another user, or, on macOS, is a program of the system, whose environment nobody may see. A check that uses a daemon which another check started loses it when that other check is stopped.
+- Affects: `own`, `process::Tree::kill`, `process::Tree::clear`, `watch::Meter`.
