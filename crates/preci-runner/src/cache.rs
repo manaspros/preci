@@ -183,8 +183,13 @@ impl Snapshot {
 
     /// Whether a file of the commit is not as it has it, also when git was told not to look at it.
     /// `apart` are files that don't count. `ask`: whether git may be asked about line ends. Without
-    /// that the answer can be yes when only those differ.
-    pub fn is_edited(&self, repo: &Repo, apart: impl Fn(&str) -> bool, ask: bool) -> Result<bool> {
+    /// that the answer is `None` when it may be only those that differ.
+    pub fn is_edited(
+        &self,
+        repo: &Repo,
+        apart: impl Fn(&str) -> bool,
+        ask: bool,
+    ) -> Result<Option<bool>> {
         let counts = |path: &&String| self.blobs.contains_key(*path) && !apart(path);
         let edited: Vec<(&String, &String)> =
             self.dirty.iter().filter(|(path, _)| counts(path)).collect();
@@ -195,10 +200,10 @@ impl Snapshot {
         if self.unlisted.iter().any(|file| gone(&file))
             && repo.setting("core.sparseCheckout")?.as_deref() != Some("true")
         {
-            return Ok(true);
+            return Ok(Some(true));
         }
         if edited.is_empty() {
-            return Ok(false);
+            return Ok(Some(false));
         }
         // git also names a file whose line ends it would write in another way, and nobody can commit
         // that away. Only the bytes tell, and only for a file that is one here and in the commit.
@@ -212,13 +217,13 @@ impl Snapshot {
             is_file.then_some(id.1)
         };
         let Some(ids) = edited.iter().map(id_of).collect::<Option<Vec<&str>>>() else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         if !ask {
-            return Ok(true);
+            return Ok(None);
         }
         let paths: Vec<&str> = edited.iter().map(|(path, _)| path.as_str()).collect();
-        Ok(repo.blob_ids(&paths)? != ids)
+        Ok(Some(repo.blob_ids(&paths)? != ids))
     }
 
     /// Whether there are files that the commit doesn't have, also staged ones. `apart`: see

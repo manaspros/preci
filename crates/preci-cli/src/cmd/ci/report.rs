@@ -543,6 +543,7 @@ pub(super) fn digest(
     };
     let mut save_notes = notes.clone();
     crate::pipeline::save_report(
+        ci.repo,
         &dir,
         false,
         &report,
