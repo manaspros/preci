@@ -534,6 +534,7 @@ mod tests {
                 "npm",
                 "test",
                 "--",
+                "--reporter=default",
                 "--reporter=junit",
                 "--outputFile=.preci/out/vitest-junit.xml"
             ])

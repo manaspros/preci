@@ -196,6 +196,15 @@ fn node(argv: &[String], rest: &[String], ids: &[&str], to: To) -> Option<Vec<St
     {
         return None;
     }
+    // A file that failed as a whole stands under its name, which no test has.
+    let a_file = |id: &&str| {
+        [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"]
+            .iter()
+            .any(|end| id.ends_with(end))
+    };
+    if ids.iter().any(a_file) {
+        return None;
+    }
     let mut out = argv.to_vec();
     out.push(format!("--test-name-pattern={}", pattern_for(ids, to)?));
     Some(out)
@@ -506,6 +515,14 @@ mod tests {
     fn vitest_with_its_own_filter_is_not_narrowed() {
         let argv = v(&["vitest", "run", "src/"]);
         assert!(select_tests(&argv, &[fail("a", None)], Path::new(".")).is_none());
+    }
+
+    /// No test has the file's name, so node would run none and call the file a success.
+    #[test]
+    fn node_runs_everything_again_after_a_file_failed_as_a_whole() {
+        let argv = v(&["node", "--test"]);
+        let f = [fail("a.test.js", Some("a.test.js"))];
+        assert_eq!(select_tests(&argv, &f, Path::new(".")), None);
     }
 
     #[test]

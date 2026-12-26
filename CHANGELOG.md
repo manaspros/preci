@@ -30,6 +30,7 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
 - A short report with the failed test, the line and the next command. The full log stays on your computer.
 - Old lint, formatting and type errors only warn, when preci can prove that the base branch has them. A failed test or
   build holds the push, also an old one.
+- What fails a run without failing a test is named too, such as a vitest worker that did not start.
 - Labels for a new failure, a failure that the base branch has too, and a flaky test.
 - A test guard that warns when tests are skipped or deleted, or checks are weakened. If git can't tell it what changed,
   it says so.
