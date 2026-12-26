@@ -4,9 +4,6 @@ name: small-sandbox
 
 on:
   workflow_dispatch:
-  # For the measuring only.
-  push:
-    branches: [feat/small-sandbox]
 
 concurrency:
   group: small-sandbox-${{ github.ref }}
