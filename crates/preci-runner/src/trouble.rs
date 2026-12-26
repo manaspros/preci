@@ -69,6 +69,14 @@ const SIGKILL: i32 = 9;
 /// STATUS_COMMITMENT_LIMIT and STATUS_INSUFFICIENT_RESOURCES.
 const WINDOWS_CODES: [u32; 3] = [0xC000_0017, 0xC000_012D, 0xC000_009A];
 
+/// Whether a line says that no further process or thread could be started (`EAGAIN`).
+fn says_no_more_processes(line: &str) -> bool {
+    line.contains("Cannot fork")
+        || (line.contains("fork") && line.contains("Resource temporarily unavailable"))
+        || line.contains("Resource temporarily unavailable (os error 11)")
+        || (line.contains("spawn") && line.contains("EAGAIN"))
+}
+
 /// A line of output that only a failed allocation prints.
 pub fn said(line: &str) -> Option<Said> {
     let has = |words: &str| line.contains(words);
@@ -136,6 +144,7 @@ pub struct Heard {
     said: Option<Said>,
     after: usize,
     others: Vec<String>,
+    no_fork: bool,
 }
 
 impl Heard {
@@ -163,6 +172,7 @@ impl Heard {
         if line.is_empty() {
             return;
         }
+        self.no_fork |= says_no_more_processes(line);
         if let Some(said) = said(line) {
             // A cache that could not be written, and the check went on.
             if !words(line).any(|w| matches!(w.to_lowercase().as_str(), "warn" | "warning")) {
@@ -180,6 +190,11 @@ impl Heard {
         if self.others.len() <= OTHERS && tells_of_a_problem(line) {
             self.others.push(line.to_string());
         }
+    }
+
+    /// The system refused to start a process or a thread.
+    pub fn no_more_processes(&self) -> bool {
+        self.no_fork
     }
 
     /// The shortage with which the output ends.
@@ -533,6 +548,19 @@ mod tests {
         assert!(!java.tells_of_more(&[]));
         let warned = heard(&["warning: cache: No space left on device"]);
         assert_eq!(warned.at_the_end(), None);
+    }
+
+    #[test]
+    fn a_limit_on_processes_is_heard() {
+        for line in [
+            "sh: 0: Cannot fork",
+            "bash: fork: retry: Resource temporarily unavailable",
+            "error: could not execute process `rustc -vV` (never executed)\nResource temporarily unavailable (os error 11)",
+            "Error: spawn /usr/local/bin/node EAGAIN",
+        ] {
+            assert!(heard(&[line]).no_more_processes(), "{line}");
+        }
+        assert!(!heard(&["error: 3 rules are broken"]).no_more_processes());
     }
 
     #[test]

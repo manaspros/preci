@@ -68,18 +68,22 @@ impl Meter {
 #[cfg(target_os = "linux")]
 fn group_now(group: u32) -> Option<u64> {
     let page = rustix::param::page_size() as u64;
-    let mut sum = 0;
+    let mut all = Vec::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+        let Some(id) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
-        }
-        let read = |file: &str| std::fs::read_to_string(entry.path().join(file)).ok();
-        if read("stat").and_then(|s| group_of_stat(&s)) == Some(group) {
-            sum += read("statm").and_then(|s| own_pages(&s)).unwrap_or(0) * page;
+        };
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok();
+        if let Some((parent, group)) = stat.and_then(|s| parent_and_group(&s)) {
+            all.push((id, parent, group));
         }
     }
-    Some(sum)
+    let pages = |id: &u32| {
+        let text = std::fs::read_to_string(format!("/proc/{id}/statm")).ok();
+        text.and_then(|s| own_pages(&s)).unwrap_or(0)
+    };
+    Some(of_check(&all, group).iter().map(pages).sum::<u64>() * page)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -89,11 +93,31 @@ fn group_now(group: u32) -> Option<u64> {
     Some(sum_of_ps(&crate::machine::told_by(&mut cmd)?, group))
 }
 
-/// The process group in `/proc/<pid>/stat`. The name before it may hold spaces and brackets.
+/// The parent and the process group in `/proc/<pid>/stat`. The name before them may hold spaces
+/// and brackets.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn group_of_stat(stat: &str) -> Option<u32> {
+fn parent_and_group(stat: &str) -> Option<(u32, u32)> {
     let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(2)?.parse().ok()
+    let mut words = after.split_whitespace().skip(1);
+    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+}
+
+/// The processes of a check: those of its group, and all that they started, also in a group of its
+/// own, as pnpm does for a script. `all`: each process with its parent and its group.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn of_check(all: &[(u32, u32, u32)], group: u32) -> std::collections::HashSet<u32> {
+    let mut children = std::collections::HashMap::<u32, Vec<u32>>::new();
+    for (id, parent, _) in all {
+        children.entry(*parent).or_default().push(*id);
+    }
+    let mut next: Vec<u32> = all.iter().filter(|p| p.2 == group).map(|p| p.0).collect();
+    let mut found = std::collections::HashSet::new();
+    while let Some(id) = next.pop() {
+        if found.insert(id) {
+            next.extend(children.get(&id).into_iter().flatten());
+        }
+    }
+    found
 }
 
 /// Resident pages that no other process shares, from `/proc/<pid>/statm`.
@@ -268,9 +292,32 @@ mod tests {
 
     #[test]
     fn reads_what_linux_and_macos_say_about_a_group() {
-        assert_eq!(group_of_stat("12 (a b) c) S 1 77 77 0 -1"), Some(77));
+        assert_eq!(
+            parent_and_group("12 (a b) c) S 1 77 77 0 -1"),
+            Some((1, 77))
+        );
         assert_eq!(own_pages("1000 300 120 5 0 80 0"), Some(180));
         assert_eq!(sum_of_ps("  7  100\n 77 20\n 77   5\n", 77), 25 * 1024);
+    }
+
+    /// pnpm starts a script in a process group of its own.
+    #[test]
+    fn a_check_is_all_that_it_started_also_in_another_group() {
+        // (process, parent, group)
+        let all = [
+            (10, 1, 10),
+            (11, 10, 10),
+            (12, 11, 12),
+            (13, 12, 13),
+            (20, 1, 20),
+            (21, 20, 20),
+        ];
+        let mut got: Vec<u32> = of_check(&all, 10).into_iter().collect();
+        got.sort_unstable();
+        assert_eq!(got, [10, 11, 12, 13]);
+        // The leader is gone and another process took its children in: the group still counts.
+        let orphan = [(11, 1, 10), (12, 11, 12)];
+        assert_eq!(of_check(&orphan, 10).len(), 2);
     }
 
     #[test]

@@ -370,6 +370,26 @@ fn a_second_try_without_a_turn_does_not_excuse_the_first() {
     assert!(text.contains("may have run out of memory"), "{text}");
 }
 
+/// Node ends itself at the limit of its heap. With a larger one the computer runs out. That is no
+/// result: no pass, no bug of the code, and nothing goes ahead.
+#[test]
+fn what_fits_neither_heap_nor_computer_is_not_enough_memory() {
+    let script = "if [ -f DIR/once ]; then cp DIR/low DIR/low.new; mv -f DIR/low.new DIR/computer; sleep 1; exit 137; fi; touch DIR/once; echo 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory'; exit 134";
+    let place = Place::new(
+        "",
+        &format!(
+            "  types:\n    rerun_failed: 0\n    run: [git, \"-c\", \"alias.p=!{script}\", p]\n"
+        ),
+    );
+    std::fs::write(place.file("low"), "16000 300 8").unwrap();
+    let out = place.git_cmd(&["push", "origin", "main"]).output().unwrap();
+    let text = all(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("not enough memory"), "{text}");
+    assert!(text.contains("does not fit the memory here"), "{text}");
+    assert!(!text.contains("may have run out"), "{text}");
+}
+
 // ---- a log that the disk has no room for ----
 
 /// `git push` with a check that says `words` and fails, on a full disk with room for `log` bytes

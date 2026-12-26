@@ -6,6 +6,10 @@
   `preci ci-only`. It is said once, and `--keep` ends it.
 - `preci init` and the setup name checks that are likely heavy.
 - `preci cores half` limits the cores that checks use on this computer.
+- In a container or sandbox with little memory, preci measures all of a check on Linux, also what a package manager
+  starts in a group of its own. Checks on a computer with two cores are no longer twice as slow.
+- A Node.js check that fits neither its heap nor the memory is `not enough memory`, not a failure of your code.
+- Where the system allows no more processes or threads, preci says so.
 
 ## 0.1.0 (2026-12-26)
 
