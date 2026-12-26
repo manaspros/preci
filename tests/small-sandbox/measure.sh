@@ -45,14 +45,16 @@ esac
 one() {
   local mode=$1 limit=$2 name="$repo-${2}g-r$round-$1" memory=()
   [ "$limit" = 0 ] || memory=(-m "${limit}g" --memory-swap "${limit}g")
-  sudo rm -rf "$work/run"
-  sudo cp -a "$work/repo" "$work/run"
-  sudo chown -R 0:0 "$work/run"
+  # A new copy for each run. Nothing is deleted: the runner is thrown away.
+  local run
+  run=$(mktemp -d)
+  sudo cp -a "$work/repo/." "$run"
+  sudo chown -R 0:0 "$run"
   mkdir -p "$out/$name"
   echo "::group::$name"
   # No network: an agent's sandbox mostly has none, and nothing of the checks needs it.
   docker run --rm --network none --cpus 2 "${memory[@]}" "${env[@]}" \
-    -v "$work/run:/repo" -v "$work/cache:/cache" -v "$out/$name:/out" \
+    -v "$run:/repo"-v "$work/cache:/cache" -v "$out/$name:/out" \
     -v "$preci:/usr/local/bin/preci:ro" -v "$here:/measure:ro" -w /repo \
     "$image" bash -c "$after; exec bash /measure/inside.sh $repo $mode" || echo "container ended with $?" | tee "$out/$name/container"
   sudo chmod -R a+rwX "$out/$name"
