@@ -20,8 +20,14 @@ fn every_version_of_preci_is_the_same() {
             "editors/vscode/package-lock.json",
             format!("\"name\": \"preci\",\n      {version_line}"),
         ),
-        ("deploy/helm/preci/Chart.yaml", format!("\nversion: {version}\n")),
-        ("deploy/helm/preci/Chart.yaml", format!("appVersion: \"{version}\"")),
+        (
+            "deploy/helm/preci/Chart.yaml",
+            format!("\nversion: {version}\n"),
+        ),
+        (
+            "deploy/helm/preci/Chart.yaml",
+            format!("appVersion: \"{version}\""),
+        ),
         (
             "deploy/helm/kind-test.sh",
             format!("-t preci-server:{version} "),
