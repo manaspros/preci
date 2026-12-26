@@ -348,3 +348,71 @@ async fn a_timeout_ends_an_orphan_in_a_framework_bundle() {
     assert_eq!(done.status, CheckStatus::TimedOut, "{done:?}");
     none_live_on(&file, "orphan");
 }
+
+/// Apps that `open` starts and that preci can't know by the path of their program: the folder of
+/// one is deleted while it runs, and the program of another is a script that starts the real one.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_timeout_leaves_a_deleted_app_and_a_script_app() {
+    for script in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Stand In.app");
+        let programs = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&programs).unwrap();
+        let tool = programs.join(if script { "real-thing" } else { "stand-in" });
+        std::fs::copy(fake_tool_path(), &tool).unwrap();
+        if script {
+            use std::os::unix::fs::PermissionsExt;
+            let start = programs.join("stand-in");
+            std::fs::write(
+                &start,
+                "#!/bin/sh\n\"$(dirname \"$0\")/real-thing\" \"$@\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&start, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+            <key>CFBundleExecutable</key><string>stand-in</string>\
+            <key>CFBundleIdentifier</key><string>dev.preci.stand-in-3</string>\
+            <key>CFBundlePackageType</key><string>APPL</string></dict></plist>";
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        let ms = if script { "120001" } else { "120002" };
+        let mut def = check(&[]);
+        def.shell = true;
+        def.run = vec![format!(
+            "open -n -a '{}' --args --sleep-ms {ms}; sleep 100",
+            app.display()
+        )];
+        def.timeout = Some(Duration::from_secs(15));
+        let opened = move || {
+            let found = Command::new("pgrep")
+                .args(["-f", &format!("MacOS/[a-z-]* --sleep-ms {ms}")])
+                .output()
+                .unwrap();
+            let found = String::from_utf8_lossy(&found.stdout);
+            found
+                .lines()
+                .filter_map(|l| l.parse().ok())
+                .collect::<Vec<u32>>()
+        };
+        let delete = (!script).then(|| {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while opened().is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                std::fs::remove_dir_all(app).unwrap();
+            })
+        });
+        let done = run(dir.path(), def).await;
+        if let Some(delete) = delete {
+            delete.join().unwrap();
+        }
+        assert_eq!(done.status, CheckStatus::TimedOut, "{script}: {done:?}");
+        std::thread::sleep(Duration::from_secs(1));
+        let all = opened();
+        assert!(!all.is_empty(), "script {script}: the app was ended");
+        all.into_iter().for_each(kill);
+    }
+}

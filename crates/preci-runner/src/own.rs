@@ -182,7 +182,25 @@ pub(crate) fn persons(program: &str, command: &str, parent: u32, gio: bool, maco
             .iter()
             .any(|app| command.contains(&format!("/Contents/MacOS/{app} ")))
         || gio
-        || (macos && parent == 1 && in_app(program))
+        || (macos && parent == 1 && opened_app(program, &command))
+}
+
+/// Whether the process is an app's own program. Without a path, as for an app whose folder was
+/// deleted, the command says what runs. And an app's program may be a script: then the program is
+/// the shell, and the word after it is the app's.
+fn opened_app(program: &str, command: &str) -> bool {
+    if program.is_empty() {
+        return in_app(command);
+    }
+    let first = |text: &str| {
+        text.split_once(' ')
+            .map_or("", |(_, rest)| rest)
+            .to_string()
+    };
+    let rest = command
+        .strip_prefix(program)
+        .map_or_else(|| first(command), str::to_string);
+    in_app(program) || in_app(rest.trim_start())
 }
 
 fn of_test_tool(program: &str, command: &str) -> bool {
@@ -199,13 +217,17 @@ fn of_test_tool(program: &str, command: &str) -> bool {
     tool(program) || command.split(" -").skip(1).any(flag)
 }
 
-/// Whether `program` is an app's own. The first bundle of the path says so. A framework and Xcode's
-/// tools have bundles too, in which for example Python runs.
+/// Whether the path at the start of `program` is an app's own. The first bundle of the path says
+/// so. A framework and Xcode's tools have bundles too, in which for example Python runs.
 fn in_app(program: &str) -> bool {
     let bundle = program.split_once(".app/Contents/");
     program.starts_with('/')
         && bundle.is_some_and(|(before, after)| {
-            !before.contains(".framework/") && !after.starts_with("Developer/")
+            // A second path or a flag: the bundle is a later argument's.
+            !before.contains(" /")
+                && !before.contains(" -")
+                && !before.contains(".framework/")
+                && !after.starts_with("Developer/")
         })
 }
 
@@ -635,14 +657,30 @@ own() {
       for (id in out) if (!(id in found) && !(id in mark)) print id, 2
     }'
 }
+# On macOS `ps` is asked once for all new numbers: one run each took seconds for some hundred.
+look_up() {
+  [ -r /proc/self/stat ] && return
+  all=$(echo $1 | tr ' ' ',')
+  while read -r id ppid command; do
+    case $id in '' | *[!0-9]*) continue ;; esac
+    eval "ppid_$id=\$ppid command_$id=\"\$command \""
+  done <<EOF
+$(ps -ww -o pid=,ppid=,command= -p "$all" 2>/dev/null)
+EOF
+  while read -r id program; do
+    case $id in '' | *[!0-9]*) continue ;; esac
+    eval "program_$id=\$program"
+  done <<EOF
+$(ps -ww -o pid=,comm= -p "$all" 2>/dev/null)
+EOF
+}
 # Whether a process may hold the work of a person, as `persons` in preci says.
 persons() {
   if [ -r /proc/self/stat ]; then
     command=$(tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline")
     program=$(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline" | head -n 1)
   else
-    command="$(ps -ww -o command= -p "$1" 2>/dev/null) "
-    program=$(ps -ww -o comm= -p "$1" 2>/dev/null)
+    eval "command=\${command_$1-} program=\${program_$1-} ppid=\${ppid_$1-}"
   fi
   case " $command " in
     *" --type="* | *" -contentproc "*) return 1 ;;
@@ -654,7 +692,8 @@ persons() {
     *"--remote-debugging-port=0 "*) return 1 ;;
   esac
   case $program in *ms-playwright* | */puppeteer/* | */Cypress/*) return 1 ;; esac
-  printf '%s\n' "$command" | awk '{
+  # `awk` only for a command that names such a folder: it is a process of its own.
+  case $command in *ms-playwright* | */puppeteer/* | */Cypress/*) printf '%s\n' "$command" | awk '{
     n = split($0, flag, " -")
     for (i = 2; i <= n; i++) {
       text = flag[i]
@@ -662,7 +701,7 @@ persons() {
       if (index(word[1], "=")) sub(/ \/.*/, "", text); else text = word[1]
       if (index(text, "ms-playwright") || index(text, "/puppeteer/") || index(text, "/Cypress/")) exit 1
     }
-  }' || return 1
+  }' || return 1 ;; esac
   name=${command%% *}
   case " $command " in
     *"/Contents/MacOS/Google Chrome "*) name="Google Chrome" ;;
@@ -678,19 +717,31 @@ persons() {
   if [ -r /proc/self/stat ]; then
     tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | grep -q -x "GIO_LAUNCHED_DESKTOP_FILE_PID=$1"
   else
-    [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = 1 ] || return 1
-    case $program in /*.app/Contents/*) ;; *) return 1 ;; esac
-    case ${program%%.app/Contents/*} in *.framework/*) return 1 ;; esac
-    case ${program#*.app/Contents/} in Developer/*) return 1 ;; esac
+    [ "$ppid" = 1 ] || return 1
+    in_app "${program:-$command}" && return
+    case $command in
+      "$program "*) rest=${command#"$program "} ;;
+      *) rest=${command#* } ;;
+    esac
+    in_app "$rest"
   fi
+}
+in_app() {
+  case $1 in /*.app/Contents/*) ;; *) return 1 ;; esac
+  case ${1%%.app/Contents/*} in *" /"* | *" -"* | *.framework/*) return 1 ;; esac
+  case ${1#*.app/Contents/} in Developer/*) return 1 ;; esac
 }
 # Sets `ids` to the check's processes, without those of a person, and adds what is spared to `conts`.
 spared=' ' asked=' ' conts=
 sift() {
-  list=$(own) more=
+  list=$(own) more= fresh=
   for id in $(echo "$list" | awk '$2 == 0 { print $1 }'); do
     case $asked in *" $id "*) continue ;; esac
     asked="$asked$id "
+    fresh="$fresh $id"
+  done
+  [ -z "$fresh" ] || look_up "$fresh"
+  for id in $fresh; do
     if persons "$id"; then spared="$spared$id " more=1; fi
   done
   [ -z "$more" ] || list=$(own)
@@ -842,8 +893,20 @@ mod tests {
             assert!(!mac(python, 1), "{python}");
         }
         assert!(mac("/Applications/Xcode.app/Contents/MacOS/Xcode", 1));
+        // The path is not to be had once the app's folder is deleted.
+        assert!(persons("", app, 1, false, true));
+        // An app whose program is a script: a shell runs it.
+        for command in [
+            "/bin/sh /Users/a/My Tools.app/Contents/MacOS/start",
+            "bash /Applications/Some.app/Contents/MacOS/start --flag",
+        ] {
+            assert!(persons("/bin/sh", command, 1, false, true), "{command}");
+        }
         let argument = format!("/usr/bin/python3 -m serve {app}");
         assert!(!mac(&argument, 1), "a bundle that is only an argument");
+        assert!(!persons("", &argument, 1, false, true));
+        let later = format!("/bin/sh /tmp/x.sh {app}");
+        assert!(!persons("/bin/sh", &later, 1, false, true), "a later path");
         // What an editor opens says nothing about who drives it.
         for command in [
             "/usr/share/code/code /home/a/ms-playwright/notes.md",

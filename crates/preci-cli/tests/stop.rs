@@ -226,3 +226,45 @@ fn a_killed_preci_ends_an_orphan_in_a_framework_bundle() {
         wait_until(&format!("{pid} ends"), GONE, || !alive(&pid));
     }
 }
+
+/// The same for a killed preci and an app whose program is a script that starts the real one.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_killed_preci_leaves_a_script_app() {
+    use std::os::unix::fs::PermissionsExt;
+    let extra = tempfile::tempdir().unwrap();
+    let app = extra.path().join("Stand In.app");
+    let programs = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::copy(fake_tool_path(), programs.join("real-thing")).unwrap();
+    let start = programs.join("stand-in");
+    let script = "#!/bin/sh\n\"$(dirname \"$0\")/real-thing\" \"$@\"\n";
+    std::fs::write(&start, script).unwrap();
+    std::fs::set_permissions(&start, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+        <key>CFBundleExecutable</key><string>stand-in</string>\
+        <key>CFBundleIdentifier</key><string>dev.preci.stand-in-4</string>\
+        <key>CFBundlePackageType</key><string>APPL</string></dict></plist>";
+    std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+    let open = format!(
+        "open -n -a '{}' --args --sleep-ms 120003; sleep 100",
+        app.display()
+    );
+    let fx = repo_of(&format!(
+        "shell: true\n    run: [{}]",
+        serde_json::to_string(&open).unwrap()
+    ));
+    let opened = || {
+        let found = Command::new("pgrep")
+            .args(["-f", "MacOS/real-thing --sleep-ms 120003"])
+            .output()
+            .unwrap();
+        let found = String::from_utf8_lossy(&found.stdout);
+        found.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    killed(&fx, extra.path(), || !opened().is_empty());
+    std::thread::sleep(Duration::from_secs(10));
+    let all = opened();
+    assert!(!all.is_empty(), "the app was ended");
+    all.iter().for_each(|pid| kill(pid));
+}
