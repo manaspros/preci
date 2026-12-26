@@ -19,7 +19,7 @@ use super::{FOLDER, GitHub, HostedArgs, Outcome, ask, ask_pulls};
 use crate::cmd::ci::clean_name;
 use crate::hosted_mark::{default_branch, here};
 
-mod versions;
+pub(crate) mod versions;
 
 const CHECKS: &str = ".preci.yml";
 
@@ -514,7 +514,7 @@ fn versions_here(repo: &Repo, change: &Change) -> BTreeMap<&'static str, String>
         )
     });
     let programs = shown.flat_map(|l| l.versions.iter().map(|v| v.program));
-    versions::of(repo, programs.collect())
+    versions::of(repo, programs.collect(), None)
 }
 
 /// `node-version 20 (here 22.1.0)`

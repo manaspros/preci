@@ -341,6 +341,8 @@ fn claim(n: u64, need: Need) -> Claim {
         measured: false,
         most_workers: usize::MAX,
         alone: false,
+        limited: false,
+        workers: 0,
         planned: 0,
         used: 0,
         typed: None,

@@ -361,8 +361,8 @@ pub trait HookBackend {
         Ok(None)
     }
     fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, BackendError>;
-    /// Start a background run and return its id.
-    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError>;
+    /// Start a background run for `trigger` and return its id.
+    fn start_detached(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<String, BackendError>;
     /// Note that the background run `id` belongs to the tool call `call`, for the hook that waits
     /// for it.
     fn started_for(&self, _cwd: Option<&Path>, _id: &str, _call: &str) -> Result<(), String> {
@@ -408,6 +408,11 @@ pub trait HookBackend {
     /// certain.
     fn only_ci(&self, _cwd: Option<&Path>, _sources: &[String]) -> Option<String> {
         None
+    }
+    /// `text`, which is all that the answer says about a run that speaks, with a line that there is
+    /// room for under it. Called last, so that the room is what is really left.
+    fn under(&self, text: String) -> String {
+        text
     }
     /// What the checks saw that the push (of `sources`, or of the current branch) doesn't send.
     fn left_out(
@@ -617,7 +622,7 @@ fn check(
     };
     let note = note.map_or_else(String::new, |n| format!("{n}\n"));
     if mode == Mode::Async {
-        let id = backend.start_detached(cwd)?;
+        let id = backend.start_detached(cwd, m.trigger)?;
         if let Some(call) = &m.call {
             backend.started_for(cwd, &id, call)?;
         }
@@ -652,6 +657,7 @@ fn check(
     }
     if !green || summary.warned {
         text.push_str(&summary.digest);
+        text = backend.under(text);
     }
     Ok(match summary.holds(mode) {
         true => Verdict::held(text),

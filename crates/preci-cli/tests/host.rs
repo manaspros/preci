@@ -1192,7 +1192,8 @@ fn two_jobs_do_not_share_a_worktree() {
     w.commit();
     let second = w.start_laptop(&["test"]);
     wait_until("the second job waits for the folder", || {
-        w.host_said().contains("waiting for another verified run")
+        w.host_said()
+            .contains("waiting for another run in the clean copy")
     });
     // Each job has a seat of its own with its own commit.
     let seats = w.worktrees().into_iter().filter(|dir| {

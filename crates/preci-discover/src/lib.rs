@@ -21,6 +21,7 @@ mod condition;
 mod database;
 mod files;
 mod gaps;
+mod hosted_runs;
 mod known;
 mod needs;
 mod offers;
@@ -34,6 +35,7 @@ mod values;
 mod verdict;
 mod workflows;
 
+pub use hosted_runs::{hosted_runs, likely_heavy};
 pub use workflows::{hosted, skip};
 
 use std::collections::BTreeMap;

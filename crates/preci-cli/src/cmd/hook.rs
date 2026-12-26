@@ -194,6 +194,7 @@ fn no_report(repo: &Repo, run_id: &str, deadline: Deadline) -> Result<RunSummary
             run_dir.display()
         ))
     })?;
+    let clean = resolved.config.clean;
     let required = resolved.approved().and_then(|approved| {
         let central = &approved.from_policy;
         let mut checks = resolved.config.checks.iter();
@@ -204,7 +205,14 @@ fn no_report(repo: &Repo, run_id: &str, deadline: Deadline) -> Result<RunSummary
     });
     let names = resolved.config.checks.into_keys().collect();
     let why = deadline.shortage().why;
-    Ok(without_report(names, &finished, required.as_deref(), &why))
+    let mut summary = without_report(names, &finished, required.as_deref(), &why);
+    if clean {
+        // A plain run has other packages, and its passes don't count for the next push.
+        let again = preci_digest::command::again(true);
+        let digest = summary.digest.replace("`preci run`", &format!("`{again}`"));
+        summary.digest = digest;
+    }
+    Ok(summary)
 }
 
 /// The push goes ahead, unless a check is known to have failed, or the shared rules require one that
@@ -402,6 +410,29 @@ fn others_note(names: &[String]) -> Option<String> {
 
 struct CliBackend;
 
+/// The result that the offer to leave a check to hosted CI is about, kept until all else that the
+/// answer says is there: the repo, the report, and whether an agent reads it.
+static OFFER: std::sync::Mutex<Option<(Repo, RunReport, bool)>> = std::sync::Mutex::new(None);
+
+pub(super) fn offer_later(repo: &Repo, report: &RunReport, agent: bool) {
+    let mut offer = OFFER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *offer = Some((repo.clone(), report.clone(), agent));
+}
+
+/// `text` with the line under it, where there is one and room for it.
+pub(super) fn with_offer(text: String) -> String {
+    let offer = OFFER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match offer {
+        Some((repo, report, agent)) => crate::heavy::under(&repo, &report, agent, text),
+        None => text,
+    }
+}
+
 /// What the checks of a push ran on.
 enum Checked {
     WorkingCopy(crate::pipeline::RunOutcome),
@@ -410,6 +441,10 @@ enum Checked {
 }
 
 impl HookBackend for CliBackend {
+    fn under(&self, text: String) -> String {
+        with_offer(text)
+    }
+
     fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Applies>, BackendError> {
         let Some(repo) = repo_to_check(cwd)? else {
             return Ok(None);
@@ -474,8 +509,8 @@ impl HookBackend for CliBackend {
         self.run_inner(cwd, trigger, OutputMode::Agent, None)
     }
 
-    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError> {
-        self.start_detached_inner(cwd, None)
+    fn start_detached(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<String, BackendError> {
+        self.start_detached_inner(cwd, trigger, None)
     }
 
     fn started_for(&self, cwd: Option<&Path>, id: &str, call: &str) -> Result<(), String> {
@@ -828,6 +863,8 @@ impl CliBackend {
         let opts = PipelineOpts {
             only: Vec::new(),
             all: false,
+            // `clean: true` in the config does it.
+            clean: false,
             trigger: Some(trigger),
             agent: out == OutputMode::Agent,
             run_id: Some(run_id.clone()),
@@ -886,6 +923,7 @@ impl CliBackend {
                     warned: worth_a_word(&o.report),
                     digest: render(&o.report, out, &o.notes, false),
                 };
+                offer_later(&repo, &o.report, out == OutputMode::Agent);
                 // Without a word to say, a green run stays silent.
                 if summary.warned || summary.exit_code != 0 {
                     crate::main_branch::shown(&repo, &summary.digest);
@@ -921,10 +959,12 @@ impl CliBackend {
                     digest.push_str(line);
                     digest.push('\n');
                 }
+                let warned = worth_a_word(&o.report) || !remarks.is_empty();
+                offer_later(&repo, &o.report, out == OutputMode::Agent);
                 Ok(RunSummary {
                     exit_code: o.exit_code,
                     unchecked: o.report.lets_push_through(),
-                    warned: worth_a_word(&o.report) || !remarks.is_empty(),
+                    warned,
                     digest,
                 })
             }
@@ -943,6 +983,7 @@ impl CliBackend {
     fn start_detached_inner(
         &self,
         cwd: Option<&Path>,
+        trigger: Trigger,
         remote: Option<&str>,
     ) -> Result<String, BackendError> {
         let repo = repo_to_check(cwd)?.ok_or("not a git repository")?;
@@ -960,6 +1001,13 @@ impl CliBackend {
             .current_dir(&repo.root);
         if !verified || has_approved(&repo).map_err(|e| why_not(&e))? {
             cmd.arg("--approved");
+        }
+        if !verified {
+            // It decides about `clean: true`, too.
+            cmd.arg(match trigger {
+                Trigger::Push => "--for-push",
+                Trigger::Pr => "--for-pr",
+            });
         }
         if let Some(remote) = remote.filter(|_| verified) {
             cmd.args(["--remote", remote]);
@@ -1032,6 +1080,7 @@ fn worth_a_word(report: &RunReport) -> bool {
         || report.shared_missing.is_some()
         || report.checks_change.is_some()
         || !report.checks_notes.is_empty()
+        || !report.own_notes.is_empty()
         || report.off.iter().any(|off| !off.again.is_empty())
 }
 

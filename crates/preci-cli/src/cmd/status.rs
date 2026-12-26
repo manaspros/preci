@@ -64,7 +64,11 @@ fn line_of_claim(c: &preci_runner::budget::Claim) -> String {
         let used = preci_core::report::size_of(c.used);
         format!("running now: {} (run {}, {used} of memory)", c.what, c.run)
     } else {
-        format!("waiting for memory: {} (run {})", c.what, c.run)
+        let what = match c.limited {
+            true => "a free core or memory",
+            false => "memory",
+        };
+        format!("waiting for {what}: {} (run {})", c.what, c.run)
     }
 }
 

@@ -49,7 +49,7 @@ impl HookBackend for Backend {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+    fn start_detached(&self, _: Option<&Path>, _: Trigger) -> Result<String, BackendError> {
         Ok("r_1".into())
     }
     fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- `preci run --clean` checks a clean copy of the last commit, without files that git doesn't have and variables that only
+  your shell sets. No server needed. `clean: true` in `.preci.yml` does it at every push and
+  pull request.
+  [Clean runs](docs/concepts.md#clean-runs).
+- `pass_env: [NAME]` in `.preci.yml` passes a variable of your shell to `setup` and the checks of a clean run and of
+  `preci verify`, such as the token for a private registry. A person approves each name. Build hosts pass none.
+- Changed: `preci verify` no longer passes all variables of your shell to `setup` and the checks, and nothing that leads into
+  your working copy, such as `node_modules/.bin` in the `PATH`. If a variable is missing, the run names it. Add it to
+  `pass_env`.
+- Changed: checks in `preci verify` and on build hosts run with `CI=true`.
+- When there is no test count of the base to compare with, `preci run` and `preci explain` say so. With `guard: block` a push
+  says it too, and goes ahead.
+- Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
+  in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
+- Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed
+  to open it, and gave a command that could not help.
+- A check that is long or short of memory here, and that a workflow of this repo runs too, gets one line that offers
+  `preci ci-only`. It is said once, and `--keep` ends it.
+- `preci init` and the setup name checks that are likely heavy.
+- `preci cores half` limits the workers that preci asks the tools of all running checks for; a check that finds no
+  core free waits.
 - In a container or sandbox with little memory, preci measures all of a check on Linux and macOS, also what a package manager
   starts in a group of its own. Checks on a computer with two cores are no longer twice as slow.
 - In a container too small for a larger heap, a Node.js check that ran out of its own is `not enough memory`, not a

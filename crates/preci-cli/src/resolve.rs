@@ -1763,6 +1763,8 @@ fn detected(found: Vec<preci_discover::DiscoveredCheck>) -> Config {
         setup_inputs: vec![],
         hosted: vec![],
         hosted_pull_requests: Default::default(),
+        clean: false,
+        pass_env: vec![],
         shared: None,
         disabled: vec![],
     }

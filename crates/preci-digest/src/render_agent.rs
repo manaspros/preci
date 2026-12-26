@@ -440,11 +440,12 @@ fn tags_of(c: &CheckResult) -> String {
 }
 
 /// What of `report` may leave this computer. The names of eval cases, and the reason in words, can
-/// quote prompts. Of a failure it has the first line only: values can be anything. A linter quotes
+/// quote prompts. What is only for the person at this computer stays here. Of a failure it has the first line only: values can be anything. A linter quotes
 /// names from the code, so whatever a lint check says is not in it: of its findings the rule and the
 /// place are left, also when preci couldn't read them.
 pub fn for_sending(report: &RunReport) -> RunReport {
     let mut report = report.clone();
+    report.own_notes.clear();
     for eval in report.checks.iter_mut().filter_map(|c| c.eval.as_mut()) {
         eval.worst.clear();
         eval.why.clear();
@@ -972,7 +973,7 @@ fn not_run_lines(report: &RunReport) -> Vec<String> {
     if let Some(why) = &report.shared_missing {
         lines.push(clip(&format!("⚠ {why}"), MAX_MISSING_CHARS));
     }
-    let notes = report.checks_notes.iter();
+    let notes = report.checks_notes.iter().chain(&report.own_notes);
     lines.extend(notes.map(|note| clip_note(&format!("⚠ {note}"), MAX_NOTE_CHARS)));
     if let Some(what) = &report.checks_change {
         lines.push(clip(what, MAX_CHANGE_CHARS));
@@ -1063,13 +1064,14 @@ pub(crate) fn guard_block_headline(report: &RunReport) -> String {
 const MAX_HINT_CHECK_CHARS: usize = 40;
 
 /// The command that shows more about one failure.
-fn unit_command(u: &Unit, id: &str) -> String {
+fn unit_command(u: &Unit, report: &RunReport) -> String {
+    let id = report.id.0.as_str();
     if u.check.chars().count() > MAX_HINT_CHECK_CHARS {
         command::explain(id)
     } else if u.short {
         format!("preci explain {id}")
     } else if u.not_started {
-        command::rerun(u.check)
+        command::rerun_in(report.clean, u.check)
     } else {
         command::log(id, u.check, u.log_lines)
     }
@@ -1303,21 +1305,23 @@ fn more_line(
         let noun = plural(dropped, "failure", "failures");
         return format!(
             "… {dropped} more {noun}: {}",
-            unit_command(&units[first], id)
+            unit_command(&units[first], report)
         );
     }
     match units.first() {
         None if report.changed_during_run.invalidates() => {
             format!(
                 "next: {}",
-                command::after_changes(&report.changed_during_run)
+                command::after_changes(&report.changed_during_run, report.clean)
             )
         }
-        None if report.checks.iter().any(CheckResult::unfinished) => "next: preci run".to_string(),
+        None if report.checks.iter().any(CheckResult::unfinished) => {
+            format!("next: {}", command::again(report.clean))
+        }
         None => format!("more: {}", command::explain(id)),
-        Some(u) if u.not_started => format!("next: {}", unit_command(u, id)),
+        Some(u) if u.not_started => format!("next: {}", unit_command(u, report)),
         Some(u) => {
-            let more = unit_command(u, id);
+            let more = unit_command(u, report);
             if u.query.is_empty() {
                 format!("more: {more}")
             } else {

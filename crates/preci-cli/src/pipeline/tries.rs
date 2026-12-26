@@ -254,7 +254,7 @@ mod tests {
             assert!(git.status.success());
             let repo = Repo::discover(root).unwrap().unwrap();
             let config = "checks:\n  lint: { run: [npx, eslint, .], kind: lint }\n";
-            let p = prep::prepare(root, &parse_config(config).unwrap().checks["lint"]);
+            let p = prep::prepare(root, &parse_config(config).unwrap().checks["lint"], None);
             let readers = HashMap::from([("lint".to_string(), Reader::new(&p, None, None))]);
             let tries = Tries::new(repo, root, &root.join("run"), readers);
             let mut files = Vec::new();
