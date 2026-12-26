@@ -122,7 +122,6 @@ and ESLint.
 What this says:
 
 - **Where everything fits, preci changes little.** It is no faster, and it frees no memory that a check needs.
-  Cargo's own lock already runs those three one after the other.
 - **Where it doesn't all fit, preci keeps the others whole.** It runs them one after the other and measures
   what each needs, which takes longer.
 - **What can't fit stays red.** `tsc` of Vue needs about 1 GB for itself. preci tries once more with a larger

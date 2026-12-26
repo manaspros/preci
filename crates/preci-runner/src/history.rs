@@ -20,6 +20,9 @@ const FORGET: u64 = 90 * DAY_MS;
 #[serde(default)]
 pub struct Known {
     pub peak: u64,
+    /// `peak` is of all of the check. preci 0.1.0 saw only a part of some, such as 30 MB of a script
+    /// of pnpm.
+    pub of_all: bool,
     pub ms: u64,
     /// The workers it was given then.
     pub workers: usize,
@@ -50,6 +53,11 @@ impl Known {
         }
     }
 
+    /// What it used before, where that can be held against what it uses now.
+    pub fn usual_peak(&self) -> Option<u64> {
+        Some(self.peak).filter(|peak| self.of_all && *peak > 0)
+    }
+
     /// Take in what a run with `workers` used. It counts when it used more than expected, or when
     /// the other is old. A low number alone says little: most was built already, the check failed
     /// early, or it had few workers.
@@ -58,6 +66,7 @@ impl Known {
         let old = now.saturating_sub(self.measured_at) > REMEMBER_LIMITS;
         if old || peak > self.need(guess).with(workers) {
             self.peak = peak;
+            self.of_all = true;
             self.workers = workers;
             self.measured_at = now;
         }
@@ -155,6 +164,19 @@ pub fn guess(def: &CheckDef) -> Need {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peak_of_an_earlier_preci_blames_nothing() {
+        let old = r#"{"peak": 31457280, "workers": 2}"#;
+        let mut known: Known = serde_json::from_str(old).unwrap();
+        assert_eq!(known.usual_peak(), None);
+        let guess = Need {
+            base: MB,
+            per_worker: MB,
+        };
+        known.measured(2000 * MB, 2, guess);
+        assert_eq!(known.usual_peak(), Some(2000 * MB));
+    }
 
     #[test]
     fn a_check_is_remembered_and_its_limits_only_for_a_while() {
