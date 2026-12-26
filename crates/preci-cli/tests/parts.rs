@@ -195,6 +195,27 @@ fn guard_and_flaky_are_on_by_default_and_toggle_through_the_manifest() {
     }
 }
 
+/// Nobody needs to know then whether only the line ends of an edited file differ.
+#[test]
+fn guard_off_asks_git_nothing_about_edited_files() {
+    let env = Env::new();
+    let fx = flagged_repo();
+    let dir = fx.dir.path();
+    let asked = || {
+        let trace = env.home.path().join("trace");
+        let mut cmd = env.cmd(dir, &["run", "--json"]);
+        let out = cmd.env("GIT_TRACE", &trace).output().unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["open_changes"]["edited"], true, "{report}");
+        let said = fs::read_to_string(&trace).unwrap();
+        fs::remove_file(&trace).unwrap();
+        said.contains("hash-object --no-filters")
+    };
+    assert!(asked());
+    assert!(env.preci(dir, &["remove", "guard"]).status.success());
+    assert!(!asked());
+}
+
 #[test]
 fn guard_off_stops_the_guard_in_the_pipeline() {
     let env = Env::new();

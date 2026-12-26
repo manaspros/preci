@@ -19,6 +19,9 @@
   `guard: warn` the warning was gone. A run on `main` with deleted tests that were not committed was passed the same way.
 - Fixed: one check whose tests preci can't count, here or on the base branch, turned off the comparison for all other
   checks. So did `preci run --only <check>` on the base branch. Checks that were not compared are named now.
+- Fixed: a run on the base branch that left tests out, such as a failed one or one in a sparse checkout, hid lost tests. The
+  highest number of tests among the saved runs of that commit counts now, and the message names the run. preci keeps that
+  run when it deletes old ones.
 - When fewer tests come from a cached check, the message names `preci run --fresh`, which counts them again.
 - Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
   in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
