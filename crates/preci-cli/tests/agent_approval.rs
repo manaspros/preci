@@ -4,12 +4,17 @@
 //! its own data folder.
 #![cfg(debug_assertions)]
 
+#[path = "../../preci-client/tests/support/mod.rs"]
+mod support;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use preci_attest::keys::SecretKey;
 use preci_testkit::{fake_tool_path, preci_command, sandboxed};
 use serde_json::{Value, json};
+use support::{Fake, bundle};
 use tempfile::TempDir;
 
 const AGENT_ENV: [&str; 5] = [
@@ -493,8 +498,9 @@ fn an_approval_is_taken_back_with_one_command() {
     let out = w.agent(&["approve", "undo", &id]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(w.waits());
+    // It stays in sight until a person has heard of it.
     let status = text(&w.agent(&["status"]));
-    assert!(!status.contains("by an agent, not"), "{status}");
+    assert!(status.contains("taken back"), "{status}");
     // The record stays.
     let file = std::fs::read_to_string(w.data().join("agent-approvals.json")).unwrap();
     assert!(
@@ -726,4 +732,305 @@ fn over_mcp_an_agent_approves_without_a_question() {
     let shown = result["content"][0]["text"].as_str().unwrap();
     assert!(shown.contains("Tell the user this"), "{shown}");
     assert!(!w.waits());
+}
+
+// ---- what stays with a person ------------------------------------------------------------------
+
+/// The call of an agent shows nothing that it may approve, and names `why`.
+#[track_caller]
+fn all_kept(w: &World, why: &str) {
+    let out = w.agent(&["approve", "policy"]);
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("nothing waits here that an agent may approve"),
+        "{said}"
+    );
+    assert!(said.contains(why), "{said}");
+    assert!(!said.contains("--code"), "{said}");
+    assert!(w.waits());
+}
+
+fn yml(head: &str, checks: &str) -> String {
+    format!("version: 1\n{head}checks:\n{checks}")
+}
+
+/// A name in `pass_env` gives the commands a variable of the person, such as a login.
+#[test]
+fn a_name_in_pass_env_stays_with_a_person() {
+    let pass = "pass_env: [NPM_TOKEN]\n";
+    let lint = check("lint", 0, "");
+    // On its own, and beside ordinary commands.
+    for checks in [lint.clone(), changed()] {
+        let w = World::new();
+        w.turn_on();
+        w.merged_file(&yml(pass, &checks));
+        all_kept(&w, "pass_env");
+    }
+
+    let w = World::new();
+    w.turn_on();
+    w.merged_file(&yml(pass, &lint));
+    let out = w.person(&["approve", "policy"]);
+    assert!(out.status.success(), "{}", text(&out));
+    // With the name that a person approved, other commands are the agent's to approve.
+    w.merged_file(&yml(pass, &changed()));
+    w.approved();
+    assert!(!w.waits());
+    // Another name is not.
+    w.merged_file(&yml("pass_env: [NPM_TOKEN, OTHER_TOKEN]\n", &changed()));
+    all_kept(&w, "pass_env");
+}
+
+fn org_block(url: &str, signer: &SecretKey) -> String {
+    format!(
+        "org: {{ server: \"{url}\", bundle_keys: [\"{}\"] }}\n",
+        signer.public()
+    )
+}
+
+/// A repo of an org, where preci has run once with this `org` block on the default branch.
+fn of_an_org(w: World, block: &str) -> World {
+    w.merged_file(&yml(block, &check("lint", 0, "")));
+    w.agent(&["run", "--agent"]);
+    w.turn_on();
+    w
+}
+
+/// Neither a run nor `status` speaks of agents where no agent may approve.
+#[track_caller]
+fn no_word_of_agents(w: &World) {
+    let said = text(&w.agent(&["run", "--agent"]));
+    assert!(said.contains("preci approve policy"), "{said}");
+    assert!(!said.contains("preci_approve_commands"), "{said}");
+    assert!(!said.contains("lets agents approve"), "{said}");
+    let status = text(&w.agent(&["status"]));
+    assert!(!status.contains("or an agent with"), "{status}");
+}
+
+#[test]
+fn an_org_with_a_policy_keeps_its_commands_with_a_person() {
+    let fake = Fake::start();
+    let signer = SecretKey::generate();
+    fake.with(|d| d.enroll_token = Some("once".into()));
+    let w = World::unseen(tempfile::tempdir().unwrap());
+    let out = w.agent(&["login", &fake.url, "--enroll-token", "once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let tool = fake_tool_path().to_string_lossy().replace('\\', "/");
+    let tool = serde_json::to_string(&tool).unwrap();
+    let policy = format!("name: acme\nallow: [[{tool}]]\n");
+    fake.publish(bundle(1, &[("org.yml", &policy)], &signer));
+    let block = org_block(&fake.url, &signer);
+    let w = of_an_org(w, &block);
+    w.merged_file(&yml(&block, &changed()));
+    all_kept(&w, "org");
+}
+
+/// There is a policy, only it can't be had here.
+#[test]
+fn an_org_without_a_policy_keeps_its_commands_with_a_person() {
+    let fake = Fake::start();
+    let block = org_block(&fake.url, &SecretKey::generate());
+    let w = of_an_org(World::unseen(tempfile::tempdir().unwrap()), &block);
+    w.merged_file(&yml(&block, &changed()));
+    all_kept(&w, "org");
+    no_word_of_agents(&w);
+}
+
+/// The default branch names a server that preci has not contacted: it may be an org's.
+#[test]
+fn a_held_org_server_keeps_the_commands_with_a_person() {
+    let w = World::new();
+    w.turn_on();
+    let block = org_block("https://preci.invalid", &SecretKey::generate());
+    w.merged_file(&yml(&block, &changed()));
+    all_kept(&w, "org");
+    no_word_of_agents(&w);
+}
+
+// ---- what a person hears -----------------------------------------------------------------------
+
+/// A run that writes for a person, as it does at a terminal.
+fn human_run(w: &World) -> Command {
+    let mut cmd = w.preci();
+    cmd.arg("run").env("PRECI_HUMAN", "1").stdin(Stdio::null());
+    cmd
+}
+
+/// One that a person reads, for which the test hook stands in.
+fn run_of_a_person(w: &World) -> String {
+    let mut cmd = human_run(w);
+    cmd.env("PRECI_TEST_APPROVE_CODE", "amber-fern");
+    text(&cmd.output().unwrap())
+}
+
+#[test]
+fn an_approval_that_was_taken_back_is_shown_until_the_person_heard_of_it() {
+    let w = World::new();
+    w.turn_on();
+    w.merged(&changed());
+    let id = w.approved();
+    let out = w.agent(&["approve", "undo", &id]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    let status = text(&w.agent(&["status"]));
+    assert!(status.contains(&id), "{status}");
+    assert!(status.contains("taken back"), "{status}");
+    let out = w.agent(&["status", "--json"]);
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let approvals = status["approvals"].as_array().unwrap();
+    let taken = approvals.iter().find(|a| a["agent"]["id"] == id.as_str());
+    assert!(
+        taken.is_some_and(|a| a["agent"]["taken_back"].is_string()),
+        "{status}"
+    );
+
+    let said = run_of_a_person(&w);
+    assert!(said.contains("taken back"), "{said}");
+    let status = text(&w.agent(&["status"]));
+    assert!(!status.contains(&id), "{status}");
+}
+
+/// The news stays until a run that a person probably saw has said it.
+#[test]
+fn news_that_no_person_saw_is_said_again() {
+    let w = World::new();
+    w.turn_on();
+    w.merged(&changed());
+    let id = w.approved();
+    // What an agent hears is not told to the person.
+    let said = text(&w.agent(&["run", "--agent"]));
+    assert!(said.contains(&id), "{said}");
+    // No agent's variable and no terminal: a background job, or an agent that hides itself.
+    for _ in 0..2 {
+        let out = human_run(&w).output().unwrap();
+        assert!(text(&out).contains(&id), "{}", text(&out));
+    }
+    let said = run_of_a_person(&w);
+    assert!(said.contains(&id), "{said}");
+    let said = run_of_a_person(&w);
+    assert!(!said.contains(&id), "{said}");
+}
+
+#[test]
+fn a_push_that_passes_still_says_that_an_agent_approved() {
+    let w = World::new();
+    w.turn_on();
+    w.merged(&changed());
+    let id = w.approved();
+    let head = sandboxed("git")
+        .arg("-C")
+        .arg(w.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let zero = "0".repeat(40);
+    let refs = format!("refs/heads/work {} refs/heads/work {zero}\n", head.trim());
+    let mut cmd = w.preci();
+    cmd.args([
+        "hook",
+        "git",
+        "pre-push",
+        "origin",
+        "https://github.com/acme/app",
+    ])
+    .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(refs.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains(&id), "{}", text(&out));
+}
+
+#[test]
+fn status_never_folds_away_what_an_agent_approved() {
+    let w = World::new();
+    w.turn_on();
+    let mut checks = check("lint", 0, "");
+    let ids: Vec<String> = ["a", "bb", "ccc", "dddd"]
+        .iter()
+        .map(|name| {
+            checks.push_str(&other(name));
+            w.merged(&checks);
+            w.approved()
+        })
+        .collect();
+    let status = text(&w.agent(&["status"]));
+    for id in ids {
+        assert!(status.contains(&id), "{id}: {status}");
+    }
+}
+
+#[test]
+fn a_persons_question_says_what_only_an_agent_approved() {
+    let w = World::new();
+    w.turn_on();
+    w.merged(&changed());
+    w.approved();
+    // One of them changes, and one is new.
+    let checks = format!(
+        "{}{}{}",
+        check("lint", 0, ", cwd: ."),
+        check("types", 0, ""),
+        other("docs")
+    );
+    w.merged(&checks);
+    let said = text(&w.person(&["approve", "policy"]));
+    assert!(
+        said.contains("before (approved by an agent only):"),
+        "{said}"
+    );
+    let lint = said
+        .lines()
+        .find(|line| line.contains("in the folder ."))
+        .unwrap_or_else(|| panic!("{said}"));
+    assert!(lint.contains("approved by an agent only"), "{said}");
+}
+
+/// A later `undo` must not leave behind what only an agent approved, whenever it comes.
+#[test]
+fn an_undo_during_a_run_does_not_write_the_agents_set_down_as_another() {
+    let w = World::new();
+    w.turn_on();
+    w.merged(&changed());
+    w.approved();
+    let mut cmd = w.preci();
+    cmd.args(["run", "--agent"])
+        .env("CLAUDECODE", "1")
+        .env("PRECI_TEST_UNDO_BEFORE_NOTE", "1");
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let file = std::fs::read_to_string(w.data().join("trusted-commands.json")).unwrap();
+    assert!(!file.contains("--stdout-lines"), "{file}");
+}
+
+#[test]
+fn the_code_is_for_one_showing_and_used_once() {
+    let one = World::new();
+    let two = World::new();
+    for w in [&one, &two] {
+        w.turn_on();
+        w.merged(&changed());
+    }
+    let (_, first) = one.shown();
+    // Nothing that can be worked out from what waits.
+    assert_ne!(first, two.shown().1);
+    // Shown again, it is the same one.
+    assert_eq!(first, one.shown().1);
+    let out = one.approve_with(&first);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = one.agent(&["approve", "undo"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = one.approve_with(&first);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(one.waits());
 }

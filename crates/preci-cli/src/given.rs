@@ -84,10 +84,30 @@ pub struct Given {
 
 impl std::fmt::Display for Given {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 2026-12-25T10:36:16Z
-        let at = self.at.get(..16).unwrap_or(&self.at).replace('T', " ");
-        write!(f, "{} approved {}, {at} UTC", self.what, self.how)
+        let at = minute(&self.at);
+        write!(f, "{} approved {}, {at} UTC", self.what, self.how)?;
+        let back = self
+            .agent
+            .as_ref()
+            .and_then(|yes| yes.taken_back.as_deref());
+        match back {
+            Some(back) => write!(f, ", taken back {} UTC", minute(back)),
+            None => Ok(()),
+        }
     }
+}
+
+/// 2026-12-25T10:36:16Z to the minute, for a person.
+fn minute(at: &str) -> String {
+    at.get(..16).unwrap_or(at).replace('T', " ")
+}
+
+/// Whether a person probably reads what this run says: no agent started it, and it writes to a
+/// terminal. The hook of a test stands in for that in a debug build.
+fn a_person_reads() -> bool {
+    let stands_in = cfg!(debug_assertions) && std::env::var_os("PRECI_TEST_APPROVE_CODE").is_some();
+    preci_core::agent::variable_now().is_none()
+        && (stands_in || std::io::IsTerminal::is_terminal(&std::io::stderr()))
 }
 
 /// The approvals that count in `repo`, the newest first. Those from before preci wrote down how they
@@ -105,7 +125,7 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
     }
     // One entry for each approval, with the sets of all places together.
     let mut by_agent: Vec<crate::agent_yes::Yes> = Vec::new();
-    for yes in crate::agent_yes::standing(repo) {
+    for yes in crate::agent_yes::to_tell(repo) {
         match by_agent.iter_mut().find(|y| y.id == yes.id) {
             Some(known) => known.commands.extend(yes.commands),
             None => by_agent.push(yes),
@@ -192,11 +212,34 @@ pub fn news(repo: &Repo, shared: Option<&RepoName>, agent: bool) -> Vec<String> 
     if new.is_empty() {
         return Vec::new();
     }
+    // What an agent approved counts as told to the person only where one probably reads it. Until
+    // then, each run says it again.
+    let reads = !agent && a_person_reads();
+    let keep: Vec<&str> = now
+        .iter()
+        .zip(&lines)
+        .filter(|(given, _)| agent || reads || given.agent.is_none())
+        .map(|(_, line)| line.as_str())
+        .collect();
     // When this can't be written, the next run says it again.
-    let _ = preci_core::atomic::write(&file, lines.join("\n") + "\n");
+    let _ = preci_core::atomic::write(&file, keep.join("\n") + "\n");
+    if reads {
+        let back = new.iter().filter_map(|(given, _)| given.agent.as_ref());
+        let back: Vec<String> = back
+            .filter(|yes| yes.taken_back.is_some())
+            .map(|yes| yes.id.clone())
+            .collect();
+        if !back.is_empty() {
+            crate::agent_yes::heard_back(repo, &back);
+        }
+    }
     new.iter()
         .map(|(given, line)| {
             match &given.agent {
+                Some(yes) if yes.taken_back.is_some() => format!(
+                    "new since the last run: an agent, not a person, had approved {}, and that was taken back ({}). Tell the user.",
+                    given.what, yes.id
+                ),
                 // A digest shortens a long line in the middle, so the reason stands there.
                 Some(yes) => format!(
                     "new since the last run: an agent, not a person, approved {}. Tell the user. Why: \"{}\". To take it back: `preci approve undo {}`",

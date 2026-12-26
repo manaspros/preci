@@ -176,6 +176,19 @@ fn look(repo: &Repo) -> anyhow::Result<View> {
     })
 }
 
+/// Whether an agent may approve some of what `question` asks.
+pub(super) fn may_answer(repo: &Repo, question: &Question) -> bool {
+    let Question::Commands(pending, _) = question else {
+        return false;
+    };
+    question.agent_may_answer()
+        && crate::agent_yes::is_on(repo)
+        && crate::resolve::resolve(repo).is_ok_and(|resolved| {
+            let mut sets = pending.sets.iter();
+            sets.any(|set| crate::trust::person_only(repo, &resolved, set).is_none())
+        })
+}
+
 fn kept_lines(kept: &[String]) -> String {
     if kept.is_empty() {
         return String::new();
@@ -213,11 +226,13 @@ pub(super) fn step(
     }
     let pending = Pending { sets: view.open };
     let question = Question::Commands(pending.clone(), view.commit.clone());
-    let hash = question.hash()[..12].to_string();
+    let hash = question.hash();
     let shown = || -> Result<String, String> {
+        // One for this showing, which preci keeps with the hash of all that was shown.
+        let code = crate::agent_yes::code_for(repo, &hash).map_err(|e| format!("preci: {e:#}"))?;
         let commands = commands_text(repo, &question).join("\n");
         let text = format!(
-            "preci: {} can be approved. A person lets agents do that here.\n{commands}\nRead them. To approve exactly these, with why in one line: preci approve {POLICY} --code {hash} --reason \"...\"{kept}",
+            "preci: {} can be approved. A person lets agents do that here.\n{commands}\nRead them. To approve exactly these, with why in one line: preci approve {POLICY} --code {code} --reason \"...\"{kept}",
             count_of(pending.count(), "command")
         );
         match text.chars().count() > most {
@@ -232,7 +247,7 @@ pub(super) fn step(
             "preci: nothing was approved. Give the reason in one line of at most {REASON} characters, which the user will read."
         ));
     }
-    if code != hash {
+    if !crate::agent_yes::is_shown(repo, code, &hash) {
         return Err(format!(
             "preci: nothing was approved, because that code is not the one of what waits now.\n{}",
             shown()?
@@ -245,10 +260,11 @@ pub(super) fn step(
         let commit = view.commit.clone().filter(|_| set.shared.is_none());
         (set.shared, commit, set.commands)
     });
-    let id = crate::agent_yes::record(repo, sets.collect(), &reason, by)
+    let id = crate::agent_yes::record(repo, (code, &hash), sets.collect(), &reason, by)
         .map_err(|e| format!("preci: {e:#}"))?
         .ok_or_else(|| {
-            "preci: nothing was approved, because agents may no longer approve here.".to_string()
+            "preci: nothing was approved, because agents may no longer approve here, or that code was used already."
+                .to_string()
         })?;
     Ok(format!(
         "preci: approved {} in this repo. Run `preci run` to check.\nTell the user this now, in your answer:\n\n{}{kept}",

@@ -67,7 +67,7 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
   `preci approve` in a terminal. An agent can't answer for you.
 - If you don't want to be asked about check commands, run `preci approve agents on` once. Agents then approve them with a
   reason, tell you, and `preci approve undo` takes it back. It is off until you type the code. Guard findings, new
-  addresses, orgs, evals and build hosts stay with you.
+  addresses, orgs, evals, build hosts, names in `pass_env` and what you said no to stay with you.
 
 ### Parts and commands for more
 

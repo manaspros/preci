@@ -172,7 +172,7 @@ pub(super) fn waiting(
     let Some(question) = question(repo, what)? else {
         return Ok("Nothing waits for a person here. Call preci_rerun to check.".into());
     };
-    let may = matches!(question, Question::Commands(..)) && crate::agent_yes::is_on(repo);
+    let may = super::agent_approve::may_answer(repo, &question);
     let own = "A person lets agents approve check commands here: call preci_approve_commands.";
     if let Err(why) = harness(person) {
         return match may {
@@ -245,6 +245,10 @@ pub(super) fn approve(
         asked.start_over();
         session.set(&shown, asked);
         session.refuse(&shown.question);
+        // A no binds agents too, also in the shell and after this session.
+        if shown.question.agent_may_answer() {
+            crate::agent_yes::refuse(repo, shown.question.refusable());
+        }
         let refused = session.refused(&shown.question);
         let next = match refused >= MOST_REFUSALS {
             true => "preci does not ask about this again in this session.",

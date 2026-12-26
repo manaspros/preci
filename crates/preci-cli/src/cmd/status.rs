@@ -245,6 +245,7 @@ fn approval_json(given: &crate::given::Given) -> serde_json::Value {
             "by": yes.by,
             "reason": yes.reason,
             "commit": yes.commit,
+            "taken_back": yes.taken_back,
             "commands": yes.commands.iter().map(crate::trust::Command::describe).collect::<Vec<_>>(),
         });
     }
@@ -494,7 +495,10 @@ pub fn status(args: StatusArgs) -> i32 {
     }
     if waiting > 0 {
         let until = crate::trust::until_then(nothing_runs);
-        let who = match agents_may {
+        let may = repo.as_ref().is_some_and(|repo| {
+            crate::resolve::resolve(repo).is_ok_and(|r| crate::agent_yes::may(repo, &r))
+        });
+        let who = match may {
             true => "a person, or an agent with `preci approve policy`, has",
             false => "a person has",
         };
@@ -503,14 +507,19 @@ pub fn status(args: StatusArgs) -> i32 {
             count_of(waiting, "command")
         );
     }
+    // What an agent approved is never folded away.
     const SHOWN: usize = 3;
-    for given in approvals.iter().take(SHOWN) {
-        println!("  {given}");
+    let mut persons = 0;
+    for given in &approvals {
+        persons += usize::from(given.agent.is_none());
+        if given.agent.is_some() || persons <= SHOWN {
+            println!("  {given}");
+        }
     }
-    if approvals.len() > SHOWN {
+    if persons > SHOWN {
         println!(
             "  {} more. Run `preci status --json` to see all.",
-            count_of(approvals.len() - SHOWN, "older approval")
+            count_of(persons - SHOWN, "older approval")
         );
     }
     if let Some(p) = &settings_problem {

@@ -112,7 +112,9 @@ The [self-hosting guide](docs/getting-started/org-self-host.md) has the setup an
 - With `preci approve agents on`, off until you type its code, an agent can approve new or changed
   check commands, also ones that it wrote itself. It already runs with your rights, so this takes away
   a stop against mistakes, not a wall. [What stays with you](docs/agents/saying-yes.md#let-your-agents-approve-check-commands).
-  The setting is a file in preci's folder in your config folder, which is not tamper-proof either.
+  The setting is a file in preci's folder in your config folder, which is not tamper-proof either. It is
+  not tied to that folder or computer: whoever can write files and set `PRECI_CONFIG_DIR` for a command
+  can turn it on for that command.
 - The test guard matches text patterns. It can be bypassed.
 - Hooks fail open, so a crash in preci never blocks. It also means a crash lets a push through.
 - A local user can remove any hook or push with `--no-verify`.

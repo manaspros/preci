@@ -53,6 +53,14 @@ fn item_of(shared: Option<&RepoName>, command: &Command) -> String {
 }
 
 impl Question {
+    /// Whether a yes to it is one that a person may leave to agents. Anything else is the person's.
+    pub fn agent_may_answer(&self) -> bool {
+        match self {
+            Question::Commands(..) => true,
+            Question::Addresses(_) | Question::Replaced { .. } | Question::Flags { .. } => false,
+        }
+    }
+
     /// What waits in `repo` for `preci approve policy`, first things first.
     pub fn of_policy(repo: &Repo) -> anyhow::Result<Option<Question>> {
         let held = crate::resolve::held_addresses(repo)?;
@@ -278,6 +286,9 @@ impl Question {
                     let commit = commit.clone().filter(|_| set.shared.is_none());
                     let shared = set.shared.as_ref();
                     let via = Some(via.clone());
+                    // With their yes, an earlier no to these is over.
+                    let said = set.commands.iter().map(canonical_hash).collect();
+                    crate::agent_yes::agreed(repo, &said);
                     crate::trust::record(repo, shared, set.commands, how, commit, via)?;
                 }
                 format!(
@@ -342,6 +353,12 @@ fn of_set(repo: &Repo, set: &PendingSet) -> Vec<Piece> {
     let by = by.map_or_else(String::new, |by| format!(", last changed by {by}"));
     let from = format!("From {}{}:", harmless(&set.from), harmless(&by));
     let mut pieces = vec![words(vec![from])];
+    // No person has said yes to these: that stands wherever one of them does.
+    let agents = |c: &Command| set.agents_only.contains(c);
+    let mark = |c: &Command| match agents(c) {
+        true => "  (approved by an agent only)",
+        false => "",
+    };
     let is_name = |word: &str| secrets::is_name(repo, word);
     let shown = |command: &Command| secrets::hide(command, &is_name).describe();
     let mut gone: Vec<&Command> = set.gone.iter().collect();
@@ -353,7 +370,10 @@ fn of_set(repo: &Repo, set: &PendingSet) -> Vec<Piece> {
         let lines = match old.map(|i| gone.remove(i)) {
             Some(old) => vec![
                 format!("  (changed) {}", shown(command)),
-                format!("     before: {}", shown(old)),
+                match agents(old) {
+                    true => format!("     before (approved by an agent only): {}", shown(old)),
+                    false => format!("     before: {}", shown(old)),
+                },
             ],
             None if any_known => vec![format!("  (new) {}", shown(command))],
             None => vec![format!("  {}", shown(command))],
@@ -363,10 +383,10 @@ fn of_set(repo: &Repo, set: &PendingSet) -> Vec<Piece> {
     }
     pieces.extend(
         gone.iter()
-            .map(|c| words(vec![format!("  (gone) {}", shown(c))])),
+            .map(|c| words(vec![format!("  (gone) {}{}", shown(c), mark(c))])),
     );
     pieces.extend(known.iter().map(|(c, _)| Piece {
-        lines: vec![format!("  {}", shown(c))],
+        lines: vec![format!("  {}{}", shown(c), mark(c))],
         item: Some(item_of(set.shared.as_ref(), c)),
     }));
     pieces
@@ -405,6 +425,7 @@ mod tests {
             shared: None,
             known: new.iter().map(|c| old.contains(c)).collect(),
             gone: old.iter().filter(|c| !new.contains(c)).cloned().collect(),
+            agents_only: Vec::new(),
             commands: new,
         }
     }

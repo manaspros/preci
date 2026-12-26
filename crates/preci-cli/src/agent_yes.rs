@@ -8,7 +8,7 @@
 //!
 //! Like the other files there, this one is not tamper-proof.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -28,6 +28,17 @@ struct File {
     /// By repo: on, or off although it is on for all.
     repos: BTreeMap<String, bool>,
     approvals: Vec<Yes>,
+    /// By repo: what an agent was last shown.
+    shown: BTreeMap<String, Shown>,
+    /// By repo: the commands that a person said no to when preci asked, by their hashes.
+    refused: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The code of one showing, and the hash of all that was shown with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Shown {
+    code: String,
+    hash: String,
 }
 
 impl File {
@@ -55,6 +66,9 @@ pub(crate) struct Yes {
     pub by: String,
     #[serde(default)]
     pub taken_back: Option<String>,
+    /// A person was told that it was taken back.
+    #[serde(default)]
+    pub heard_back: bool,
 }
 
 /// The file. `None` when it would come with the repository: a folder inside it, or one that is named
@@ -144,10 +158,77 @@ pub(crate) fn turn(repo: Option<&Repo>, all_repos: bool, on: bool) -> Result<()>
     })
 }
 
+/// The code under which `hash` is shown in `repo`: the one of the last showing when it showed the
+/// same, else a new one. It is random, so nobody can know it before preci has shown it.
+pub(crate) fn code_for(repo: &Repo, hash: &str) -> Result<String> {
+    let key = repo_key(repo);
+    if let Some(shown) = load(Some(repo)).shown.get(&key)
+        && shown.hash == hash
+    {
+        return Ok(shown.code.clone());
+    }
+    let mut bytes = [0u8; 6];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random numbers: {e}"))?;
+    let code: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let shown = Shown {
+        code: code.clone(),
+        hash: hash.to_string(),
+    };
+    change(Some(repo), |file| {
+        file.shown.insert(key, shown);
+    })?;
+    Ok(code)
+}
+
+fn matches(file: &File, key: &str, (code, hash): (&str, &str)) -> bool {
+    let shown = file.shown.get(key);
+    shown.is_some_and(|shown| shown.code == code && shown.hash == hash)
+}
+
+/// Whether `code` is the one under which all of `hash` was shown in `repo`.
+pub(crate) fn is_shown(repo: &Repo, code: &str, hash: &str) -> bool {
+    matches(&load(Some(repo)), &repo_key(repo), (code, hash))
+}
+
+/// Whether an agent may approve in the repo of `r`: the switch is on, and no org has a say.
+pub(crate) fn may(repo: &Repo, r: &crate::resolve::Resolved) -> bool {
+    is_on(repo) && !crate::resolve::org_may_have_a_say(repo, r)
+}
+
+/// A person did not say yes to `commands`, by their hashes.
+pub(crate) fn refuse(repo: &Repo, commands: Vec<String>) {
+    let key = repo_key(repo);
+    // Where preci's folder can't be used, the switch can't be on either.
+    let _ = change(Some(repo), |file| {
+        file.refused.entry(key).or_default().extend(commands);
+    });
+}
+
+/// What a person said no to in `repo` and has not said yes to since.
+pub(crate) fn refused(repo: &Repo) -> BTreeSet<String> {
+    let mut file = load(Some(repo));
+    file.refused.remove(&repo_key(repo)).unwrap_or_default()
+}
+
+/// A person said yes to `commands`.
+pub(crate) fn agreed(repo: &Repo, commands: &BTreeSet<String>) {
+    if refused(repo).is_disjoint(commands) {
+        return;
+    }
+    let key = repo_key(repo);
+    let _ = change(Some(repo), |file| {
+        if let Some(refused) = file.refused.get_mut(&key) {
+            refused.retain(|hash| !commands.contains(hash));
+        }
+    });
+}
+
 /// Keep what an agent approved in `repo`, one set for each place that the commands come from. The
-/// id takes it back. `None` when the switch is off by now.
+/// id takes it back. `shown` is the code and the hash of the showing, which is used up. `None` when
+/// the switch is off by now, or the code is.
 pub(crate) fn record(
     repo: &Repo,
+    shown: (&str, &str),
     sets: Vec<(Option<RepoName>, Option<String>, Vec<Command>)>,
     reason: &str,
     by: &str,
@@ -161,9 +242,10 @@ pub(crate) fn record(
     };
     let id = format!("a_{}", &id[..8]);
     change(Some(repo), |file| {
-        if !file.on_in(Some(&key)) {
+        if !file.on_in(Some(&key)) || !matches(file, &key, shown) {
             return None;
         }
+        file.shown.remove(&key);
         for (shared, commit, commands) in sets {
             file.approvals.push(Yes {
                 id: id.clone(),
@@ -175,6 +257,7 @@ pub(crate) fn record(
                 reason: reason.to_string(),
                 by: by.to_string(),
                 taken_back: None,
+                heard_back: false,
             });
         }
         Some(id.clone())
@@ -187,6 +270,26 @@ pub(crate) fn standing(repo: &Repo) -> Vec<Yes> {
     let mut all = load(Some(repo)).approvals;
     all.retain(|yes| yes.repo == key && yes.taken_back.is_none());
     all
+}
+
+/// What a person is shown: the approvals that stand, and those that were taken back before anybody
+/// told them.
+pub(crate) fn to_tell(repo: &Repo) -> Vec<Yes> {
+    let key = repo_key(repo);
+    let mut all = load(Some(repo)).approvals;
+    all.retain(|yes| yes.repo == key && !(yes.taken_back.is_some() && yes.heard_back));
+    all
+}
+
+/// A person was told that `ids` were taken back.
+pub(crate) fn heard_back(repo: &Repo, ids: &[String]) {
+    let _ = change(Some(repo), |file| {
+        for yes in &mut file.approvals {
+            if yes.taken_back.is_some() && ids.contains(&yes.id) {
+                yes.heard_back = true;
+            }
+        }
+    });
 }
 
 /// When and what, for each set that stands for commands from `shared`.

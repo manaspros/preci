@@ -622,6 +622,40 @@ fn after_a_no_only_the_person_can_have_it_asked_again() {
     assert!(did[6].asked.is_empty());
 }
 
+/// Where a person lets agents approve, their no still stands.
+#[test]
+fn an_agent_cannot_approve_what_the_person_said_no_to() {
+    let desk = Desk::new();
+    let mut cmd = preci_testkit::preci_command();
+    desk.env(&mut cmd);
+    let out = cmd
+        .args(["approve", "agents", "on"])
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let itself = json!({"tool": "preci_approve_commands", "args": {}});
+    let no = answer(0, "accept", Some("no"));
+    let did = desk.play(&[waiting(), approve(std::slice::from_ref(&no)), itself]);
+    desk.assert_refused(&did[1], "once without a yes");
+    assert!(did[2].text.contains("said no"), "{did:#?}");
+    assert!(!did[2].text.contains("--code"), "{did:#?}");
+
+    // Also in the shell, and after the session.
+    let mut cmd = preci_testkit::preci_command();
+    desk.env(&mut cmd);
+    let out = cmd
+        .args(["approve", "policy"])
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("said no"), "{out:?}");
+    assert!(!said.contains("--code"), "{said}");
+    assert_eq!(desk.waits(), 2);
+}
+
 // ---- what a yes is for -----------------------------------------------------------------------
 
 #[test]
