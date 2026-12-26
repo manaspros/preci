@@ -211,6 +211,13 @@ fn explain_run(r: &RunReport) -> String {
             rules.join(", "),
             rules[0]
         ));
+        for flag in r
+            .guard
+            .iter()
+            .filter(|g| g.rule == GuardRule::TestCountDrop)
+        {
+            text.push_str(&format!(" It says: {}.", flag.message));
+        }
         text.push_str(guard_effect(r));
     }
     if !r.approved.is_empty() {
