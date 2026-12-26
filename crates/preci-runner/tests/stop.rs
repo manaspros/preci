@@ -321,7 +321,7 @@ async fn a_name_cut_inside_a_letter_hides_nothing() {
     let mut def = leaving("orphan", &file, &["--sleep-ms", "120000"]);
     let tool = dir
         .path()
-        .join("x\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}");
+        .join("\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}");
     std::fs::copy(fake_tool_path(), &tool).unwrap();
     def.run[0] = tool.to_string_lossy().into_owned();
     def.timeout = Some(Duration::from_secs(10));

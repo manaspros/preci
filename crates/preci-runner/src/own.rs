@@ -685,7 +685,7 @@ persons() {
   fi
 }
 # Sets `ids` to the check's processes, without those of a person, and adds what is spared to `conts`.
-spared=' ' asked=' ' conts='
+spared=' ' asked=' ' conts=
 sift() {
   list=$(own) more=
   for id in $(echo "$list" | awk '$2 == 0 { print $1 }'); do
@@ -953,6 +953,15 @@ mod tests {
             value_of_tree(&around, &inner),
             format!(":{outer}::{inner}:")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_is_a_script_that_a_shell_can_read() {
+        let read = std::process::Command::new("sh")
+            .args(["-n", "-c", GUARD])
+            .status();
+        assert!(read.unwrap().success());
     }
 
     /// preci was killed in the middle of a stop: it had frozen a program that the guard spares.
