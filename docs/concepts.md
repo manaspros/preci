@@ -261,7 +261,7 @@ earlier run as a whole and decide about the push:
   what. Nothing of the newer file is mixed in. A check that the newer file removes still runs.
 - The set is the one that a person approved, or the first one preci saw, whose commit is the newest
   on the default branch. A run says that newer checks wait, and how to approve them:
-  `preci approve policy`. A person runs that in a terminal. An agent can't.
+  `preci approve policy`. A person [says yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't.
 - Such a run never counts as verified. The commit isn't marked as checked, so hosted CI runs.
 
 Nothing runs and the push is held when there is no such set: nothing was approved yet, the file of
@@ -531,6 +531,12 @@ It works from text patterns, so it can miss things and can flag honest changes. 
 that git was told to skip (`git update-index --skip-worktree`), but not what a `clean` filter keeps
 out of the commit. `preci explain
 <rule>` explains a rule. It is on by default. `preci remove guard` turns it off.
+
+A submodule or a link has no lines of its own. The guard still sees the old lines of a file that became one.
+
+If git gives no answer when the guard asks what changed, the guard doesn't take that for "no changes". It reports
+`could-not-look`, which nobody can approve. With `guard: block` the push is held. With `guard: warn` it goes ahead, and
+the run counts neither for signoff nor for `preci verify`. Run `preci run` again, and `preci doctor` if it stays.
 
 ## Approving a guard finding
 

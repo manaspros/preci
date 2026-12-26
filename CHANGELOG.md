@@ -1,39 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- In Claude Code 2.1.246 or newer, you approve new commands and guard findings in the session. The agent asks for it, and only
-  your answer counts. Everywhere else it is `preci approve` in a terminal, as before.
-- `preci status` shows how and when each approval was given, and the next run names a new one.
-- A git that the system never let run no longer makes preci wait forever: preci ends it and starts it once more. No git
-  that preci started stays behind when preci is stopped.
-- Lint, formatting and type errors that the base branch already has only warn: they don't hold a push. preci compares
-  each finding with the base, and one that it can't prove old holds the push. A new column on an old line counts as new.
-- Without a `.preci.yml`, preci runs only direct calls of check tools that it knows, and package scripts that are just
-  that. Every other check is only offered, with the text that preci could read. You pick it with `--pick NAME@NUMBER`.
-  Tests of a repo with a driver for a database are only offered, too. What visibly deploys or deletes is never offered.
-- A push waits at most 25 minutes. What is not finished by then is named as not checked, and what failed holds the push.
-- `preci ci-only <check>` leaves a slow check to hosted CI. A workflow's plain `paths` filter decides which checks run.
-- A check that failed only because another check had a file there for a moment, such as a linter beside a test tool, runs
-  once more, alone, and that result counts.
-- When git gives the test guard no answer, the guard says so instead of finding no changes. `guard: block` holds the
-  push; `guard: warn` lets it go, and the run counts for neither signoff nor `preci verify`.
-- The test guard sees the old lines of a file that became a link or a submodule.
-- preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
-  approvals stay. Each eval now needs an approval of its own.
-- preci no longer deletes, empties or writes a file at a path that a config names. A report counts when the check wrote it;
-  otherwise preci reads the output. For `go-test-json` it no longer writes go's JSON to that path.
-- When a test check's tests are no longer counted, though the base branch had a count, preci says so. It holds the push when
-  the branch changed the check or committed a report that the check didn't write.
-- When a test file fails as a whole, the answer has the error that stopped it, with file and line: for `node --test`, and
-  for files that jest, vitest or pytest can't load.
-- A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
-- Before it runs checks, preci asks the remote for its default branch, where the push goes, so that everybody runs
-  the newest checks. A command that only that branch has waits for `preci approve policy`. Meanwhile the whole set of
-  checks approved earlier runs, for at most seven days; nothing runs while shared checks or an org's policy wait.
-- A new `shared` or `org.server` address that only the default branch names is not contacted until a person approves
-  it, your checkout names it or this computer has used it.
-
 ## 0.1.0
 
 The first release. preci runs your CI checks on your computer before `git push`. A push that fails there never reaches
@@ -44,21 +10,29 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
 
 ### Checks
 
-- Finds checks in `.preci.yml`, a CI entry point, your GitHub workflows or common scripts. Steps it doesn't know stay on
-  hosted CI, with the reason.
-- Runs checks in parallel and reuses a pass until something that it knows of has changed.
-- `paths` and `when` run only what a change needs. Good for monorepos.
-- `preci run --all` runs every check that can run here, and `--only` runs the checks you name, also when their `paths` didn't change.
-- `preci init` writes `.preci.yml`. A change to it counts once it is merged, and you approve new shared commands once per
-  computer.
-- All runs of one user share a memory budget. A check that ran out of memory is never a pass.
+- Finds checks in `.preci.yml`, a CI entry point, your GitHub workflows, your scripts or the usual command of the
+  language. Steps of a workflow that don't run here stay on hosted CI, with the reason.
+- Without a `.preci.yml`, only direct calls of known check tools run without asking. Other checks are offered, and you
+  pick them with `--pick NAME@NUMBER`. What visibly deploys or deletes is never offered.
+- Runs checks in parallel and reuses a pass until something that it knows of has changed. `paths` and `when` run only
+  what a change needs.
+- Before the checks run, preci asks the remote for your default branch, so that everybody runs the newest checks. A new
+  command from there waits until a person approved it. Meanwhile the checks approved earlier run, for at most seven
+  days.
+- A push waits at most 25 minutes. What is not finished by then is named as not checked. `preci ci-only <check>` leaves
+  a slow check to hosted CI.
 - A run that takes longer than your agent waits goes on in the background. `preci wait` takes it up.
+- All runs of one user share a memory budget. A check that ran out of memory is never a pass.
+- `preci -- <command>` gives any one command the same memory protection.
 
 ### Failures
 
 - A short report with the failed test, the line and the next command. The full log stays on your computer.
+- Old lint, formatting and type errors only warn, when preci can prove that the base branch has them. A failed test or
+  build holds the push, also an old one.
 - Labels for a new failure, a failure that the base branch has too, and a flaky test.
-- A test guard that warns when tests are skipped or deleted, or checks are weakened.
+- A test guard that warns when tests are skipped or deleted, or checks are weakened. If git can't tell it what changed,
+  it says so.
 - Search in the logs with `preci search` and `preci log`, or through MCP.
 
 ### Coding agents
@@ -69,10 +43,15 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
   terminal, Factory Droid, Devin and Qwen Code.
 - A skill file for agents that read one.
 - `preci setup --agent` lets your agent install preci and answers in JSON.
+- In Claude Code 2.1.246 or newer you approve new commands and guard findings in the session. Everywhere else you use
+  `preci approve` in a terminal. An agent can't answer for you.
 
-### Parts you can turn on
+### Parts and commands for more
 
-- `signoff`: your workflow skips the jobs of a commit that passed on your computer. It is an honor system.
+- `memory`: Claude Code starts its own builds and tests through `preci --`.
+- `preci hosted`: GitHub skips the jobs whose checks passed on your computer, or the workflows that only check are
+  turned off. It is an honor system.
+- `signoff`: a commit status that tells reviewers that the checks passed. It skips nothing.
 - `ci`: the same short report for a failed GitHub Actions run, through `gh`.
 - `fix`: repairs what a formatter or linter found, with a way back.
 - `stats`: what preci stopped and skipped, counted on your computer only.
