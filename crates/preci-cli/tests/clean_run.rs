@@ -1034,3 +1034,23 @@ fn a_failing_clean_run_stays_far_from_the_end_of_the_stack() {
     let said = says(&mut cmd, 1);
     assert!(said.contains("1 of 1 check failed"), "{said}");
 }
+
+/// An absolute `cwd` leads to the working copy, which has a file that the commit doesn't.
+#[test]
+fn a_check_with_a_folder_outside_of_the_copy_does_not_run() {
+    let run = needs("local.txt");
+    let fx = repo("checks: {}\n");
+    let there = fx.dir.path().to_string_lossy().replace('\\', "/");
+    fx.write(
+        ".preci.yml",
+        &format!("version: 1\nchecks:\n  test: {{ run: {run}, cwd: \"{there}\" }}\n"),
+    );
+    fx.write(".gitignore", "local.txt\n");
+    commit(&fx);
+    fx.write("local.txt", "x");
+    for args in [&["run", "--clean"][..], &["verify", "--no-submit"]] {
+        let said = says(&mut preci(&fx, args), 1);
+        assert!(said.contains("is not in the copy of the commit"), "{said}");
+    }
+    says(&mut preci(&fx, &["run"]), 0);
+}

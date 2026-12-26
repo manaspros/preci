@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use preci_core::config::{CheckDef, ReportFormat, ReportSpec};
 use preci_core::git::Repo;
 use preci_core::inside;
+use preci_core::policy::leaves_repo;
 use preci_core::report::NotStarted;
 use sha2::{Digest, Sha256};
 
@@ -114,9 +115,12 @@ pub fn cwd_of(root: &Path, def: &CheckDef) -> PathBuf {
 pub(crate) fn prepare(root: &Path, orig: &CheckDef, env: Option<&Env>) -> Prepared {
     let mut def = orig.clone();
     let cwd = cwd_of(root, orig);
-    let mut not_started = None;
+    let mut not_started = env.and_then(|_| outside(orig));
     let mut own_report = false;
-    if !def.shell {
+    if let Some(why) = &not_started {
+        (def.run, def.shell) = (says_why(why), false);
+        (def.cwd, def.report) = (None, None);
+    } else if !def.shell {
         if def.report.is_none()
             && let Some((argv, spec)) =
                 preci_digest::inject_reporter(&def.run).or_else(|| wrapper_inject(&cwd, &def.run))
@@ -126,7 +130,7 @@ pub(crate) fn prepare(root: &Path, orig: &CheckDef, env: Option<&Env>) -> Prepar
             own_report = true;
         }
         if let Err(why) = resolve_program(&cwd, &mut def.run, &orig.env, env) {
-            def.run = failing_command(&format!("preci: {}. {}.", why.reason, why.fix));
+            def.run = says_why(&why);
             not_started = Some(why);
         }
     }
@@ -139,6 +143,24 @@ pub(crate) fn prepare(root: &Path, orig: &CheckDef, env: Option<&Env>) -> Prepar
         named: orig.report.is_some(),
         dropped: None,
     }
+}
+
+fn says_why(why: &NotStarted) -> Vec<String> {
+    failing_command(&format!("preci: {}. {}.", why.reason, why.fix))
+}
+
+/// Why a check can't run on a clean copy: its folder is another one than there, and an absolute path
+/// may lead to the working copy.
+fn outside(def: &CheckDef) -> Option<NotStarted> {
+    let cwd = def.cwd.as_deref()?;
+    leaves_repo(cwd).then(|| NotStarted {
+        program: def.run.first().cloned().unwrap_or_default(),
+        reason: format!(
+            "the folder it runs in, `{}`, is not in the copy of the commit",
+            cwd.display()
+        ),
+        fix: "Write it as a path from the top of the repo, such as `cwd: web`".to_string(),
+    })
 }
 
 /// [`prepare`] for a command whose output nobody parses: only the program is looked up.
