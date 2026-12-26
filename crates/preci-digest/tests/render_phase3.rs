@@ -127,6 +127,9 @@ fn report(checks: Vec<CheckResult>) -> RunReport {
         worktree: None,
         tree: None,
         tree_after: None,
+        clean: false,
+        own_notes: Vec::new(),
+        tests_not_compared: None,
         base_pushed: false,
     }
 }
@@ -187,6 +190,29 @@ fn an_eval_that_could_not_tell_says_so() {
 }
 
 /// Case names and the reason in words can quote prompts, so a copy that is sent has neither.
+/// A plain run would have the files and variables that the clean one was asked to leave out.
+#[test]
+fn an_earlier_pass_of_a_clean_run_is_run_again_in_one() {
+    let mut r = report(vec![
+        check("unit", CheckStatus::Cached),
+        check("lint", CheckStatus::Failed),
+    ]);
+    assert!(render_human(&r, false).contains("`preci run --fresh`"));
+    r.clean = true;
+    let said = render_human(&r, false);
+    assert!(said.contains("`preci run --clean --fresh`"), "{said}");
+}
+
+/// Names of variables and of files that are in no commit.
+#[test]
+fn a_digest_for_sending_leaves_out_what_is_only_for_the_person_here() {
+    let mut r = report(vec![check("lint", CheckStatus::Failed)]);
+    r.own_notes = vec!["your shell has MY_SECRET_NAME".into()];
+    assert!(render_agent(&r).contains("MY_SECRET_NAME"));
+    assert!(!render_for_sending(&r).contains("MY_SECRET_NAME"));
+    assert!(preci_digest::for_sending(&r).own_notes.is_empty());
+}
+
 #[test]
 fn a_digest_for_sending_quotes_no_prompt() {
     for (verdict, still) in [

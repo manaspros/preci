@@ -126,12 +126,14 @@ fn next_step(r: &RunReport, check: Option<&str>) -> String {
             && matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut)
     });
     match failing {
-        Some(c) if c.could_not_start() => command::rerun(&c.name),
+        Some(c) if c.could_not_start() => command::rerun_in(r.clean, &c.name),
         Some(c) => {
             let lines = c.failures.iter().find_map(|f| f.log_lines);
             command::log(&r.id.0, &c.name, lines)
         }
-        None if r.changed_during_run.invalidates() => command::after_changes(&r.changed_during_run),
+        None if r.changed_during_run.invalidates() => {
+            command::after_changes(&r.changed_during_run, r.clean)
+        }
         None => command::digest(&r.id.0),
     }
 }
@@ -193,7 +195,13 @@ fn explain_run(r: &RunReport) -> String {
             ));
         }
     }
-    if r.guard.is_empty() {
+    if let Some(why) = &r.tests_not_compared {
+        // The first letter of a sentence.
+        text.push_str(&format!("T{}. ", why.strip_prefix('t').unwrap_or(why)));
+    }
+    if r.guard.is_empty() && r.tests_not_compared.is_some() {
+        text.push_str("The guard found nothing else.");
+    } else if r.guard.is_empty() {
         text.push_str("The guard found nothing suspicious.");
     } else {
         let rules: Vec<&str> = r.guard.iter().map(|g| kebab(g.rule)).collect();

@@ -382,6 +382,8 @@ pub fn effective(
             },
             hosted: merge.hosted,
             hosted_pull_requests: base.hosted_pull_requests,
+            clean: base.clean,
+            pass_env: base.pass_env.clone(),
             shared: base.shared.clone(),
             disabled: disabled_by(&off),
             mode_set: Some(mode),
@@ -1593,9 +1595,11 @@ fn output_problem(name: &str, def: &CheckDef) -> Option<(String, String)> {
     })
 }
 
+/// Whether `path`, from the top of a repo, names a place that is not in it.
+///
 /// Read the same way on every system, because the server and the laptop have to agree: `/` and
 /// `\` both separate folders, and `C:` is a drive.
-fn leaves_repo(path: &Path) -> bool {
+pub fn leaves_repo(path: &Path) -> bool {
     let path = path.to_string_lossy();
     if path.starts_with(['/', '\\']) || path.chars().nth(1) == Some(':') {
         return true;

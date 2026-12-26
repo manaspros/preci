@@ -1,16 +1,21 @@
 //! Turning a check definition into the command that actually runs: reporter flags, the program
 //! to start, and where its structured report ends up.
 
+use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use preci_core::config::{CheckDef, ReportFormat, ReportSpec};
 use preci_core::git::Repo;
 use preci_core::inside;
+use preci_core::policy::leaves_repo;
 use preci_core::report::NotStarted;
 use sha2::{Digest, Sha256};
 
 use crate::trust::quoted;
+use crate::verify::clean_env::Env;
 
 /// A check ready to execute, plus the report it will leave behind (if we know of one).
 pub struct Prepared {
@@ -104,12 +109,18 @@ pub fn cwd_of(root: &Path, def: &CheckDef) -> PathBuf {
 
 /// Build the executable form of `orig`. The original is what gets hashed and cached; this copy
 /// may gain reporter flags and a resolved program path.
-pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
+///
+/// `env`: all variables that the check gets, when those are not the ones of this process. Its
+/// program is then looked for in the PATH in there, and one that isn't there can't start.
+pub(crate) fn prepare(root: &Path, orig: &CheckDef, env: Option<&Env>) -> Prepared {
     let mut def = orig.clone();
     let cwd = cwd_of(root, orig);
-    let mut not_started = None;
+    let mut not_started = env.and_then(|_| outside(orig));
     let mut own_report = false;
-    if !def.shell {
+    if let Some(why) = &not_started {
+        (def.run, def.shell) = (says_why(why), false);
+        (def.cwd, def.report) = (None, None);
+    } else if !def.shell {
         if def.report.is_none()
             && let Some((argv, spec)) =
                 preci_digest::inject_reporter(&def.run).or_else(|| wrapper_inject(&cwd, &def.run))
@@ -118,8 +129,8 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
             def.report = Some(spec);
             own_report = true;
         }
-        if let Err(why) = resolve_program(&cwd, &mut def.run) {
-            def.run = failing_command(&format!("preci: {}. {}.", why.reason, why.fix));
+        if let Err(why) = resolve_program(&cwd, &mut def.run, &orig.env, env) {
+            def.run = says_why(&why);
             not_started = Some(why);
         }
     }
@@ -134,12 +145,35 @@ pub fn prepare(root: &Path, orig: &CheckDef) -> Prepared {
     }
 }
 
+fn says_why(why: &NotStarted) -> Vec<String> {
+    failing_command(&format!("preci: {}. {}.", why.reason, why.fix))
+}
+
+/// Why a check can't run on a clean copy: its folder is another one than there, and an absolute path
+/// may lead to the working copy.
+fn outside(def: &CheckDef) -> Option<NotStarted> {
+    let cwd = def.cwd.as_deref()?;
+    leaves_repo(cwd).then(|| NotStarted {
+        program: def.run.first().cloned().unwrap_or_default(),
+        reason: format!(
+            "the folder it runs in, `{}`, is not in the copy of the commit",
+            cwd.display()
+        ),
+        fix: "Write it as a path from the top of the repo, such as `cwd: web`".to_string(),
+    })
+}
+
 /// [`prepare`] for a command whose output nobody parses: only the program is looked up.
 pub fn prepare_plain(root: &Path, orig: &CheckDef) -> Prepared {
+    prepare_plain_in(root, orig, None)
+}
+
+/// [`prepare_plain`], with `env` as in [`prepare`].
+pub(crate) fn prepare_plain_in(root: &Path, orig: &CheckDef, env: Option<&Env>) -> Prepared {
     let mut def = orig.clone();
     let looked_up = match def.shell {
         true => Ok(()),
-        false => resolve_program(&cwd_of(root, orig), &mut def.run),
+        false => resolve_program(&cwd_of(root, orig), &mut def.run, &orig.env, env),
     };
     Prepared {
         def,
@@ -434,25 +468,50 @@ fn failing_command(message: &str) -> Vec<String> {
     vec![exe, "internal-fail".to_string(), message.to_string()]
 }
 
+/// What to start for the program `name`, for a command in `cwd` that gets only the variables in `env`.
+pub(crate) fn program_in(cwd: &Path, name: &str, env: &Env) -> Option<String> {
+    let mut run = vec![name.to_string()];
+    resolve_program(cwd, &mut run, &BTreeMap::new(), Some(env)).ok()?;
+    run.pop()
+}
+
+/// Here the system looks in the PATH that the command gets.
 #[cfg(not(windows))]
-fn resolve_program(_cwd: &Path, _run: &mut [String]) -> Result<(), NotStarted> {
+fn resolve_program(
+    _cwd: &Path,
+    _run: &mut [String],
+    _own: &BTreeMap<String, String>,
+    _env: Option<&Env>,
+) -> Result<(), NotStarted> {
     Ok(())
 }
 
 /// On Windows a program name like `npm` is really `npm.cmd`, which `CreateProcess` does not find
 /// by itself, and an extensionless script such as `bin/ci` runs through the `sh` that comes with
 /// Git for Windows.
+///
+/// With `env` this is the only look: Rust would go on in the PATH of preci when the one of the command
+/// doesn't have the program. `own` are the variables that the check sets itself.
 #[cfg(windows)]
-fn resolve_program(cwd: &Path, run: &mut Vec<String>) -> Result<(), NotStarted> {
+fn resolve_program(
+    cwd: &Path,
+    run: &mut Vec<String>,
+    own: &BTreeMap<String, String>,
+    env: Option<&Env>,
+) -> Result<(), NotStarted> {
     let Some(first) = run.first().cloned() else {
         return Ok(());
+    };
+    let path = match env {
+        Some(env) => path_of(own, env),
+        None => std::env::var_os("PATH").unwrap_or_default(),
     };
     let has_dir = first.contains(['/', '\\']);
     let has_ext = Path::new(&first).extension().is_some();
     if has_dir {
         let script = cwd.join(&first);
         if !has_ext && starts_with_shebang(&script) {
-            let sh = find_sh().ok_or_else(|| NotStarted {
+            let sh = find_sh(cwd, &path).ok_or_else(|| NotStarted {
                 program: "sh".into(),
                 reason: format!(
                     "`{first}` is a shell script and `sh`, which runs it, is not installed"
@@ -468,8 +527,17 @@ fn resolve_program(cwd: &Path, run: &mut Vec<String>) -> Result<(), NotStarted> 
     if ["bash", "sh"].contains(&first.to_ascii_lowercase().as_str()) {
         return Ok(());
     }
-    if !has_ext && let Some(found) = search_path(&first) {
-        run[0] = found.to_string_lossy().into_owned();
+    let found = match (has_ext, env) {
+        (false, _) => search_path(&first, cwd, &path),
+        (true, Some(_)) => {
+            search_path_for(&[&first], cwd, &path).or_else(|| search_path(&first, cwd, &path))
+        }
+        (true, None) => None,
+    };
+    match found {
+        Some(found) => run[0] = found.to_string_lossy().into_owned(),
+        None if env.is_some() => return Err(NotStarted::not_installed(&first)),
+        None => {}
     }
     Ok(())
 }
@@ -484,27 +552,52 @@ fn starts_with_shebang(path: &Path) -> bool {
         && &buf == b"#!"
 }
 
+/// The PATH of a command that gets `env`, and over it what the check sets itself. The folders where
+/// Windows has its own programs always count.
 #[cfg(windows)]
-fn search_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for ext in [".exe", ".cmd", ".bat", ".com"] {
-            let candidate = dir.join(format!("{name}{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+fn path_of(own: &BTreeMap<String, String>, env: &Env) -> OsString {
+    let is_path = |name: &str| name.eq_ignore_ascii_case("PATH");
+    let set = own.iter().find(|(name, _)| is_path(name));
+    let set = set.map(|(_, value)| OsString::from(value));
+    let given = || {
+        env.iter()
+            .find(|(name, _)| name.to_str().is_some_and(is_path))
+    };
+    let mut path = set
+        .or_else(|| given().map(|(_, value)| value.clone()))
+        .unwrap_or_default();
+    if let Some(windows) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+        for dir in [windows.join("System32"), windows] {
+            path.push(";");
+            path.push(dir);
         }
     }
-    None
+    path
+}
+
+#[cfg(windows)]
+fn search_path(name: &str, cwd: &Path, path: &OsStr) -> Option<PathBuf> {
+    let names = [".exe", ".cmd", ".bat", ".com"].map(|ext| format!("{name}{ext}"));
+    search_path_for(&names.each_ref().map(String::as_str), cwd, path)
+}
+
+/// The first file with one of these names in a folder of `path`. A relative folder is one below `cwd`,
+/// where the command starts.
+#[cfg(windows)]
+fn search_path_for(names: &[&str], cwd: &Path, path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| names.iter().map(move |name| cwd.join(&dir).join(name)))
+        .find(|file| file.is_file())
 }
 
 /// `sh.exe` from Git for Windows: next to `git`'s own install, else on PATH.
 #[cfg(windows)]
-fn find_sh() -> Option<PathBuf> {
+fn find_sh(cwd: &Path, path: &OsStr) -> Option<PathBuf> {
     ["usr/bin/sh.exe", "bin/sh.exe"]
         .iter()
         .find_map(|p| preci_core::git::program_of_git(p))
-        .or_else(|| search_path("sh"))
+        .or_else(|| search_path("sh", cwd, path))
 }
 
 #[cfg(test)]
@@ -576,7 +669,7 @@ mod tests {
             .checks
             .swap_remove("t")
             .unwrap();
-        let mut p = prepare(dir.path(), &orig);
+        let mut p = prepare(dir.path(), &orig, None);
         assert_eq!(
             guard_report(&repo, "t", ".preci.yml", &orig, &mut p, &[]),
             None
@@ -627,7 +720,7 @@ mod tests {
             .checks
             .swap_remove("t")
             .unwrap();
-        let mut p = prepare(dir.path(), &orig);
+        let mut p = prepare(dir.path(), &orig, None);
         let said = guard_report(&repo, "t", ".preci.yml", &orig, &mut p, &[]).unwrap_or_default();
         assert!(said.contains("vitest-junit.xml"), "{said}");
         assert!(p.report.is_none());
@@ -684,6 +777,7 @@ mod tests {
             )
             .unwrap()
             .checks["t"],
+            None,
         );
         assert!(p.def.run.contains(&"-json".to_string()));
         assert!(p.report.as_ref().is_some_and(writes_stdout_json));
@@ -696,7 +790,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("bin")).unwrap();
         std::fs::write(dir.path().join("bin/ci"), "#!/bin/sh\necho hi\n").unwrap();
         let mut run = v(&["bin/ci", "x"]);
-        match resolve_program(dir.path(), &mut run) {
+        match resolve_program(dir.path(), &mut run, &BTreeMap::new(), None) {
             Ok(()) => {
                 assert!(run[0].to_lowercase().ends_with("sh.exe"), "{run:?}");
                 assert_eq!(run[1..], v(&["bin/ci", "x"])[..]);
@@ -710,7 +804,7 @@ mod tests {
     fn a_shell_stays_as_written_in_any_case() {
         for name in ["bash", "BASH", "Sh"] {
             let mut run = v(&[name, "x.sh"]);
-            resolve_program(Path::new("."), &mut run).unwrap();
+            resolve_program(Path::new("."), &mut run, &BTreeMap::new(), None).unwrap();
             assert_eq!(run, [name, "x.sh"]);
         }
     }
@@ -720,7 +814,7 @@ mod tests {
     fn cmd_shims_are_found_on_path() {
         // `git` is always installed where these tests run, and ships as git.exe.
         let mut run = v(&["git", "--version"]);
-        resolve_program(Path::new("."), &mut run).unwrap();
+        resolve_program(Path::new("."), &mut run, &BTreeMap::new(), None).unwrap();
         assert!(run[0].to_lowercase().ends_with("git.exe"), "{run:?}");
     }
 }

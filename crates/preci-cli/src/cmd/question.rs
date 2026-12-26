@@ -380,6 +380,9 @@ fn own_author(repo: &Repo) -> Option<String> {
 
 /// Whether `new` looks like a changed `old`: the same program and half of its words.
 fn is_like(old: &Command, new: &Command) -> bool {
+    if old.passes.is_some() || new.passes.is_some() {
+        return false;
+    }
     let words = |c: &Command| -> Vec<String> {
         let all = c.run.iter().flat_map(|w| w.split_whitespace());
         all.map(String::from).collect()
@@ -416,6 +419,17 @@ mod tests {
         );
         let body = question.body(&fx.repo);
         body.into_iter().flat_map(|piece| piece.lines).collect()
+    }
+
+    #[test]
+    fn a_new_variable_of_the_person_is_shown_by_its_name() {
+        let checks = "checks: { a: { run: [x] } }";
+        let one = format!("pass_env: [NPM_TOKEN]\n{checks}");
+        let other = format!("pass_env: [AWS_SECRET]\n{checks}");
+        let said = lines(&set(&one, &other)).join("\n");
+        let new = "(new) your variable AWS_SECRET, for `setup` and every check";
+        assert!(said.contains(new), "{said}");
+        assert!(said.contains("(gone) your variable NPM_TOKEN"), "{said}");
     }
 
     #[test]

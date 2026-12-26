@@ -186,9 +186,7 @@ impl Ctx<'_> {
     /// Whether anybody is asked about the base at all, and about which commit.
     fn base_to_ask(&self) -> Option<&str> {
         // A signed result says what the commit does, and its rules are the org's.
-        self.label_base
-            .as_deref()
-            .filter(|_| self.opts.at.is_none())
+        self.label_base.as_deref().filter(|_| !self.opts.proves())
     }
 
     /// Ask the base about the checks that fail, while others still run. `done` gives each check that
@@ -400,7 +398,9 @@ impl Ctx<'_> {
                         Novelty::New if matches!(answer, Answer::Passed) => true,
                         _ => continue,
                     };
-                    let _ = h.record(&f.fingerprint, &format!("base:{base}"), base, there);
+                    let known_as = self.in_history(base);
+                    let from = format!("base:{known_as}");
+                    let _ = h.record(&f.fingerprint, &from, &known_as, there);
                 }
             }
             settled |= r.on_base != Some(OnBase::Same);
@@ -508,7 +508,7 @@ impl Ctx<'_> {
             def.run.extend(known.args.iter().cloned());
             def.run.push(flag.into());
             (def.shell, def.report, def.parser) = (false, None, None);
-            let def = prep::prepare_plain(root, &def).def;
+            let def = prep::prepare_plain_in(root, &def, self.env()).def;
             let name = safe_name(&r.name);
             let dir = self.run_dir.join("base").join(format!("{name}{flag}"));
             let left = self.left(until).min(Duration::from_secs(60));

@@ -10,10 +10,14 @@
 //! On Windows `bash` always means git's, however a check names it: the first one in the PATH is often
 //! WSL's, and a check that passes there says nothing about this computer.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use preci_core::report::NotStarted;
+
+type Env = BTreeMap<OsString, OsString>;
 
 /// Holds the text on its way into bash on Windows. As an argument it would be read by two sets of
 /// rules for quotes and backslashes, and `\\` arrives as something else.
@@ -134,8 +138,8 @@ fn dir_of_bash<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<PathBuf> 
         .and_then(|b| b.parent().map(Path::to_path_buf))
 }
 
-/// How to start the text in `run`.
-pub(crate) fn start(run: &[String]) -> io::Result<Start> {
+/// How to start the text in `run`, for a check with the variables `env`. `None`: those of preci.
+pub(crate) fn start(run: &[String], env: Option<&Env>) -> io::Result<Start> {
     let text = text_of(run);
     let shell = choose(&text, cfg!(windows));
     if let Some(why) = missing(run, true) {
@@ -143,7 +147,7 @@ pub(crate) fn start(run: &[String]) -> io::Result<Start> {
     }
     let bash = match shell {
         Shell::System => None,
-        _ => bash(),
+        _ => bash_in(env),
     };
     started(text, &shell, bash)
 }
@@ -546,9 +550,23 @@ fn bash() -> Option<PathBuf> {
         .clone()
 }
 
+/// Git's bash is the same one for every check.
+#[cfg(windows)]
+fn bash_in(_: Option<&Env>) -> Option<PathBuf> {
+    bash()
+}
+
 #[cfg(not(windows))]
 fn bash() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    bash_in(None)
+}
+
+#[cfg(not(windows))]
+fn bash_in(env: Option<&Env>) -> Option<PathBuf> {
+    let path = match env {
+        Some(env) => env.get(std::ffi::OsStr::new("PATH")).cloned(),
+        None => std::env::var_os("PATH"),
+    }?;
     std::env::split_paths(&path)
         .map(|dir| dir.join("bash"))
         .find(|p| p.is_file())

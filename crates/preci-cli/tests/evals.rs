@@ -146,6 +146,7 @@ impl Bench {
             upstream: &self.proxy,
             limit: Duration::from_secs(300),
             on_event: None,
+            env: None,
         }
     }
 

@@ -222,7 +222,7 @@ setup:
 ```
 
 - **Let `setup` install, and let checks build.** Before each verified run preci removes every file
-  that is not in the commit, ignored ones too. Only package folders stay: `node_modules`, `.venv`,
+  that is not in the commit, ignored ones too. Only package folders that `setup` made stay: `node_modules`, `.venv`,
   `venv`, `vendor`, `.bundle` and `bower_components`. Build output such as Rust's `target` does not
   stay, so those builds start cold.
 - **A signed run installs again for every commit with other files**, in an empty copy, because nothing

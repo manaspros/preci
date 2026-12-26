@@ -194,6 +194,7 @@ fn no_report(repo: &Repo, run_id: &str, deadline: Deadline) -> Result<RunSummary
             run_dir.display()
         ))
     })?;
+    let clean = resolved.config.clean;
     let required = resolved.approved().and_then(|approved| {
         let central = &approved.from_policy;
         let mut checks = resolved.config.checks.iter();
@@ -204,7 +205,14 @@ fn no_report(repo: &Repo, run_id: &str, deadline: Deadline) -> Result<RunSummary
     });
     let names = resolved.config.checks.into_keys().collect();
     let why = deadline.shortage().why;
-    Ok(without_report(names, &finished, required.as_deref(), &why))
+    let mut summary = without_report(names, &finished, required.as_deref(), &why);
+    if clean {
+        // A plain run has other packages, and its passes don't count for the next push.
+        let again = preci_digest::command::again(true);
+        let digest = summary.digest.replace("`preci run`", &format!("`{again}`"));
+        summary.digest = digest;
+    }
+    Ok(summary)
 }
 
 /// The push goes ahead, unless a check is known to have failed, or the shared rules require one that
@@ -474,8 +482,8 @@ impl HookBackend for CliBackend {
         self.run_inner(cwd, trigger, OutputMode::Agent, None)
     }
 
-    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError> {
-        self.start_detached_inner(cwd, None)
+    fn start_detached(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<String, BackendError> {
+        self.start_detached_inner(cwd, trigger, None)
     }
 
     fn started_for(&self, cwd: Option<&Path>, id: &str, call: &str) -> Result<(), String> {
@@ -828,6 +836,8 @@ impl CliBackend {
         let opts = PipelineOpts {
             only: Vec::new(),
             all: false,
+            // `clean: true` in the config does it.
+            clean: false,
             trigger: Some(trigger),
             agent: out == OutputMode::Agent,
             run_id: Some(run_id.clone()),
@@ -943,6 +953,7 @@ impl CliBackend {
     fn start_detached_inner(
         &self,
         cwd: Option<&Path>,
+        trigger: Trigger,
         remote: Option<&str>,
     ) -> Result<String, BackendError> {
         let repo = repo_to_check(cwd)?.ok_or("not a git repository")?;
@@ -960,6 +971,13 @@ impl CliBackend {
             .current_dir(&repo.root);
         if !verified || has_approved(&repo).map_err(|e| why_not(&e))? {
             cmd.arg("--approved");
+        }
+        if !verified {
+            // It decides about `clean: true`, too.
+            cmd.arg(match trigger {
+                Trigger::Push => "--for-push",
+                Trigger::Pr => "--for-pr",
+            });
         }
         if let Some(remote) = remote.filter(|_| verified) {
             cmd.args(["--remote", remote]);
@@ -1032,6 +1050,7 @@ fn worth_a_word(report: &RunReport) -> bool {
         || report.shared_missing.is_some()
         || report.checks_change.is_some()
         || !report.checks_notes.is_empty()
+        || !report.own_notes.is_empty()
         || report.off.iter().any(|off| !off.again.is_empty())
 }
 

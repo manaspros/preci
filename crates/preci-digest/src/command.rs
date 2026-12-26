@@ -31,15 +31,29 @@ pub fn log(run: &str, check: &str, lines: Option<(u64, u64)>) -> String {
     format!("preci log {run} {name}{lines}")
 }
 
+/// Runs the checks again. `clean`: on a clean copy, as in [`preci_core::report::RunReport::clean`].
+pub fn again(clean: bool) -> &'static str {
+    match clean {
+        true => "preci run --clean",
+        false => "preci run",
+    }
+}
+
 /// Runs one check again.
 pub fn rerun(check: &str) -> String {
+    rerun_in(false, check)
+}
+
+/// [`rerun`], and `clean` as in [`again`].
+pub fn rerun_in(clean: bool, check: &str) -> String {
+    let again = again(clean);
     match quote(check) {
         // `--only` takes a list split at commas.
         Some(name) if !check.contains(',') => {
             let sep = if check.starts_with('-') { "=" } else { " " };
-            format!("preci run --only{sep}{name}")
+            format!("{again} --only{sep}{name}")
         }
-        _ => "preci run".to_string(),
+        _ => again.to_string(),
     }
 }
 
@@ -85,13 +99,13 @@ pub fn make_executable(files: &[String]) -> Option<String> {
     (!files.is_empty() && command.chars().count() <= MAX_CHMOD_CHARS).then_some(command)
 }
 
-/// What to do after a run during which the code changed.
-pub fn after_changes(changes: &InputChanges) -> String {
+/// What to do after a run during which the code changed. `clean` as in [`again`].
+pub fn after_changes(changes: &InputChanges, clean: bool) -> String {
     let files = &changes.tracked;
     let fix = (changes.head.is_none() && changes.only_executable(files))
         .then(|| make_executable(files))
         .flatten();
-    fix.unwrap_or_else(|| "preci run".to_string())
+    fix.unwrap_or_else(|| again(clean).to_string())
 }
 
 /// Words for `preci search "<words>"`: what a shell would expand becomes a space, and leading
@@ -123,6 +137,8 @@ mod tests {
         assert_eq!(log("r_1", "it's $x", None), "preci digest r_1");
         assert_eq!(rerun("a b"), "preci run --only 'a b'");
         assert_eq!(rerun("a,b"), "preci run");
+        assert_eq!(rerun_in(true, "a b"), "preci run --clean --only 'a b'");
+        assert_eq!(rerun_in(true, "a,b"), "preci run --clean");
         let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(
             make_executable(&files(&["a.js", "b c"])).as_deref(),
