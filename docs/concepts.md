@@ -604,7 +604,8 @@ manifests and lock files, files that the commands name, and the versions of the 
 
 Test counts and older failures are compared with other clean runs only. Without one of the base, the
 [test guard](#test-guard) can't see that tests are gone. `preci run --clean` and `preci explain` then say so, and a push does
-with `guard: block`. The push goes ahead. `preci run --clean` on the base makes the count.
+with `guard: block`. The push goes ahead. `preci run --clean` on the base makes the count. A run with open changes doesn't
+count as one of the base.
 
 Build caches that mark themselves as one stay for the next clean run, such as Cargo's `target`. `preci run --clean --fresh` starts
 from nothing, and `preci clean` removes the copies.
