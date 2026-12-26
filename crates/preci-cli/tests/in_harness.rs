@@ -314,11 +314,7 @@ impl Desk {
             .args(more)
             .env("STAND_IN", self.path("plan.json"));
         let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         let did: Value = serde_json::from_slice(&fs::read(self.path("out.json")).unwrap()).unwrap();
         let did = did.as_array().unwrap().iter().map(|d| Did {
             text: d["text"].as_str().unwrap().into(),

@@ -67,7 +67,7 @@ fn bare_start(dir: &Path, stdin: &str) -> Duration {
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     let out = child.wait_with_output().unwrap();
     let took = t.elapsed();
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     took
 }
 
@@ -567,7 +567,7 @@ fn over_the_limit_a_push_goes_ahead_and_names_what_was_not_finished() {
         .current_dir(fx.dir.path())
         .output()
         .unwrap();
-    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let report: serde_json::Value = preci_testkit::json_of(&status);
     assert_eq!(report["checks"][0]["status"], "cached", "{}", out.stdout);
     assert_eq!(report["checks"][1]["status"], "failed", "never a pass");
 }
@@ -673,7 +673,7 @@ fn a_pass_is_saved_the_moment_the_check_is_done() {
         .current_dir(fx.dir.path())
         .output()
         .unwrap();
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: serde_json::Value = preci_testkit::json_of(&out);
     assert_eq!(report["checks"][0]["status"], "cached", "{report}");
 }
 

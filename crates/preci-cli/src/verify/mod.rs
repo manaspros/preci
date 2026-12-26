@@ -1005,6 +1005,7 @@ fn setup_failed(
     let mut notes = resolved.notes.clone();
     notes.extend(own_notes);
     pipeline::save_report(
+        repo,
         &run_dir,
         opts.agent,
         &report,

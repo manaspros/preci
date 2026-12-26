@@ -1,45 +1,48 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
-- `preci run --clean` checks a clean copy of the last commit, without files that git doesn't have and variables that only
-  your shell sets. No server needed. `clean: true` in `.preci.yml` does it at every push and
-  pull request.
+- **Fixed, update if you use `guard: block`:** the test guard of 0.1.0 could be passed by running the same branch twice.
+  The first run found fewer tests. The second took the result from the cache, so the push went through (with
+  `guard: warn` the warning was gone). A run on `main` with deleted tests that were not committed was passed the same way.
+- Fixed: one check whose tests preci can't count, or `preci run --only <check>` on the base branch, turned off the
+  comparison for all other checks. Checks that are not compared are named now.
+- Fixed: a run on the base branch that left tests out, such as a failed one, hid lost tests. Now the highest number of
+  tests among the saved runs of that commit counts, also of a failed run. The message names the run, its number and what
+  to do when it is too high.
+- Fixed: when its output could not be written, such as to a full disk, preci ended without a word, and with exit code 0
+  when the checks had passed. Now it says so and exits with 1. A hook that could not write that it holds a push let the
+  push through in Copilot, Cursor and Grok Build. Now it holds it.
+- When the base has no test count to compare with, `preci run` and `preci explain` say so. With `guard: block` the push
+  says it too, and goes ahead. When fewer tests come from a cached check, `preci run --fresh` counts them again.
+- Agents can approve check commands, if you allow it once with `preci approve agents on`. Each approval has a reason,
+  you are told, and `preci approve undo` takes it back. It is off until you type the code. Guard findings, new addresses
+  and what you said no to stay with you.
+  [Let your agents approve check commands](docs/agents/saying-yes.md#let-your-agents-approve-check-commands).
+- `preci run --clean` checks a clean copy of the last commit, without files that git doesn't have and variables that
+  only your shell sets. No server needed. `clean: true` in `.preci.yml` does it at every push and pull request.
   [Clean runs](docs/concepts.md#clean-runs).
 - `pass_env: [NAME]` in `.preci.yml` passes a variable of your shell to `setup` and the checks of a clean run and of
   `preci verify`, such as the token for a private registry. A person approves each name. Build hosts pass none.
-- Changed: `preci verify` no longer passes all variables of your shell to `setup` and the checks, and nothing that leads into
+- Changed: `preci verify` no longer passes all variables of your shell to `setup` and the checks, nor what leads into
   your working copy, such as `node_modules/.bin` in the `PATH`. If a variable is missing, the run names it. Add it to
   `pass_env`.
 - Changed: checks in `preci verify` and on build hosts run with `CI=true`.
-- When there is no test count of the base to compare with, `preci run` and `preci explain` say so. With `guard: block` a push
-  says it too, and goes ahead.
-- Fixed: the test guard could be passed by running the same branch twice. preci 0.1.0 found fewer tests in the first run, and
-  not in the second one, which took the result from the cache: with `guard: block` the push then went through, and with
-  `guard: warn` the warning was gone. A run on `main` with deleted tests that were not committed was passed the same way.
-- Fixed: one check whose tests preci can't count, here or on the base branch, turned off the comparison for all other
-  checks. So did `preci run --only <check>` on the base branch. Checks that were not compared are named now.
-- Fixed: a run on the base branch that left tests out, such as a failed one or one in a sparse checkout, hid lost tests. The
-  highest number of tests among the saved runs of that commit counts now, and the message names the run. preci keeps that
-  run when it deletes old ones.
-- When fewer tests come from a cached check, the message names `preci run --fresh`, which counts them again.
-- Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
-  in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
-- Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed
-  to open it, and gave a command that could not help.
-- A check that is long or short of memory here, and that a workflow of this repo runs too, gets one line that offers
-  `preci ci-only`. It is said once, again only for a much longer or shorter time than before, and `--keep` ends it.
-- `preci init` and the setup name checks that are likely heavy.
-- `preci cores half` limits the workers that preci asks the tools of all running checks for; a check that finds no
-  core free waits.
-- In a container or sandbox with little memory, preci measures all of a check on Linux and macOS, also what a package manager
-  starts in a group of its own. Checks on a computer with two cores are no longer twice as slow.
-- In a container too small for a larger heap, a Node.js check that ran out of its own is `not enough memory`, not a
-  failure of your code.
+- Fixed: on Windows, a check or `setup` that names its program by a relative path, such as `.venv/Scripts/python.exe`,
+  starts the one in the folder that it runs in, and a program with a very long path starts.
+- A check that is stopped on Linux and macOS also ends what it started in a process group or session of its own, such
+  as a script of pnpm. It leaves your own browser, editor or app that the check opened, and its log names what else it
+  ended.
+- In a small sandbox or container, preci reads the sandbox's memory limit and runs checks one after another when they
+  don't fit together. If a check can't fit at all, it says so and never calls it passed.
+- A check that keeps being slow or short of memory here, and that a workflow of this repo runs too, gets one line that
+  offers `preci ci-only`. `--keep` ends it. `preci init` and the setup name the checks that will likely be heavy.
+- `preci cores half` limits the workers that preci asks the tools of all running checks for.
 - Where the system allows no more processes or threads, preci says so.
-- A check that is stopped on Linux and macOS also ends what runs in a process group or session of its own, such as
-  a script of pnpm. It leaves your own browser, editor or app that the check opened, and it names in the check's log
-  what else it ended.
+- Fixed: with some git versions, such as 2.46, preci said that a file was not on this computer when git was only not
+  allowed to open it, and gave a command that could not help.
+- After the update every check runs once again: a saved pass counts only for the version of preci that made it. If
+  `preci status` says that the skill is from another version, run `preci add claude` again.
 
 ## 0.1.0 (2026-12-26)
 
@@ -87,10 +90,6 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
 - `preci setup --agent` lets your agent install preci and answers in JSON.
 - In Claude Code 2.1.246 or newer you approve new commands and guard findings in the session. Everywhere else you use
   `preci approve` in a terminal. An agent can't answer for you.
-- If you don't want to be asked about check commands, run `preci approve agents on` once. Agents then approve them with a
-  reason, tell you, and `preci approve undo` takes it back. It is off until you type the code. Guard findings, new
-  addresses, orgs, evals, build hosts, names in `pass_env` and what you said no to stay with you. A no also ends what
-  an agent had approved of it.
 
 ### Parts and commands for more
 

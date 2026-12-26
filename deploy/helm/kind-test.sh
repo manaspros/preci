@@ -23,11 +23,11 @@ echo "== Render"
 python deploy/helm/check.py
 
 echo "== Build the image"
-docker build -f deploy/Dockerfile -t preci-server:0.1.0 .
+docker build -f deploy/Dockerfile -t preci-server:0.1.1 .
 
 echo "== Start a cluster with the image"
 kind create cluster --wait 120s
-kind load docker-image preci-server:0.1.0
+kind load docker-image preci-server:0.1.1
 
 echo "== Start Postgres"
 if [ "$DATABASE" = postgres ]; then

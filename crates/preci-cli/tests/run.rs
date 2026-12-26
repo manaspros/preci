@@ -82,8 +82,7 @@ fn report_json(fx: &FixtureRepo, extra: &[&str]) -> Value {
     let mut args = vec!["run", "--json"];
     args.extend_from_slice(extra);
     let out = preci(fx).args(args).output().expect("run preci");
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(&out.stdout)))
+    preci_testkit::json_of(&out)
 }
 
 #[test]
@@ -261,7 +260,7 @@ fn shallow_clone_no_base() {
     assert!(!gone.status.success(), "origin/HEAD should be gone");
     let mut json = preci_in(&dest);
     let o = json.args(["run", "--json"]).output().unwrap();
-    let report: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&o);
     assert!(report["base"].is_null(), "{report}");
 
     let mut human = preci_in(&dest);
@@ -721,4 +720,30 @@ fn guard_ignores_test_checks_that_did_not_run() {
     );
     assert_eq!(report["checks"][1]["status"], "passed", "{report}");
     assert!(report["guard"].as_array().unwrap().is_empty(), "{report}");
+}
+
+/// A file that nobody can write to, in the place of stdout.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_result_that_cannot_be_written_is_no_silent_pass() {
+    let fx = repo_with(&format!(
+        "  unit:\n    run: [{}, \"--exit\", \"0\"]\n",
+        quoted(&fake_tool_path())
+    ));
+    for args in [&["run", "--json"][..], &["run"], &["run", "--agent"]] {
+        #[cfg(windows)]
+        let nowhere = std::fs::File::open(fx.dir.path().join(".preci.yml")).unwrap();
+        #[cfg(target_os = "linux")]
+        let nowhere = std::fs::File::create("/dev/full").unwrap();
+        let mut cmd = preci_testkit::preci_command();
+        cmd.current_dir(fx.dir.path()).args(args).stdout(nowhere);
+        let out = cmd.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {said}");
+        assert!(
+            said.contains("could not write the result"),
+            "{args:?}: {said}"
+        );
+        assert!(said.contains("Run `preci digest`"), "{args:?}: {said}");
+    }
 }

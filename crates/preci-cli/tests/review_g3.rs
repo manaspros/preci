@@ -313,6 +313,6 @@ fn a_pass_on_the_second_try_is_told_to_agents() {
     let place = on_a_short_computer("exit 0");
     let out = place.preci(&["run", "--agent"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(text.contains("ran again"), "{text}");
 }

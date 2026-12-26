@@ -135,6 +135,34 @@ pub fn render(report: &RunReport, mode: OutputMode, notes: &[String], color: boo
     }
 }
 
+/// Write both, and return the exit code: `code`, but never 0 when the result is lost. `next` is the way
+/// to it. Whoever closed the pipe, such as `preci run | head -1`, wants no more, so that is no loss.
+pub(crate) fn say(out: &str, err: &str, code: i32, next: &str) -> i32 {
+    let written = write(out);
+    tell(err);
+    match written {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            tell(&format!("preci: could not write the result: {e}. {next}\n"));
+            code.max(1)
+        }
+        _ => code,
+    }
+}
+
+/// All of `out` on stdout.
+pub(crate) fn write(out: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    stdout.write_all(out.as_bytes())?;
+    stdout.flush()
+}
+
+/// On stderr. When that fails too, only the exit code is left.
+pub(crate) fn tell(err: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(err.as_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -182,9 +182,8 @@ impl Snapshot {
     }
 
     /// Whether a file of the commit is not as it has it, also when git was told not to look at it.
-    /// `apart` are files that don't count. `ask`: whether git may be asked about line ends. Without
-    /// that the answer can be yes when only those differ.
-    pub fn is_edited(&self, repo: &Repo, apart: impl Fn(&str) -> bool, ask: bool) -> Result<bool> {
+    /// `apart` are files that don't count.
+    pub fn is_edited(&self, repo: &Repo, apart: impl Fn(&str) -> bool) -> Result<bool> {
         let counts = |path: &&String| self.blobs.contains_key(*path) && !apart(path);
         let edited: Vec<(&String, &String)> =
             self.dirty.iter().filter(|(path, _)| counts(path)).collect();
@@ -214,9 +213,6 @@ impl Snapshot {
         let Some(ids) = edited.iter().map(id_of).collect::<Option<Vec<&str>>>() else {
             return Ok(true);
         };
-        if !ask {
-            return Ok(true);
-        }
         let paths: Vec<&str> = edited.iter().map(|(path, _)| path.as_str()).collect();
         Ok(repo.blob_ids(&paths)? != ids)
     }

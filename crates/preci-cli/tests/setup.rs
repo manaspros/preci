@@ -796,7 +796,7 @@ fn doctor_json_lists_each_check() {
     let fx = repo();
     let out = env.preci(fx.dir.path(), &["doctor", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let v: serde_json::Value = preci_testkit::json_of(&out);
     assert_eq!(v["ok"], true);
     let findings = v["findings"].as_array().unwrap();
     assert!(findings.len() >= 8, "{v}");
@@ -872,7 +872,7 @@ fn doctor_flags_a_deleted_settings_file() {
     let env = Env::new();
     let fx = repo();
     let add = env.preci(fx.dir.path(), &["add", "claude"]);
-    assert!(add.status.success());
+    assert!(add.status.success(), "{}", preci_testkit::told(&add));
     fs::remove_file(env.claude_settings()).unwrap();
     let out = env.preci(fx.dir.path(), &["doctor"]);
     assert_eq!(out.status.code(), Some(1));

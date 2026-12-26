@@ -68,6 +68,22 @@ impl HookResponse {
         }
     }
 
+    /// The reason in an answer that says no on stdout, in the words of any of the agents. One that
+    /// says it with its exit code has none here.
+    pub fn refusal(&self) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(&self.stdout).ok()?;
+        let nested = &v["hookSpecificOutput"];
+        [
+            (&v, "decision", "reason"),
+            (&v, "permission", "agent_message"),
+            (&v, "permissionDecision", "permissionDecisionReason"),
+            (nested, "permissionDecision", "permissionDecisionReason"),
+        ]
+        .into_iter()
+        .find(|(v, answer, _)| matches!(v[answer].as_str(), Some("deny" | "block")))
+        .map(|(v, _, reason)| v[reason].as_str().unwrap_or_default().to_string())
+    }
+
     /// Put `text`, which ends with a new line, in front of what the agent gets to read.
     pub fn say_first(&mut self, text: &str) {
         if self.exit_code != 0 {

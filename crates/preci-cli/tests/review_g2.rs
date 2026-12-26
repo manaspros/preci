@@ -132,7 +132,7 @@ fn piped(mut cmd: Command) -> Child {
 }
 
 fn report(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(out)))
+    preci_testkit::json_of(out)
 }
 
 /// Fails with this output the first time and passes the second time.
@@ -244,10 +244,10 @@ fn an_approval_counts_for_the_push_after_a_long_run() {
         .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     // On a busy computer even a cached run can take longer than the first patience.
     let second = push("5m");
-    assert!(second.status.success(), "{}", all(&second));
+    assert!(second.status.success(), "{}", preci_testkit::told(&second));
 }
 
 /// The check adds to a file all the time and would do so for a minute.

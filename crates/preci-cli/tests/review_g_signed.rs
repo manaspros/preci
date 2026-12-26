@@ -39,7 +39,7 @@ fn text(out: &Output) -> String {
 #[track_caller]
 fn ok(cmd: &mut Command) {
     let out = ran(cmd);
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -145,7 +145,7 @@ fn a_push_of_an_agent_is_signed_too() {
         .env("PRECI_AGENT_TIMEOUT", "5m")
         .stdin(Stdio::null());
     let out = push.output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     let started = Instant::now();
     while place.sent() == 0 {
         assert!(

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use preci_testkit::{
-    FixtureRepo, fake_tool_path, fixture, preci_command, sandboxed, write_program,
+    FixtureRepo, fake_tool_path, fixture, preci_command, sandboxed, told, write_program,
 };
 use serde_json::Value;
 
@@ -58,15 +58,14 @@ fn preci(fx: &FixtureRepo, args: &[&str]) -> Command {
 #[track_caller]
 fn says(cmd: &mut Command, code: i32) -> String {
     let out = cmd.output().unwrap();
-    let said = text(&out);
-    assert_eq!(out.status.code(), Some(code), "{said}");
-    said
+    assert_eq!(out.status.code(), Some(code), "{}", told(&out));
+    text(&out)
 }
 
 fn report(fx: &FixtureRepo, args: &[&str]) -> Value {
     let args = [&["run", "--json"], args].concat();
     let out = preci(fx, &args).output().unwrap();
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)))
+    preci_testkit::json_of(&out)
 }
 
 /// The log of check `test` in the newest run.
@@ -429,7 +428,7 @@ fn a_clean_run_and_a_plain_one_do_not_share_a_test_count() {
         ]
         .concat();
         let out = preci(fx, &args).env("MY_DB", "x").output().unwrap();
-        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|e| panic!("{e} {out:?}"))
+        preci_testkit::json_of(&out)
     };
     // The newest run of the base is a clean one with 5 tests, the plain one had 10.
     let fx = counted();
@@ -1526,6 +1525,50 @@ fn a_run_of_the_base_counts_with_line_ends_that_git_would_write_in_another_way()
     still_finds_lost_tests(prepare, None);
 }
 
+/// The two tests are gone on `main` too, only not committed there.
+#[test]
+fn a_run_of_the_base_with_an_edit_does_not_count_without_the_guard() {
+    let fx = counted();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    says(&mut preci(&fx, &["remove", "guard"]), 0);
+    fx.write("tests.txt", "3");
+    let base = report(&fx, &[]);
+    says(&mut preci(&fx, &["add", "guard"]), 0);
+    git(fx.dir.path(), &["checkout", "-q", "--", "tests.txt"]);
+    on_a_branch(&fx, "3");
+    let run = report(&fx, &[]);
+    let why = run["tests_not_compared"].as_str().unwrap_or("nothing");
+    assert!(
+        why.contains("files were edited in each run"),
+        "{why}: {run}"
+    );
+    assert_eq!(base["open_changes"]["edited"], true, "{base}");
+}
+
+#[test]
+fn a_run_of_the_base_without_the_guard_still_counts() {
+    let fx = counted();
+    let dir = fx.dir.path();
+    git(dir, &["checkout", "-q", "main"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+    fx.write("lines.txt", "a\r\nb\r\n");
+    commit(&fx);
+    fx.write(".gitattributes", "lines.txt text\n");
+    git(dir, &["add", ".gitattributes"]);
+    git(dir, &["commit", "-qm", "attributes"]);
+    fx.write("lines.txt", "a\r\nb\r\n");
+    assert_eq!(fx.repo.changed_files("HEAD").unwrap(), ["lines.txt"]);
+    says(&mut preci(&fx, &["remove", "guard"]), 0);
+    let base = report(&fx, &[]);
+    assert_eq!(base["open_changes"]["edited"], false, "{base}");
+    says(&mut preci(&fx, &["add", "guard"]), 0);
+    git(dir, &["checkout", "-qf", "-B", "feature", "main"]);
+    fx.write("tests.txt", "3");
+    git(dir, &["commit", "-qam", "fewer"]);
+    let said = says(&mut preci(&fx, &["run"]), 2);
+    assert!(said.contains("test count 5 → 3"), "{said}");
+}
+
 #[test]
 fn a_later_run_of_one_check_on_the_base_hides_no_count() {
     still_finds_lost_tests(|_| {}, Some(&["run", "--only", "lint"]));
@@ -1670,7 +1713,12 @@ fn a_run_of_the_base_from_an_older_preci_still_counts() {
         assert_eq!(index.report(&id).unwrap().unwrap().open_changes, None);
         drop(index);
         on_a_branch(&fx, "3");
-        assert!(drops(&report(&fx, &[])), "{same_files}");
+        let run = report(&fx, &[]);
+        assert!(drops(&run), "{same_files}");
+        let said = run["guard"].to_string();
+        let unsure = "preci can't tell whether files were edited there";
+        assert_eq!(said.contains(unsure), !same_files, "{said}");
+        assert!(!said.contains("not committed"), "{said}");
     }
 }
 
@@ -1740,6 +1788,7 @@ fn tests_that_only_the_folder_of_the_base_had_are_explained() {
         said.contains("run `preci run` there without them"),
         "{said}"
     );
+    assert!(!said.contains("new commit"), "{said}");
     // What it says helps.
     git(fx.dir.path(), &["checkout", "-q", "main"]);
     says(&mut preci(&fx, &["run"]), 0);
@@ -1783,7 +1832,10 @@ fn a_new_file_on_the_base_that_leaves_tests_out_hides_no_lost_tests() {
     std::fs::remove_file(fx.dir.path().join("fewer.txt")).unwrap();
     let said = finds_two_lost_tests(&fx);
     let run = first["id"].as_str().unwrap();
-    assert!(said.contains(&format!("`preci digest {run}`")), "{said}");
+    assert!(
+        said.contains(&format!("run {run} of the base had 5 in `test`")),
+        "{said}"
+    );
 }
 
 #[test]
@@ -1815,7 +1867,7 @@ fn a_sparse_checkout_of_the_base_that_leaves_tests_out_hides_no_lost_tests() {
     says(&mut preci(&fx, &["run", "--fresh"]), 2);
     git(dir, &["sparse-checkout", "disable"]);
     let said = finds_two_lost_tests(&fx);
-    assert!(said.contains("later run"), "{said}");
+    assert!(said.contains("a later one fewer"), "{said}");
 }
 
 #[test]
@@ -1851,6 +1903,89 @@ fn a_failed_run_of_the_base_hides_no_lost_tests() {
         std::fs::remove_file(fx.dir.path().join("stop.ignored")).unwrap();
         finds_two_lost_tests(&fx);
     }
+}
+
+/// All five tests ran, and one failed. The later run passed with three.
+#[test]
+fn a_passed_run_of_the_base_with_fewer_tests_hides_none_of_a_failed_one() {
+    let fx = counted_with("fs.existsSync('fewer.ignored')");
+    let script = std::fs::read_to_string(fx.dir.path().join("t.js")).unwrap();
+    fx.write(
+        "t.js",
+        &format!("{script}\nif (fs.existsSync('red.ignored')) process.exit(1);"),
+    );
+    commit(&fx);
+    fx.write("red.ignored", "x");
+    let failed = report(&fx, &[]);
+    assert_eq!(failed["checks"][0]["status"], "failed", "{failed}");
+    assert_eq!(failed["checks"][0]["tests_run"], 5, "{failed}");
+    std::fs::remove_file(fx.dir.path().join("red.ignored")).unwrap();
+    fx.write("fewer.ignored", "x");
+    let passed = report(&fx, &["--fresh"]);
+    assert_eq!(passed["checks"][0]["status"], "passed", "{passed}");
+    assert_eq!(passed["checks"][0]["tests_run"], 3, "{passed}");
+    std::fs::remove_file(fx.dir.path().join("fewer.ignored")).unwrap();
+    finds_two_lost_tests(&fx);
+}
+
+/// The base always fails, and one of its runs had a file with two more tests. Another run there without
+/// it would change nothing, so the message must not name it.
+#[cfg(debug_assertions)] // PRECI_TEST_APPROVE_CODE is honoured in debug builds only (R7)
+#[test]
+fn a_count_that_is_too_high_has_a_way_out_that_works() {
+    let fx = counted();
+    let dir = fx.dir.path();
+    let more = COUNTED.replace(
+        "* (process.env.MY_DB ? 2 : 1)",
+        "+ (fs.existsSync('own.txt') ? 2 : 0)",
+    );
+    fx.write("t.js", &format!("{more}process.exit(1);"));
+    commit(&fx);
+    git(dir, &["checkout", "-qB", "main"]);
+    let count = |tests: u32| {
+        let run = report(&fx, &["--fresh"]);
+        assert_eq!(run["checks"][0]["tests_run"], tests, "{run}");
+        run["id"].as_str().unwrap().to_string()
+    };
+    count(5);
+    fx.write("own.txt", "x");
+    let high = count(7);
+    std::fs::remove_file(dir.join("own.txt")).unwrap();
+    count(5);
+    // The branch repairs the check.
+    git(dir, &["checkout", "-qb", "feature"]);
+    fx.write("t.js", &more);
+    git(dir, &["commit", "-qam", "repaired"]);
+    let said = says(&mut preci(&fx, &["run"]), 2);
+    let run = format!("run {high} of the base had 7 in `test`");
+    assert!(said.contains(&run), "{said}");
+    assert!(!said.contains("without them"), "{said}");
+    assert!(said.contains("until the next change"), "{said}");
+    assert!(said.contains("a new commit on the base branch"), "{said}");
+
+    // An approval is for these files only.
+    let held = report(&fx, &[]);
+    let id = held["id"].as_str().unwrap();
+    says(
+        preci(&fx, &["approve", id]).env("PRECI_TEST_APPROVE_CODE", "amber-fern"),
+        0,
+    );
+    says(&mut preci(&fx, &["run"]), 0);
+    fx.write("notes.txt", "x");
+    git(dir, &["add", "notes.txt"]);
+    git(dir, &["commit", "-qm", "the next change"]);
+    says(&mut preci(&fx, &["run"]), 2);
+
+    // The other way is for good.
+    git(dir, &["checkout", "-q", "main"]);
+    one_more_commit(&fx);
+    count(5);
+    git(dir, &["checkout", "-q", "feature"]);
+    git(dir, &["merge", "-q", "--no-edit", "main"]);
+    says(&mut preci(&fx, &["run"]), 0);
+    fx.write("notes.txt", "y");
+    git(dir, &["commit", "-qam", "one more"]);
+    says(&mut preci(&fx, &["run"]), 0);
 }
 
 /// Two tests that were never committed, in the last run on `main`.
@@ -1958,8 +2093,7 @@ fn asked_for_ids(fx: &FixtureRepo) -> (usize, Value) {
     let trace = to.path().join("trace");
     let mut cmd = preci(fx, &["run", "--json"]);
     let out = cmd.env("GIT_TRACE", &trace).output().unwrap();
-    let run: Value =
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)));
+    let run: Value = preci_testkit::json_of(&out);
     let trace = std::fs::read_to_string(&trace).unwrap();
     let asks =
         |line: &&str| line.contains("built-in: git hash-object") && line.contains("--no-filters");
@@ -1980,6 +2114,8 @@ fn many_edited_files_cost_one_question_to_git() {
     assert!(fx.repo.changed_files("HEAD").unwrap().len() == 30);
     assert_eq!(asked_for_ids(&fx), (1, false.into()));
     fx.write("many/29.txt", "b\r\n");
+    assert_eq!(asked_for_ids(&fx), (1, true.into()));
+    says(&mut preci(&fx, &["remove", "guard"]), 0);
     assert_eq!(asked_for_ids(&fx), (1, true.into()));
     // Nobody needs an answer from git here.
     std::fs::remove_file(fx.dir.path().join("many/7.txt")).unwrap();

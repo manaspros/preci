@@ -7,7 +7,7 @@ replicas: 1
 
 image:
   # No image is published yet. Build it from the repo root and push it where your cluster can pull it:
-  #   docker build -f deploy/Dockerfile -t preci-server:0.1.0 .
+  #   docker build -f deploy/Dockerfile -t preci-server:0.1.1 .
   repository: preci-server
   # Empty means the chart's appVersion.
   tag: ""

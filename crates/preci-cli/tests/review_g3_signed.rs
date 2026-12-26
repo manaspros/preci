@@ -37,7 +37,7 @@ fn text(out: &Output) -> String {
 #[track_caller]
 fn ok(cmd: &mut Command) {
     let out = ran(cmd);
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 }
 
 fn git(dir: &Path, args: &[&str]) {

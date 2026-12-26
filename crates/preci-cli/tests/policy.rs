@@ -562,7 +562,7 @@ fn fake_gh() -> &'static Path {
             .arg(source)
             .output()
             .expect("run rustc");
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         (dir, exe)
     });
     path

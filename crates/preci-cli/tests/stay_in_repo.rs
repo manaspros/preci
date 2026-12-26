@@ -112,7 +112,7 @@ fn link(link: &Path, target: &Path) {
             .arg(target)
             .output()
             .unwrap();
-        assert!(made.status.success(), "{}", text(&made));
+        assert!(made.status.success(), "{}", preci_testkit::told(&made));
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
@@ -608,7 +608,7 @@ fn a_push_goes_through_while_the_base_branch_has_a_bad_path() {
     let mut add = preci_command();
     let added = add.current_dir(world.repo()).args(["add", "git-hook"]);
     let added = added.output().unwrap();
-    assert!(added.status.success(), "{}", text(&added));
+    assert!(added.status.success(), "{}", preci_testkit::told(&added));
     git(&world.repo(), &["switch", "-q", "-c", "work"]);
     world.write("code.txt", "x\n");
     git(&world.repo(), &["add", "-A"]);

@@ -530,7 +530,9 @@ The guard looks for changes that make checks pass by weakening them:
 - new lint or type suppressions
 
 The number of tests on base is the highest of your saved runs of that commit, for each check. A run with edited files doesn't
-count as one of the base, and one with new files only when no other run passed. The message names the run. Checks that have
+count as one of the base, and one with new files only when no other run passed. The message names the run and its number.
+If that number is too high, for example because a database was there that day, make a new commit on the base branch, run
+`preci run` there and merge it into yours. An approval lasts only until the next change. Checks that have
 no number on base are named and not compared. If a check depends on
 something outside the repo, such as a database, a cached pass can have too few tests. `preci run --fresh` counts them again.
 

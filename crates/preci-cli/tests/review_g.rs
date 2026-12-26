@@ -144,7 +144,7 @@ fn piped(mut cmd: Command) -> Child {
 }
 
 fn report(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(out)))
+    preci_testkit::json_of(out)
 }
 
 /// A check that runs `script` in the shell that git brings along.
@@ -192,7 +192,7 @@ fn a_long_run_that_ends_unchecked_lets_the_next_push_through() {
         all(&wait)
     );
     let second = push();
-    assert!(second.status.success(), "{}", all(&second));
+    assert!(second.status.success(), "{}", preci_testkit::told(&second));
 }
 
 /// On a computer with 12 of 16 GB free.
@@ -257,7 +257,7 @@ fn a_test_that_failed_for_the_full_disk_does_not() {
     let script = "echo '=== short test summary info ==='; echo 'FAILED t.py::test_save - OSError: No space left on device'; exit 1";
     let place = Place::new("", &sh("unit", script));
     let out = place.push_on_a_full_disk().output().unwrap();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(all(&out).contains("NOT CHECKED"), "{}", all(&out));
 }
 
@@ -266,7 +266,7 @@ fn an_agents_unchecked_push_goes_ahead_from_the_background_too() {
     let place = Place::new("", FULL_DISK);
     let mut push = place.push_on_a_full_disk();
     let out = push.env("PRECI_AGENT_TIMEOUT", "5m").output().unwrap();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(all(&out).contains("NOT CHECKED"), "{}", all(&out));
 }
 
@@ -323,7 +323,7 @@ fn after_the_longest_wait_a_check_starts_when_the_computer_has_room() {
         .unwrap();
     stop(owner);
     assert!(all(&out).contains("waiting for memory"), "{}", all(&out));
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn waiting_for_checks_of_the_same_run_has_no_limit() {
         .output()
         .unwrap();
     assert!(all(&out).contains("waiting for memory"), "{}", all(&out));
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 }
 
 const GATED: &str = "  slow:\n    env: { FLAVOUR: x }\n    run: [TOOL, \"--append-to\", \"DIR/starts\", \"--wait-for-file\", \"DIR/go\"]\n  other:\n    run: [TOOL]\n";
@@ -459,7 +459,7 @@ fn a_small_check_and_a_short_dip_stop_nothing() {
     let place = Place::new("", "  calm:\n    run: [TOOL, \"--sleep-ms\", \"6000\"]\n");
     place.computer(16_000, 200);
     let out = place.preci(&["run"]).output().unwrap();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 
     let place = Place::new(
         "",
@@ -472,7 +472,7 @@ fn a_small_check_and_a_short_dip_stop_nothing() {
     std::thread::sleep(Duration::from_millis(1200));
     place.computer(16_000, 12_000);
     let out = run.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     let r = report(&out);
     assert_ne!(r["checks"][0]["resources"]["retried"], true, "{r}");
 }

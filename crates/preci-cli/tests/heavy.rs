@@ -96,7 +96,7 @@ fn a_no_ends_the_offer_and_changes_no_check() {
     let out = preci(&fx, &["ci-only", "slwo", "--keep"]);
     assert!(!out.status.success(), "{}", said(&out));
     let out = preci(&fx, &["ci-only", "slow", "--keep"]);
-    assert!(out.status.success(), "{}", said(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert_eq!(
         std::fs::read_to_string(fx.dir.path().join(".preci.yml")).unwrap(),
         before

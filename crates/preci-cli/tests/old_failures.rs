@@ -420,7 +420,7 @@ fn link(link: &Path, target: &Path) {
             .args([native(link), native(target)])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
 }
 

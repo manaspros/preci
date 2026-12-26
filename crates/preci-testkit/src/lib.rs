@@ -34,8 +34,10 @@ use preci_core::git::Repo;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+mod ended;
 mod program;
 mod sandbox;
+pub use ended::{json_of, told};
 pub use program::{install_program, write_program};
 pub use sandbox::{preci_command, preci_exe, sandboxed};
 
@@ -282,6 +284,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 ///
 /// Panics if the fixture does not exist or git fails: this is test support.
 pub fn fixture(name: &str) -> FixtureRepo {
+    ended::keep_failures();
     let base = fixtures_root().join(name).join("base");
     assert!(base.is_dir(), "no fixture base at {}", base.display());
     let dir = tempfile::Builder::new()

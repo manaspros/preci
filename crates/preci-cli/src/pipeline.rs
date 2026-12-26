@@ -1213,8 +1213,8 @@ impl Ctx<'_> {
                 .await;
         }
         let looked = settings.guard || self.opts.proves();
-        let open_changes = self.open_changes(&before, looked);
-        // A saved run of the base commit is a better count than a probe's.
+        let open_changes = self.open_changes(&before);
+        // See `count_of_the_base` for which of the two speaks.
         let saved = self.base_counts(index.as_ref().ok(), &ran, open_changes);
         // A check that passed on a second try is green. What failed the first time is not new: the
         // same files have passed.
@@ -1465,6 +1465,7 @@ impl Ctx<'_> {
         notes.extend(news);
         let exit_code = report.exit_code();
         save_report(
+            self.repo,
             &self.run_dir,
             self.opts.agent,
             &report,
@@ -1481,9 +1482,8 @@ impl Ctx<'_> {
         })
     }
 
-    /// How the files that this run started with differ from the commit. Without the guard git isn't
-    /// asked about line ends, and a file where only those differ counts as edited.
-    fn open_changes(&self, before: &Snapshot, guard: bool) -> OpenChanges {
+    /// How the files that this run started with differ from the commit.
+    fn open_changes(&self, before: &Snapshot) -> OpenChanges {
         if self.opts.at.is_some() {
             return OpenChanges::default();
         }
@@ -1503,9 +1503,7 @@ impl Ctx<'_> {
         };
         OpenChanges {
             // Without an answer nobody can say that these are the files of the commit.
-            edited: before
-                .is_edited(self.repo, is_report, guard)
-                .unwrap_or(true),
+            edited: before.is_edited(self.repo, is_report).unwrap_or(true),
             added: before.has_new_files(is_report),
         }
     }
@@ -2296,6 +2294,7 @@ fn known_to_fail(entry: &Ran, history: Option<&History>, hash: &str) -> bool {
 /// Write the run down. The verdict is known by now and must reach the caller whatever happens
 /// here, so a file that cannot be written only becomes a note.
 pub(crate) fn save_report(
+    repo: &Repo,
     run_dir: &Path,
     agent: bool,
     report: &RunReport,
@@ -2324,7 +2323,9 @@ pub(crate) fn save_report(
     crate::cmd::stats::record_run(run_dir, report);
     if let Err(e) = index.and_then(|ix| {
         ix.ingest(report, false)?;
-        ix.prune_except(KEEP_RUNS, KEEP_BYTES, runs_with_the_tests_of_a_base)
+        ix.prune_except(KEEP_RUNS, KEEP_BYTES, |runs, kept| {
+            runs_with_the_tests_of_a_base(runs, kept, |commit| repo.tree_of(commit).ok()?)
+        })
     }) {
         notes.push(format!(
             "could not update the log index ({e:#}); run `preci doctor`"
@@ -2719,14 +2720,17 @@ struct Count {
     passed: bool,
     /// A later run had fewer.
     later_fewer: bool,
+    /// There was a run without new files, too, and it failed.
+    failed_without: bool,
 }
 
 impl Count {
-    /// Whose number is taken first. A failed run may have stopped before its last test, so it is no
-    /// reason to leave out one with more files.
-    fn trust(&self) -> u8 {
+    /// Whose number is taken first. `passed`: a run of just the committed files passed. When all of
+    /// them failed, each may have stopped before its last test, so they are no reason to leave out a
+    /// run with more files.
+    fn trust(&self, passed: bool) -> u8 {
         match self.files {
-            Files::Committed if self.passed => 2,
+            Files::Committed if passed => 2,
             Files::Committed | Files::More => 1,
             Files::Unsure | Files::Edited => 0,
         }
@@ -2738,11 +2742,15 @@ impl Count {
     fn best(mut counts: Vec<Count>) -> Option<Count> {
         let committed = counts.iter().find(|c| c.files == Files::Committed);
         let config = committed.or(counts.first())?.config.clone();
+        counts.retain(|c| c.config == config);
+        let committed = || counts.iter().filter(|c| c.files == Files::Committed);
+        let passed = committed().any(|c| c.passed);
+        let failed_without = !passed && committed().next().is_some();
         // The first of equal ones is the newest.
         let mut best: Option<usize> = None;
         for (at, count) in counts.iter().enumerate() {
-            let rank = |c: &Count| (c.trust(), c.tests);
-            if count.config == config && best.is_none_or(|b| rank(count) > rank(&counts[b])) {
+            let rank = |c: &Count| (c.trust(passed), c.tests);
+            if best.is_none_or(|b| rank(count) > rank(&counts[b])) {
                 best = Some(at);
             }
         }
@@ -2750,13 +2758,20 @@ impl Count {
         let later_fewer = counts[..best].iter().any(|c| c.tests < counts[best].tests);
         let mut best = counts.swap_remove(best);
         best.later_fewer = later_fewer;
+        best.failed_without = failed_without;
         Some(best)
     }
 }
 
 /// The runs that pruning leaves, besides the newest ones: of each commit that one of the `kept` first
 /// of `runs` was compared with, or was a run of without a base, those that [`BaseCounts`] goes by.
-fn runs_with_the_tests_of_a_base(runs: &[RunReport], kept: usize) -> HashSet<String> {
+/// `tree_of`: the tree of a commit. It is asked only about one with a report that doesn't say what was
+/// edited.
+fn runs_with_the_tests_of_a_base(
+    runs: &[RunReport],
+    kept: usize,
+    tree_of: impl Fn(&str) -> Option<String>,
+) -> HashSet<String> {
     let kept = &runs[..kept.min(runs.len())];
     let is_base = |commit: &str| {
         kept.iter().any(|run| match &run.base {
@@ -2771,9 +2786,17 @@ fn runs_with_the_tests_of_a_base(runs: &[RunReport], kept: usize) -> HashSet<Str
     let mut of: HashMap<(&str, bool), BaseCounts> = HashMap::new();
     // Nothing is compared with a hosted run.
     let own = runs.iter().filter(|run| !run.id.0.starts_with("gh_"));
+    let mut trees: HashMap<&str, Option<String>> = HashMap::new();
     for run in own.filter(|run| is_base(&run.commit)) {
+        let tree = match run.open_changes {
+            Some(_) => None,
+            None => {
+                let tree = trees.entry(&run.commit);
+                tree.or_insert_with(|| tree_of(&run.commit)).as_deref()
+            }
+        };
         let counts = of.entry((&run.commit, run.clean)).or_default();
-        counts.take(run, None, |_| true);
+        counts.take(run, tree, |_| true);
     }
     of.into_values()
         .flat_map(|mut counts| {
@@ -2820,6 +2843,7 @@ impl BaseCounts {
                         files,
                         passed: matches!(check.status, CheckStatus::Passed | CheckStatus::Cached),
                         later_fewer: false,
+                        failed_without: false,
                     };
                     let heard = self.heard.entry(check.name.clone()).or_default();
                     heard.push(count);
@@ -2844,6 +2868,16 @@ impl BaseCounts {
     }
 }
 
+/// The highest number of the saved runs is better than that of the one probe, which may have failed
+/// early. But the probe had the files of the commit, and nobody knows that of an [`Files::Unsure`] run.
+fn count_of_the_base(saved: Option<&Count>, probed: Option<&u32>) -> Option<u32> {
+    let unsure = saved.is_some_and(|count| count.files == Files::Unsure);
+    match probed {
+        Some(tests) if unsure || saved.is_none() => Some(*tests),
+        _ => saved.map(|count| count.tests),
+    }
+}
+
 /// The checks whose tests are counted here and on the base.
 #[derive(Debug, Default)]
 struct Compared<'a> {
@@ -2860,10 +2894,9 @@ impl<'a> Compared<'a> {
     ) -> Self {
         let tests = ran.iter().filter(|r| is_result_of_tests(r, selected));
         let tests = tests.filter_map(|r| {
-            let base = saved.tests.get(&r.name).map(|count| &count.tests);
-            let base = base.or_else(|| probed.get(&r.name))?;
+            let base = count_of_the_base(saved.tests.get(&r.name), probed.get(&r.name))?;
             let cached = r.status == CheckStatus::Cached;
-            Some((r.name.as_str(), (r.tests_run?, *base, cached)))
+            Some((r.name.as_str(), (r.tests_run?, base, cached)))
         });
         Compared {
             tests: tests.collect(),
@@ -2878,8 +2911,8 @@ impl<'a> Compared<'a> {
         self.tests.values().map(|t| t.1).reduce(|a, b| a + b)
     }
 
-    /// Which run of the base had more tests, and what to do when nobody took any out. Starts with a
-    /// `. ` if there is something.
+    /// Which run of the base had more tests, and what to do when nobody took any out: only what helps
+    /// in this case. Starts with a `. ` if there is something.
     fn hints(&self, saved: &BaseCounts, clean: bool) -> String {
         let fewer = || self.tests.iter().filter(|(_, (now, base, _))| now < base);
         let again = preci_digest::command::again(clean);
@@ -2894,24 +2927,43 @@ impl<'a> Compared<'a> {
                 cached.join(", ")
             ));
         }
-        let mut told = HashSet::new();
-        for count in fewer().filter_map(|(name, _)| saved.tests.get(*name)) {
-            if !told.insert(&count.run) {
-                continue;
-            }
-            let run = format!(
-                "`{}` shows the run of the base that had them",
-                preci_digest::command::digest(&count.run)
-            );
-            hints.push_str(&match (count.files, count.later_fewer) {
-                (Files::Committed, false) => format!(". {run}"),
-                (Files::Committed, true) => {
-                    format!(". {run}. A later run there had fewer: if none is lost, a person can approve it")
+        let (mut without, mut anew, mut other_way) = (false, false, false);
+        let told = fewer().filter_map(|(name, (_, base, _))| {
+            // Another number is that of a probe.
+            let count = saved.tests.get(*name).filter(|c| c.tests == *base)?;
+            Some((name, count))
+        });
+        for (name, count) in told {
+            let (run, tests) = (&count.run, count.tests);
+            hints.push_str(&format!(
+                ". The run {run} of the base had {tests} in `{name}`"
+            ));
+            hints.push_str(match count.files {
+                Files::Committed if count.later_fewer => ", a later one fewer",
+                Files::Committed => "",
+                Files::More => ", with files that are not committed",
+                Files::Unsure | Files::Edited => {
+                    ", and preci can't tell whether files were edited there"
                 }
-                _ => format!(
-                    ". {run}. It had files that are not committed: if they added tests, run `{again}` there without them"
-                ),
             });
+            match count.files {
+                Files::More if !count.failed_without => without = true,
+                Files::Unsure | Files::Edited => anew = true,
+                _ => other_way = true,
+            }
+        }
+        if anew {
+            hints.push_str(&format!(". `{again}` there counts them anew"));
+        }
+        if without {
+            hints.push_str(&format!(
+                ". If those files added tests, run `{again}` there without them"
+            ));
+        }
+        if other_way {
+            hints.push_str(&format!(
+                ". If no test is lost, a person can approve it until the next change. For good: a new commit on the base branch, `{again}` there, then merge it"
+            ));
         }
         hints
     }
@@ -3254,8 +3306,45 @@ mod tests {
         assert_eq!((count.tests, &*count.run), (90, "r_2"));
         assert!(count.later_fewer);
         assert_eq!(
-            runs_with_the_tests_of_a_base(&runs, 1),
+            runs_with_the_tests_of_a_base(&runs, 1, |_| panic!("they all say it")),
             HashSet::from(["r_2".to_string()])
         );
+    }
+
+    #[test]
+    fn a_probe_speaks_before_a_run_that_nobody_knows_the_files_of() {
+        let count = |files| Count {
+            tests: 3,
+            run: "r_1".into(),
+            config: String::new(),
+            files,
+            passed: true,
+            later_fewer: false,
+            failed_without: false,
+        };
+        let (unsure, more) = (count(Files::Unsure), count(Files::More));
+        assert_eq!(count_of_the_base(Some(&unsure), Some(&5)), Some(5));
+        assert_eq!(count_of_the_base(Some(&unsure), None), Some(3));
+        assert_eq!(count_of_the_base(Some(&more), Some(&5)), Some(3));
+        assert_eq!(count_of_the_base(None, Some(&5)), Some(5));
+    }
+
+    #[test]
+    fn pruning_and_comparing_take_the_same_run_of_an_older_preci() {
+        let run = |id: &str, tests, tree: &str| RunReport {
+            id: RunId(id.into()),
+            tree: Some(tree.into()),
+            ..report(vec![check("unit", tests)])
+        };
+        // Nobody knows what was edited in the later one.
+        let runs = [run("r_2", 9, "other"), run("r_1", 5, "of c")];
+        let mut found = BaseCounts::default();
+        for run in &runs {
+            found.take(run, Some("of c"), |_| true);
+        }
+        found.settle();
+        assert_eq!(found.tests["unit"].run, "r_1");
+        let spared = runs_with_the_tests_of_a_base(&runs, 1, |commit| Some(format!("of {commit}")));
+        assert_eq!(spared, HashSet::from(["r_1".to_string()]));
     }
 }

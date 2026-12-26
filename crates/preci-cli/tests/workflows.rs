@@ -31,7 +31,7 @@ fn repo(workflow: &str, list: &str) -> TempDir {
         .arg(dir.path())
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
     fs::write(dir.path().join(".github/workflows/ci.yml"), workflow).unwrap();
     fs::write(dir.path().join(".preci.yml"), format!("version: 1\n{list}")).unwrap();

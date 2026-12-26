@@ -126,7 +126,7 @@ impl Place {
 
     fn json(&self, args: &[&str]) -> Value {
         let out = self.preci(self.root(), args).output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(&out)))
+        preci_testkit::json_of(&out)
     }
 }
 
@@ -187,8 +187,8 @@ fn six_runs_in_six_worktrees_share_one_budget() {
     }
     for run in runs {
         let out = run.wait_with_output().unwrap();
-        assert!(out.status.success(), "{}", all(&out));
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
+        let report: Value = preci_testkit::json_of(&out);
         assert_eq!(report["checks"][0]["status"], "passed", "{report}");
     }
     let most = std::fs::read_to_string(place.file("count").join("most")).unwrap();
@@ -220,7 +220,7 @@ fn a_killed_owner_of_a_slot_is_not_waited_for() {
     owner.kill().unwrap();
     owner.wait().unwrap();
     let out = waiting.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("number 1 in line, after `long of "),
         "{}",
@@ -252,8 +252,7 @@ fn nested(before: &str) -> (bool, String) {
         .env("PRECI_TEST_WAIT_MS", "3000")
         .output()
         .unwrap();
-    let report: Value =
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", all(&out)));
+    let report: Value = preci_testkit::json_of(&out);
     let log = report["checks"][0]["log_path"].as_str().unwrap();
     (out.status.success(), std::fs::read_to_string(log).unwrap())
 }
@@ -284,8 +283,8 @@ fn two_runs_of_the_same_commit_share_one_result() {
         first.wait_with_output().unwrap(),
         second.wait_with_output().unwrap(),
     );
-    assert!(first.status.success(), "{}", all(&first));
-    assert!(second.status.success(), "{}", all(&second));
+    assert!(first.status.success(), "{}", preci_testkit::told(&first));
+    assert!(second.status.success(), "{}", preci_testkit::told(&second));
     let starts = std::fs::read_to_string(place.file("starts")).unwrap();
     assert_eq!(starts.lines().count(), 1, "the check ran twice");
     assert!(
@@ -413,7 +412,7 @@ fn a_commit_is_never_held() {
         .env("PRECI_TEST_DISK_MB", "10")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", all(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 }
 
 // ---- runs that outlast the tool call of an agent ----

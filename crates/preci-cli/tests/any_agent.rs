@@ -183,7 +183,7 @@ impl World {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", all(&out));
+            assert!(out.status.success(), "{}", preci_testkit::told(&out));
         }
         self
     }
@@ -193,11 +193,15 @@ impl World {
     }
 
     fn hook_with(&self, args: &[&str], stdin: &Value, env: &[(&str, &str)]) -> Output {
+        self.hook_to(Stdio::piped(), args, stdin, env)
+    }
+
+    fn hook_to(&self, stdout: Stdio, args: &[&str], stdin: &Value, env: &[(&str, &str)]) -> Output {
         use std::io::Write;
         let mut cmd = self.cmd(&[&["hook"], args].concat());
         cmd.envs(env.iter().copied())
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
         let text = stdin.to_string();
@@ -218,7 +222,7 @@ impl World {
 }
 
 fn json_of(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(out)))
+    preci_testkit::json_of(out)
 }
 
 #[test]
@@ -231,6 +235,64 @@ fn cursor_is_told_at_the_end_of_a_turn() {
     assert!(text.contains("preci run --agent"), "{text}");
     stdin["loop_count"] = 1.into();
     assert_eq!(json_of(&w.hook(&["cursor", "stop"], &stdin)), json!({}));
+}
+
+/// Nobody reads the other end of this pipe any more.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+/// These agents read the no on stdout. Exit code 2 is a no as well.
+#[test]
+fn a_no_that_cannot_be_written_still_holds_the_push() {
+    let w = World::new().failing();
+    let claude =
+        json!({"tool_name": "Bash", "tool_input": {"command": "git push"}, "cwd": w.dir()});
+    let grok = json!({"hookEventName": "PreToolUse", "toolName": "bash",
+                      "toolInput": {"command": "git push"}, "cwd": w.dir()});
+    let cursor = json!({"command": "git push", "cwd": w.dir()});
+    for (hook, stdin) in [
+        (["claude", "pre-tool-use"], &claude),
+        (["codex", "pre-tool-use"], &claude),
+        (["copilot", "pre-tool-use"], &claude),
+        (["cursor", "before-shell-execution"], &cursor),
+        (["grok", "pre-tool-use"], &grok),
+    ] {
+        let out = w.hook_to(closed_pipe(), &hook, stdin, &[]);
+        let said = preci_testkit::told(&out);
+        assert_eq!(out.status.code(), Some(2), "{hook:?}: {said}");
+        assert!(said.contains("fake"), "{hook:?}: {said}");
+    }
+    // git holds a push at any code but 0.
+    let out = w.hook_to(
+        closed_pipe(),
+        &["git", "pre-push", "origin", "x"],
+        &json!(""),
+        &[],
+    );
+    let said = preci_testkit::told(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("fake"), "{said}");
+}
+
+/// At exit code 1 the agent goes on, and the person sees the message.
+#[test]
+fn another_answer_that_cannot_be_written_is_an_error_and_holds_nothing() {
+    let w = World::new().failing_with("warn");
+    let push = json!({"tool_name": "Bash", "tool_input": {"command": "git push"}, "cwd": w.dir()});
+    let cursor = json!({"command": "git push", "cwd": w.dir()});
+    for (hook, stdin) in [
+        (["claude", "pre-tool-use"], &push),
+        (["cursor", "before-shell-execution"], &cursor),
+    ] {
+        let out = w.hook_to(closed_pipe(), &hook, stdin, &[]);
+        let said = preci_testkit::told(&out);
+        assert_eq!(out.status.code(), Some(1), "{hook:?}: {said}");
+        assert!(said.contains("could not write"), "{hook:?}: {said}");
+        assert!(said.contains("Run `preci digest`"), "{hook:?}: {said}");
+    }
 }
 
 /// The app loads Claude Code's hooks, too.

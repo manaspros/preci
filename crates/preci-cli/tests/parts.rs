@@ -195,9 +195,9 @@ fn guard_and_flaky_are_on_by_default_and_toggle_through_the_manifest() {
     }
 }
 
-/// Nobody needs to know then whether only the line ends of an edited file differ.
+/// The report has to say whether files were edited, for the day the guard is on again.
 #[test]
-fn guard_off_asks_git_nothing_about_edited_files() {
+fn guard_off_asks_git_once_about_edited_files() {
     let env = Env::new();
     let fx = flagged_repo();
     let dir = fx.dir.path();
@@ -205,15 +205,18 @@ fn guard_off_asks_git_nothing_about_edited_files() {
         let trace = env.home.path().join("trace");
         let mut cmd = env.cmd(dir, &["run", "--json"]);
         let out = cmd.env("GIT_TRACE", &trace).output().unwrap();
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report: Value = preci_testkit::json_of(&out);
         assert_eq!(report["open_changes"]["edited"], true, "{report}");
         let said = fs::read_to_string(&trace).unwrap();
         fs::remove_file(&trace).unwrap();
-        said.contains("hash-object --no-filters")
+        let ask = |line: &&str| {
+            line.contains("built-in: git hash-object") && line.contains("--no-filters")
+        };
+        said.lines().filter(ask).count()
     };
-    assert!(asked());
+    assert_eq!(asked(), 1);
     assert!(env.preci(dir, &["remove", "guard"]).status.success());
-    assert!(!asked());
+    assert_eq!(asked(), 1);
 }
 
 #[test]
@@ -228,7 +231,7 @@ fn guard_off_stops_the_guard_in_the_pipeline() {
     assert!(env.preci(dir, &["remove", "guard"]).status.success());
     let run = env.preci(dir, &["run", "--json"]);
     assert_eq!(run.status.code(), Some(0), "{run:?} {}", text(&run.stderr));
-    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&run);
     assert!(report["guard"].as_array().unwrap().is_empty(), "{report}");
 
     assert!(env.preci(dir, &["add", "guard"]).status.success());

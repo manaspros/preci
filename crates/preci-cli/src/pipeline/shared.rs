@@ -309,6 +309,7 @@ fn take_over(
     start_run(&run_dir).ok()?;
     report.id = RunId(own);
     save_report(
+        repo,
         &run_dir,
         opts.agent,
         &report,

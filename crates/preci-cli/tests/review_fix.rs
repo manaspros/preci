@@ -541,7 +541,7 @@ fn an_undo_never_writes_through_a_link_to_another_place() {
         .arg(other.path())
         .output()
         .unwrap();
-    assert!(made.status.success(), "{}", text(&made));
+    assert!(made.status.success(), "{}", preci_testkit::told(&made));
     let out = w.command(&["fix", "--undo", "--force"]).output().unwrap();
     let there = fs::read_to_string(other.path().join("a.txt")).unwrap();
     assert_eq!(there, "of somebody else\n", "{}", text(&out));
