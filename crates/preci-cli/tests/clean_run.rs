@@ -1337,3 +1337,19 @@ fn a_run_with_open_changes_is_no_run_of_the_base() {
         assert!(drops(&run), "{run}");
     }
 }
+
+/// `safe.directory`, for example. git refuses to start when one of them is missing.
+#[test]
+fn git_settings_that_name_the_working_copy_reach_setup_whole() {
+    let fx = repo(&format!(
+        "setup: [[git, status]]\nchecks:\n  test: {{ run: {} }}\n",
+        tool("--exit, \"0\"")
+    ));
+    for args in [&["run", "--clean"][..], &["verify", "--no-submit"]] {
+        let mut cmd = preci(&fx, args);
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.directory")
+            .env("GIT_CONFIG_VALUE_0", fx.dir.path());
+        says(&mut cmd, 0);
+    }
+}
