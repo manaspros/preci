@@ -1,0 +1,23 @@
+# For a short time only: the tests of what a stop leaves behind, on Linux and macOS.
+name: stop-tests
+on:
+  push:
+    branches: [fix/stop-whole-check]
+permissions:
+  contents: read
+jobs:
+  stop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo build -p preci-fake-tool -p preci-cli
+      - run: cargo test --no-fail-fast -p preci-runner -p preci-cli --test stop
