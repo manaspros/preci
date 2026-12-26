@@ -1,0 +1,17 @@
+✔ passes (0.7424ms)
+ℹ Error: Test "passes" at a.test.js:2:1 generated asynchronous activity after the test ended. This activity created the error "TypeError: late rejection" and would have caused the test to fail, but instead triggered an unhandledRejection event.
+✖ a.test.js (77.4299ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 1
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 86.3432
+
+✖ failing tests:
+
+test at a.test.js:1:1
+✖ a.test.js (77.4299ms)
+  'test failed'

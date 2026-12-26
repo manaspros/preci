@@ -24,6 +24,10 @@ project. Commands ran from that directory.
 
 | File | Fixture | Command |
 | --- | --- | --- |
+| `vitest/rejection-3.{log,xml}` | a rejection nobody catches, one test that fails; vitest 3.2.7 | `vitest run --reporter=default --reporter=junit --outputFile=report.xml` |
+| `vitest/environment-2.{log,xml}` | a test environment that throws; vitest 2.1.9 | the same |
+| `vitest/worker-4.{log,xml}`, `vitest/worker-5.{log,xml}` | the same with a threads pool; vitest 4.1.12 and 5.1.2 | the same |
+| `node-test/late-rejection.log`, `late-rejection-spec.log` | a rejection after the test that started it ended; node 22.14 | `node --test`, and with `--test-reporter=spec` |
 | `junit/vitest.xml` | node-vitest | `npx vitest run --reporter=junit --outputFile=junit/vitest.xml` |
 | `junit/pytest.xml` | python-pytest | `python -m pytest --junitxml=junit/pytest.xml -q` |
 | `jest/vitest.json` | node-vitest | `npx vitest run --reporter=json --outputFile=jest/vitest.json` |

@@ -645,6 +645,7 @@ fn inject_vitest() {
             "npx",
             "vitest",
             "run",
+            "--reporter=default",
             "--reporter=junit",
             &format!("--outputFile={out}")
         ])
@@ -1060,5 +1061,28 @@ fn windows_absolute_paths_become_repo_relative() {
                 "{path} in {root}"
             );
         }
+    }
+}
+
+/// The file fails and its test passed: node says why in a comment alone.
+#[test]
+fn node_test_names_an_error_from_after_a_test() {
+    // As TAP, which node 22 writes to a pipe, and as `spec`, which later versions do.
+    for log in [
+        "node-test/late-rejection.log",
+        "node-test/late-rejection-spec.log",
+    ] {
+        let p = text(ParserKind::Generic, CheckKind::Test, log);
+        assert_eq!(p.failures.len(), 1, "{log}");
+        let f = &p.failures[0];
+        assert_eq!(f.test_id.as_deref(), Some("a.test.js"), "{log}");
+        assert_eq!(
+            (f.message.as_str(), f.line),
+            (
+                "TypeError: late rejection, after the test \"passes\" ended",
+                Some(2)
+            ),
+            "{log}"
+        );
     }
 }

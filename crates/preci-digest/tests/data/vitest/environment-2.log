@@ -1,0 +1,47 @@
+
+[1m[7m[36m RUN [39m[27m[22m [36mv2.1.9 [39m[90m/w/shop[39m
+
+
+[31m⎯⎯⎯⎯⎯⎯[1m[7m Unhandled Errors [27m[22m⎯⎯⎯⎯⎯⎯[39m
+[31m[1m
+Vitest caught 2 unhandled errors during the test run.
+This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯[1m[7m Unhandled Error [27m[22m⎯⎯⎯⎯⎯⎯⎯[39m
+[31m[1mTypeError[22m: Cannot read properties of undefined (reading 'bind')[39m
+[36m [2m❯[22m bad-env.js:[2m1:7[22m[39m
+    [90m  1| [39m[35mthrow[39m [35mnew[39m [33mTypeError[39m([32m"Cannot read properties of undefined (reading 'bin[39m…
+    [90m   | [39m      [31m^[39m
+    [90m  2| [39m
+[90m [2m❯[22m ViteNodeRunner.runModule ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m399:11[22m[39m
+[90m [2m❯[22m ViteNodeRunner.directRequest ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m381:16[22m[39m
+[90m [2m❯[22m ViteNodeRunner.cachedRequest ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m206:14[22m[39m
+[90m [2m❯[22m ViteNodeRunner.executeId ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m173:12[22m[39m
+[90m [2m❯[22m loadEnvironment ../../v2.1/node_modules/vitest/dist/worker.js:[2m47:15[22m[39m
+[90m [2m❯[22m execute ../../v2.1/node_modules/vitest/dist/worker.js:[2m100:25[22m[39m
+[90m [2m❯[22m ../../v2.1/node_modules/tinypool/dist/entry/worker.js:[2m48:17[22m[39m
+
+
+[31m⎯⎯⎯⎯⎯⎯[1m[7m Unhandled Error [27m[22m⎯⎯⎯⎯⎯⎯⎯[39m
+[31m[1mTypeError[22m: Cannot read properties of undefined (reading 'bind')[39m
+[36m [2m❯[22m bad-env.js:[2m1:7[22m[39m
+    [90m  1| [39m[35mthrow[39m [35mnew[39m [33mTypeError[39m([32m"Cannot read properties of undefined (reading 'bin[39m…
+    [90m   | [39m      [31m^[39m
+    [90m  2| [39m
+[90m [2m❯[22m ViteNodeRunner.runModule ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m399:11[22m[39m
+[90m [2m❯[22m ViteNodeRunner.directRequest ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m381:16[22m[39m
+[90m [2m❯[22m ViteNodeRunner.cachedRequest ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m206:14[22m[39m
+[90m [2m❯[22m ViteNodeRunner.executeId ../../v2.1/node_modules/vite-node/dist/client.mjs:[2m173:12[22m[39m
+[90m [2m❯[22m loadEnvironment ../../v2.1/node_modules/vitest/dist/worker.js:[2m47:15[22m[39m
+[90m [2m❯[22m execute ../../v2.1/node_modules/vitest/dist/worker.js:[2m100:25[22m[39m
+[90m [2m❯[22m ../../v2.1/node_modules/tinypool/dist/entry/worker.js:[2m48:17[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[39m
+
+[2m Test Files [22m [2mno tests[22m
+[2m      Tests [22m [2mno tests[22m
+[2m     Errors [22m [1m[31m2 errors[39m[22m
+[2m   Start at [22m 06:31:13
+[2m   Duration [22m 293ms[2m (transform 35ms, setup 0ms, collect 0ms, tests 0ms, environment 0ms, prepare 0ms)[22m
+
+JUNIT report written to /w/shop/report.xml
