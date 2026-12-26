@@ -172,8 +172,19 @@ pub(super) fn waiting(
     let Some(question) = question(repo, what)? else {
         return Ok("Nothing waits for a person here. Call preci_rerun to check.".into());
     };
-    harness(person).map_err(|why| at_a_terminal(repo, what, &why))?;
-    let shown = show(repo, question).map_err(|why| at_a_terminal(repo, what, &why))?;
+    let may = super::agent_approve::may_answer(repo, &question);
+    let own = "A person lets agents approve check commands here: call preci_approve_commands.";
+    if let Err(why) = harness(person) {
+        return match may {
+            true => Ok(own.into()),
+            false => Err(at_a_terminal(repo, what, &why)),
+        };
+    }
+    let shown = match show(repo, question) {
+        Ok(shown) => shown,
+        Err(_) if may => return Ok(own.into()),
+        Err(why) => return Err(at_a_terminal(repo, what, &why)),
+    };
     let asked = session.get(&shown);
     let again = match session.refused(&shown.question) {
         0 => String::new(),
@@ -182,9 +193,13 @@ pub(super) fn waiting(
             times(n)
         ),
     };
+    let own = match may {
+        true => format!(" {own}"),
+        false => String::new(),
+    };
     let text = &shown.parts[asked.agreed.min(shown.parts.len() - 1)].text;
     Ok(format!(
-        "Call preci_approve with what=\"{what}\" and the text below, unchanged.{again} preci then asks the person. You can't answer for them.\n\n{text}"
+        "Call preci_approve with what=\"{what}\" and the text below, unchanged.{again} preci then asks the person. You can't answer for them.{own}\n\n{text}"
     ))
 }
 
@@ -230,6 +245,10 @@ pub(super) fn approve(
         asked.start_over();
         session.set(&shown, asked);
         session.refuse(&shown.question);
+        // A no binds agents too, also in the shell and after this session.
+        if shown.question.agent_may_answer() {
+            crate::agent_yes::refuse(repo, shown.question.commands());
+        }
         let refused = session.refused(&shown.question);
         let next = match refused >= MOST_REFUSALS {
             true => "preci does not ask about this again in this session.",

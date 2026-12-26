@@ -8,6 +8,7 @@ mod ingest;
 mod retention;
 mod search;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -175,30 +176,25 @@ impl Index {
         json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
     }
 
-    /// Hands the saved runs of exactly `commit` (a full commit id) to `look`, newest first, until it
-    /// says `false` or has seen `limit` of them. `clean`: see [`RunReport::clean`].
+    /// Hands the saved runs of exactly `commit` (a full commit id) to `look`, newest first. `clean`: see
+    /// [`RunReport::clean`].
     pub fn runs_of_commit(
         &self,
         commit: &str,
         clean: bool,
-        limit: usize,
-        mut look: impl FnMut(RunReport) -> bool,
+        mut look: impl FnMut(RunReport),
     ) -> Result<()> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT report_json FROM runs WHERE \"commit\" = ?1 AND id NOT LIKE 'gh~_%' ESCAPE '~'
              AND COALESCE(json_extract(report_json, '$.clean'), 0) = ?2
-             ORDER BY created_at DESC, rowid DESC LIMIT ?3",
+             ORDER BY created_at DESC, rowid DESC",
         )?;
-        let rows = stmt.query_map(params![commit, clean, limit as i64], |r| {
-            r.get::<_, String>(0)
-        })?;
+        let rows = stmt.query_map(params![commit, clean], |r| r.get::<_, String>(0))?;
         for json in rows {
             // One that this version can't read hides none of the others.
-            if let Ok(report) = serde_json::from_str(&json?)
-                && !look(report)
-            {
-                break;
+            if let Ok(report) = serde_json::from_str(&json?) {
+                look(report);
             }
         }
         Ok(())
@@ -223,7 +219,18 @@ impl Index {
     /// The size counts the stored report, the indexed text and the run's log files, and a pruned
     /// run's log directory (`.../runs/<run id>`) is deleted with it.
     pub fn prune(&self, keep_runs: usize, max_bytes: u64) -> Result<()> {
-        let dirs = self.write(|tx| retention::prune(tx, keep_runs, max_bytes))?;
+        self.prune_except(keep_runs, max_bytes, |_, _| HashSet::new())
+    }
+
+    /// The same, but the runs that `spare` names stay as well. It gets all reports, newest first, and
+    /// how many of them stay in any case. It isn't asked when nothing has to go.
+    pub fn prune_except(
+        &self,
+        keep_runs: usize,
+        max_bytes: u64,
+        spare: impl Fn(&[RunReport], usize) -> HashSet<String>,
+    ) -> Result<()> {
+        let dirs = self.write(|tx| retention::prune(tx, keep_runs, max_bytes, &spare))?;
         for dir in dirs {
             match fs::remove_dir_all(&dir) {
                 Ok(()) => {}

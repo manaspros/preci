@@ -47,9 +47,16 @@ fn log_bytes(report: &RunReport) -> u64 {
 }
 
 /// Walks runs newest to oldest and keeps them while both budgets hold. The first run that does
-/// not fit ends the walk, so every older run goes too; the newest run is always kept.
+/// not fit ends the walk, so every older run goes too, but not one that `spare` names; the newest run is
+/// always kept.
 /// Returns the log directories of the pruned runs; the caller deletes them after the commit.
-pub(crate) fn prune(conn: &Connection, keep_runs: usize, max_bytes: u64) -> Result<Vec<PathBuf>> {
+pub(crate) fn prune(
+    conn: &Connection,
+    keep_runs: usize,
+    max_bytes: u64,
+    spare: &dyn Fn(&[RunReport], usize) -> HashSet<String>,
+) -> Result<Vec<PathBuf>> {
+    let mut reports = Vec::new();
     let runs: Vec<RunInfo> = {
         let mut stmt = conn.prepare(
             "SELECT r.id, r.report_json,
@@ -73,22 +80,31 @@ pub(crate) fn prune(conn: &Connection, keep_runs: usize, max_bytes: u64) -> Resu
                 dir: report.as_ref().and_then(run_dir),
                 id,
             });
+            // One that this version can't read is not kept for what it says.
+            reports.extend(report);
         }
         out
     };
     let mut kept = 0usize;
     let mut bytes = 0u64;
-    let mut dropping = false;
+    for run in &runs {
+        let fits = kept < keep_runs && bytes.saturating_add(run.size) <= max_bytes;
+        if kept > 0 && !fits {
+            break;
+        }
+        kept += 1;
+        bytes = bytes.saturating_add(run.size);
+    }
+    if kept == runs.len() {
+        return Ok(Vec::new());
+    }
+    let ids: HashSet<&str> = runs[..kept].iter().map(|run| run.id.as_str()).collect();
+    let readable = reports.iter().take_while(|r| ids.contains(&*r.id.0));
+    let spared = spare(&reports, readable.count());
     let mut dirs = Vec::new();
-    for run in runs {
-        if !dropping {
-            let fits = kept < keep_runs && bytes.saturating_add(run.size) <= max_bytes;
-            if kept == 0 || fits {
-                kept += 1;
-                bytes = bytes.saturating_add(run.size);
-                continue;
-            }
-            dropping = true;
+    for run in runs.into_iter().skip(kept) {
+        if spared.contains(&run.id) {
+            continue;
         }
         ingest::clear_run(conn, &run.id)?;
         conn.execute("DELETE FROM runs WHERE id = ?1", params![run.id])?;

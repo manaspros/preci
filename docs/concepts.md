@@ -261,7 +261,9 @@ earlier run as a whole and decide about the push:
   what. Nothing of the newer file is mixed in. A check that the newer file removes still runs.
 - The set is the one that a person approved, or the first one preci saw, whose commit is the newest
   on the default branch. A run says that newer checks wait, and how to approve them:
-  `preci approve policy`. A person [says yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't.
+  `preci approve policy`. A person [says yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't,
+  unless a person [lets agents approve check commands](agents/saying-yes.md#let-your-agents-approve-check-commands).
+  What an agent approved doesn't become this set.
 - Such a run never counts as verified. The commit isn't marked as checked, so hosted CI runs.
 
 Nothing runs and the push is held when there is no such set: nothing was approved yet, the file of
@@ -514,7 +516,7 @@ ask for.
 
 Full logs stay on your machine, in `preci/` inside your repo's git folder. `preci search` and
 `preci log` read them, and so do the [MCP tools](reference/mcp.md). preci keeps the last 50 runs, up
-to 500 MB.
+to 500 MB, and those of the base branch that the [test guard](#test-guard) compares with.
 
 ## Test guard
 
@@ -527,8 +529,9 @@ The guard looks for changes that make checks pass by weakening them:
 - edits to `.preci.yml`, CI workflows and test or lint config
 - new lint or type suppressions
 
-The number of tests on base comes from your last run there, for each check. A run with edited files doesn't count as one of
-the base; new files don't matter. Checks that have no number on base are named and not compared. If a check depends on
+The number of tests on base is the highest of your saved runs of that commit, for each check. A run with edited files doesn't
+count as one of the base, and one with new files only when no other run passed. The message names the run. Checks that have
+no number on base are named and not compared. If a check depends on
 something outside the repo, such as a database, a cached pass can have too few tests. `preci run --fresh` counts them again.
 
 It works from text patterns, so it can miss things and can flag honest changes. It also reads files

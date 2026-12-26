@@ -3,6 +3,7 @@
 //! `main.rs` is a thin wrapper. Other crates (the MCP server, the hook handlers) call the
 //! pipeline through this library.
 
+mod agent_yes;
 mod alive;
 pub mod approvals;
 mod background;

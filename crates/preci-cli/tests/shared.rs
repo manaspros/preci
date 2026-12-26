@@ -1220,3 +1220,42 @@ fn an_earlier_set_without_its_shared_checks_holds_the_push() {
         assert!(!out.status.success(), "{}", text(&out));
     }
 }
+
+/// Where a person let agents approve, one approves the commands of new shared checks. It counts in
+/// that repo only.
+#[cfg(debug_assertions)]
+#[test]
+fn an_agent_approves_shared_checks_where_a_person_allowed_it() {
+    let own = format!("shared: acme/ci\n{}", checks(&[("unit", 0)]));
+    let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("lint", 0)])))]);
+    let agent = |args: &[&str]| {
+        let mut cmd = w.preci();
+        cmd.args(args).env("CLAUDECODE", "1").stdin(Stdio::null());
+        cmd.output().unwrap()
+    };
+    let on = w
+        .preci()
+        .args(["approve", "agents", "on"])
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(on.status.success(), "{}", text(&on));
+
+    let shown = text(&agent(&["approve", "policy"]));
+    assert!(shown.contains("the shared checks of"), "{shown}");
+    let (_, after) = shown.split_once("--code ").expect("a code");
+    let code = after.split_whitespace().next().unwrap();
+    let out = agent(&["approve", "policy", "--code", code, "--reason", "new repo"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("the shared checks of"),
+        "{}",
+        text(&out)
+    );
+    let report = w.report();
+    assert!(names(&report).contains(&"lint"), "{report}");
+
+    // Nothing of it is in the file of what a person approved.
+    let file = fs::read_to_string(w.path("config/preci/trusted-commands.json"));
+    assert!(!file.unwrap_or_default().contains("\"person\""));
+}

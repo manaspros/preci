@@ -622,6 +622,226 @@ fn after_a_no_only_the_person_can_have_it_asked_again() {
     assert!(did[6].asked.is_empty());
 }
 
+/// Where a person lets agents approve, their no still stands.
+#[test]
+fn an_agent_cannot_approve_what_the_person_said_no_to() {
+    let desk = Desk::new();
+    let mut cmd = preci_testkit::preci_command();
+    desk.env(&mut cmd);
+    let out = cmd
+        .args(["approve", "agents", "on"])
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let itself = json!({"tool": "preci_approve_commands", "args": {}});
+    let no = answer(0, "accept", Some("no"));
+    let did = desk.play(&[waiting(), approve(std::slice::from_ref(&no)), itself]);
+    desk.assert_refused(&did[1], "once without a yes");
+    assert!(did[2].text.contains("said no"), "{did:#?}");
+    assert!(!did[2].text.contains("--code"), "{did:#?}");
+
+    // Also in the shell, and after the session.
+    let mut cmd = preci_testkit::preci_command();
+    desk.env(&mut cmd);
+    let out = cmd
+        .args(["approve", "policy"])
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("said no"), "{out:?}");
+    assert!(!said.contains("--code"), "{said}");
+    assert_eq!(desk.waits(), 2);
+}
+
+// ---- a no beats an approval of an agent -------------------------------------------------------
+
+impl Desk {
+    /// Turn the switch on, as a person.
+    fn let_agents(&self) {
+        let mut cmd = preci_testkit::preci_command();
+        self.env(&mut cmd);
+        cmd.args(["approve", "agents", "on"]);
+        let out = cmd
+            .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn agent(&self, args: &[&str]) -> String {
+        let mut cmd = preci_testkit::preci_command();
+        self.env(&mut cmd);
+        cmd.args(args).env("CLAUDECODE", "1");
+        cmd.env_remove("PRECI_HUMAN").stdin(Stdio::null());
+        let out = cmd.output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        String::from_utf8_lossy(&text).into_owned()
+    }
+
+    /// An agent approves all that waits.
+    fn agent_approves(&self) {
+        let shown = self.agent(&["approve", "policy"]);
+        let code = shown.split_once("--code ").expect(&shown).1;
+        let code = code.split_whitespace().next().unwrap();
+        let said = self.agent(&["approve", "policy", "--code", code, "--reason", "needed"]);
+        assert!(said.contains("preci: approved"), "{said}");
+    }
+
+    fn person_says_no(&self, files: Value) {
+        let mut no = answer(0, "accept", Some("no"));
+        no["files"] = files;
+        let did = self.play(&[waiting(), approve(&[no])]);
+        assert!(
+            did[1].error && did[1].text.contains("without a yes"),
+            "{did:#?}"
+        );
+    }
+
+    fn switch_file(&self) -> PathBuf {
+        self.path("home/preci-config/preci/agent-approvals.json")
+    }
+
+    /// An agent may not approve what waits, and everything says why.
+    fn stays_with_the_person(&self) {
+        let shown = self.agent(&["approve", "policy"]);
+        assert!(shown.contains("said no"), "{shown}");
+        assert!(!shown.contains("--code"), "{shown}");
+        let status = self.preci(&["status"]);
+        assert!(status.contains("said no"), "{status}");
+        assert!(!status.contains("or an agent with"), "{status}");
+        let run = self.agent(&["run", "--agent"]);
+        assert!(run.contains("said no"), "{run}");
+        assert!(!run.contains("lets agents approve"), "{run}");
+        // Also when the earlier checks stand in no more.
+        let path = self.path("home/preci-config/preci/trusted-commands.json");
+        let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let since = file["waiting_since"].as_object_mut().unwrap();
+        since.values_mut().for_each(|since| *since = json!(1));
+        fs::write(path, file.to_string()).unwrap();
+        let run = self.agent(&["run", "--agent"]);
+        assert!(run.contains("nothing ran"), "{run}");
+        assert!(run.contains("said no"), "{run}");
+        assert!(!run.contains("lets agents approve"), "{run}");
+        assert!(!run.contains("preci_approve_commands"), "{run}");
+    }
+}
+
+/// A second agent approves while the person is being asked, and the person says no.
+#[test]
+fn a_no_beats_what_an_agent_approved_during_the_question() {
+    let desk = Desk::new();
+    desk.let_agents();
+    let before = fs::read_to_string(desk.switch_file()).unwrap();
+    desk.agent_approves();
+    let after = fs::read_to_string(desk.switch_file()).unwrap();
+    fs::write(desk.switch_file(), before).unwrap();
+
+    let file = desk.switch_file().to_string_lossy().into_owned();
+    desk.person_says_no(json!({ file: after }));
+    assert_eq!(desk.waits(), 2);
+    desk.stays_with_the_person();
+}
+
+#[test]
+fn a_no_beats_an_approval_of_an_agent_that_stood_already() {
+    let desk = Desk::new();
+    desk.let_agents();
+    desk.agent_approves();
+    assert_eq!(desk.waits(), 0);
+
+    let both = ["--exit 0 --stdout-lines 2", "--exit 0 --echo-args"];
+    desk.pull(&[both[0], both[1], "--exit 0 --stdout-lines 3"]);
+    desk.person_says_no(json!({}));
+    desk.pull(&both);
+    assert_eq!(desk.waits(), 2);
+    desk.stays_with_the_person();
+}
+
+#[test]
+fn a_no_binds_the_same_command_written_a_little_differently() {
+    let desk = Desk::new();
+    desk.let_agents();
+    desk.person_says_no(json!({}));
+
+    desk.pull(&["--exit 0 --stdout-lines 2 --"]);
+    let shown = desk.agent(&["approve", "policy"]);
+    assert!(shown.contains("said no"), "{shown}");
+    assert!(!shown.contains("--code"), "{shown}");
+
+    let yml = Desk::yml(&["--exit 0 --echo-args"]).replace("] }", "], env: { MORE: \"1\" } }");
+    fs::write(desk.path("app/.preci.yml"), yml).unwrap();
+    desk.git(&["add", "-A"]);
+    desk.git(&["commit", "-q", "-m", "x"]);
+    desk.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let shown = desk.agent(&["approve", "policy"]);
+    assert!(shown.contains("said no"), "{shown}");
+    assert!(!shown.contains("--code"), "{shown}");
+
+    // Another command of the same program is not bound by it.
+    desk.pull(&["--exit 0 --stdout-lines 3"]);
+    desk.agent_approves();
+    assert_eq!(desk.waits(), 0);
+}
+
+/// The no was to the new ones. What a person approved before is not one of them.
+#[test]
+fn a_no_does_not_bind_what_a_person_approved_before() {
+    let desk = Desk::with(&["--exit 0"]);
+    desk.let_agents();
+    desk.pull(&["--exit 0", "--exit 0 --stdout-lines 2"]);
+    desk.person_says_no(json!({}));
+    desk.pull(&["--exit 0", "--exit 0 --echo-args"]);
+    desk.agent_approves();
+    assert_eq!(desk.waits(), 0);
+}
+
+#[test]
+fn a_no_that_comes_just_before_an_agent_saves_its_yes_still_counts() {
+    let desk = Desk::new();
+    desk.let_agents();
+    let shown = desk.agent(&["approve", "policy"]);
+    let code = shown.split_once("--code ").expect(&shown).1;
+    let code = code.split_whitespace().next().unwrap();
+    let mut cmd = preci_testkit::preci_command();
+    desk.env(&mut cmd);
+    cmd.args(["approve", "policy", "--code", code, "--reason", "needed"]);
+    cmd.env("CLAUDECODE", "1")
+        .env("PRECI_TEST_NO_BEFORE_RECORD", "1")
+        .stdin(Stdio::null());
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("nothing was approved"), "{out:?}");
+    assert!(said.contains("said no"), "{out:?}");
+}
+
+/// Their yes ends the no only once it is saved.
+#[test]
+fn a_no_stays_when_the_yes_after_it_cannot_be_saved() {
+    let desk = Desk::new();
+    desk.let_agents();
+    desk.person_says_no(json!({}));
+    let lock = desk.path("home/preci-config/preci/trusted-commands.lock");
+    let _ = fs::remove_file(&lock);
+    fs::create_dir(&lock).unwrap();
+
+    let mut cmd = preci_testkit::preci_command();
+    desk.env(&mut cmd);
+    cmd.args(["approve", "policy"]);
+    let out = cmd
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+
+    let shown = desk.agent(&["approve", "policy"]);
+    assert!(shown.contains("said no"), "{shown}");
+    assert!(!shown.contains("--code"), "{shown}");
+}
+
 // ---- what a yes is for -----------------------------------------------------------------------
 
 #[test]

@@ -19,6 +19,9 @@
   `guard: warn` the warning was gone. A run on `main` with deleted tests that were not committed was passed the same way.
 - Fixed: one check whose tests preci can't count, here or on the base branch, turned off the comparison for all other
   checks. So did `preci run --only <check>` on the base branch. Checks that were not compared are named now.
+- Fixed: a run on the base branch that left tests out, such as a failed one or one in a sparse checkout, hid lost tests. The
+  highest number of tests among the saved runs of that commit counts now, and the message names the run. preci keeps that
+  run when it deletes old ones.
 - When fewer tests come from a cached check, the message names `preci run --fresh`, which counts them again.
 - Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
   in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
@@ -84,6 +87,10 @@ One program for Linux, macOS and Windows, on x86-64 and ARM64. You need git 2.30
 - `preci setup --agent` lets your agent install preci and answers in JSON.
 - In Claude Code 2.1.246 or newer you approve new commands and guard findings in the session. Everywhere else you use
   `preci approve` in a terminal. An agent can't answer for you.
+- If you don't want to be asked about check commands, run `preci approve agents on` once. Agents then approve them with a
+  reason, tell you, and `preci approve undo` takes it back. It is off until you type the code. Guard findings, new
+  addresses, orgs, evals, build hosts, names in `pass_env` and what you said no to stay with you. A no also ends what
+  an agent had approved of it.
 
 ### Parts and commands for more
 

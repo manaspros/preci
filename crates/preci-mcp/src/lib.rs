@@ -89,6 +89,20 @@ pub trait Backend {
     ) -> Result<String, String> {
         Err("preci: nothing here can wait for a person.".into())
     }
+    /// Whether the `preci_approve_commands` tool is offered: only where a person let agents approve
+    /// check commands.
+    fn offers_agent_approval(&self) -> bool {
+        false
+    }
+    /// Show the commands that an agent may approve, or with `code` and `reason` approve them.
+    fn approve_commands(
+        &self,
+        _code: Option<&str>,
+        _reason: Option<&str>,
+        _person: &dyn Person,
+    ) -> Result<String, String> {
+        Err("preci: agents may not approve here.".into())
+    }
     /// Whether the `preci_ci` tool is offered: only with the part `ci` on.
     fn offers_ci(&self) -> bool {
         false
@@ -325,7 +339,10 @@ fn dispatch(
             Ok(initialize(params))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools::list(backend.offers_ci())})),
+        "tools/list" => {
+            let (ci, approval) = (backend.offers_ci(), backend.offers_agent_approval());
+            Ok(json!({"tools": tools::list(ci, approval)}))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
                 (

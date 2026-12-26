@@ -181,44 +181,51 @@ impl Snapshot {
         self.dirty.is_empty()
     }
 
-    /// The files of the commit that are not as it has them, also when git was told not to look at them.
-    pub fn edited(&self, repo: &Repo) -> Result<Vec<String>> {
-        let mut edited: Vec<String> = self
-            .dirty
-            .keys()
-            .filter(|path| self.blobs.contains_key(*path))
-            .cloned()
-            .collect();
+    /// Whether a file of the commit is not as it has it, also when git was told not to look at it.
+    /// `apart` are files that don't count. `ask`: whether git may be asked about line ends. Without
+    /// that the answer can be yes when only those differ.
+    pub fn is_edited(&self, repo: &Repo, apart: impl Fn(&str) -> bool, ask: bool) -> Result<bool> {
+        let counts = |path: &&String| self.blobs.contains_key(*path) && !apart(path);
+        let edited: Vec<(&String, &String)> =
+            self.dirty.iter().filter(|(path, _)| counts(path)).collect();
         // Without a sparse checkout a person marked the file, and then deleted it.
         let gone = |(path, state): &(&String, &String)| {
             *state == "hidden absent" && !self.dirty.contains_key(*path)
         };
-        let gone: Vec<String> = self
-            .unlisted
-            .iter()
-            .filter(gone)
-            .map(|(p, _)| p.clone())
-            .collect();
-        if !gone.is_empty() && repo.setting("core.sparseCheckout")?.as_deref() != Some("true") {
-            edited.extend(gone);
+        if self.unlisted.iter().any(|file| gone(&file))
+            && repo.setting("core.sparseCheckout")?.as_deref() != Some("true")
+        {
+            return Ok(true);
+        }
+        if edited.is_empty() {
+            return Ok(false);
         }
         // git also names a file whose line ends it would write in another way, and nobody can commit
-        // that away.
-        let as_committed = |path: &String| {
-            let id = self.blobs.get(path).and_then(|b| b.strip_prefix("100"));
-            let id = id.and_then(|b| b.split_once(' ')).map(|(_, id)| id);
-            id.is_some_and(|id| {
-                repo.blob_id(path)
-                    .is_ok_and(|now| now.as_deref() == Some(id))
-            })
+        // that away. Only the bytes tell, and only for a file that is one here and in the commit.
+        let id_of = |(path, state): &(&String, &String)| {
+            let is_file = state.starts_with("100") && !state.contains(" unreadable");
+            let id = self
+                .blobs
+                .get(*path)?
+                .strip_prefix("100")?
+                .split_once(' ')?;
+            is_file.then_some(id.1)
         };
-        edited.retain(|path| !as_committed(path));
-        Ok(edited)
+        let Some(ids) = edited.iter().map(id_of).collect::<Option<Vec<&str>>>() else {
+            return Ok(true);
+        };
+        if !ask {
+            return Ok(true);
+        }
+        let paths: Vec<&str> = edited.iter().map(|(path, _)| path.as_str()).collect();
+        Ok(repo.blob_ids(&paths)? != ids)
     }
 
-    /// Whether there are files that the commit doesn't have, also staged ones.
-    pub fn has_new_files(&self) -> bool {
-        self.dirty.keys().any(|path| !self.blobs.contains_key(path))
+    /// Whether there are files that the commit doesn't have, also staged ones. `apart`: see
+    /// [`Snapshot::is_edited`].
+    pub fn has_new_files(&self, apart: impl Fn(&str) -> bool) -> bool {
+        let is_new = |path: &String| !self.blobs.contains_key(path) && !apart(path);
+        self.dirty.keys().any(is_new)
     }
 
     /// See [`input_hash`].
