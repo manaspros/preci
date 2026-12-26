@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use preci_testkit::{FixtureRepo, fake_tool_path, fixture, preci_exe};
+use preci_testkit::{FixtureRepo, fake_tool_path, fixture};
 
 const HANG: Duration = Duration::from_secs(120);
 /// How long what a stopped check started may take to be gone. Far less than it sleeps, or it would
@@ -24,7 +24,7 @@ fn repo_with(away: &str, pids: &Path) -> FixtureRepo {
     );
     fx.write(".preci.yml", &config);
     for args in [&["add", "-A"][..], &["commit", "-q", "-m", "checks"]] {
-        let mut git = Command::new("git");
+        let mut git = preci_testkit::sandboxed("git");
         let done = git.args(args).current_dir(fx.dir.path()).status();
         assert!(done.unwrap().success());
     }
@@ -68,7 +68,7 @@ fn ended_by(signal: &str) {
         let extra = tempfile::tempdir().unwrap();
         let file = extra.path().join("pids");
         let fx = repo_with(away, &file);
-        let mut cmd = Command::new(preci_exe());
+        let mut cmd = preci_testkit::preci_command();
         cmd.arg("run")
             .current_dir(fx.dir.path())
             .env("PRECI_HOME", extra.path().join("home"))

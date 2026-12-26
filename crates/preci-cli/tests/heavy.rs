@@ -167,7 +167,9 @@ fn init_names_likely_heavy_checks_and_leaves_them_here_without_a_person() {
     assert!(out.status.success(), "{text}");
     assert!(text.contains("Likely heavy on this computer:"), "{text}");
     assert!(
-        text.contains("builds a Rust workspace in release mode; a workflow of this repo runs it too"),
+        text.contains(
+            "builds a Rust workspace in release mode; a workflow of this repo runs it too"
+        ),
         "{text}"
     );
     assert!(text.contains("ask the user first"), "{text}");
