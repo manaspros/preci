@@ -41,7 +41,9 @@ struct Heavy {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Told {
-    ms: u64,
+    /// The lowest and the highest usual time that it was said for.
+    low: u64,
+    high: u64,
     keep: bool,
 }
 
@@ -65,6 +67,14 @@ fn ran_here(c: &CheckResult) -> bool {
 }
 
 fn median(runs: &[&CheckResult]) -> u64 {
+    // For tests of the binary: real times change with the load of the computer.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("PRECI_TEST_USUAL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return ms;
+    }
     let mut ms: Vec<u64> = runs.iter().take(IN_A_ROW).map(|c| c.duration_ms).collect();
     ms.sort_unstable();
     ms.get(ms.len() / 2).copied().unwrap_or(0)
@@ -111,9 +121,10 @@ fn weigh(runs: &[&CheckResult], long: u64) -> Option<Heavy> {
     })
 }
 
-/// Say it when it was never said, or the usual time changed by half or doubled.
+/// Say it when it was never said, or the usual time is double the highest or half the lowest time
+/// that it was said for. So a computer that is busy now and then doesn't bring it back each time.
 fn worth_saying(told: Option<&Told>, heavy: Heavy) -> bool {
-    told.is_none_or(|t| !t.keep && (heavy.ms >= t.ms.saturating_mul(2) || heavy.ms <= t.ms / 2))
+    told.is_none_or(|t| !t.keep && (heavy.ms >= t.high.saturating_mul(2) || heavy.ms <= t.low / 2))
 }
 
 fn took(ms: u64) -> String {
@@ -274,13 +285,12 @@ pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool, room: usize) ->
     if words.chars().count() > room {
         return None;
     }
-    said.insert(
-        name,
-        Told {
-            ms: heavy.ms,
-            keep: false,
-        },
-    );
+    let told = said.entry(name).or_default();
+    told.low = match told.high {
+        0 => heavy.ms,
+        _ => told.low.min(heavy.ms),
+    };
+    told.high = told.high.max(heavy.ms);
     // A line that can't be remembered would come with every run.
     write_said(repo, &said).ok()?;
     Some(words)
@@ -430,7 +440,8 @@ mod tests {
     fn it_is_said_again_only_when_the_time_changed_a_lot_and_never_after_a_no() {
         let heavy = |ms| Heavy { ms, why: Why::Slow };
         let told = Told {
-            ms: 200,
+            low: 200,
+            high: 200,
             keep: false,
         };
         assert!(worth_saying(None, heavy(200)));
@@ -439,6 +450,45 @@ mod tests {
         assert!(worth_saying(Some(&told), heavy(100)));
         let no = Told { keep: true, ..told };
         assert!(!worth_saying(Some(&no), heavy(4000)));
+        // Said for 200 and for 400: only outside of both.
+        let both = Told { high: 400, ..told };
+        for ms in [200, 300, 400, 799, 101] {
+            assert!(!worth_saying(Some(&both), heavy(ms)), "{ms}");
+        }
+        assert!(worth_saying(Some(&both), heavy(800)));
+        assert!(worth_saying(Some(&both), heavy(100)));
+    }
+
+    /// A laptop that is busy now and then: the same two times must not ask again and again.
+    #[test]
+    fn a_time_that_goes_back_and_forth_is_not_said_each_time() {
+        let (_fx, repo, _report) = heavy_repo();
+        let index = Index::open(&PreciPaths::for_repo(&repo).index_db).unwrap();
+        let mut n = 4;
+        let mut offered = |ms: u64| {
+            // Two runs, so that the usual time is this one.
+            let mut report = None;
+            for _ in 0..2 {
+                n += 1;
+                let next: RunReport = serde_json::from_value(serde_json::json!({
+                    "id": format!("r_{n:08}"), "commit": "c", "base": null,
+                    "started_at": format!("2026-12-26T00:01:{n:02}Z"), "duration_ms": 1,
+                    "checks": [run(CheckStatus::Passed, ms)], "guard": [],
+                    "compliance": "compliant", "config_hash": "h",
+                }))
+                .unwrap();
+                index.save_report(&next).unwrap();
+                report = Some(next);
+            }
+            line(&repo, &report.unwrap(), true, usize::MAX).is_some()
+        };
+        assert!(offered(180_000));
+        assert!(offered(400_000), "it doubled: worth a word");
+        for _ in 0..2 {
+            assert!(!offered(180_000), "said for this already");
+            assert!(!offered(400_000), "said for this already");
+        }
+        assert!(offered(900_000), "slower than it was ever said for");
     }
 
     /// A repo whose check `e2e` took three minutes in its last runs, and that a workflow runs.

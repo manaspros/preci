@@ -7,12 +7,16 @@ use preci_testkit::{FixtureRepo, fixture, preci_command};
 
 /// Debug builds take this for the two minutes from which a check counts as long.
 const LONG: (&str, &str) = ("PRECI_TEST_HEAVY_MS", "600");
+/// The usual time that they report, whatever the runs took: on a busy computer it would change
+/// between two runs, and a time that doubled is worth a second offer.
+const USUAL: (&str, &str) = ("PRECI_TEST_USUAL_MS", "240000");
 
 fn preci(fx: &FixtureRepo, args: &[&str]) -> Output {
     let mut cmd = preci_command();
     cmd.args(args)
         .current_dir(fx.dir.path())
-        .env(LONG.0, LONG.1);
+        .env(LONG.0, LONG.1)
+        .env(USUAL.0, USUAL.1);
     cmd.output().unwrap()
 }
 
@@ -70,6 +74,7 @@ fn a_long_check_that_hosted_ci_runs_is_offered_once() {
     assert!(out.contains("preci ci-only slow"), "{out}");
     assert!(out.contains("ask the user"), "{out}");
     let line = out.lines().find(|l| l.contains(OFFER)).unwrap();
+    assert!(line.contains("usually takes 4 min here"), "{line}");
     assert!(line.contains("preci ci-only slow --keep"), "{line}");
     let out = said(&preci(&fx, &RUN));
     assert!(!out.contains(OFFER), "{out}");
@@ -119,6 +124,7 @@ fn push(fx: &FixtureRepo) -> String {
     cmd.args(["hook", "claude", "pre-tool-use"])
         .current_dir(fx.dir.path())
         .env(LONG.0, LONG.1)
+        .env(USUAL.0, USUAL.1)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
