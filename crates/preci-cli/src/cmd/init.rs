@@ -201,18 +201,16 @@ pub fn init(args: InitArgs) -> i32 {
     0
 }
 
-/// Which of the likely heavy checks to leave to hosted CI. Ticked at the start only where a
-/// workflow runs them.
+/// Which of the likely heavy checks to leave to hosted CI. None is ticked at the start: a check
+/// runs on this computer unless the person takes it out.
 fn ask_heavy(
     likely: &[crate::heavy::Likely],
     found: &mut [DiscoveredCheck],
 ) -> Result<(), dialoguer::Error> {
     let names: Vec<&str> = likely.iter().map(|l| l.name.as_str()).collect();
-    let ticked: Vec<bool> = likely.iter().map(|l| l.hosted).collect();
     let picked = MultiSelect::with_theme(&theme::theme())
         .with_prompt(copy::HEAVY_QUESTION)
         .items(&names)
-        .defaults(&ticked)
         .report(false)
         .interact_on(&console::Term::stdout())?;
     for check in found.iter_mut() {

@@ -131,10 +131,10 @@ fn words(name: &str, heavy: Heavy, agent: bool) -> String {
     };
     match agent {
         true => format!(
-            "preci: `{name}` {what} and hosted CI runs it too. Left there, it no longer runs before a push, so ask the user first. Yes: `{command}`. No: `{command} --keep`."
+            "preci: `{name}` {what} and hosted CI runs it too. Left there, it counts as hosted minutes and no longer runs before a push, so ask the user first. Yes: `{command}`. No: `{command} --keep`."
         ),
         false => format!(
-            "preci: `{name}` {what} and hosted CI runs it too. To leave it there: `{command}`. To keep it here and not be asked again: `{command} --keep`."
+            "preci: `{name}` {what} and hosted CI runs it too. To leave it there, where it counts as hosted minutes: `{command}`. To keep it here and not be asked again: `{command} --keep`."
         ),
     }
 }
@@ -178,9 +178,18 @@ fn own_checks(repo: &Repo) -> Option<Vec<(String, CheckDef)>> {
     Some(checks.into_iter().collect())
 }
 
+/// Whether the check lacked memory or time in this run.
+fn fell_short(c: &CheckResult) -> bool {
+    let short = |of| matches!(of, Resource::Memory | Resource::Time);
+    c.not_checked().is_some_and(|s| short(s.of)) || c.resources.as_ref().is_some_and(|r| r.retried)
+}
+
 /// The line for this result, if one of its checks is heavy, runs on hosted CI too and was not
-/// said before. It counts as said from now, so call this only where the line is shown.
-pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool) -> Option<String> {
+/// said before. It counts as said from now, so call this only where the line is shown. Under a
+/// failed result the reader is to see the failure, so only a check that lacked memory or time
+/// is named there. A line longer than `room` is not said.
+pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool, room: usize) -> Option<String> {
+    let failed = report.exit_code() != 0;
     let index = Index::open(&PreciPaths::for_repo(repo).index_db).ok()?;
     let history = index.recent_reports(RUNS).ok()?;
     let mut said = read_said(repo);
@@ -189,7 +198,7 @@ pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool) -> Option<Strin
     let found = report
         .checks
         .iter()
-        .filter(|c| !c.central)
+        .filter(|c| !c.central && (!failed || fell_short(c)))
         .filter_map(|c| {
             let def = &checks.iter().find(|(n, _)| *n == c.name)?.1;
             if def.r#where != Where::Local {
@@ -208,8 +217,12 @@ pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool) -> Option<Strin
         })
         .max_by_key(|(_, heavy)| heavy.ms)?;
     let (name, heavy) = found;
+    let words = words(&name, heavy, agent);
+    if words.chars().count() > room {
+        return None;
+    }
     said.insert(
-        name.clone(),
+        name,
         Told {
             ms: heavy.ms,
             keep: false,
@@ -217,18 +230,24 @@ pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool) -> Option<Strin
     );
     // A line that can't be remembered would come with every run.
     write_said(repo, &said).ok()?;
-    Some(words(&name, heavy, agent))
+    Some(words)
 }
 
-/// `text` with the line under it.
+/// `text` with the line under it. What an agent reads stays within the digest's limit: the line
+/// gives way, not a part of the result.
 pub(crate) fn under(repo: &Repo, report: &RunReport, agent: bool, text: String) -> String {
-    match line(repo, report, agent) {
+    let gap = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    // Both ends of line count.
+    let room = match agent {
+        true => preci_digest::MAX_CHARS.saturating_sub(text.chars().count() + gap.len() + 1),
+        false => usize::MAX,
+    };
+    match line(repo, report, agent, room) {
         Some(line) => {
-            let gap = if text.is_empty() || text.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
             format!("{text}{gap}{line}\n")
         }
         None => text,
@@ -277,7 +296,7 @@ pub(crate) fn likely_text(likely: &[Likely]) -> String {
     }
     if let Some(first) = likely.iter().find(|l| l.hosted) {
         text.push_str(&format!(
-            "To leave one to hosted CI, so that it no longer runs before a push, run `{}`. If you are an agent, ask the user first.\n",
+            "To leave one to hosted CI, where it counts as hosted minutes and no longer runs before a push, run `{}`. If you are an agent, ask the user first.\n",
             preci_digest::command::ci_only(&first.name)
         ));
     }
@@ -364,6 +383,78 @@ mod tests {
         assert!(!worth_saying(Some(&no), heavy(4000)));
     }
 
+    /// A repo whose check `e2e` took three minutes in its last runs, and that a workflow runs.
+    fn heavy_repo() -> (preci_testkit::FixtureRepo, Repo, RunReport) {
+        let fx = preci_testkit::fixture("empty");
+        fx.write(
+            ".preci.yml",
+            "version: 1\nchecks:\n  e2e:\n    run: [e2e]\n",
+        );
+        fx.write(
+            ".github/workflows/ci.yml",
+            "on: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: e2e\n",
+        );
+        let repo = Repo::discover(fx.dir.path()).unwrap().unwrap();
+        let index = Index::open(&PreciPaths::for_repo(&repo).index_db).unwrap();
+        let report = |n: u32| -> RunReport {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("r_0000000{n}"), "commit": "c", "base": null,
+                "started_at": format!("2026-12-26T00:00:0{n}Z"), "duration_ms": 1,
+                "checks": [run(CheckStatus::Passed, 180_000)], "guard": [],
+                "compliance": "compliant", "config_hash": "h",
+            }))
+            .unwrap()
+        };
+        for n in 1..=4 {
+            index.save_report(&report(n)).unwrap();
+        }
+        (fx, repo, report(4))
+    }
+
+    #[test]
+    fn under_a_full_digest_the_line_gives_way_and_does_not_count_as_said() {
+        let (_fx, repo, report) = heavy_repo();
+        let max = preci_digest::MAX_CHARS;
+        let line = words(
+            "e2e",
+            Heavy {
+                ms: 180_000,
+                why: Why::Slow,
+            },
+            true,
+        );
+        // The digest, its end of line, the line and its end of line.
+        let most = max - line.chars().count() - 1;
+        let full = format!("{}\n", "x".repeat(most));
+        assert_eq!(under(&repo, &report, true, full.clone()), full);
+        assert!(read_said(&repo).is_empty(), "not shown, so not said");
+        let fits = format!("{}\n", "x".repeat(most - 1));
+        let out = under(&repo, &report, true, fits.clone());
+        assert_eq!(out, format!("{fits}{line}\n"));
+        assert_eq!(out.chars().count(), max);
+        assert!(read_said(&repo).contains_key("e2e"));
+    }
+
+    #[test]
+    fn a_person_has_no_limit() {
+        let (_fx, repo, report) = heavy_repo();
+        let long = format!("{}\n", "x".repeat(5000));
+        assert!(under(&repo, &report, false, long).contains("preci ci-only e2e"));
+    }
+
+    #[test]
+    fn under_a_failure_there_is_no_offer_unless_the_check_ran_out_of_memory() {
+        let (_fx, repo, mut report) = heavy_repo();
+        report.checks[0].status = CheckStatus::Failed;
+        assert_eq!(line(&repo, &report, true, usize::MAX), None);
+        assert!(read_said(&repo).is_empty());
+        report.checks[0].resources = Some(ResourceUse {
+            retried: true,
+            ..ResourceUse::default()
+        });
+        assert!(line(&repo, &report, true, usize::MAX).is_some());
+    }
+
     #[test]
     fn the_text_offers_only_what_hosted_ci_runs_and_says_to_ask() {
         let one = |name: &str, hosted| Likely {
@@ -390,9 +481,11 @@ mod tests {
         let agent = words("e2e", heavy, true);
         assert!(agent.contains("usually takes 6 min here"), "{agent}");
         assert!(agent.contains("ask the user first"), "{agent}");
+        assert!(agent.contains("counts as hosted minutes"), "{agent}");
         assert!(agent.ends_with("`preci ci-only e2e --keep`."), "{agent}");
         assert!(!agent.contains('\n'));
         let person = words("e2e", heavy, false);
         assert!(!person.contains("ask the user"), "{person}");
+        assert!(person.contains("counts as hosted minutes"), "{person}");
     }
 }

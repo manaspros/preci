@@ -32,7 +32,7 @@ Try these in this order:
 2. **Split it.** Two checks with their own `paths` run side by side and are reused one by one. Put the quick
    ones, such as lint and types, in checks of their own.
 3. **Leave the slowest to hosted CI** with `where: remote`. The push stays quick, and the full suite still runs
-   there.
+   there, where it counts as hosted minutes.
 4. **Don't let it stop the push.** With `mode: async` for the whole repo, the checks start in the background and
    the push goes ahead at once. You hear about a failure afterwards.
 
@@ -51,17 +51,19 @@ checks:
 
 preci knows how long each check took here. A check is heavy when it took 2 minutes or more three times in a row
 (not counting the first run), or lacked memory. If a hosted workflow runs it too, the next result that preci shows ends
-with one line that offers to leave it there:
+with one line that offers to leave it there. There it uses hosted minutes again, so preci only offers it:
 
 ```text
-preci: `e2e` usually takes 6 min here and hosted CI runs it too. To leave it there: `preci ci-only e2e`. To keep it here and not be asked again: `preci ci-only e2e --keep`.
+preci: `e2e` usually takes 6 min here and hosted CI runs it too. To leave it there, where it counts as hosted minutes: `preci ci-only e2e`. To keep it here and not be asked again: `preci ci-only e2e --keep`.
 ```
 
-It is said once, and again only when the time doubled or halved. Nothing changes without you: a check that is left to
+It is said once, and again only when the time doubled or halved. Under a failed result there is no offer unless the
+check ran out of memory or time, and an agent doesn't get it when its digest is full. Nothing changes without you: a check that is left to
 hosted CI no longer runs before a push, so an agent is told to ask you. A green push stays silent.
 
 Before the first run, `preci init` names the checks that will likely be heavy, such as tests in a browser, a Docker
-build or a release build of a Rust workspace. At a terminal it lets you tick those to leave to hosted CI.
+build or a release build of a Rust workspace. At a terminal you can tick those to leave to hosted CI, where they
+count as hosted minutes. None is ticked at the start.
 
 This offer is not for everyone: [Who preci is not for](../faq.md#who-is-preci-not-for).
 
@@ -77,6 +79,11 @@ preci cores half
 The setting is yours, for this computer, and never in the repo. `preci cores all` takes it back, and a number such as
 `preci cores 4` works too. The tools are told how many workers to start (`preci explain memory` lists how). A number of
 jobs that you or the repo set still wins.
+
+The number is read when a preci starts its first check: a run that is already going, an agent's MCP server and a
+build host keep the old one until they start again, and a build host goes by what was set on that host. Only the tools
+in `preci explain memory` are told. Webpack, Playwright, Gradle, Maven, `make`, and Jest behind a script such as
+`npm test` start as many workers as they like.
 
 Fewer cores mean a slower check. A first `cargo build -p preci-cli` took 52 seconds with 4 jobs and 60 seconds with
 2, on a GitHub Linux runner with 4 cores (one run of each). A build with many crates side by side loses more than one

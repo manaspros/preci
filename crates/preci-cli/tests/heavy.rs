@@ -43,6 +43,9 @@ fn repo(hosted: bool) -> FixtureRepo {
             ),
         );
     }
+    // An edited workflow that isn't committed would hold the run.
+    git(fx.dir.path(), &["add", "-A"]);
+    git(fx.dir.path(), &["commit", "-q", "-m", "checks"]);
     fx
 }
 
@@ -97,7 +100,6 @@ fn a_no_ends_the_offer_and_changes_no_check() {
     assert!(!out.contains(OFFER), "{out}");
 }
 
-#[cfg(debug_assertions)]
 fn git(dir: &std::path::Path, args: &[&str]) {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
@@ -132,8 +134,6 @@ fn push(fx: &FixtureRepo) -> String {
 fn a_green_push_stays_silent_and_the_next_run_still_offers() {
     let fx = repo(true);
     let git = |args: &[&str]| git(fx.dir.path(), args);
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "checks"]);
     let remote = tempfile::tempdir().unwrap();
     self::git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
     git(&["remote", "add", "origin", &remote.path().to_string_lossy()]);
