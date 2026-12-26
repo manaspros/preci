@@ -672,7 +672,21 @@ fn a_no_binds(refused: &Command, asked: &Command) -> bool {
         let all = c.run.iter().flat_map(|w| w.split_whitespace());
         all.filter(|w| *w != "--").map(String::from).collect()
     };
-    refused == asked || (words(refused) == words(asked) && refused.cwd == asked.cwd)
+    // By the text, as `web/`, `./web` and `Web` for `web`: the folder need not exist here.
+    let folder = |c: &Command| -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for part in c.cwd.as_deref().unwrap_or_default().split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." if parts.last().is_some_and(|last| last != "..") => {
+                    parts.pop();
+                }
+                _ => parts.push(part.to_lowercase()),
+            }
+        }
+        parts
+    };
+    refused == asked || (words(refused) == words(asked) && folder(refused) == folder(asked))
 }
 
 /// Whether one of `asked` from `shared` is bound by a no to `refused`. What a person approved is
@@ -1287,6 +1301,24 @@ mod tests {
             shown.contains("eval") && shown.contains("tokens"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_no_binds_the_same_folder_however_it_is_written() {
+        let at = |cwd: Option<&str>| {
+            let mut command = commands("checks: { a: { run: [x, y] } }").remove(0);
+            command.cwd = cwd.map(String::from);
+            command
+        };
+        for same in [Some("."), Some("./"), Some(""), Some("web/..")] {
+            assert!(a_no_binds(&at(None), &at(same)), "{same:?}");
+        }
+        for same in ["web/", "./web", "web/.", ".\\web", "Web", "a/../web"] {
+            assert!(a_no_binds(&at(Some("web")), &at(Some(same))), "{same}");
+        }
+        for other in [None, Some("web2"), Some("web/a"), Some("../web")] {
+            assert!(!a_no_binds(&at(Some("web")), &at(other)), "{other:?}");
+        }
     }
 
     #[test]

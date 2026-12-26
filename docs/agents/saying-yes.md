@@ -107,8 +107,9 @@ setting is on:
   found in your checkout when it first ran in the repo count as approved, although it did not ask you
 - what you said no to when preci asked you in Claude Code, until you say yes to it. This also undoes what an agent
   approved of it before, or while you were asked. It holds for the same words in the same folder, also with another
-  variable or an added `--`. Commands that you approved before are not part of it. Leaving preci's question in a
-  terminal is not such a no. A no counts in the repo where you said it, also with `--all-repos`
+  variable or an added `--`. Commands that you approved before are not part of it, and neither are those that
+  preci found in your checkout when it first ran in the repo, also when that was after your no. Leaving preci's question
+  in a terminal is not such a no. A no counts in the repo where you said it, also with `--all-repos`
 - trusting a server on a [build host](../build-hosts.md), and [what runs on GitHub](../reference/cli.md#preci-hosted)
 
 ## What this doesn't stop
