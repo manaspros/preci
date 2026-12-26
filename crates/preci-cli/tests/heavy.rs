@@ -101,7 +101,7 @@ fn a_no_ends_the_offer_and_changes_no_check() {
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = preci_testkit::sandboxed("git");
     cmd.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
     let out = cmd.args(args).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", said(&out));
@@ -167,7 +167,7 @@ fn init_names_likely_heavy_checks_and_leaves_them_here_without_a_person() {
     assert!(out.status.success(), "{text}");
     assert!(text.contains("Likely heavy on this computer:"), "{text}");
     assert!(
-        text.contains("builds a Rust workspace in release mode; hosted CI runs it too"),
+        text.contains("builds a Rust workspace in release mode; a workflow of this repo runs it too"),
         "{text}"
     );
     assert!(text.contains("ask the user first"), "{text}");

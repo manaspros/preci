@@ -50,7 +50,13 @@ fn commands(script: &str) -> Option<Vec<&str>> {
                 || part.matches('"').count() % 2 == 1
                 || part.matches('\'').count() % 2 == 1;
             let first = part.split_whitespace().next()?;
-            if odd || first.starts_with(['{', '!']) || FLOW.split_whitespace().any(|w| w == first) {
+            // It can put another tool in the place of the one that the check means.
+            let path = first == "export" && part.contains("PATH");
+            if odd
+                || path
+                || first.starts_with(['{', '!'])
+                || FLOW.split_whitespace().any(|w| w == first)
+            {
                 return None;
             }
             out.push(part);
@@ -112,9 +118,10 @@ fn starts_on_every_change(on: &Value, main: &str) -> bool {
                     none || filter.as_mapping().is_some_and(|f| {
                         only(f, "branches")
                             && filter["branches"].as_sequence().is_some_and(|all| {
-                                all.iter()
-                                    .filter_map(Value::as_str)
-                                    .any(|b| b == main || b == "**")
+                                let all: Vec<&str> = all.iter().filter_map(Value::as_str).collect();
+                                // A `!` takes branches out again, maybe this one.
+                                !all.iter().any(|b| b.starts_with('!'))
+                                    && all.iter().any(|b| *b == main || *b == "**")
                             })
                     })
                 }
@@ -145,6 +152,27 @@ fn runners(job: &Value) -> Option<Vec<&str>> {
     (!all.is_empty() && all.iter().all(|n| known(n))).then_some(all)
 }
 
+/// Whether the next run of the workflow, also of another branch, can cancel this one.
+fn can_be_cancelled(concurrency: &Value) -> bool {
+    let group = concurrency["group"].as_str();
+    group.is_some_and(|g| !g.contains("${{"))
+        && !absent_or_false(concurrency.get("cancel-in-progress"))
+}
+
+/// Whether a step of the job brings in other code than the change, or another environment.
+fn job_changes_what_is_tested(job: &Value) -> bool {
+    let steps = job["steps"].as_sequence().into_iter().flatten();
+    steps.into_iter().any(|step| {
+        let uses = step["uses"].as_str().unwrap_or_default().to_lowercase();
+        let other_code = uses.starts_with("actions/checkout@")
+            && ["repository", "ref", "path"]
+                .iter()
+                .any(|key| step["with"].get(key).is_some());
+        let script = step["run"].as_str().unwrap_or_default();
+        other_code || script.contains("GITHUB_ENV")
+    })
+}
+
 /// Whether the job `id` surely runs, and fails the workflow when it fails.
 fn job_surely_runs(jobs: &Value, id: &str, seen: &mut BTreeSet<String>) -> bool {
     let job = &jobs[id];
@@ -158,9 +186,11 @@ fn job_surely_runs(jobs: &Value, id: &str, seen: &mut BTreeSet<String>) -> bool 
          timeout-minutes outputs concurrency continue-on-error",
     ) && absent_or_false(map.get("continue-on-error"))
         && !strategy.contains("${{")
-        && !job["strategy"]["matrix"]
-            .as_mapping()
-            .is_some_and(|m| m.contains_key("exclude"))
+        && !job["strategy"]["matrix"].as_mapping().is_some_and(|m| {
+            let empty = |v: &Value| v.as_sequence().is_some_and(Vec::is_empty);
+            m.contains_key("exclude") || m.values().any(empty)
+        })
+        && !can_be_cancelled(&job["concurrency"])
         && runners(job).is_some();
     let needs = match &job["needs"] {
         Value::Null => vec![],
@@ -199,7 +229,8 @@ fn step_surely_runs<'a>(workflow: &'a Value, job: &'a Value, step: &'a Value) ->
             return None;
         }
     }
-    Some(set("working-directory").unwrap_or_default())
+    let dir = set("working-directory").unwrap_or_default();
+    (!dir.contains("..")).then_some(dir)
 }
 
 /// The workflows of the repo, by file name.
@@ -218,8 +249,87 @@ fn workflow_files(root: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether a workflow of the repo in `root` surely runs the command `run` in `cwd` on each change,
-/// or has the step that the check stands in for (`replaces`). `main`: the default branch.
+/// A workflow that runs on every change, and what `preci hosted` reads in it.
+struct Sure {
+    file: String,
+    workflow: Value,
+    read: Option<workflows::skip::HostedFile>,
+}
+
+impl Sure {
+    /// The jobs that surely run and test the change.
+    fn jobs(&self) -> impl Iterator<Item = (&str, &Value)> {
+        let jobs = self.workflow["jobs"].as_mapping();
+        jobs.into_iter()
+            .flat_map(Mapping::keys)
+            .filter_map(Value::as_str)
+            .map(|id| (id, &self.workflow["jobs"][id]))
+            .filter(|(id, job)| {
+                job_surely_runs(&self.workflow["jobs"], id, &mut BTreeSet::new())
+                    && !job_changes_what_is_tested(job)
+            })
+    }
+
+    /// Whether the step that `claim` is about is still there and surely runs.
+    fn holds(&self, claim: &str) -> bool {
+        self.jobs().any(|(id, job)| {
+            let says = claim.strip_prefix(&format!("{}/{id}: ", self.file));
+            let at = says.and_then(|says| self.read.as_ref()?.step_of(id, says));
+            let step = at.and_then(|at| job["steps"].as_sequence()?.get(at));
+            step.is_some_and(|step| {
+                step_surely_runs(&self.workflow, job, step).is_some()
+                    && step["run"].as_str().is_none_or(|r| commands(r).is_some())
+            })
+        })
+    }
+
+    /// Whether a step of it runs `wanted` in the folder `cwd`.
+    fn runs(&self, root: &Path, wanted: &str, cwd: &str) -> bool {
+        self.jobs().any(|(_, job)| {
+            let steps = job["steps"].as_sequence();
+            steps.into_iter().flatten().any(|step| {
+                let Some(dir) = step_surely_runs(&self.workflow, job, step) else {
+                    return false;
+                };
+                let Some(script) = step["run"].as_str().filter(|_| folder(dir) == cwd) else {
+                    return false;
+                };
+                commands(script).is_some_and(|all| {
+                    // A check of several lines is the whole script.
+                    plain(script) == wanted
+                        || all
+                            .iter()
+                            .any(|one| leads_to(root, cwd, one, wanted, MOST_SCRIPTS))
+                })
+            })
+        })
+    }
+}
+
+fn sure_workflows(root: &Path, main: &str) -> Vec<Sure> {
+    let files = workflow_files(root).into_iter();
+    files
+        .filter_map(|(file, text)| {
+            let workflow = serde_norway::from_str::<Value>(&text).ok()?;
+            let known = only(
+                workflow.as_mapping()?,
+                "name run-name on permissions env defaults jobs concurrency",
+            );
+            let sure = known
+                && starts_on_every_change(&workflow["on"], main)
+                && !can_be_cancelled(&workflow["concurrency"]);
+            sure.then(|| Sure {
+                read: workflows::skip::read(root, &file, &text).ok(),
+                file,
+                workflow,
+            })
+        })
+        .collect()
+}
+
+/// Whether a workflow of the repo in `root` surely runs the command `run` in `cwd` on each change.
+/// For a check that stands in for steps (`replaces`), each of them has to be there and surely run.
+/// `main`: the default branch.
 pub fn hosted_runs(
     root: &Path,
     run: &[String],
@@ -227,69 +337,16 @@ pub fn hosted_runs(
     replaces: &[String],
     main: &str,
 ) -> bool {
+    let sure = sure_workflows(root, main);
+    if !replaces.is_empty() {
+        return replaces
+            .iter()
+            .all(|claim| sure.iter().any(|w| w.holds(claim)));
+    }
     let wanted = plain(&run.join(" "));
     let cwd = cwd.map(|d| d.to_string_lossy().replace('\\', "/"));
     let cwd = folder(cwd.as_deref().unwrap_or_default());
-    workflow_files(root).iter().any(|(file, text)| {
-        let Ok(workflow) = serde_norway::from_str::<Value>(text) else {
-            return false;
-        };
-        let known = workflow.as_mapping().is_some_and(|map| {
-            only(
-                map,
-                "name run-name on permissions env defaults jobs concurrency",
-            )
-        });
-        if !known || !starts_on_every_change(&workflow["on"], main) {
-            return false;
-        }
-        let Some(jobs) = workflow["jobs"].as_mapping() else {
-            return false;
-        };
-        // What `preci hosted` reads says which step a claim is about.
-        let mine = format!("{file}/");
-        let claims = replaces.iter().any(|c| c.starts_with(&mine));
-        let claimed = claims
-            .then(|| workflows::skip::read(root, file, text).ok())
-            .flatten();
-        jobs.keys().filter_map(Value::as_str).any(|id| {
-            if !job_surely_runs(&workflow["jobs"], id, &mut BTreeSet::new()) {
-                return false;
-            }
-            let job = &workflow["jobs"][id];
-            let Some(steps) = job["steps"].as_sequence() else {
-                return false;
-            };
-            let prefix = format!("{file}/{id}: ");
-            let stands_in = claimed.as_ref().is_some_and(|read| {
-                replaces.iter().any(|claim| {
-                    let says = claim.strip_prefix(&prefix);
-                    let at = says.and_then(|says| read.step_of(id, says));
-                    let step = at.and_then(|at| steps.get(at));
-                    step.is_some_and(|step| {
-                        step_surely_runs(&workflow, job, step).is_some()
-                            && step["run"].as_str().is_none_or(|r| commands(r).is_some())
-                    })
-                })
-            });
-            stands_in
-                || steps.iter().any(|step| {
-                    let Some(dir) = step_surely_runs(&workflow, job, step) else {
-                        return false;
-                    };
-                    let Some(script) = step["run"].as_str().filter(|_| folder(dir) == cwd) else {
-                        return false;
-                    };
-                    commands(script).is_some_and(|all| {
-                        // A check of several lines is the whole script.
-                        plain(script) == wanted
-                            || all
-                                .iter()
-                                .any(|one| leads_to(root, cwd, one, &wanted, MOST_SCRIPTS))
-                    })
-                })
-        })
-    })
+    sure.iter().any(|w| w.runs(root, &wanted, cwd))
 }
 
 /// Why this check will likely be heavy here, if something in the repo says so.
@@ -408,6 +465,23 @@ mod tests {
             ("environment", ci("push", "    environment: prod\n", STEP)),
             ("unknown runner", "on: push\njobs:\n  t:\n    runs-on: self-hosted\n    steps:\n      - run: cargo test\n".to_string()),
             ("needs what is not there", ci("push", "    needs: gone\n", STEP)),
+            // Legs that nobody can count.
+            ("matrix exclude", ci("push", "    strategy:\n      matrix:\n        n: [1]\n        exclude: [{ n: 1 }]\n", STEP)),
+            ("matrix include with its runner", "on: push\njobs:\n  t:\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        include: [{ os: self-hosted }]\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: cargo test\n".to_string()),
+            ("matrix of an expression", ci("push", "    strategy:\n      matrix: ${{ fromJSON(needs.a.outputs.m) }}\n", STEP)),
+            ("empty matrix", ci("push", "    strategy:\n      matrix:\n        n: []\n", STEP)),
+            // S2
+            ("all but main", ci("\n  pull_request:\n    branches: ['**', '!main']", "", STEP)),
+            ("main but not main", ci("\n  pull_request:\n    branches: [main, '!main']", "", STEP)),
+            ("another repo", ci("push", "", &format!("      - uses: actions/checkout@v4\n        with:\n          repository: a/b\n{STEP}"))),
+            ("another ref", ci("push", "", &format!("      - uses: actions/checkout@v4\n        with:\n          ref: v1\n{STEP}"))),
+            ("another folder", ci("push", "", &format!("      - uses: Actions/Checkout@v4\n        with:\n          path: x\n{STEP}"))),
+            // Cancelled by the next push.
+            ("one group for all", format!("concurrency:\n  group: ci\n  cancel-in-progress: true\n{}", ci("push", "", STEP))),
+            ("one group for all jobs", ci("push", "    concurrency:\n      group: ci\n      cancel-in-progress: true\n", STEP)),
+            ("another tool on the path", ci("push", "", &block(&["export PATH=$PWD/bin", "cargo test"]))),
+            ("another environment", ci("push", "", &format!("      - run: echo \"A=1\" >> $GITHUB_ENV\n{STEP}"))),
+            ("a folder above", ci("push", "", &step("        working-directory: ../web\n"))),
         ];
         for (why, yml) in &no {
             assert!(!runs(&[(WF, yml)], "cargo test"), "{why}:\n{yml}");
@@ -421,6 +495,8 @@ mod tests {
             ("plain lines", ci("push", "", &block(&["# all of them", "cargo build", "cargo test"]))),
             ("chain at the end", ci("push", "", "      - run: cargo build && cargo test\n")),
             ("bash", ci("push", "", &step("        shell: bash\n"))),
+            ("plain checkout", ci("push", "", &format!("      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n{STEP}"))),
+            ("a group for each branch", format!("concurrency:\n  group: ci-${{{{ github.ref }}}}\n  cancel-in-progress: true\n{}", ci("push", "", STEP))),
             ("matrix of runners", "on: push\njobs:\n  t:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, windows-latest]\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: cargo test\n".to_string()),
         ];
         for (why, yml) in &yes {
@@ -517,6 +593,34 @@ mod tests {
             ),
         ] {
             assert!(!says(&yml, &claim), "{why}");
+        }
+    }
+
+    #[test]
+    fn every_claim_needs_a_step_that_surely_runs() {
+        let two = |u: &str| {
+            format!(
+                "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make all\n  u:\n    runs-on: ubuntu-latest\n{u}"
+            )
+        };
+        let good = two("    steps:\n      - run: make more\n");
+        let dir = repo(&[(WF, &good)]);
+        let file = workflows::skip::read(dir.path(), "ci.yml", &good).unwrap();
+        let claims = [
+            format!("ci.yml/t: {}", file.says("t")[0]),
+            format!("ci.yml/u: {}", file.says("u")[0]),
+        ];
+        let says = |yml: &str| {
+            let dir = repo(&[(WF, yml)]);
+            // The command itself is there too: a broken claim is still a no.
+            hosted_runs(dir.path(), &argv("make all"), None, &claims, "main")
+        };
+        assert!(says(&good));
+        for (why, u) in [
+            ("off", "    if: false\n    steps:\n      - run: make more\n"),
+            ("changed", "    steps:\n      - run: echo nothing\n"),
+        ] {
+            assert!(!says(&two(u)), "{why}");
         }
     }
 

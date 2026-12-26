@@ -56,11 +56,13 @@ with one line that offers to leave it there. There it uses hosted minutes again,
 preci says that a workflow runs a check only where that is sure. Every push, or every pull request into the default
 branch, has to start it, with no `paths` or `types` filter. No job or step on the way may have `if:` or
 `continue-on-error`, and the command has to be on a line of its own (`cd`, `||` and the like make it unsure). With
-`replaces`, the claimed step has to be there still.
+`replaces`, every claimed step has to be there still. preci reads only the files of the repo: it can't see that a
+workflow is turned off on GitHub, that Actions is off for the repo or its billing, or that you work in a fork. Look at
+the runs on GitHub before you leave a check to them.
 
 
 ```text
-preci: `e2e` usually takes 6 min here and hosted CI runs it too. To leave it there, where it counts as hosted minutes: `preci ci-only e2e`. To keep it here and not be asked again: `preci ci-only e2e --keep`.
+preci: `e2e` usually takes 6 min here and a workflow of this repo runs it too. To leave it to hosted CI, where it counts as hosted minutes: `preci ci-only e2e`. To keep it here and not be asked again: `preci ci-only e2e --keep`.
 ```
 
 It is said once, and again only when the time doubled or halved. Under a failed result there is no offer unless the
@@ -86,7 +88,7 @@ The setting is yours, for this computer, and never in the repo. `preci cores all
 `preci cores 4` works too. preci asks the tools of all running checks for at most that many workers together (`preci
 explain memory` lists how). A check that finds too few cores free waits for its turn, also behind a check of another
 repo, and never gets fewer than two where the limit has two. One check always runs, and two commands in one pipeline
-don't wait for each other. A number of jobs that you or the repo set still wins.
+don't wait for each other. A command after `preci --` that may be a server counts with at most half of the limit. A number of jobs that you or the repo set still wins.
 
 The number is read when a preci starts its first check: a run that is already going, an agent's MCP server and a
 build host keep the old one until they start again, and a build host goes by what was set on that host. Only the tools

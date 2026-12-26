@@ -492,6 +492,66 @@ mod tests {
         }
     }
 
+    /// A wait for a core doesn't end like one for memory: only a command that may be a server
+    /// could hold its cores for ever.
+    #[tokio::test]
+    async fn a_wait_for_a_core_ends_by_time_only_behind_what_may_be_a_server() {
+        let gib = 1u64 << 30;
+        let machine = Machine {
+            total: 64 * gib,
+            available: 32 * gib,
+            room: 32 * gib,
+            cores: 22,
+            own_limit: false,
+        };
+        let def = preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [x]\n")
+            .unwrap()
+            .checks["x"]
+            .clone();
+        for server_like in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let turn = |run: &str, typed: Option<Typed>| {
+                let mut governor =
+                    Governor::limited(Some(machine), Some(folder.path().to_path_buf()), Some(4));
+                Arc::get_mut(&mut governor).unwrap().wait_limit = Duration::from_millis(200);
+                let by = Governed {
+                    governor,
+                    run: run.into(),
+                    place: run.into(),
+                    scope: run.into(),
+                };
+                Turn::join(&by, "t", &def, folder.path(), typed, |_| None)
+            };
+            let typed = server_like.then(|| Typed {
+                ends: crate::budget::Ends::Unsure,
+                ..Typed::default()
+            });
+            // What may be a server takes the whole limit, and counts with half of it. Two plain
+            // checks hold two cores each.
+            let mut running = vec![turn("r_1", typed)];
+            if !server_like {
+                running.push(turn("r_2", None));
+            }
+            for t in &mut running {
+                assert!(t.wait(&def, folder.path(), |_| None, |_| {}).await.is_ok());
+            }
+            if server_like {
+                // Half is left, so one more starts at once.
+                let mut next = turn("r_2", None);
+                let share = next.wait(&def, folder.path(), |_| None, |_| {}).await;
+                assert_eq!(share.ok().unwrap().workers, 2);
+                running.push(next);
+            }
+            let mut last = turn("r_3", None);
+            let wait = last.wait(&def, folder.path(), |_| None, |_| {});
+            let got = tokio::time::timeout(Duration::from_secs(3), wait).await;
+            match server_like {
+                false => assert!(got.is_err(), "the cores come free when a check ends"),
+                true => assert_eq!(got.expect("it goes on").ok().unwrap().workers, 1),
+            }
+        }
+    }
+
     /// Two that start together under one limit get a part of it each.
     #[tokio::test]
     async fn checks_that_start_together_divide_the_limit_on_cores() {

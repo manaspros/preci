@@ -132,10 +132,10 @@ fn words(name: &str, heavy: Heavy, agent: bool) -> String {
     };
     match agent {
         true => format!(
-            "preci: `{name}` {what} and hosted CI runs it too. Left there, it counts as hosted minutes and no longer runs before a push, so ask the user first. Yes: `{command}`. No: `{command} --keep`."
+            "preci: `{name}` {what} and a workflow of this repo runs it too. Left to hosted CI, it counts as hosted minutes and no longer runs before a push, so ask the user first. Yes: `{command}`. No: `{command} --keep`."
         ),
         false => format!(
-            "preci: `{name}` {what} and hosted CI runs it too. To leave it there, where it counts as hosted minutes: `{command}`. To keep it here and not be asked again: `{command} --keep`."
+            "preci: `{name}` {what} and a workflow of this repo runs it too. To leave it to hosted CI, where it counts as hosted minutes: `{command}`. To keep it here and not be asked again: `{command} --keep`."
         ),
     }
 }
@@ -347,7 +347,7 @@ pub(crate) fn likely_text(likely: &[Likely]) -> String {
     let mut text = String::from("Likely heavy on this computer:\n");
     for l in likely {
         let there = match l.hosted {
-            true => "hosted CI runs it too",
+            true => "a workflow of this repo runs it too",
             false => "no hosted workflow runs it, so left to hosted CI it would not run at all",
         };
         text.push_str(&format!("  {}: {}; {there}\n", l.name, l.why));
@@ -558,7 +558,7 @@ mod tests {
     fn without_a_preci_yml_only_checks_that_ci_only_can_change_are_named() {
         let (fx, repo, _report) = heavy_repo();
         let git = |args: &[&str]| {
-            let done = std::process::Command::new("git")
+            let done = preci_testkit::sandboxed("git")
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(args)
                 .current_dir(fx.dir.path())

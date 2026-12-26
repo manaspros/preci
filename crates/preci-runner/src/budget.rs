@@ -183,19 +183,32 @@ pub struct Waiting {
     pub unsure: Vec<String>,
 }
 
+/// The cores of a limit that what may be a server holds among `running`: half of it at most, so
+/// that it never keeps every check waiting. One that turns out to be a server holds none.
+fn maybe_servers(running: &[&Claim], machine: &Machine) -> usize {
+    let unsure = running.iter().filter(|c| c.ends() == Ends::Unsure);
+    let held: usize = unsure.map(|c| c.workers).sum();
+    held.min(machine.cores / 2)
+}
+
 /// The cores that `running` leaves free for `me`, where the person limits them. Else all.
 fn free_cores(me: &Claim, running: &[&Claim], machine: &Machine) -> usize {
     if !me.limited {
         return usize::MAX;
     }
-    let taken: usize = running.iter().map(|c| c.workers).sum();
+    let ends = running.iter().filter(|c| c.ends() != Ends::Unsure);
+    let taken: usize = ends.map(|c| c.workers).sum();
+    let taken = taken.saturating_add(maybe_servers(running, machine));
     machine.cores.max(1).saturating_sub(taken)
 }
 
 /// Whether too few cores are free to start `me` beside `running`: fewer than two, where there are
-/// two.
+/// two that what may be a server doesn't hold.
 fn no_core_left(me: &Claim, running: &[&Claim], machine: &Machine) -> bool {
-    let least = machine.cores.min(me.most_workers).clamp(1, 2);
+    let left = machine
+        .cores
+        .saturating_sub(maybe_servers(running, machine));
+    let least = left.min(me.most_workers).clamp(1, 2);
     !running.is_empty() && free_cores(me, running, machine) < least
 }
 
@@ -844,6 +857,46 @@ mod tests {
         assert!(starts(&me, &[server, me.clone()], &on(4), 5));
         let me = limited(1, "a");
         assert!(starts(&me, std::slice::from_ref(&me), &on(1), 5));
+    }
+
+    #[test]
+    fn a_check_never_gets_more_workers_than_are_free() {
+        let me = limited(2, "b");
+        let all = [holding(limited(1, "a"), 3), me.clone()];
+        // Its share of the two would be three.
+        assert!(matches!(
+            decide(&me, &all, &on(5), 5),
+            Answer::Start { workers: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn what_may_be_a_server_holds_at_most_half_of_the_limit() {
+        let maybe = |workers| holding(typed(limited(1, "a"), None, None, 1), workers);
+        for (cores, held, free) in [(2, 2, 1), (4, 4, 2), (5, 5, 3), (1, 1, 1)] {
+            let me = limited(2, "b");
+            let answer = decide(&me, &[maybe(held), me.clone()], &on(cores), 5);
+            let Answer::Start { workers, .. } = answer else {
+                panic!("{cores}: {answer:?}")
+            };
+            assert!((1..=free.max(1)).contains(&workers), "{cores}: {workers}");
+        }
+        // Two of them together hold no more than one.
+        let me = limited(3, "c");
+        let mut other = maybe(2);
+        other.owner = "d".into();
+        assert!(starts(&me, &[maybe(2), other, me.clone()], &on(2), 5));
+    }
+
+    #[test]
+    fn a_check_that_goes_ahead_after_waiting_holds_one_worker() {
+        let folder = tempfile::tempdir().unwrap();
+        let budget = Arc::new(Budget::open(Some(folder.path())));
+        let slot = budget.join(limited(1, "a"));
+        slot.insist(1);
+        let claims = look(folder.path());
+        assert_eq!(claims.len(), 1);
+        assert_eq!((claims[0].running, claims[0].workers), (true, 1));
     }
 
     #[test]
