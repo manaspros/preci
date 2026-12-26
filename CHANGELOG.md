@@ -37,6 +37,8 @@
 - Where the system allows no more processes or threads, preci says so.
 - Fixed: with some git versions, such as 2.46, preci said that a file was not on this computer when git was only not
   allowed to open it, and gave a command that could not help.
+- After the update every check runs once again: a saved pass counts only for the version of preci that made it. If
+  `preci status` says that the skill is from another version, run `preci add claude` again.
 
 ## 0.1.0 (2026-12-26)
 
