@@ -1362,6 +1362,7 @@ fn git_settings_that_name_the_working_copy_reach_setup_whole() {
 fn red_runs_do_not_pile_up_copies() {
     let fx = repo("checks: {}\n");
     let mut copies = Vec::new();
+    let mut mine = None;
     for n in 0..5 {
         let run = tool("--exit, \"1\"");
         fx.write(
@@ -1378,7 +1379,16 @@ fn red_runs_do_not_pile_up_copies() {
             .output()
             .unwrap();
         copies.push(text(&list).lines().count() - 1);
+        // Somebody else's folder beside them, older than all but the first.
+        mine.get_or_insert_with(|| {
+            let list = text(&list);
+            let copy = list.lines().nth(1).unwrap().split("  ").next().unwrap();
+            let mine = Path::new(copy).with_file_name("mine");
+            std::fs::create_dir(&mine).unwrap();
+            mine
+        });
     }
+    assert!(mine.unwrap().exists());
     assert_eq!(copies, [1, 2, 2, 2, 2]);
 }
 
@@ -1412,5 +1422,327 @@ fn a_program_with_a_long_path_starts() {
     let folder = format!(r"\\?\{root}\{}", deep.replace('/', "\\"));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::copy(fake_tool_path(), format!(r"{folder}\x.exe")).unwrap();
+    says(&mut preci(&fx, &["run"]), 0);
+}
+
+// Which runs count as one of the base, and for which checks.
+
+/// `main` with five tests in `test`, a check `lint`, and `second`, whose tests can be counted once
+/// there is a `second.txt`. The files of `docs` belong to no check.
+fn with_more_checks() -> FixtureRepo {
+    let fx = counted();
+    let dir = fx.dir.path();
+    let yml = std::fs::read_to_string(dir.join(".preci.yml")).unwrap();
+    let more = "  lint: { run: [node, --version] }\n  second: { run: [node, second.js], kind: test, report: { format: junit, path: out/second.xml } }\n";
+    fx.write(".preci.yml", &format!("{yml}{more}"));
+    let second = COUNTED
+        .replace("tests.txt", "second.txt")
+        .replace("junit.xml", "second.xml");
+    fx.write(
+        "second.js",
+        &format!("if (require('fs').existsSync('second.txt')) {{ {second} }}"),
+    );
+    fx.write("docs/a.md", "a");
+    fx.write("lines.txt", "a\r\nb\r\n");
+    commit(&fx);
+    fx
+}
+
+/// `prepare` is what a person has on `main`, or did there, that takes no test away from the commit.
+/// `after` are the arguments of one more run there.
+#[track_caller]
+fn still_finds_lost_tests(prepare: impl Fn(&FixtureRepo), after: Option<&[&str]>) {
+    let fx = with_more_checks();
+    let dir = fx.dir.path();
+    git(dir, &["checkout", "-q", "main"]);
+    prepare(&fx);
+    says(&mut preci(&fx, &["run"]), 0);
+    if let Some(args) = after {
+        says(&mut preci(&fx, args), 0);
+    }
+    git(dir, &["checkout", "-qf", "-B", "feature", "main"]);
+    fx.write("tests.txt", "3");
+    git(dir, &["commit", "-qam", "fewer"]);
+    for _ in 0..2 {
+        let said = says(&mut preci(&fx, &["run"]), 2);
+        assert!(said.contains("test count 5 → 3"), "{said}");
+    }
+}
+
+fn one_more_commit(fx: &FixtureRepo) {
+    let args = ["commit", "-q", "--allow-empty", "-m", "more"];
+    git(fx.dir.path(), &args);
+}
+
+#[test]
+fn a_run_of_the_base_counts_with_an_untracked_file() {
+    still_finds_lost_tests(|fx| fx.write("notes.txt", "x"), None);
+}
+
+#[test]
+fn a_run_of_the_base_counts_with_a_report_that_nobody_ignores() {
+    let prepare = |fx: &FixtureRepo| {
+        fx.write(".gitignore", "");
+        git(fx.dir.path(), &["commit", "-qam", "ignore nothing"]);
+        says(&mut preci(fx, &["run"]), 0);
+        one_more_commit(fx);
+    };
+    still_finds_lost_tests(prepare, None);
+}
+
+#[test]
+fn a_run_of_the_base_counts_with_a_report_that_somebody_committed() {
+    let prepare = |fx: &FixtureRepo| {
+        fx.write(".gitignore", "");
+        fx.write("out/junit.xml", "<testsuite/>");
+        commit(fx);
+        // Only from the second run on, preci knows that the check writes it.
+        says(&mut preci(fx, &["run"]), 1);
+        one_more_commit(fx);
+    };
+    still_finds_lost_tests(prepare, None);
+}
+
+#[test]
+fn a_run_of_the_base_counts_in_a_sparse_checkout() {
+    let prepare = |fx: &FixtureRepo| {
+        let set = ["sparse-checkout", "set", "--no-cone", "/*", "!/docs/"];
+        git(fx.dir.path(), &set);
+        assert!(!fx.dir.path().join("docs/a.md").exists());
+    };
+    still_finds_lost_tests(prepare, None);
+}
+
+/// git names such a file as changed for good, although nobody touched it.
+#[test]
+fn a_run_of_the_base_counts_with_line_ends_that_git_would_write_in_another_way() {
+    let prepare = |fx: &FixtureRepo| {
+        fx.write(".gitattributes", "lines.txt text\n");
+        git(fx.dir.path(), &["add", ".gitattributes"]);
+        git(fx.dir.path(), &["commit", "-qm", "attributes"]);
+        fx.write("lines.txt", "a\r\nb\r\n");
+        assert_eq!(fx.repo.changed_files("HEAD").unwrap(), ["lines.txt"]);
+    };
+    still_finds_lost_tests(prepare, None);
+}
+
+#[test]
+fn a_later_run_of_one_check_on_the_base_hides_no_count() {
+    still_finds_lost_tests(|_| {}, Some(&["run", "--only", "lint"]));
+}
+
+/// The tests of `second` can be counted for the first time.
+#[test]
+fn a_check_with_its_first_count_hides_no_lost_tests_of_another() {
+    let fx = with_more_checks();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    says(&mut preci(&fx, &["run"]), 0);
+    on_a_branch(&fx, "3");
+    fx.write("second.txt", "9");
+    commit(&fx);
+    for _ in 0..2 {
+        let run = report(&fx, &[]);
+        assert!(
+            run["guard"].to_string().contains("test count 5 → 3"),
+            "{run}"
+        );
+        let why = run["tests_not_compared"].as_str().unwrap();
+        assert!(
+            why.contains("the tests of `second` were not compared"),
+            "{why}"
+        );
+        assert!(why.contains("has no count for `second`"), "{why}");
+    }
+}
+
+/// Only `lint` ran on the base, and a check is new on the branch.
+#[test]
+fn a_check_that_never_ran_on_the_base_is_named() {
+    let fx = with_more_checks();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    says(&mut preci(&fx, &["run", "--only", "lint"]), 0);
+    on_a_branch(&fx, "3");
+    let yml = std::fs::read_to_string(fx.dir.path().join(".preci.yml")).unwrap();
+    let new = "  new: { run: [node, t.js], kind: test, report: { format: junit, path: out/junit.xml }, depends_on: [test] }\n";
+    fx.write(".preci.yml", &format!("{yml}{new}"));
+    commit(&fx);
+    let run = report(&fx, &[]);
+    let why = run["tests_not_compared"].as_str().unwrap();
+    for word in [
+        "has no check `new`",
+        "had `test`. Next time you are on it, run `preci run`",
+    ] {
+        assert!(why.contains(word), "{why}");
+    }
+}
+
+/// Each of these takes tests away on `main` without a commit, some where git doesn't look.
+#[test]
+fn an_edit_on_the_base_is_seen_however_it_is_hidden() {
+    type Edit = fn(&FixtureRepo);
+    let cases: [(&str, Edit); 5] = [
+        ("staged", |fx| {
+            fx.write("tests.txt", "3");
+            git(fx.dir.path(), &["add", "tests.txt"]);
+        }),
+        ("deleted", |fx| {
+            std::fs::remove_file(fx.dir.path().join("docs/a.md")).unwrap();
+        }),
+        ("assume-unchanged", |fx| {
+            git(
+                fx.dir.path(),
+                &["update-index", "--assume-unchanged", "tests.txt"],
+            );
+            fx.write("tests.txt", "3");
+        }),
+        ("skip-worktree", |fx| {
+            git(
+                fx.dir.path(),
+                &["update-index", "--skip-worktree", "tests.txt"],
+            );
+            fx.write("tests.txt", "3");
+        }),
+        ("skip-worktree and deleted", |fx| {
+            git(
+                fx.dir.path(),
+                &["update-index", "--skip-worktree", "docs/a.md"],
+            );
+            std::fs::remove_file(fx.dir.path().join("docs/a.md")).unwrap();
+        }),
+    ];
+    for (what, edit) in cases {
+        let fx = with_more_checks();
+        git(fx.dir.path(), &["checkout", "-q", "main"]);
+        edit(&fx);
+        let first = report(&fx, &[]);
+        assert_eq!(first["open_changes"]["edited"], true, "{what}: {first}");
+        let second = report(&fx, &["--fresh"]);
+        let why = second["tests_not_compared"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("files were edited in each run"),
+            "{what}: {second}"
+        );
+    }
+}
+
+#[test]
+fn a_submodule_at_another_commit_is_an_edit_of_the_base() {
+    let other = repo("checks: {}\n");
+    let fx = with_more_checks();
+    let dir = fx.dir.path();
+    git(dir, &["checkout", "-q", "main"]);
+    let from = other.dir.path().to_string_lossy().replace('\\', "/");
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &from,
+        "sub",
+    ];
+    git(dir, &add);
+    commit(&fx);
+    assert_eq!(report(&fx, &[])["open_changes"]["edited"], false);
+    std::fs::write(dir.join("sub/new.txt"), "x").unwrap();
+    assert_eq!(report(&fx, &[])["open_changes"]["edited"], false);
+    git(&dir.join("sub"), &["add", "-A"]);
+    git(&dir.join("sub"), &["commit", "-qm", "more"]);
+    assert_eq!(report(&fx, &[])["open_changes"]["edited"], true);
+}
+
+/// Reports saved before preci noted what was edited. One with other files than the commit counts as it
+/// always did: nobody knows whether they were only new ones.
+#[test]
+fn a_run_of_the_base_from_an_older_preci_still_counts() {
+    for same_files in [true, false] {
+        let fx = counted();
+        git(fx.dir.path(), &["checkout", "-q", "main"]);
+        let id = report(&fx, &[])["id"].as_str().unwrap().to_string();
+        let db = preci_core::paths::PreciPaths::for_repo(&fx.repo).index_db;
+        let index = preci_index::Index::open(&db).unwrap();
+        let mut old = index.report(&id).unwrap().unwrap();
+        old.open_changes = None;
+        if !same_files {
+            old.tree = Some("0".repeat(40));
+        }
+        index.save_report(&old).unwrap();
+        assert_eq!(index.report(&id).unwrap().unwrap().open_changes, None);
+        drop(index);
+        on_a_branch(&fx, "3");
+        assert!(drops(&report(&fx, &[])), "{same_files}");
+    }
+}
+
+/// The count depends on something that no file says, so the pass from before keeps the old one.
+#[test]
+fn a_cached_count_that_is_too_low_names_the_way_out() {
+    let check = "{ run: [node, t.js], kind: test, report: { format: junit, path: out/junit.xml } }";
+    for clean in [false, true] {
+        let (fx, _remote) = pushed(&format!(
+            "guard: block\nclean: {clean}\npass_env: [MY_DB]\nchecks:\n  test: {check}\n"
+        ));
+        let dir = fx.dir.path();
+        fx.write(".gitignore", "out/\n");
+        fx.write("t.js", COUNTED);
+        fx.write("tests.txt", "5");
+        commit(&fx);
+        git(dir, &["push", "-q", "--no-verify", "origin", "HEAD:main"]);
+        git(dir, &["fetch", "-q", "origin"]);
+        let how: &[&str] = if clean { &["run", "--clean"] } else { &["run"] };
+        let with = |args: &[&str], code| says(preci(&fx, args).env("MY_DB", "x"), code);
+        with(how, 0);
+        git(dir, &["checkout", "-q", "-b", "other"]);
+        fx.write("more.txt", "x");
+        commit(&fx);
+        let way_out = format!("`preci {} --fresh`", how.join(" "));
+        let first = says(&mut preci(&fx, how), 2);
+        assert!(!first.contains("--fresh"), "{first}");
+        for args in [how, &[how, &["--agent"]].concat()] {
+            let said = with(args, 2);
+            assert!(said.contains(&way_out), "{said}");
+        }
+        let (code, said) = git_push(&fx);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&way_out), "{said}");
+        let run = report(&fx, &how[1..]);
+        let explained = says(
+            &mut preci(&fx, &["explain", run["id"].as_str().unwrap()]),
+            0,
+        );
+        assert!(explained.contains(&way_out), "{explained}");
+        with(&[how, &["--fresh"]].concat(), 0);
+        let (code, said) = git_push(&fx);
+        assert_eq!(code, Some(0), "{said}");
+    }
+}
+
+/// Two tests in a file that was never committed, or that came with one.
+#[test]
+fn tests_that_only_the_folder_of_the_base_had_are_explained() {
+    let fx = counted();
+    fx.write(
+        "t.js",
+        &COUNTED.replace(
+            "process.env.MY_DB ? 2 : 1",
+            "fs.existsSync('own.txt') ? 2 : 1",
+        ),
+    );
+    commit(&fx);
+    git(fx.dir.path(), &["checkout", "-qB", "main"]);
+    fx.write("own.txt", "x");
+    says(&mut preci(&fx, &["run"]), 0);
+    std::fs::remove_file(fx.dir.path().join("own.txt")).unwrap();
+    on_a_branch(&fx, "5");
+    let said = says(&mut preci(&fx, &["run"]), 2);
+    assert!(said.contains("test count 10 → 5"), "{said}");
+    assert!(
+        said.contains("run `preci run` there without them"),
+        "{said}"
+    );
+    // What it says helps.
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    says(&mut preci(&fx, &["run"]), 0);
+    git(fx.dir.path(), &["checkout", "-q", "feature"]);
     says(&mut preci(&fx, &["run"]), 0);
 }

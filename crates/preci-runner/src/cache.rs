@@ -181,6 +181,46 @@ impl Snapshot {
         self.dirty.is_empty()
     }
 
+    /// The files of the commit that are not as it has them, also when git was told not to look at them.
+    pub fn edited(&self, repo: &Repo) -> Result<Vec<String>> {
+        let mut edited: Vec<String> = self
+            .dirty
+            .keys()
+            .filter(|path| self.blobs.contains_key(*path))
+            .cloned()
+            .collect();
+        // Without a sparse checkout a person marked the file, and then deleted it.
+        let gone = |(path, state): &(&String, &String)| {
+            *state == "hidden absent" && !self.dirty.contains_key(*path)
+        };
+        let gone: Vec<String> = self
+            .unlisted
+            .iter()
+            .filter(gone)
+            .map(|(p, _)| p.clone())
+            .collect();
+        if !gone.is_empty() && repo.setting("core.sparseCheckout")?.as_deref() != Some("true") {
+            edited.extend(gone);
+        }
+        // git also names a file whose line ends it would write in another way, and nobody can commit
+        // that away.
+        let as_committed = |path: &String| {
+            let id = self.blobs.get(path).and_then(|b| b.strip_prefix("100"));
+            let id = id.and_then(|b| b.split_once(' ')).map(|(_, id)| id);
+            id.is_some_and(|id| {
+                repo.blob_id(path)
+                    .is_ok_and(|now| now.as_deref() == Some(id))
+            })
+        };
+        edited.retain(|path| !as_committed(path));
+        Ok(edited)
+    }
+
+    /// Whether there are files that the commit doesn't have, also staged ones.
+    pub fn has_new_files(&self) -> bool {
+        self.dirty.keys().any(|path| !self.blobs.contains_key(path))
+    }
+
     /// See [`input_hash`].
     pub fn input_hash(&self, check: &CheckDef, env: &BTreeMap<String, String>) -> Result<String> {
         self.hash_for(check, env, env!("CARGO_PKG_VERSION"))

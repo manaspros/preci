@@ -995,6 +995,7 @@ fn setup_failed(
         worktree: None,
         // Signoff looks for the newest run of the files, and must not find an older pass.
         tree: repo.tree_of(commit).ok().flatten(),
+        open_changes: None,
         tree_after: None,
         clean: true,
         base_pushed: false,

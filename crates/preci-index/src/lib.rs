@@ -175,26 +175,33 @@ impl Index {
         json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
     }
 
-    /// The most recent saved run of exactly `commit` (a full commit id) with its files, whose tree has the
-    /// id `files`, if there is one. `clean`: see [`RunReport::clean`].
-    pub fn latest_for_commit(
+    /// Hands the saved runs of exactly `commit` (a full commit id) to `look`, newest first, until it
+    /// says `false` or has seen `limit` of them. `clean`: see [`RunReport::clean`].
+    pub fn runs_of_commit(
         &self,
         commit: &str,
-        files: &str,
         clean: bool,
-    ) -> Result<Option<RunReport>> {
-        let json: Option<String> = self
-            .conn()
-            .query_row(
-                "SELECT report_json FROM runs WHERE \"commit\" = ?1 AND id NOT LIKE 'gh~_%' ESCAPE '~'
-                 AND COALESCE(json_extract(report_json, '$.clean'), 0) = ?2
-                 AND json_extract(report_json, '$.tree') = ?3
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![commit, clean, files],
-                |r| r.get(0),
-            )
-            .optional()?;
-        json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
+        limit: usize,
+        mut look: impl FnMut(RunReport) -> bool,
+    ) -> Result<()> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT report_json FROM runs WHERE \"commit\" = ?1 AND id NOT LIKE 'gh~_%' ESCAPE '~'
+             AND COALESCE(json_extract(report_json, '$.clean'), 0) = ?2
+             ORDER BY created_at DESC, rowid DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![commit, clean, limit as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for json in rows {
+            // One that this version can't read hides none of the others.
+            if let Ok(report) = serde_json::from_str(&json?)
+                && !look(report)
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The newest `limit` reports, newest first.

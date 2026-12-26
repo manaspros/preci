@@ -21,7 +21,7 @@ use preci_core::policy::Effective;
 use preci_core::repo_name::RepoName;
 use preci_core::report::{
     CheckResult, CheckStatus, Chosen, EvalResult, Failure, GuardFlag, GuardRule, InputChanges,
-    NotStarted, Novelty, OffCheck, OnBase, ResourceUse, RunId, RunReport, SkipReason,
+    NotStarted, Novelty, OffCheck, OnBase, OpenChanges, ResourceUse, RunId, RunReport, SkipReason,
 };
 use preci_digest::{
     ParseInput, RanTests, Seen, fallback_failures, missing_program, parse_in, real_failures,
@@ -1205,28 +1205,15 @@ impl Ctx<'_> {
         }
         ran.extend(judged);
         ran.sort_by_key(|r| self.selected.get_index_of(&r.name));
-        let mut tests_run_base: Option<u32> = None;
+        let mut probed: HashMap<String, u32> = HashMap::new();
         if let (Some(h), Some(base)) = (&history, self.label_base.as_deref()) {
-            tests_run_base = self
+            probed = self
                 .probe_base(&mut ran, &prepared, h, base, &mut notes)
                 .await;
         }
+        let open_changes = self.open_changes(&before);
         // A saved run of the base commit is a better count than a probe's.
-        let saved_base = self.base_sha.as_deref().and_then(|b| {
-            // With other files than the commit's it is no run of the commit.
-            let files = self.repo.tree_of(b).ok()??;
-            let report = index
-                .as_ref()
-                .ok()?
-                .latest_for_commit(b, &files, self.opts.at.is_some())
-                .ok()??;
-            (!report.changed_during_run.invalidates()).then_some(report)
-        });
-        let saved_base_count = saved_base.as_ref().and_then(|report| {
-            let names = counted_checks(&ran, &self.selected);
-            saved_test_count(report, &names)
-        });
-        let tests_run_base = saved_base_count.or(tests_run_base);
+        let saved = self.base_counts(index.as_ref().ok(), &ran, open_changes);
         // A check that passed on a second try is green. What failed the first time is not new: the
         // same files have passed.
         for f in ran
@@ -1254,7 +1241,7 @@ impl Ctx<'_> {
 
         // Step 9: guard.
         let dropped_cases = evals::dropped_cases(&ran);
-        let tests_now = total_tests(&ran, &self.selected);
+        let compared = Compared::of(&ran, &self.selected, &saved, &probed);
         // `preci remove guard` turns the guard off: no rule is evaluated. A signed result always
         // says what the guard found.
         let (mut guard, guard_note): (Vec<GuardFlag>, Option<String>) =
@@ -1263,17 +1250,25 @@ impl Ctx<'_> {
                     self.repo,
                     self.base_sha.as_deref(),
                     &guard_config(self.approved.as_ref()),
-                    tests_now,
-                    tests_run_base,
+                    compared.now(),
+                    compared.base(),
                 )
             } else {
                 (Vec::new(), None)
             };
         notes.extend(guard_note);
         if settings.guard || self.opts.proves() {
+            let hints = compared.hints(&saved, self.opts.at.is_some());
+            for flag in guard
+                .iter_mut()
+                .filter(|f| f.rule == GuardRule::TestCountDrop)
+            {
+                flag.message.push_str(&hints);
+            }
             guard.extend(dropped_cases);
-            if let Some((base, sha)) = saved_base.as_ref().zip(self.base_sha.as_deref()) {
-                for (name, rel, message) in uncounted_tests(&ran, &self.selected, base) {
+            if let Some(sha) = self.base_sha.as_deref() {
+                let clean = self.opts.at.is_some();
+                for (name, rel, message) in uncounted_tests(&ran, &self.selected, &saved, clean) {
                     // Held only when the branch itself is why the count is gone.
                     if self.changed_check(sha, name) || rel.is_some_and(|r| self.committed(sha, r))
                     {
@@ -1291,9 +1286,7 @@ impl Ctx<'_> {
         }
         let looked = settings.guard || self.opts.proves();
         let tests_not_compared = looked
-            .then(|| {
-                self.not_compared(&ran, saved_base.as_ref(), tests_run_base, before.is_clean())
-            })
+            .then(|| self.not_compared(&ran, &saved, &compared, !open_changes.edited))
             .flatten();
         // Whoever only wants warnings hears of it in `preci explain`.
         let tell = self.opts.trigger.is_none() || self.guard_mode == GuardMode::Block;
@@ -1441,6 +1434,7 @@ impl Ctx<'_> {
             tests_not_compared,
             worktree: (!self.opts.proves()).then(|| crate::fix::state::key(&self.home.root)),
             tree: tree.filter(|_| !blind),
+            open_changes: Some(open_changes),
             tree_after: tree_after.filter(|_| !blind),
             clean: self.opts.at.is_some(),
             checks,
@@ -1486,45 +1480,143 @@ impl Ctx<'_> {
         })
     }
 
-    /// Why nobody can tell whether this branch has fewer tests than its base. `base_count`: the tests
-    /// there.
+    /// How the files that this run started with differ from the commit.
+    fn open_changes(&self, before: &Snapshot) -> OpenChanges {
+        if self.opts.at.is_some() {
+            return OpenChanges::default();
+        }
+        // What a check wrote itself is no edit, when somebody has committed its report.
+        let reports: HashSet<PathBuf> = self
+            .selected
+            .values()
+            .filter_map(|def| {
+                let cwd = prep::cwd_of(&self.repo.root, def);
+                Some(prep::report_path(&cwd, def.report.as_ref()?))
+            })
+            .collect();
+        let is_report = |path: &String| {
+            let path = self.repo.root.join(path);
+            path.exists() && reports.iter().any(|r| r.components().eq(path.components()))
+        };
+        OpenChanges {
+            // Without an answer nobody can say that these are the files of the commit.
+            edited: before
+                .edited(self.repo)
+                .map_or(true, |edited| !edited.iter().all(is_report)),
+            added: before.has_new_files(),
+        }
+    }
+
+    /// The tests that each test check of this run has in the saved runs of the base commit. All of its
+    /// runs have the same `.preci.yml`, so also when this branch changed the command of a check, its
+    /// count there is the one that must not drop: a new command can leave tests out, too.
+    ///
+    /// `now` is what this run started with. When it is itself a run of just the base commit, one with
+    /// more files says nothing against it.
+    fn base_counts(&self, index: Option<&Index>, ran: &[Ran], now: OpenChanges) -> BaseCounts {
+        let mut found = BaseCounts::default();
+        let Some((index, base)) = index.zip(self.base_sha.as_deref()) else {
+            return found;
+        };
+        let names: Vec<&str> = ran
+            .iter()
+            .filter(|r| is_result_of_tests(r, &self.selected))
+            .map(|r| r.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return found;
+        }
+        let is_base = base == self.head && now == OpenChanges::default();
+        let files = self.repo.tree_of(base).ok().flatten();
+        let mut unsure: Vec<RunReport> = Vec::new();
+        let _ = index.runs_of_commit(base, self.opts.at.is_some(), KEEP_RUNS, |run| {
+            if run.changed_during_run.invalidates() {
+                return true;
+            }
+            match run.open_changes {
+                Some(open) if open.edited => found.only_edited = true,
+                Some(open) if open.added && is_base => {}
+                Some(open) => found.take(&run, &names, open.added),
+                None if files.is_some() && run.tree == files => found.take(&run, &names, false),
+                None => unsure.push(run),
+            }
+            !names.iter().all(|name| found.tests.contains_key(*name))
+        });
+        // An older preci didn't say whether a file was edited or only new. Its count is better than none.
+        for run in unsure.iter().filter(|_| !is_base) {
+            found.take(run, &names, true);
+        }
+        found
+    }
+
+    /// Why nobody can tell whether this branch has fewer tests than its base, or for which checks.
+    /// `is_commit`: no file of the commit is edited here.
     fn not_compared(
         &self,
         ran: &[Ran],
-        base: Option<&RunReport>,
-        base_count: Option<u32>,
-        is_clean: bool,
+        saved: &BaseCounts,
+        compared: &Compared,
+        is_commit: bool,
     ) -> Option<String> {
         let sha = self.base_sha.as_deref()?;
-        let names = counted_checks(ran, &self.selected);
-        let is_base = sha == self.head && is_clean;
         let has_tests = ran.iter().any(|r| is_result_of_tests(r, &self.selected));
-        if !has_tests || base_count.is_some() || is_base {
+        if !has_tests || (sha == self.head && is_commit) {
             return None;
         }
+        let short = &sha[..sha.len().min(7)];
         let clean = self.opts.at.is_some();
         let again = preci_digest::command::again(clean);
-        let short = &sha[..sha.len().min(7)];
-        let why = match base {
-            None => {
-                let kind = match clean {
-                    true => "clean run",
-                    false => "run without open changes",
-                };
-                format!(
-                    "the base {short} has no {kind} yet. Next time you are on it, run `{again}`"
-                )
-            }
-            Some(base) => {
-                let counted = |name: &&str| {
-                    let there = base.checks.iter().find(|c| c.name == **name);
-                    there.is_some_and(|c| c.tests_run.is_some())
-                };
-                let name = names.iter().find(|name| !counted(name))?;
-                format!("the run of the base {short} has no count for `{name}`")
-            }
+        let next = format!("Next time you are on it, run `{again}`");
+        let listed = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+            names.join(", ")
         };
-        Some(format!("the number of tests was not compared: {why}"))
+        let missing: Vec<&str> = counted_checks(ran, &self.selected)
+            .into_iter()
+            .filter(|name| !compared.tests.contains_key(*name))
+            .collect();
+        let what = match compared.tests.is_empty() {
+            true => "the number of tests was not compared".to_string(),
+            false if missing.is_empty() => return None,
+            false => format!("the tests of {} were not compared", listed(&missing)),
+        };
+        if !saved.seen {
+            let why = match (saved.only_edited, clean) {
+                (true, _) => format!(
+                    "files were edited in each run of the base {short}. Next time you are on it without edits, run `{again}`"
+                ),
+                (false, true) => format!("the base {short} has no clean run yet. {next}"),
+                (false, false) => format!("the base {short} has no run yet. {next}"),
+            };
+            return Some(format!("{what}: {why}"));
+        }
+        // Nobody can count the tests of any check, here and there. See `uncounted_tests`.
+        if missing.is_empty() {
+            return None;
+        }
+        let (without, rest): (Vec<&str>, Vec<&str>) = missing
+            .into_iter()
+            .partition(|name| saved.without.contains(*name));
+        let (new, not_run): (Vec<&str>, Vec<&str>) = rest
+            .into_iter()
+            .partition(|name| self.is_new_check(sha, name));
+        let mut why = Vec::new();
+        if !without.is_empty() {
+            why.push(format!(
+                "the run of the base {short} has no count for {}",
+                listed(&without)
+            ));
+        }
+        if !new.is_empty() {
+            why.push(format!("the base {short} has no check {}", listed(&new)));
+        }
+        if !not_run.is_empty() {
+            why.push(format!(
+                "no run of the base {short} had {}. {next}",
+                listed(&not_run)
+            ));
+        }
+        Some(format!("{what}: {}", why.join("; ")))
     }
 
     /// What a failed check may have needed that only the person's shell or working copy has. Names of
@@ -1703,6 +1795,17 @@ impl Ctx<'_> {
             (Some(Some(before)), Some(now)) => now != Some(before),
             _ => false,
         }
+    }
+
+    /// Whether `.preci.yml` has the check `name` here, and not in the commit `base`.
+    fn is_new_check(&self, base: &str, name: &str) -> bool {
+        let has = |text: String| {
+            let config = preci_core::config::parse_config(&text).ok()?;
+            Some(config.checks.contains_key(name))
+        };
+        let before = self.repo.show(base, ".preci.yml").ok().flatten();
+        let now = std::fs::read_to_string(self.repo.root.join(".preci.yml")).ok();
+        before.and_then(has) == Some(false) && now.and_then(has) == Some(true)
     }
 
     /// Whether the file at `path`, which git tracks here, is not as the base branch has it.
@@ -2027,7 +2130,8 @@ impl Ctx<'_> {
     }
 
     /// Re-run checks with unexplained failures at the base commit, in a temporary worktree, and
-    /// record how each fingerprint fared there. Returns the base's test count when it knows it.
+    /// record how each fingerprint fared there. Returns the number of tests of each check that ran
+    /// there as a whole.
     async fn probe_base(
         &self,
         ran: &mut [Ran],
@@ -2035,7 +2139,7 @@ impl Ctx<'_> {
         history: &History,
         base: &str,
         notes: &mut Vec<String>,
-    ) -> Option<u32> {
+    ) -> HashMap<String, u32> {
         let known_as = self.in_history(base);
         // Failures that the base has never been asked about.
         let mut candidates: Vec<(String, String)> = Vec::new(); // (check, fingerprint)
@@ -2059,7 +2163,7 @@ impl Ctx<'_> {
             }
         }
         if candidates.is_empty() || candidates.len() > PROBE_MAX_FAILURES || self.time_is_over() {
-            return None;
+            return HashMap::new();
         }
 
         let all_new = ran.iter().all(|r| {
@@ -2079,7 +2183,7 @@ impl Ctx<'_> {
                     f.novelty = Novelty::New;
                 }
             }
-            return None;
+            return HashMap::new();
         }
 
         let base_files = crate::verify::worktree::folder_of(self.repo).and_then(|home| {
@@ -2090,12 +2194,12 @@ impl Ctx<'_> {
             Ok(w) => w,
             Err(e) => {
                 notes.push(format!("base probe skipped: {e:#}"));
-                return None;
+                return HashMap::new();
             }
         };
         let deadline = Instant::now() + PROBE_BUDGET;
         let mut on_base: HashMap<String, Retry> = HashMap::new();
-        let mut counts: HashMap<String, Option<u32>> = HashMap::new();
+        let mut counts: HashMap<String, u32> = HashMap::new();
         let names: Vec<String> = {
             let mut seen = HashSet::new();
             candidates
@@ -2154,7 +2258,7 @@ impl Ctx<'_> {
                         && !parsed.failures.is_empty());
                 if ended && !narrowed {
                     // Only a whole-check run counts the base's tests.
-                    counts.insert(name.clone(), parsed.tests_run);
+                    counts.extend(parsed.tests_run.map(|n| (name.clone(), n)));
                 }
                 on_base.insert(name.clone(), found);
                 break;
@@ -2181,13 +2285,7 @@ impl Ctx<'_> {
             }
         }
 
-        // The base's test count, when every check that has one here was measured there.
-        let names = counted_checks(ran, &self.selected);
-        let mut total = 0u32;
-        for name in &names {
-            total += counts.get(*name).copied().flatten()?;
-        }
-        (!names.is_empty()).then_some(total)
+        counts
     }
 }
 
@@ -2594,15 +2692,106 @@ fn counted_checks<'a>(ran: &'a [Ran], selected: &IndexMap<String, CheckDef>) -> 
         .collect()
 }
 
-/// The saved report's test count over exactly `names`, so it is compared with this run's count
-/// like with like. `None` when no names are given or the report lacks a count for one of them.
-fn saved_test_count(report: &RunReport, names: &[&str]) -> Option<u32> {
-    let mut total = 0u32;
-    for name in names {
-        let c = report.checks.iter().find(|c| c.name == *name)?;
-        total += c.tests_run?;
+/// What the saved runs of the base commit say about the tests of the checks. See [`Ctx::base_counts`].
+#[derive(Debug, Default)]
+struct BaseCounts {
+    /// From the newest run that has a count for the check.
+    tests: HashMap<String, u32>,
+    /// The checks that ran there, and nobody could count their tests.
+    without: HashSet<String>,
+    /// Checks whose count is from a run that had files the commit doesn't have. They can add tests.
+    with_new_files: HashSet<String>,
+    /// There is a run that counts.
+    seen: bool,
+    /// There is one that doesn't, because a file of the commit was edited.
+    only_edited: bool,
+}
+
+impl BaseCounts {
+    /// Take from `run` what no newer run has said about `names`.
+    fn take(&mut self, run: &RunReport, names: &[&str], new_files: bool) {
+        self.seen = true;
+        for check in run
+            .checks
+            .iter()
+            .filter(|c| names.contains(&c.name.as_str()))
+        {
+            match check.tests_run {
+                Some(_) if self.tests.contains_key(&check.name) => {}
+                Some(tests) => {
+                    self.tests.insert(check.name.clone(), tests);
+                    if new_files {
+                        self.with_new_files.insert(check.name.clone());
+                    }
+                }
+                None if matches!(
+                    check.status,
+                    CheckStatus::Passed | CheckStatus::Cached | CheckStatus::Failed
+                ) =>
+                {
+                    self.without.insert(check.name.clone());
+                }
+                None => {}
+            }
+        }
     }
-    (!names.is_empty()).then_some(total)
+}
+
+/// The checks whose tests are counted here and on the base.
+#[derive(Debug, Default)]
+struct Compared<'a> {
+    /// The tests now and there, and whether the pass of now is one from before.
+    tests: std::collections::BTreeMap<&'a str, (u32, u32, bool)>,
+}
+
+impl<'a> Compared<'a> {
+    fn of(
+        ran: &'a [Ran],
+        selected: &IndexMap<String, CheckDef>,
+        saved: &BaseCounts,
+        probed: &HashMap<String, u32>,
+    ) -> Self {
+        let tests = ran.iter().filter(|r| is_result_of_tests(r, selected));
+        let tests = tests.filter_map(|r| {
+            let base = saved.tests.get(&r.name).or_else(|| probed.get(&r.name))?;
+            let cached = r.status == CheckStatus::Cached;
+            Some((r.name.as_str(), (r.tests_run?, *base, cached)))
+        });
+        Compared {
+            tests: tests.collect(),
+        }
+    }
+
+    fn now(&self) -> Option<u32> {
+        self.tests.values().map(|t| t.0).reduce(|a, b| a + b)
+    }
+
+    fn base(&self) -> Option<u32> {
+        self.tests.values().map(|t| t.1).reduce(|a, b| a + b)
+    }
+
+    /// What to do about fewer tests when nobody took any out. Starts with a `. ` if there is something.
+    fn hints(&self, saved: &BaseCounts, clean: bool) -> String {
+        let fewer = || self.tests.iter().filter(|(_, (now, base, _))| now < base);
+        let again = preci_digest::command::again(clean);
+        let mut hints = String::new();
+        let cached: Vec<String> = fewer()
+            .filter(|(_, (.., cached))| *cached)
+            .map(|(name, _)| format!("`{name}`"))
+            .collect();
+        if !cached.is_empty() {
+            hints.push_str(&format!(
+                ". {} did not run again: `{again} --fresh` counts the tests anew",
+                cached.join(", ")
+            ));
+        }
+        if fewer().any(|(name, _)| saved.with_new_files.contains(*name)) {
+            hints.push_str(&format!(
+                ". The run of the base had files that are not committed: if they added tests, run `{again}` there without them"
+            ));
+        }
+        hints
+    }
 }
 
 /// The test checks that passed without a count, though the base branch had one for them: each with
@@ -2610,7 +2799,8 @@ fn saved_test_count(report: &RunReport, names: &[&str]) -> Option<u32> {
 fn uncounted_tests<'a>(
     ran: &'a [Ran],
     selected: &IndexMap<String, CheckDef>,
-    base: &RunReport,
+    base: &BaseCounts,
+    clean: bool,
 ) -> Vec<(&'a str, Option<&'a str>, String)> {
     ran.iter()
         .filter(|r| {
@@ -2619,25 +2809,23 @@ fn uncounted_tests<'a>(
                 && r.tests_run.is_none()
         })
         .filter_map(|r| {
-            let before = base.checks.iter().find(|c| c.name == r.name)?.tests_run?;
+            let before = *base.tests.get(&r.name)?;
             let why = r.uncounted.as_deref();
             let why = why.unwrap_or("no test count was found in its report or output");
             let said = format!(
-                "the tests of `{}` weren't counted, and the base had {before}: {why}",
-                r.name
+                "the tests of `{}` weren't counted, and the base had {before}: {why}{}",
+                r.name,
+                match r.status {
+                    CheckStatus::Cached => format!(
+                        ". It did not run again: `{} --fresh` does that",
+                        preci_digest::command::again(clean)
+                    ),
+                    _ => String::new(),
+                }
             );
             (before > 0).then_some((r.name.as_str(), r.unwritten.as_deref(), said))
         })
         .collect()
-}
-
-/// The tests of all [`counted_checks`] together.
-fn total_tests(ran: &[Ran], selected: &IndexMap<String, CheckDef>) -> Option<u32> {
-    let counts = ran
-        .iter()
-        .filter(|r| is_result_of_tests(r, selected))
-        .filter_map(|r| r.tests_run);
-    counts.reduce(|a, b| a + b)
 }
 
 pub(crate) fn current_os() -> Os {
@@ -2806,6 +2994,7 @@ mod tests {
             checks_chosen: Default::default(),
             worktree: None,
             tree: None,
+            open_changes: None,
             tree_after: None,
             clean: false,
             own_notes: Vec::new(),
@@ -2888,17 +3077,25 @@ mod tests {
     }
 
     #[test]
-    fn base_count_covers_only_the_checks_that_ran_now() {
-        // Base: unit 100 + integration 112. Now: unit was cached, integration ran 112.
-        let base = report(vec![check("unit", 100), check("integration", 112)]);
-        assert_eq!(saved_test_count(&base, &["integration"]), Some(112));
-        assert_eq!(saved_test_count(&base, &["unit", "integration"]), Some(212));
-    }
-
-    #[test]
-    fn a_check_missing_from_the_base_report_gives_no_count() {
-        let base = report(vec![check("unit", 100)]);
-        assert_eq!(saved_test_count(&base, &["unit", "e2e"]), None);
-        assert_eq!(saved_test_count(&base, &[]), None);
+    fn the_newest_run_with_a_count_speaks_for_each_check() {
+        let mut found = BaseCounts::default();
+        let uncounted = CheckResult {
+            tests_run: None,
+            ..check("e2e", 0)
+        };
+        for run in [
+            report(vec![check("unit", 100), uncounted]),
+            report(vec![
+                check("unit", 90),
+                check("integration", 112),
+                check("lint", 1),
+            ]),
+        ] {
+            found.take(&run, &["unit", "integration", "e2e"], false);
+        }
+        let mut tests: Vec<(&str, u32)> = found.tests.iter().map(|(n, t)| (&**n, *t)).collect();
+        tests.sort_unstable();
+        assert_eq!(tests, [("integration", 112), ("unit", 100)]);
+        assert!(found.without.contains("e2e"));
     }
 }

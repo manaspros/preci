@@ -1464,6 +1464,18 @@ impl Repo {
         Ok(Some(hex::encode(Sha256::digest(std::fs::read(&full)?))))
     }
 
+    /// The id of the bytes of the file at `path`, without what git would change in them on `git add`.
+    /// `Ok(None)` when it is no regular file.
+    pub fn blob_id(&self, path: &str) -> Result<Option<String>> {
+        let full = self.root.join(path);
+        if !std::fs::symlink_metadata(&full).is_ok_and(|about| about.is_file()) {
+            return Ok(None);
+        }
+        let full = full.to_string_lossy();
+        let id = self.git_ok(&["hash-object", "--no-filters", "--", &full])?;
+        Ok(Some(id.trim_end().to_string()))
+    }
+
     /// The commit that the next commit pins each submodule to, by path.
     pub fn pinned_submodules(&self) -> Result<BTreeMap<String, String>> {
         let out = self.git_ok(&["ls-files", "--stage", "-z"])?;
