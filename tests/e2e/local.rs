@@ -650,9 +650,13 @@ fn weakened(w: &World, api: &Path, wrong: &mut Wrong) {
             w.merge(api, &[(".preci.yml", &api_yml(&rest))]);
             w.branch(api, branch, &[("src/app.js", BAD)]);
             if branch == "rename" {
-                // The project's own new command waits for a person, as any other.
-                let asked = laptop.says(api, 2, &["run"]);
+                // The project's own new command waits for a person. The checks approved earlier
+                // run instead, and the shared one that fails among them decides the exit code.
+                let asked = laptop.says(api, 1, &["run"]);
                 assert!(asked.contains("preci approve policy"), "{asked}");
+                assert!(asked.contains(FINDING), "{asked}");
+                let waits = "newer checks from origin/main wait for a person (`style`)";
+                assert!(asked.contains(waits), "{asked}");
                 laptop.approve(api);
             }
             digests.push((told, w.is_blocked(api, branch, FINDING)));
@@ -685,8 +689,6 @@ fn weakened(w: &World, api: &Path, wrong: &mut Wrong) {
 fn ci_files(w: &World, api: &Path, wrong: &mut Wrong) {
     let laptop = &w.laptop;
     let audit = check("audit", "console.error('the audit ran'); process.exit(1)");
-    let not_approved = "a person has not approved these commands";
-
     wrong.case("part 3. a push of only CI files", || {
         // Now the checks fail on every branch, so a push that goes ahead was not checked.
         w.merge(api, &[("src/app.js", BAD)]);
@@ -718,10 +720,42 @@ fn ci_files(w: &World, api: &Path, wrong: &mut Wrong) {
         laptop.git(api, &["merge", "-q", "--no-ff", "--no-edit", "add-audit"]);
         laptop.git(api, &["push", "-q", "origin", "main"]);
         w.branch(api, "after", &[("src/after.js", GOOD)]);
-        w.is_blocked(api, "after", not_approved);
+        // The checks approved earlier run as a whole and decide. The push goes ahead, the new
+        // `audit` doesn't run, and the run is never taken for one of the newest checks.
+        // What signoff says about `gh` is not part of the transcript that step 7 reads.
+        let aside = |args: &[&str]| {
+            let heard = laptop.said.borrow().len();
+            let said = laptop.preci(api, args);
+            laptop.said.borrow_mut().truncate(heard);
+            said
+        };
+        assert_eq!(aside(&["add", "signoff"]).code, Some(0));
+        let told = laptop.agent_hears(api);
+        let waits = "newer checks from origin/main wait for a person (`audit`)";
+        for part in [waits, "preci approve policy"] {
+            assert!(told.contains(part), "no {part:?} in: {told}");
+        }
+        assert!(!told.contains("the audit ran"), "{told}");
+        w.goes_through(api, "after");
+        assert!(!names(&laptop.report(api)).contains(&"audit"));
+        let message = laptop.git(api, &["log", "-1", "--format=%B"]);
+        assert!(!message.contains("Preci-Verified"), "{message}");
+        let said = aside(&["signoff", "--post"]);
+        assert_ne!(said.code, Some(0), "{}", said.text);
+        assert!(said.text.contains("approv"), "{}", said.text);
+        assert_eq!(aside(&["remove", "signoff"]).code, Some(0));
         laptop.approve(api);
-        w.is_blocked(api, "after", "the audit ran");
+        // `after` is on the remote by now, so the push that must be held is a new one.
+        w.branch(api, "approved", &[("src/approved.js", GOOD)]);
+        w.is_blocked(api, "approved", "the audit ran");
         assert_eq!(names(&laptop.report(api)), ["lint", "unit", "audit"]);
+
+        // A check that was approved and then changed still holds the push: the approved one runs.
+        // Not a command of an earlier step: what was approved once doesn't wait again.
+        let changed = check("audit", "process.exit(0) /* no more audit */");
+        w.merge(api, &[(".preci.yml", &api_yml(&changed))]);
+        w.branch(api, "changed", &[("src/changed.js", GOOD)]);
+        w.is_blocked(api, "changed", "the audit ran");
     });
     let clean = api_yml("");
     w.merge(api, &[(".preci.yml", &clean), ("src/app.js", GOOD)]);

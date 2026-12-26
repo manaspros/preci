@@ -29,7 +29,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -79,6 +79,9 @@ pub struct RunOptions {
     pub deadline: Option<Deadline>,
     /// The checks whose failure keeps no other check from running.
     pub blocks_nothing: HashSet<String>,
+    /// Asked about a check that failed while another one ran: the file that was there only for a
+    /// moment, if that is what it failed on. Such a check runs once more, alone.
+    pub vanished: Option<ReadVanished>,
 }
 
 /// The end of the time that a push waits.
@@ -157,6 +160,7 @@ pub struct Findings {
 
 pub type EachTry = Arc<dyn Fn(&str, &CheckDef) -> CheckDef + Send + Sync>;
 pub type ReadFindings = Arc<dyn Fn(&CheckExecution) -> Findings + Send + Sync>;
+pub type ReadVanished = Arc<dyn Fn(&CheckExecution) -> Option<String> + Send + Sync>;
 
 impl Default for RunOptions {
     fn default() -> Self {
@@ -169,6 +173,7 @@ impl Default for RunOptions {
             each_try: None,
             deadline: None,
             blocks_nothing: HashSet::new(),
+            vanished: None,
         }
     }
 }
@@ -184,6 +189,9 @@ pub struct CheckExecution {
     /// Set when the command could not be started at all.
     pub not_started: Option<NotStarted>,
     pub resources: Option<Box<ResourceUse>>,
+    /// The check missed this file beside another check, ran once more, alone, and this is that
+    /// result.
+    pub alone_for: Option<String>,
 }
 
 impl CheckExecution {
@@ -236,6 +244,7 @@ pub async fn execute(
                 log_path: log_path(plan, name),
                 not_started: None,
                 resources: None,
+                alone_for: None,
             };
             on_event(RunEvent::Finished(exec.clone()));
             results.insert(name.to_string(), exec);
@@ -250,27 +259,90 @@ pub async fn execute(
     }
 
     let jobs = opts.jobs.max(1);
+    // Which checks run now, and which ran while another one did.
+    let company = Mutex::new((HashSet::new(), HashSet::new()));
+    let heard = |event: RunEvent| {
+        if let RunEvent::Started(name) = &event
+            && let Ok(mut company) = company.lock()
+        {
+            let (now, beside) = &mut *company;
+            now.insert(name.clone());
+            if now.len() > 1 {
+                beside.extend(now.iter().cloned());
+            }
+        }
+        on_event(event);
+    };
+    let heard = &heard;
     let mut running = FuturesUnordered::new();
+    let start = |name: String, alone: bool| {
+        let (key, def) = plan
+            .checks
+            .get_key_value(&name)
+            .expect("a check of the plan");
+        let get = |var: &str| opts.var(var);
+        let turn = opts
+            .governed
+            .as_ref()
+            .map(|by| Turn::join(by, key, def, &plan.repo_root, None, get));
+        run_in_turn(name, def, plan, opts, turn, alone, heard)
+    };
+    // Checks that run once more when no other one runs, and the one that does so now.
+    let mut held: VecDeque<(String, String)> = VecDeque::new();
+    let mut alone: Option<(String, String)> = None;
     let mut started: HashMap<String, Instant> = HashMap::new();
-    let is_over = || opts.deadline.is_some_and(|d| d.is_over());
+    let mut deadline = opts.deadline;
+    let ends_after = deadline.and_then(|_| ends_after());
     loop {
-        while running.len() < jobs && !is_over() {
+        if let (Some(d), Some(n)) = (&mut deadline, ends_after)
+            && results.len() >= n
+        {
+            d.at = d.at.min(Instant::now());
+        }
+        let is_over = || deadline.is_some_and(|d| d.is_over());
+        while alone.is_none() && running.len() < jobs && !is_over() {
             let Some(name) = ready.pop_front() else { break };
             if results.contains_key(&name) {
                 continue;
             }
-            let def = &plan.checks[&name];
-            let get = |var: &str| opts.var(var);
-            let turn = opts
-                .governed
-                .as_ref()
-                .map(|by| Turn::join(by, &name, def, &plan.repo_root, None, get));
             started.insert(name.clone(), Instant::now());
-            running.push(run_in_turn(name, def, plan, opts, turn, on_event));
+            running.push(start(name, false));
         }
-        let Some(Some(done)) = Deadline::bound(opts.deadline, running.next()).await else {
+        if running.is_empty()
+            && !is_over()
+            && let Some((name, file)) = held.pop_front()
+        {
+            let log = log_path(plan, &name);
+            let _ = std::fs::rename(&log, log.with_extension("first.log"));
+            started.insert(name.clone(), Instant::now());
+            running.push(start(name.clone(), true));
+            alone = Some((name, file));
+        }
+        let Some(Some((mut done, twice))) = Deadline::bound(deadline, running.next()).await else {
             break;
         };
+        let beside = company.lock().is_ok_and(|mut company| {
+            company.0.remove(&done.name);
+            company.1.contains(&done.name)
+        });
+        if alone.as_ref().is_some_and(|(name, _)| *name == done.name) {
+            done.alone_for = alone.take().map(|(_, file)| file);
+        } else if beside
+            && !twice
+            && done.status == CheckStatus::Failed
+            && done.exit_code.is_some()
+            && done.not_started.is_none()
+            && done.resources.as_ref().is_none_or(|r| r.shortage.is_none())
+            && let Some(file) = opts.vanished.as_ref().and_then(|read| read(&done))
+        {
+            // Not settled: what needs it waits, and nobody takes it for done.
+            let why =
+                format!("`{file}` is missing and git doesn't know it. It runs once more, alone");
+            on_event(RunEvent::Waiting(done.name.clone(), why));
+            held.push_back((done.name, file));
+            continue;
+        }
+        on_event(RunEvent::Finished(done.clone()));
         let blocks = matches!(done.status, CheckStatus::Failed | CheckStatus::TimedOut)
             && !opts.blocks_nothing.contains(&done.name);
         let settled = dag.settle(&done.name, blocks);
@@ -285,7 +357,7 @@ pub async fn execute(
 
     // This stops what still runs, with all that it started.
     drop(running);
-    if let Some(deadline) = opts.deadline.filter(Deadline::is_over) {
+    if let Some(deadline) = deadline.filter(Deadline::is_over) {
         for name in &names {
             if results.contains_key(name) {
                 continue;
@@ -304,6 +376,16 @@ pub async fn execute(
         }
     }
     names.iter().filter_map(|n| results.remove(n)).collect()
+}
+
+/// Debug builds only: the deadline is over once this many checks have a result, so that a test
+/// doesn't wait for real time.
+fn ends_after() -> Option<usize> {
+    #[cfg(debug_assertions)]
+    if let Ok(text) = std::env::var("PRECI_TEST_END_AFTER") {
+        return text.parse().ok();
+    }
+    None
 }
 
 /// The result of a check that wasn't done at the deadline. Its status is `Failed`, because nobody
@@ -331,6 +413,7 @@ fn cut_off(name: &str, plan: &ExecPlan, deadline: Deadline, ran_for: Duration) -
             shortage: Some(shortage),
             ..ResourceUse::default()
         })),
+        alone_for: None,
     }
 }
 
@@ -362,27 +445,22 @@ pub fn safe_name(check: &str) -> String {
 /// its parent and keeps the pipe open must not hold the check up; the tree is killed after this.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Run a check when its turn comes, and once more if it ran out of memory.
+/// Run a check when its turn comes, and once more if it ran out of memory, unless this is its
+/// second try already (`last`). Also returns whether it ran twice.
 async fn run_in_turn(
     name: String,
     def: &CheckDef,
     plan: &ExecPlan,
     opts: &RunOptions,
     turn: Option<Turn>,
+    last: bool,
     on_event: &(impl Fn(RunEvent) + Send + Sync),
-) -> CheckExecution {
-    let finish = |exec: CheckExecution| {
-        on_event(RunEvent::Finished(exec.clone()));
-        exec
-    };
+) -> (CheckExecution, bool) {
     let Some(mut turn) = turn else {
         let none = Share::default();
         let def = opts.def_for_a_try(&name, def);
-        return finish(
-            run_check(&name, &def, plan, opts, &none, None, on_event)
-                .await
-                .0,
-        );
+        let (exec, _) = run_check(&name, &def, plan, opts, &none, None, on_event).await;
+        return (exec, false);
     };
     let get = |var: &str| opts.var(var);
     let log = log_path(plan, &name);
@@ -398,7 +476,7 @@ async fn run_in_turn(
                 "{why}. {then}, but preci measured no shortage the first time, so that failure counts"
             ));
         }
-        finish(first)
+        (first, true)
     };
     // Why the check runs a second time.
     let mut again: Option<String> = None;
@@ -413,7 +491,7 @@ async fn run_in_turn(
                 let _ = std::fs::write(&log, format!("preci: not run: {}\n", shortage.why));
                 let mut resources = turn.report(0, &tame::Limits::default());
                 resources.shortage = Some(shortage);
-                return finish(CheckExecution {
+                let exec = CheckExecution {
                     name,
                     status: CheckStatus::Failed,
                     exit_code: None,
@@ -421,7 +499,9 @@ async fn run_in_turn(
                     log_path: log,
                     not_started: None,
                     resources: Some(Box::new(resources)),
-                });
+                    alone_for: None,
+                };
+                return (exec, false);
             }
         };
         // Said now, when the number of workers is known.
@@ -492,7 +572,9 @@ async fn run_in_turn(
                 Resource::Time => "time",
             };
             let why = format!("it may have run out of {of}: {}", guess.why);
-            if guess.of == Resource::Memory && turn.again(share.workers, said == Some(Said::JsHeap))
+            if guess.of == Resource::Memory
+                && !last
+                && turn.again(share.workers, said == Some(Said::JsHeap))
             {
                 let _ = std::fs::rename(&log, &first_log);
                 again = Some(why.clone());
@@ -510,7 +592,7 @@ async fn run_in_turn(
             let memory = shortage.of == Resource::Memory;
             let why = shortage.why.clone();
             let title = shortage.title();
-            if memory && turn.again(share.workers, said == Some(Said::JsHeap)) {
+            if memory && !last && turn.again(share.workers, said == Some(Said::JsHeap)) {
                 // The first log is worth keeping: the second try may pass.
                 let _ = std::fs::rename(&log, &first_log);
                 again = Some(format!("{title}: {why}"));
@@ -521,8 +603,9 @@ async fn run_in_turn(
             turn.learn(passed, peak, exec.duration_ms, share.workers);
         }
         turn.leave();
+        let twice = resources.retried;
         exec.resources = Some(Box::new(resources));
-        return finish(exec);
+        return (exec, twice);
     }
 }
 
@@ -558,6 +641,7 @@ async fn run_check(
             log_path: log_path.clone(),
             not_started: None,
             resources: None,
+            alone_for: None,
         };
         (exec, Ended::default())
     };

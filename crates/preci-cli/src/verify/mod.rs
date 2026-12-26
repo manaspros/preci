@@ -18,8 +18,8 @@ use preci_core::paths::PreciPaths;
 use preci_core::policy::Stage;
 use preci_core::repo_name::RepoName;
 use preci_core::report::{
-    CheckResult, CheckStatus, Compliance, Failure, InputChanges, Novelty, RunId, RunReport,
-    SkipReason, name_some,
+    CheckResult, CheckStatus, Compliance, Failure, GuardFlag, GuardRule, InputChanges, Novelty,
+    RunId, RunReport, SkipReason, name_some,
 };
 use preci_index::Index;
 use preci_runner::{CheckExecution, ExecPlan, RunOptions, execute};
@@ -350,6 +350,9 @@ async fn run_on_copy(
             Err("this computer lacked the memory or disk space for it.".to_string())
         }
         (Ok(_), None) => Err("none of the checks can run on this computer.".to_string()),
+        (Ok(_), _) if outcome.report.guard.iter().any(could_not_look) => Err(
+            "the test guard could not look at the change. Run `preci verify` again.".to_string(),
+        ),
         (Ok(ticket), Some(result)) => {
             predicate.nonce = ticket.nonce;
             predicate.result = result;
@@ -383,6 +386,10 @@ async fn run_on_copy(
         not_run: run.not_run,
         outdated,
     })
+}
+
+fn could_not_look(flag: &GuardFlag) -> bool {
+    flag.rule == GuardRule::CouldNotLook
 }
 
 /// Whether a verified run can prove this check. One that asks for a build host without

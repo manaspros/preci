@@ -5,11 +5,12 @@
 //! the repo, tools that look for their files by walking up (Node, ESLint, Cargo) would find those
 //! of the working copy.
 
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -316,7 +317,9 @@ pub(crate) fn as_committed(mut cmd: Command) -> Command {
 }
 
 fn checked(cmd: &mut Command, what: &str) -> Result<Vec<u8>> {
-    let out = cmd.output().context("could not start git")?;
+    let out = cmd
+        .held_output(Input::Nothing)
+        .context("could not start git")?;
     succeeded(&out, what)?;
     Ok(out.stdout)
 }
@@ -646,18 +649,12 @@ pub(crate) fn check_out(dir: &Path, commit: &str) -> Result<BTreeMap<String, Str
     let mut cmd = git(dir);
     cmd.args(["checkout", "--quiet", "--force"])
         .args(["--ignore-skip-worktree-bits", "--pathspec-from-file=-"])
-        .args(["--pathspec-file-nul", commit])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("could not start git")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(left.join("\0").as_bytes())?;
-    }
-    succeeded(
-        &child.wait_with_output()?,
-        "restore the files of the commit",
-    )?;
+        .args(["--pathspec-file-nul", commit]);
+    let left = left.join("\0");
+    let out = cmd
+        .held_output(Input::Bytes(left.as_bytes()))
+        .context("could not start git")?;
+    succeeded(&out, "restore the files of the commit")?;
     // Files that differ even now are written that way by git itself, such as one committed with
     // CRLF line ends that .gitattributes calls `text`.
     Ok(differing(dir, commit)?
@@ -881,7 +878,9 @@ fn edits_in_submodule(dir: &Path, id: &str) -> Result<Vec<String>> {
         // git calls some files changed right after it wrote them, see [`check_out`].
         let mut show = git(dir);
         show.args(["cat-file", "--filters", &format!("{id}:{name}")]);
-        let written = show.output().context("could not start git")?;
+        let written = show
+            .held_output(Input::Nothing)
+            .context("could not start git")?;
         let same = written.status.success()
             && std::fs::read(dir.join(&name)).is_ok_and(|now| now == written.stdout);
         if !same {
@@ -935,7 +934,8 @@ fn with_own_index(
     let run = |args: &[&str]| -> Result<Output> {
         let mut cmd = git(dir);
         cmd.args(args).env("GIT_INDEX_FILE", &index);
-        cmd.output().context("could not start git")
+        cmd.held_output(Input::Nothing)
+            .context("could not start git")
     };
     succeeded(&run(&["read-tree", commit])?, what)?;
     let out = ask(&run)?;

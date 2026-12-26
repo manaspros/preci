@@ -5,6 +5,7 @@
 //! `preci signoff --post --wait-remote <sha> --remote <remote>` that waits for the commit to
 //! reach the remote and then posts. It never blocks the push; failures go to `hook-errors.log`.
 
+use preci_core::proc::Held;
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -111,25 +112,22 @@ pub(crate) fn ls_remote(repo: &Repo, remote: &str) -> Option<String> {
 /// What git prints for `args`, a command that talks to a remote. It never asks for credentials on
 /// a terminal. `None` when it failed or took longer than `limit`.
 pub(crate) fn ask_remote(repo: &Repo, args: &[&str], limit: Duration) -> Option<String> {
-    use std::io::Read;
+    use preci_core::proc::{held_pipe_limit, read_beside};
     use std::process::Stdio;
     let mut child = repo
         .command()
         .args(args)
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // The poster of the status and the hooks: nobody could answer a window.
+        .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .held_spawn()
         .ok()?;
     // Drain stdout on its own thread so a long ref list cannot fill the pipe and stall git.
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
+    let reader = read_beside(child.stdout.take());
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -140,13 +138,15 @@ pub(crate) fn ask_remote(repo: &Repo, args: &[&str], limit: Duration) -> Option<
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
                 return None;
             }
         }
     };
-    let text = reader.join().ok()?;
-    status.success().then_some(text)
+    // A program that git started may hold the pipe for longer than git ran.
+    let text = reader.recv_timeout(held_pipe_limit()).ok()?.ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&text).into_owned())
 }
 
 pub(crate) fn poll_interval() -> Duration {
@@ -212,4 +212,42 @@ pub(crate) fn spawn_status_post(repo: &Repo, sha: &str, remote: &str) -> Result<
     preci_core::proc::spawn_detached(&mut cmd)
         .map(drop)
         .map_err(|e| format!("could not start the signoff poster: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut init = preci_core::proc::command("git");
+        init.args(["init", "-q"]).arg(dir.path());
+        assert!(
+            preci_core::proc::Held::held_output(&mut init, preci_core::proc::Input::Nothing)
+                .unwrap()
+                .status
+                .success()
+        );
+        let repo = Repo::discover(dir.path()).unwrap().unwrap();
+        (dir, repo)
+    }
+
+    /// Nobody sits in front of this git, so no login window may open.
+    #[test]
+    fn a_git_that_nobody_watches_asks_nothing() {
+        let (_dir, repo) = repo();
+        let alias = ["-c", "alias.x=!echo $GCM_INTERACTIVE", "x"];
+        let said = ask_remote(&repo, &alias, LS_REMOTE_TIMEOUT);
+        assert_eq!(said.as_deref().map(str::trim), Some("never"));
+    }
+
+    #[test]
+    fn a_program_that_holds_the_pipe_of_an_ended_git_is_not_waited_for() {
+        let (_dir, repo) = repo();
+        let alias = ["-c", "alias.x=!sleep 40 & echo hi", "x"];
+        let started = Instant::now();
+        let said = ask_remote(&repo, &alias, LS_REMOTE_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(30), "{said:?}");
+        assert_eq!(said, None);
+    }
 }

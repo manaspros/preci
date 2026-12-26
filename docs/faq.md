@@ -10,8 +10,10 @@ No. It is free and open source, under Apache-2.0. There is no account and no pai
 
 ### Does my code leave my computer?
 
-Not with what is on from the start. preci has no telemetry and doesn't look for updates. Some parts that you turn on
-talk to GitHub or to a server of your own: [What leaves your computer](how-it-works.md#what-leaves-your-computer).
+Not with what is on from the start. preci has no telemetry and doesn't look for updates. Before it runs checks it fetches
+your default branch from your own remote. No file of yours goes with that, and no id of a commit that you haven't pushed:
+git names the branch it asks for, and ids of commits that this clone already has from that remote. In a fork, `gh` may ask GitHub which repo it is a fork of. Some parts that you turn on talk to GitHub or to a
+server of your own: [What leaves your computer](how-it-works.md#what-leaves-your-computer).
 
 ### Does it replace GitHub Actions?
 
@@ -56,7 +58,7 @@ No. A check that passed is reused until something it watches changes, and a chec
 
 ### Can my agent cheat?
 
-It is harder than without preci. A push is checked with the checks of the base branch, so editing `.preci.yml` in the same
+It is harder than without preci. A push is checked with the checks of the default branch, so editing `.preci.yml` in the same
 push doesn't help. The [test guard](concepts.md#test-guard) names tests that were deleted, skipped or weakened. An agent
 can't approve that itself. But it works with your permissions: this stops mistakes and shortcuts, not an attacker.
 

@@ -2218,24 +2218,6 @@ fn without_a_base_nothing_is_signed() {
 
 // ---- what can't be read ---------------------------------------------------------------------
 
-impl FailingGit {
-    /// The questions so far, without the options that are for all of git.
-    fn questions(&self) -> Vec<Vec<String>> {
-        let read = |at: usize| std::fs::read(self.0.path().join(format!("call-{at}"))).ok();
-        (1..).map_while(read).map(|call| question(&call)).collect()
-    }
-}
-
-fn question(call: &[u8]) -> Vec<String> {
-    let args: Vec<String> = serde_json::from_slice(call).unwrap();
-    let mut rest = args.as_slice();
-    while let Some(first) = rest.first().filter(|a| a.starts_with('-')) {
-        let with_value = ["-c", "-C", "--git-dir", "--work-tree"].contains(&first.as_str());
-        rest = &rest[if with_value { 2 } else { 1 }..];
-    }
-    rest.to_vec()
-}
-
 const LOCKED_OBJECT: &str = "error: unable to open loose object 5a87f6b2: Permission denied";
 const LOCKED_REFS: &str = "fatal: couldn't read .git/packed-refs: Permission denied";
 

@@ -169,9 +169,9 @@ runs them with `mode: block` and `guard: warn`. A failing check stops the push, 
 finding is only shown. `preci init` writes the detected checks to the file with the same two
 settings. Set `mode: warn` if a failure should not stop a push.
 
-preci compares the file with the one on the base branch (the merge-base with your default branch).
-If your working copy differs, `preci run` uses your copy and marks the run `modified`. A push is checked with the
-file on the base branch. The test guard also flags the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
+preci compares the file with the one on the newest commit of your default branch.
+If your branch or working copy changed it, `preci run` uses your copy and marks the run `modified`. A push is checked with the
+file on the default branch. The test guard also flags the edit. With `guard: block`, or in `mode: block` without a `guard` line, it blocks until a person
 approves it.
 
 ```yaml

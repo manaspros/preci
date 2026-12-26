@@ -9,6 +9,7 @@
 //! three platforms. The script passes git's stdin on untouched: `preci hook git pre-push` reads
 //! the ref lines there to learn what is pushed.
 
+use preci_core::proc::{Held, Input};
 use std::path::{Path, PathBuf};
 
 use crate::owned::unquote;
@@ -265,7 +266,7 @@ fn hooks_path(repo: &preci_core::git::Repo) -> Option<PathBuf> {
     let out = repo
         .command()
         .args(["config", "--get", "core.hooksPath"])
-        .output()
+        .held_output(Input::Nothing)
         .ok()?;
     if !out.status.success() {
         return None;

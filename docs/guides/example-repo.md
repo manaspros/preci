@@ -29,13 +29,17 @@ checks:
     kind: lint
     run: ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
     depends_on: [format]
-    paths: ["crates/**", "Cargo.toml", "Cargo.lock"]
-  test-server:
-    kind: test
-    run: ["cargo", "test", "--locked", "-p", "preci-server"]
-    depends_on: [clippy]
-    paths: ["crates/preci-server/**"]
+    paths: ["crates/**", "**/Cargo.toml", "Cargo.lock"]
     timeout: 20m
+  website:
+    kind: test
+    shell: true
+    run: |
+      npm ci --ignore-scripts --prefix site/docs
+      npm test --prefix site/docs
+      npm run build --prefix site/docs
+    paths: ["docs/**", "site/**", "README.md", "CONTRIBUTING.md", "SECURITY.md", "crates/**/*.rs"]
+    timeout: 10m
 triggers: [push]
 ```
 
@@ -62,8 +66,8 @@ jobs:
 ```
 
 The real one also runs Windows and the quick checks for a pull request from a fork, because its author
-may not have preci. `release.yml` calls `ci.yml`, tests the containers and the editor extension, and
-only then builds and publishes.
+may not have preci. `release.yml` first calls `before-release.yml`, which runs `ci.yml` and tests the containers and the
+editor extension, and only then builds and publishes.
 
 ## A small web app
 

@@ -74,7 +74,10 @@ impl Machine {
             .env("CODEX_HOME", home.join(".codex"))
             .env("PRECI_CONFIG_DIR", root.join("config"))
             .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // The sandbox keeps git off https for fixtures with real addresses. These computers
+            // ran without that, and local.rs proves that git's https requests reach its trap.
+            .env_remove("GIT_ALLOW_PROTOCOL");
         for var in preci_core::agent::variables().chain(["PRECI_HUMAN"]) {
             cmd.env_remove(var);
         }

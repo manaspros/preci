@@ -25,7 +25,7 @@ file under `repos/github.com/` is an error.
 ## How they combine
 
 preci applies `org.yml`, then each team file in name order, then the repo's file, then the repo's
-`.preci.yml` on the base branch. A lower file can add checks and make settings stricter. It can
+`.preci.yml` on the default branch. A lower file can add checks and make settings stricter. It can
 change another field of an existing check only if the check lists that field under `overridable`.
 A setting that would loosen the policy is left out and noted. `preci policy check` reports that as
 a problem in the policy repo. Two team files that give one field of a check different values for the

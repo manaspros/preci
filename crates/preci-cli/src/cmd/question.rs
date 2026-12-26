@@ -11,6 +11,7 @@ use preci_core::report::{GuardFlag, count_of};
 use super::secrets;
 use super::store::Store;
 use crate::approvals::rule_name;
+use crate::contacts::Held;
 use crate::given::{Via, harmless};
 use crate::trust::{Command, Pending, PendingSet};
 
@@ -19,12 +20,15 @@ pub(super) const POLICY: &str = "policy";
 
 /// What waits for a person.
 pub(super) enum Question {
+    /// Addresses that only the default branch names, so preci has not contacted them yet.
+    Addresses(Vec<Held>),
     /// The shared checks have another history than before.
     Replaced {
         name: RepoName,
         change: crate::shared::Replaced,
     },
-    Commands(Pending),
+    /// With the commit of the default branch whose checks are shown.
+    Commands(Pending, Option<String>),
     Flags {
         run: String,
         input_hash: String,
@@ -51,6 +55,10 @@ fn item_of(shared: Option<&RepoName>, command: &Command) -> String {
 impl Question {
     /// What waits in `repo` for `preci approve policy`, first things first.
     pub fn of_policy(repo: &Repo) -> anyhow::Result<Option<Question>> {
+        let held = crate::resolve::held_addresses(repo)?;
+        if !held.is_empty() {
+            return Ok(Some(Question::Addresses(held)));
+        }
         if let Ok(Some(name)) = crate::resolve::shared_of(repo) {
             crate::shared::current_now(&name, repo);
             if let Some(change) = crate::shared::replaced(&name) {
@@ -59,7 +67,10 @@ impl Question {
         }
         let resolved = crate::resolve::resolve(repo)?;
         match crate::trust::pending(repo, &resolved)? {
-            Some(waiting) => Ok(Some(Question::Commands(waiting))),
+            Some(waiting) => {
+                let commit = crate::resolve::main_commits(repo)?.0;
+                Ok(Some(Question::Commands(waiting, commit)))
+            }
             // Commands of the policy may wait, but there is no policy to look in.
             None => resolved.no_policy.map_or(Ok(None), |e| Err(e.into())),
         }
@@ -68,10 +79,13 @@ impl Question {
     /// The hash of all that a yes covers. The text can't stand for it, because it hides secrets.
     pub fn hash(&self) -> String {
         let all = match self {
+            Question::Addresses(held) => {
+                serde_json::json!(held.iter().map(Held::asks).collect::<Vec<_>>())
+            }
             Question::Replaced { name, change } => {
                 serde_json::json!([name.to_string(), change.from, change.to])
             }
-            Question::Commands(pending) => {
+            Question::Commands(pending, _) => {
                 let set = |s: &PendingSet| {
                     let shared = s.shared.as_ref().map(ToString::to_string);
                     serde_json::json!([s.from, shared, s.commands, s.gone])
@@ -90,8 +104,8 @@ impl Question {
     /// What it is about, whatever it is called now: the same findings have a new id in each run.
     pub fn subject(&self) -> String {
         match self {
-            Question::Replaced { .. } => self.hash(),
-            Question::Commands(_) => canonical_hash(&self.items()),
+            Question::Addresses(_) | Question::Replaced { .. } => self.hash(),
+            Question::Commands(..) => canonical_hash(&self.items()),
             Question::Flags {
                 input_hash, flags, ..
             } => canonical_hash(&(input_hash, flags)),
@@ -101,7 +115,7 @@ impl Question {
     /// What a no counts for: each command or finding, whatever it is asked about with.
     pub fn refusable(&self) -> Vec<String> {
         match self {
-            Question::Commands(pending) => {
+            Question::Commands(pending, _) => {
                 let commands = pending.sets.iter().flat_map(|set| &set.commands);
                 commands.map(canonical_hash).collect()
             }
@@ -112,8 +126,8 @@ impl Question {
     /// How much is asked about, in words.
     pub fn count(&self) -> String {
         match self {
-            Question::Replaced { .. } => "this".into(),
-            Question::Commands(p) => count_of(p.count(), "command"),
+            Question::Addresses(_) | Question::Replaced { .. } => "this".into(),
+            Question::Commands(p, _) => count_of(p.count(), "command"),
             Question::Flags { flags, .. } => count_of(flags.len(), "guard finding"),
         }
     }
@@ -121,8 +135,8 @@ impl Question {
     /// Everything that a yes approves, one by one.
     pub fn items(&self) -> Vec<String> {
         match self {
-            Question::Replaced { .. } => vec![self.hash()],
-            Question::Commands(pending) => {
+            Question::Addresses(_) | Question::Replaced { .. } => vec![self.hash()],
+            Question::Commands(pending, _) => {
                 let of = |set: &PendingSet| -> Vec<String> {
                     let item = |c| item_of(set.shared.as_ref(), c);
                     set.commands.iter().map(item).collect()
@@ -140,7 +154,8 @@ impl Question {
                 "Use the new history of the shared checks {}?",
                 crate::shared::shown(name)
             ),
-            Question::Commands(_) => {
+            Question::Addresses(_) => "Let preci contact these addresses?".into(),
+            Question::Commands(..) => {
                 format!("Let {} run on this computer?", self.count())
             }
             Question::Flags { run, .. } => format!("Let {} of run {run} pass?", self.count()),
@@ -171,7 +186,20 @@ impl Question {
                     },
                 ]
             }
-            Question::Commands(p) => p.sets.iter().flat_map(|set| of_set(repo, set)).collect(),
+            Question::Addresses(held) => {
+                let asks = held.iter().map(|h| format!("  {}", harmless(&h.asks())));
+                vec![
+                    words(vec![
+                        "The default branch names addresses that preci has not contacted from here:"
+                            .into(),
+                    ]),
+                    Piece {
+                        lines: asks.collect(),
+                        item: Some(self.hash()),
+                    },
+                ]
+            }
+            Question::Commands(p, _) => p.sets.iter().flat_map(|set| of_set(repo, set)).collect(),
             Question::Flags { flags, .. } => flags
                 .iter()
                 .map(|f| {
@@ -193,7 +221,10 @@ impl Question {
             Question::Replaced { .. } => {
                 vec!["Its commands are asked about on their own if they changed.".into()]
             }
-            Question::Commands(p) => {
+            Question::Addresses(_) => {
+                vec!["preci would fetch their checks and, for a server, send it results.".into()]
+            }
+            Question::Commands(p, _) => {
                 let mut lines: Vec<String> = Vec::new();
                 for set in &p.sets {
                     let line = match &set.shared {
@@ -218,8 +249,9 @@ impl Question {
     /// What a yes does, as the last line.
     pub fn yes(&self) -> &'static str {
         match self {
+            Question::Addresses(_) => "Yes lets preci contact them from this repo.",
             Question::Replaced { .. } => "Yes uses the new history on this computer.",
-            Question::Commands(_) => "Yes approves these commands on this computer.",
+            Question::Commands(..) => "Yes approves these commands on this computer.",
             Question::Flags { .. } => "Yes approves these guard findings.",
         }
     }
@@ -227,6 +259,10 @@ impl Question {
     /// Record a person's yes. The text says what counts now.
     pub fn agree(self, repo: &Repo, via: Via) -> anyhow::Result<String> {
         Ok(match self {
+            Question::Addresses(held) => {
+                crate::contacts::approved(repo, &held, via)?;
+                "preci may contact them now. Run `preci run` to check.".into()
+            }
             Question::Replaced { name, change } => {
                 crate::shared::accept(&name, &change.to, via)?;
                 format!(
@@ -235,12 +271,14 @@ impl Question {
                     change.to
                 )
             }
-            Question::Commands(pending) => {
+            Question::Commands(pending, commit) => {
                 let n = pending.count();
                 for set in pending.sets {
                     let how = crate::trust::How::Person;
+                    let commit = commit.clone().filter(|_| set.shared.is_none());
                     let shared = set.shared.as_ref();
-                    crate::trust::record(repo, shared, set.commands, how, Some(via.clone()))?;
+                    let via = Some(via.clone());
+                    crate::trust::record(repo, shared, set.commands, how, commit, via)?;
                 }
                 format!(
                     "approved {} for this repo. Run `preci run` to check.",
@@ -370,9 +408,12 @@ mod tests {
 
     fn lines(set: &PendingSet) -> Vec<String> {
         let fx = preci_testkit::fixture("empty");
-        let question = Question::Commands(Pending {
-            sets: vec![set.clone()],
-        });
+        let question = Question::Commands(
+            Pending {
+                sets: vec![set.clone()],
+            },
+            None,
+        );
         let body = question.body(&fx.repo);
         body.into_iter().flat_map(|piece| piece.lines).collect()
     }
@@ -427,9 +468,12 @@ mod tests {
 
         // What is hidden still counts.
         let hash = |set: &PendingSet| {
-            Question::Commands(Pending {
-                sets: vec![set.clone()],
-            })
+            Question::Commands(
+                Pending {
+                    sets: vec![set.clone()],
+                },
+                None,
+            )
             .hash()
         };
         let mut other = set.clone();

@@ -4,11 +4,12 @@
 //! `HEAD`. So the user's working copy, index and branches are never written, and a run that is
 //! killed halfway leaves no branch behind.
 
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::time::Instant;
 
 use clap::Args;
 use preci_core::config::{CheckDef, parse_config};
@@ -36,6 +37,10 @@ pub struct ProposeArgs {
     /// Title of the pull request.
     #[arg(long)]
     pub title: Option<String>,
+    /// Propose the checks that the workflows on the default branch got since `.preci.yml` last
+    /// changed there. Your own files stay as they are, and nothing of yours is proposed.
+    #[arg(long)]
+    pub update: bool,
     /// Show what would be proposed and change nothing.
     #[arg(long)]
     pub dry_run: bool,
@@ -73,7 +78,17 @@ fn run(args: &ProposeArgs) -> Outcome {
         .map_err(|e| with_next_step(&format!("{e:#}"), "To see why, run `git status`."))?
         .ok_or_else(|| NOT_A_REPO.trim_start_matches("preci: ").to_string())?;
     let route = Route::of(&repo);
-    let edit = find_edit(&repo, &route.base)?;
+    let edit = match args.update {
+        true => find_update(&repo, &route.base)?,
+        false => find_edit(&repo, &route.base)?,
+    };
+    if args.update && edit.files.is_empty() {
+        println!(
+            "Nothing to propose: since `.preci.yml` last changed on `{}`, its workflows got no check that is missing there.",
+            edit.base.branch
+        );
+        return Ok(());
+    }
     if edit.files.is_empty() {
         let what = if edit.policy {
             "no policy file of yours differs"
@@ -93,6 +108,7 @@ fn run(args: &ProposeArgs) -> Outcome {
     let title = args.title.clone().unwrap_or_else(|| {
         let what = match edit.files.keys().any(|path| path == CONFIG) {
             _ if edit.policy => "preci policy",
+            true if args.update => ".preci.yml with the checks of the workflows",
             true => CONFIG,
             false => "the CI workflows",
         };
@@ -184,6 +200,41 @@ impl Route {
         }
         route
     }
+}
+
+/// Which of `remotes` is for the repo that `origin` is a fork of. `Some(None)`: none is. `None`:
+/// GitHub gave no answer until `until`. It is asked only if another remote could be the one.
+pub(crate) fn parent_remote<'a>(
+    repo: &Repo,
+    remotes: impl Iterator<Item = &'a str>,
+    until: Instant,
+) -> Option<Option<String>> {
+    let Some(origin) = RepoName::of_remote(repo, "origin") else {
+        return Some(None);
+    };
+    let others: Vec<(&str, RepoName)> = remotes
+        .filter(|name| *name != "origin")
+        .filter_map(|name| Some((name, RepoName::of_remote(repo, name)?)))
+        .filter(|(_, name)| *name != origin && name.host() == origin.host())
+        .collect();
+    if others.is_empty() {
+        return Some(None);
+    }
+    let path = format!("repos/{}", origin.slug());
+    let mut cmd = command("gh");
+    cmd.args(["api", &path]).current_dir(&repo.root);
+    if origin.host() != "github.com" {
+        cmd.args(["--hostname", origin.host()]);
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1");
+    let said = crate::shared::within(&mut cmd, until, || None).ok()?;
+    let about: Value = serde_json::from_slice(&said.said().ok()?).ok()?;
+    let parent = about["parent"]["full_name"].as_str();
+    let parent = parent.and_then(|slug| RepoName::parse(&format!("{}/{slug}", origin.host())));
+    let found = others
+        .iter()
+        .find(|(_, name)| Some(name) == parent.as_ref());
+    Some(found.map(|(remote, _)| remote.to_string()))
 }
 
 fn owner_of(slug: &str) -> String {
@@ -313,6 +364,22 @@ fn find_edit(repo: &Repo, remote: &str) -> Outcome<Edit> {
         base,
         files,
         left_out,
+    })
+}
+
+/// For `--update`: what [`crate::drift`] finds, on top of the remote's newest commit.
+fn find_update(repo: &Repo, remote: &str) -> Outcome<Edit> {
+    let base = remote_base(repo, remote)?;
+    let new = crate::drift::update(repo, &base.tip)
+        .map_err(|why| format!("nothing was proposed: {why:#}"))?;
+    Ok(Edit {
+        policy: false,
+        base,
+        files: new
+            .map(|text| (CONFIG.to_string(), Some(text)))
+            .into_iter()
+            .collect(),
+        left_out: Vec::new(),
     })
 }
 
@@ -959,7 +1026,7 @@ fn gh(dir: &Path, args: &[&str]) -> Outcome<String> {
     cmd.current_dir(dir)
         .args(args)
         .env("GH_PROMPT_DISABLED", "1");
-    run_command(cmd).map_err(|e| match e {
+    run_command(cmd, false).map_err(|e| match e {
         RunError::NotFound => {
             "`gh` is not installed. Get it from https://cli.github.com.".to_string()
         }
@@ -977,7 +1044,15 @@ fn git(dir: &Path, args: &[&str]) -> Outcome<String> {
         // Don't refresh the user's index on the side, and don't wait for a password.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
-    run_command(cmd).map_err(|e| match e {
+    // A person at a terminal can log in, in a window of Git Credential Manager. Without one there
+    // is nobody to answer it.
+    use std::io::IsTerminal;
+    let talks = matches!(args.first(), Some(&("ls-remote" | "fetch" | "push")));
+    let person = talks && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !person {
+        cmd.env("GCM_INTERACTIVE", "never");
+    }
+    run_command(cmd, person).map_err(|e| match e {
         RunError::NotFound => "`git` is not installed".to_string(),
         RunError::Failed(why) => why.trim_end_matches('.').to_string(),
     })
@@ -989,14 +1064,15 @@ enum RunError {
 }
 
 /// Run `cmd` and return its output, without the line break at the end.
-fn run_command(mut cmd: std::process::Command) -> Result<String, RunError> {
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => RunError::NotFound,
-            _ => RunError::Failed(e.to_string()),
-        })?;
+fn run_command(mut cmd: std::process::Command, asks: bool) -> Result<String, RunError> {
+    let out = match asks {
+        true => cmd.held_asking(Input::Nothing),
+        false => cmd.held_output(Input::Nothing),
+    };
+    let out = out.map_err(|e| match e.kind() {
+        ErrorKind::NotFound => RunError::NotFound,
+        _ => RunError::Failed(e.to_string()),
+    })?;
     if out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         return Ok(text.trim_end().to_string());
@@ -1012,4 +1088,18 @@ fn run_command(mut cmd: std::process::Command) -> Result<String, RunError> {
     } else {
         said.join(" ").replace(char::is_control, " ")
     }))
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    /// A test run has no terminal, so nobody could answer a login window.
+    #[test]
+    fn without_a_terminal_git_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(git(dir.path(), &["init", "-q"]).is_ok());
+        let said = git(dir.path(), &["-c", "alias.x=!echo $GCM_INTERACTIVE", "x"]);
+        assert_eq!(said.ok().as_deref(), Some("never"));
+    }
 }

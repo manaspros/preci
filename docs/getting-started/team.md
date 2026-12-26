@@ -23,8 +23,9 @@ git commit -m "Add preci checks"
 git push
 ```
 
-preci reads `.preci.yml` from the base branch. A change to it counts once its pull request is
-merged. The [config reference](../reference/config.md) lists every key.
+preci reads `.preci.yml` from the newest commit of your default branch. It looks there before it checks
+a push, so a change counts for everyone once its pull request is merged, also on older branches. A new
+command there [waits until a person agreed](../concepts.md#new-commands). The [config reference](../reference/config.md) lists every key.
 
 ## 2. Share checks between repos
 
@@ -82,7 +83,8 @@ the repo gets the shared checks:
   most every five minutes.
 - The first time, preci shows which repo it is and which commands it would run. A person agrees once
   per computer, [in Claude Code or in a terminal](../agents/saying-yes.md). That holds for all repos that share these checks. New
-  commands are asked about again.
+  commands are asked about again. Until then
+  [nothing runs](../concepts.md#new-commands).
 - Without a network, or without access, the last copy is used, and the run says how old it is. If
   there is no copy yet, the repo's own checks run, and the result says that the shared ones did not.
 
@@ -119,8 +121,15 @@ It opens a pull request with only the CI files, through your `gh`. If you can't 
 uses your fork. The change counts for everyone once it is merged.
 
 A push that changes only CI files goes ahead without running the checks. If a push also changes
-anything else, the checks of the base branch run, and preci offers `preci propose` to send the CI
+anything else, the checks of the default branch run, and preci offers `preci propose` to send the CI
 part on its own. See [concepts](../concepts.md#changes-to-the-checks).
+
+If someone adds a check to a workflow and not to `.preci.yml`, preci names it once. This opens a pull
+request that adds it, and leaves your own files alone:
+
+```sh
+preci propose --update
+```
 
 ## Turn a check off
 

@@ -4,11 +4,11 @@
 //! `release` environment, and in the environment of the release step. It is never saved, printed
 //! or passed as an argument.
 
+use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
@@ -1055,25 +1055,11 @@ enum RunError {
 /// Run `cmd` with `stdin` and return its output.
 fn run(mut cmd: std::process::Command, stdin: Option<&str>) -> Result<Vec<u8>, RunError> {
     let failed = |e: std::io::Error| RunError::Failed(e.to_string());
-    let input = if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
-    let mut child = cmd
-        .stdin(input)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => RunError::NotFound,
-            _ => failed(e),
-        })?;
-    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
-        // A program that fails early closes its input. Its own message says more than this error.
-        let _ = pipe.write_all(text.as_bytes());
-    }
-    let out = child.wait_with_output().map_err(failed)?;
+    let input = stdin.map_or(Input::Nothing, |text| Input::Bytes(text.as_bytes()));
+    let out = cmd.held_output(input).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => RunError::NotFound,
+        _ => failed(e),
+    })?;
     if out.status.success() {
         return Ok(out.stdout);
     }

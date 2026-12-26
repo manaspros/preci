@@ -235,23 +235,32 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
     };
     let entries = std::fs::read_dir(&dir).map_err(unreadable)?;
     let entries: Vec<_> = entries.collect::<Result<_, _>>().map_err(unreadable)?;
-    let mut files: Vec<String> = entries
+    let names = entries
         .into_iter()
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
-        .collect();
-    files.sort();
-
-    let mut out = Vec::new();
-    let mut used = Names::new();
-    for file in files {
-        let rel = format!(".github/workflows/{file}");
-        let Some(text) = read_optional(root, &rel)? else {
+        .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"));
+    let mut files = BTreeMap::new();
+    for file in names {
+        let Some(text) = read_optional(root, &format!(".github/workflows/{file}"))? else {
             continue;
         };
+        files.insert(file, text);
+    }
+    of_files(root, &files)
+}
+
+/// The checks of these workflows, by file name. `root` has the scripts that their steps run.
+pub(crate) fn of_files(
+    root: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    let mut out = Vec::new();
+    let mut used = Names::new();
+    for (file, text) in files {
+        let rel = format!(".github/workflows/{file}");
         let workflow: Workflow =
-            serde_norway::from_str(&text).map_err(|e| DiscoverError::Parse {
+            serde_norway::from_str(text).map_err(|e| DiscoverError::Parse {
                 path: rel.clone(),
                 reason: e.to_string(),
             })?;
@@ -264,7 +273,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
         let when = crate::path_filter::of(workflow.on.as_ref());
         let start = out.len();
         jobs(
-            root, &rel, workflow, "", &outer, &mut calls, &mut used, &mut out,
+            root, files, &rel, workflow, "", &outer, &mut calls, &mut used, &mut out,
         );
         for check in &mut out[start..] {
             check.def.when.clone_from(&when);
@@ -278,6 +287,7 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverErro
 #[allow(clippy::too_many_arguments)]
 fn jobs(
     root: &Path,
+    files: &BTreeMap<String, String>,
     rel: &str,
     workflow: Workflow,
     prefix: &str,
@@ -296,13 +306,14 @@ fn jobs(
             .with(&workflow.env, workflow.defaults.as_ref())
             .with(&job.env, job.defaults.as_ref());
         let name = format!("{prefix}{job_id}");
-        let (first, last) = match called(root, &job, calls) {
+        let (first, last) = match called(root, files, &job, calls) {
             Some((file, called)) => {
                 let start = out.len();
                 let outer = inside(&job_id, &job, &called, outer);
                 calls.push(file.clone());
                 let inner = jobs(
                     root,
+                    files,
                     &file,
                     called,
                     &format!("{name}-"),
@@ -325,13 +336,22 @@ fn jobs(
 }
 
 /// The workflow of this repo that a job calls: `uses: ./.github/workflows/test.yml`.
-fn called(root: &Path, job: &Job, calls: &[String]) -> Option<(String, Workflow)> {
+fn called(
+    root: &Path,
+    files: &BTreeMap<String, String>,
+    job: &Job,
+    calls: &[String],
+) -> Option<(String, Workflow)> {
     const MOST: usize = 4;
     let file = job.uses.as_ref()?.strip_prefix("./")?.to_string();
     if calls.contains(&file) || calls.len() > MOST || file.split('/').any(|p| p == "..") {
         return None;
     }
-    let text = read_optional(root, &file).ok()??;
+    // A workflow is the one of the same set as its caller, which need not be the checkout's.
+    let text = match file.strip_prefix(".github/workflows/") {
+        Some(name) => files.get(name)?.clone(),
+        None => read_optional(root, &file).ok()??,
+    };
     Some((file, serde_norway::from_str(&text).ok()?))
 }
 

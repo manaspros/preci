@@ -1036,3 +1036,48 @@ fn node_env_production_is_for_builds() {
         assert_eq!(held(&checks[0]).map(|h| h.0), Some(why), "{env} {step}");
     }
 }
+
+/// The checks for other workflows than the ones here, such as the newest of the default branch.
+fn given(here: &[(&str, &str)], workflows: &[(&str, &str)]) -> Vec<DiscoveredCheck> {
+    let fx = fixture("empty");
+    for (path, text) in here {
+        fx.write(path, text);
+    }
+    let texts = workflows
+        .iter()
+        .map(|(name, text)| (name.to_string(), text.to_string()));
+    preci_discover::discover_with_workflows(&fx.repo, &texts.collect()).unwrap()
+}
+
+/// The gate for unknown commands, and what the scripts of the repo add, count here as well.
+#[test]
+fn given_workflows_are_judged_like_the_ones_in_the_repo() {
+    let ci = "on: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n      - run: npm run e2e\n";
+    let package = r#"{"scripts":{"test":"vitest run","e2e":"node ./deploy.js","lint":"eslint ."}}"#;
+    let here = [("package.json", package)];
+    let fx = fixture("empty");
+    fx.write("package.json", package);
+    fx.write(".github/workflows/ci.yml", ci);
+    let seen = |checks: Vec<DiscoveredCheck>| -> Vec<String> {
+        let line = |c: DiscoveredCheck| format!("{} {:?} {:?}", c.name, c.def.run, c.def.r#where);
+        checks.into_iter().map(line).collect()
+    };
+    let usual = preci_discover::discover_detected(&fx.repo).unwrap();
+    assert_eq!(seen(given(&here, &[("ci.yml", ci)])), seen(usual));
+}
+
+#[test]
+fn a_called_workflow_is_read_from_the_given_ones() {
+    let ci = "on: [push]\njobs:\n  call:\n    uses: ./.github/workflows/test.yml\n";
+    let test = |run: &str| {
+        format!(
+            "on: [workflow_call]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n"
+        )
+    };
+    let checks = given(
+        &[(".github/workflows/test.yml", &test("cargo fmt --check"))],
+        &[("ci.yml", ci), ("test.yml", &test("cargo clippy"))],
+    );
+    let runs: Vec<String> = checks.iter().map(|c| c.def.run.join(" ")).collect();
+    assert_eq!(runs, ["cargo clippy"]);
+}

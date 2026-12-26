@@ -245,6 +245,31 @@ fn assert_asks(c: &Clone, command: &str) {
     assert!(said.trim_end().ends_with("preci approve policy"), "{said}");
 }
 
+/// The newer command waits, and the checks approved earlier ran instead.
+fn assert_runs_the_earlier(c: &Clone) {
+    let out = c.run();
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains("newer checks from origin/main wait"),
+        "{said}"
+    );
+    assert!(said.contains("preci approve policy"), "{said}");
+    // And the newer command of `a` did not run. The approved one prints one line, finds no `A` and
+    // leaves nothing in `sub`.
+    let runs = std::fs::read_dir(c.path().join(".git/preci/runs")).unwrap();
+    let logs: Vec<String> = runs
+        .flatten()
+        .filter_map(|run| std::fs::read_to_string(run.path().join("a.log")).ok())
+        .collect();
+    assert!(!logs.is_empty());
+    for log in logs {
+        assert_eq!(log.matches("stdout line").count(), 1, "{log}");
+        assert!(!log.contains("A=b"), "{log}");
+    }
+    assert!(!c.path().join("sub/here").exists());
+}
+
 // ---- which checks run, and the label --------------------------------------------------------
 
 #[test]
@@ -714,7 +739,7 @@ fn a_damaged_trust_file_does_not_make_a_new_baseline() {
 fn changed_base_config_needs_approval() {
     let yml = |extra: &str, arg: &str, setup: &str| {
         format!(
-            "{setup}checks:\n  a: {{ run: [{}, \"--stdout-lines\", \"{arg}\"]{extra} }}\n",
+            "{setup}checks:\n  a: {{ run: [{}, \"--stdout-lines\", \"{arg}\", \"--print-env\", \"A\", \"--touch-file\", \"here\"]{extra} }}\n",
             tool()
         )
     };
@@ -731,8 +756,7 @@ fn changed_base_config_needs_approval() {
         std::fs::remove_dir_all(c.path().join(".git/preci/runs")).unwrap();
         c.write(".preci.yml", &changed);
         c.commit_on_main();
-        assert_asks(&c, "preci-fake-tool");
-        assert_nothing_ran(&c);
+        assert_runs_the_earlier(&c);
         c.approved();
         let out = c.run();
         assert_ne!(out.status.code(), Some(2), "{}", text(&out));
@@ -815,8 +839,7 @@ fn a_local_repair_of_a_broken_base_config_still_asks() {
     std::fs::remove_dir_all(c.path().join(".git/preci/runs")).unwrap();
     assert!(text(&c.run()).contains("not a valid glob"));
     c.write(".preci.yml", &yml("2", "**"));
-    assert_asks(&c, "--stdout-lines 2");
-    assert_nothing_ran(&c);
+    assert_runs_the_earlier(&c);
     // A repair of the glob alone brings no new command.
     c.write(".preci.yml", &yml("1", "**"));
     let out = c.run();
@@ -1141,4 +1164,63 @@ fn only_hashes_of_an_org_repo_reach_the_server() {
     let plain = Clone::new("https://github.com/acme/plain.git", Some(&yml));
     assert_eq!(plain.run().status.code(), Some(1));
     assert!(org.fake.requests().is_empty(), "{:?}", org.fake.requests());
+}
+
+/// A clone without an `org` block whose default branch has got one that names `org`'s server.
+fn behind_a_new_org(org: &Org) -> Clone {
+    let clone = Clone::new("https://github.com/acme/app.git", Some(&checks_only()));
+    clone.write(".preci.yml", &format!("{}{}", org.block(), checks_only()));
+    clone.commit_on_main();
+    git(clone.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    clone
+}
+
+fn checks_only() -> String {
+    format!("checks:\n{}", check("unit", 0))
+}
+
+#[test]
+fn a_server_that_only_the_default_branch_names_hears_nothing() {
+    let org = Org::new();
+    org.release(1, "");
+    let clone = behind_a_new_org(&org);
+    org.fake.with(|d| d.requests.clear());
+    for args in [&["run"][..], &["fix"], &["doctor"], &["status"]] {
+        let out = clone.preci().args(args).output().unwrap();
+        let requests = org.fake.with(|d| d.requests.clone());
+        assert!(requests.is_empty(), "{args:?} {requests:?}: {}", text(&out));
+    }
+    let out = clone.run();
+    assert!(
+        text(&out).contains("preci approve policy"),
+        "{}",
+        text(&out)
+    );
+    let out = clone.approve();
+    assert!(text(&out).contains(&org.fake.url), "{}", text(&out));
+    clone.run();
+    assert!(!org.fake.with(|d| d.requests.is_empty()));
+}
+
+#[test]
+fn a_new_server_on_the_default_branch_does_not_replace_the_one_from_here() {
+    let (old, new) = (Org::new(), Org::new());
+    old.release(1, "");
+    let clone = Clone::new(
+        "https://github.com/acme/app.git",
+        Some(&format!("{}{}", old.block(), checks_only())),
+    );
+    clone.write(".preci.yml", &format!("{}{}", new.block(), checks_only()));
+    clone.commit_on_main();
+    git(clone.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    old.fake.with(|d| d.requests.clear());
+    new.fake.with(|d| d.requests.clear());
+    let out = clone.run();
+    let said = text(&out);
+    assert!(new.fake.with(|d| d.requests.is_empty()), "{said}");
+    assert!(!old.fake.with(|d| d.requests.is_empty()), "{said}");
+    assert!(
+        said.contains(&new.fake.url) && said.contains(&old.fake.url),
+        "{said}"
+    );
 }

@@ -1088,12 +1088,65 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Central rules: a check that an org policy or a central repo defines and requires holds the push as before.
 - Affects: `RunReport::lets_push_through`, `OnBase` in `report.rs`, `pipeline/known_tool.rs`, `pipeline/on_base.rs`, `RunOptions::blocks_nothing`, `tests/old_failures.rs`, `tests/known_tools/`.
 
+## The checks of a push are the ones on the default branch now
+
+- Date: 2026-12-24
+- Problem: The checks came from the merge-base with the locally known default branch, and nothing
+  fetched it. Two people could run different checks, and a merged check reached a branch only after a
+  merge or rebase.
+- Decision: Before it runs checks (a push, `preci run`, `preci fix`, the agent's run tool), preci asks the
+  remote for its default branch, where the push goes.
+  At most every five minutes (one minute after a failure), for at most ten seconds, without a
+  password. The answer is in `<state>/main/state.json`. No ref is written, so nothing of the person
+  moves. A failure holds nothing: the known checks run and the result says how old they are.
+- Decision: Two bases. `.preci.yml`, and the workflows if there is none, are read at the newest commit,
+  so that everybody runs the same. The changed files, the test guard and "already fails on base" stay
+  with the merge-base, because they are about what this branch did: what others merged since is
+  neither its change nor in its files.
+- Decision: A `.preci.yml` on the default branch with a mistake doesn't stop everyone. The one from the
+  merge-base is used, with a line that says so, also if that means none. A file that isn't on this
+  computer (a pruned commit, a partial clone) is something else than no file: the one from the merge-base
+  is used if there is one, else the push waits. It must not choose its own checks for that reason.
+- Decision: A command runs without a question only if the person's checkout has it (the working copy or the
+  merge-base) or a person approved it. What only the fetched commit has waits, from `.preci.yml` and from a
+  workflow, at the first use too. Before, the first `.preci.yml` seen was the baseline wherever it came from,
+  so a fetch could have brought a command that ran unseen.
+- Decision: A new command of a check that the checkout has an approved version of runs the approved one
+  meanwhile, and a line says that the new one waits. Only a push with nothing that may run is held.
+- Decision: A `shared` or `org.server` address that only the fetched commit names is not contacted until the
+  checkout names it, this computer has used it, or a person approved it. The address from before counts
+  meanwhile, and the run is marked `modified`.
+- Decision: `.preci.yml` counts as `modified` only if the branch changed it, not because the default branch
+  has a newer one.
+- Decision: An answer belongs to one address and one default branch. The state has a hash of the address,
+  without user and password, and never the address. In a fork the parent is asked, as in `preci propose`.
+- Decision: A fetch writes to a folder of its own, and its packs go to the repo when they are complete. So one
+  that is stopped leaves no `tmp_*` files. After ten seconds a detached preci takes over, for five minutes.
+- Decision: Nothing that reads the fetched commit goes over the network. In a partial clone the look fetches
+  the few files that say which checks there are, within its limits.
+- Decision: Checks that only the workflows have are found by comparing them with how they were at the
+  last change of `.preci.yml` on the default branch. Whoever changed it saw those, so a check that is
+  missing since then was left out on purpose. That needs no list of decisions, and everybody gets the
+  same answer. It is computed once per commit and said once per set of checks.
+  `preci propose --update` adds them in a pull request. Of a check that changed it edits only the fields that
+  the workflow sets. "Said" means that a result with the line was shown.
+- Decision: `main_branch::has_main` says whether a commit contains the newest default branch: yes, no
+  with the command that gets there, or unknown with the reason. It asks the remote each time and gives the
+  commit that it compared with. After a failed look it is never yes.
+- Limit: A command that is new on the default branch waits for `preci approve policy` at the next push,
+  not only after a pull. In an org the signed run asks the remote itself, and these lines are left out
+  there. Conflicts are named with git 2.38 or later.
+- Limit: Any change of `.preci.yml` on the default branch, also of its line endings, counts as having
+  seen the workflows of that time. A check that was named and not added by then isn't named again.
+- Affects: `main_branch.rs`, `drift.rs`, `resolve.rs`, `ci_change.rs`, `pipeline.rs`, `propose.rs`.
+
 ## A required central check that did not run holds the push
 
 - Date: 2026-12-24
 - Decision: a check that an org policy or a central repo defines and requires holds the push when it was skipped because a check it needs failed, whatever that failure was, and when it wasn't finished by the time the push stopped waiting.
 - Reason: central rules say what every push needs. "Not run" is no result, and a push that goes ahead without it would turn the rule off.
 - Not changed: a central check with `required: false` holds nothing, and one that is limited to other files or another system is not needed for this push, so it holds nothing. When memory or disk space ran out, `on_no_resources` still decides, because an org can set that itself.
+- Replaced on 2026-12-25 for what goes ahead: see "While newer checks wait, the last approved set runs as a whole". A central check with `required: false` waits and holds like any other, and A central check that is limited to other files or another system is not needed for this push, so it holds nothing.
 - The digest says `The push goes ahead.` or `The push is held`, with the names, so that nobody has to work it out.
 - Affects: `CheckResult::central`, `RunReport::missing_central` and `lets_push_through` in `report.rs`, `push_line` in `preci-digest/src/old.rs`.
 
@@ -1312,6 +1365,43 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Changelog: preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other approvals stay. preci no longer deletes or writes a file at a path that a config names.
 - Decision: a name from a server becomes part of a git command only if it is a branch by git's own rules, and a fetch of it writes no ref. Every git call of preci ignores replacement refs and the `GIT_*_PATHSPECS` variables.
 
+## While newer checks wait, the last approved set runs as a whole
+
+- Date: 2026-12-25
+- Problem: running the approved checks of the newest `.preci.yml` and leaving out the new ones let a changed, broken check pass for a new one in five ways.
+- Decision: nothing is mixed and no check is compared by name or command. While the repo's own checks on the default branch wait, the `.preci.yml` of an approved set runs as a whole. An approval and the first sight note the commit of the default branch.
+- Decision: of the sets that a person approved and the first one, the one whose commit is newest in that history counts, not the last approval in time. It holds when a set can't be read, when a commit isn't part of the default branch, when two sets don't lie on one line, after seven days of waiting, and for an org or shared checks.
+- Decision: whenever nothing waits, the newest commit is noted as the approved set, so that rules that counted go on counting. The seven days count from when this computer first saw that change wait; a time in the future holds. A set without checks, one without its shared checks, and one beside an address that nobody agreed to hold the push. A person who approves on the newest commit drops the sets of other lines of history.
+- Decision: the push is held also when the checks that count now run on a push and the approved set has none that does. A commit whose `.preci.yml` can't be read is not noted as the approved set.
+- Limit: a default branch that was rewritten and already fetched is taken up at the next look, up to five minutes after the last one. Until then the checks of the old one run.
+- Limit: with the file of approvals deleted, a branch from before a check can push with the older baseline and the line that newer checks wait.
+- Exit test: `tests/e2e/local.rs`, the renamed check: `preci run` exits 1 and not 2, because the approved set runs and its shared `lint` fails. Part 3: the push after the merge of `add-audit` goes ahead instead of being held, `audit` does not run, the answer says that newer checks wait, and the commit gets no mark.
+- Affects: `trust.rs`, `resolve.rs`, `signoff/mod.rs`, `docs/concepts.md`.
+
+## A git that never starts, and none left behind
+
+- Date: 2026-12-25
+- Problem: on a very busy Windows 11 machine, git processes stayed for hours, frozen before their first step: no processor time, their only thread suspended. preci waited for such a git forever, and left it behind when it was stopped.
+- Decision: git, gh and the version probes are started through `preci_core::proc::Held`. Checks are not.
+- Decision: a program is ended by facts, not by a time limit alone: after 10 seconds it has had no processor time and its only thread is suspended (Windows), or it is stopped and has had at most one clock tick (Unix). It is started once more. When preci started it itself, nothing of it ran, so this is safe for a call that writes, too. When a git that did run started it, only a call that changes nothing is asked again.
+- Decision: Windows puts each of them into one job that is closed with preci. Nothing may leave it, because the shell of git leaves every job that allows it. preci's own commits, pushes and checkouts turn hooks off, so no detached preci is started from inside it.
+- Decision: Unix starts one `/bin/sh` per preci that reads ids from a pipe and kills those that still run when the pipe closes.
+- Limit: Unix ends only the programs that preci started itself, not what those started; they end when they next write to preci's closed pipe. A new process group would cover them, and would take away the terminal for a password.
+- Limit: Windows has a moment of microseconds between the start and the job in which a killed preci leaves the program. A daemon that preci's git starts, such as a credential cache or a file system monitor, ends with preci.
+- Affects: `preci_core::proc`, `preci_core::git`, `held.rs` and `proc.rs` in the tests of `preci-core`.
+- Decision: when a program preci started has ended and another one still holds its output after 10 s, the call is an error. preci does not wait for ever, and takes no part of an output for the whole.
+
+## A file that was there for a moment
+
+- Date: 2026-12-25
+- Problem: checks run at the same time in one folder. A test tool can write a file beside its config for a few milliseconds; a linter lists it, fails to open it, and is red for nothing.
+- Decision: a check runs once more, alone, when it failed, another check of the run ran at the same time, and every file that its output calls missing is inside the repo, not there now and not known to git. That result counts, and the answer says so in one line.
+- Decision: only for lint and format checks, and never for a failed test or a finding with a place of its own. No tool is named in the code.
+- Decision: a pass of the run alone is not saved for the next run, like a pass of a second try for memory.
+- Decision: one second try for one check. A check that ran again for memory is not run again for this, and `rerun_failed` adds none after this.
+- Limit: a file missing outside the repo, or in a folder that is missing too, stays a failure.
+- Affects: `preci_runner::RunOptions::vanished`, `preci-cli/src/gone.rs`, `Repo::knows`.
+
 ## A person says yes inside Claude Code
 
 - Date: 2026-12-25
@@ -1336,6 +1426,7 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Threat model: this stops an agent that uses its tools as they are, not one that sets out to deceive. A copy of a program named `claude`, started so that nobody is above it, can answer itself. At a terminal the same agent can make a pseudo-terminal and type the code. Neither is tamper-proof, and the approval file never was.
 - Not here: `preci host trust`. It allows whatever an org's policy will say in future, on a machine that others use, and the person compares keys. That is worth a terminal.
 - Limit: a mod or a hook in the frontmatter of a skill or an agent isn't looked at. A wrapper that starts Claude Code's server for it is refused.
+- Decision: an address that only the default branch names is asked about in the same way, as a question of its own, before the commands of that repo. The yes is recorded with where it was given, as one to commands is.
 - Affects: `cmd/in_harness.rs`, `cmd/question.rs`, `cmd/secrets.rs`, `cmd/answering_hooks.rs`, `given.rs`, `preci_mcp::Person`.
 
 ## A push goes ahead only for a reason that is known
@@ -1370,3 +1461,11 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: a policy that the server offers and that is refused, such as one with a wrong signature, holds the push when there is no saved one and the repo has no checks of its own.
 - Decision: with checks of its own, or with a saved policy, the repo is checked with those, as before. A saved policy that can't be read, and can't be fetched again, holds the push also with checks of its own.
 - Affects: `preci_core::git`, `RepoName::read_of_remote`, `preci_client::Current::never_had`, `resolve.rs`, the hooks.
+
+## One second try, and a guard that says when it could not look
+
+- Date: 2026-12-26
+- Decision: a git that never started is started once more by `preci_core::proc::Held`, and nothing above it asks again. So one call is started twice at most.
+- Decision: when git gives the guard no answer, the run gets the flag `could-not-look`. Nobody can approve it. Such a run has no `tree`, so signoff and the Stop hook don't count it, and `preci verify` signs nothing.
+- Decision: preci's git may open a login window only in `preci propose` at a terminal; there it stays when preci ends, with the browser it opened. Everywhere else `GCM_INTERACTIVE=never`.
+- Affects: `retry::again_unless`, `Held::held_asking`, `GuardRule::CouldNotLook`.

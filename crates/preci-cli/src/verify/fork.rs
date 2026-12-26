@@ -1,5 +1,6 @@
 //! Where the current commit left the default branch, asked of the remote itself.
 
+use preci_core::proc::{Held, Input};
 use std::time::Duration;
 
 use preci_core::git::{Repo, is_object_id};
@@ -13,7 +14,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The newest commit of the remote's default branch, asked of the remote. The commit is fetched if
 /// it isn't here yet, and no ref of the user moves. The error says what to do.
 pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
-    let default = repo.default_branch().ok().flatten().unwrap_or_default();
+    let known = crate::main_branch::known(repo)
+        .map_err(|e| format!("{}. Run `preci doctor`.", e.in_short()))?;
+    let default = known.branch.unwrap_or_default();
     let (remote, _) = default
         .split_once('/')
         .ok_or("this repo has no default branch from a remote. Get it with `git fetch`.")?;
@@ -28,6 +31,27 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
         ASK_TIMEOUT,
     )
     .ok_or_else(unreadable)?;
+    let Some((branch, tip)) = tip_in(repo, &said) else {
+        return Err(format!(
+            "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
+        ));
+    };
+    if !has_commit(repo, tip) {
+        let only = only_theirs(remote);
+        ask_remote(
+            repo,
+            &fetch_of(&only, remote, &nowhere(branch)),
+            FETCH_TIMEOUT,
+        )
+        .filter(|_| has_commit(repo, tip))
+        .ok_or_else(unreadable)?;
+    }
+    Ok(tip.to_string())
+}
+
+/// The default branch by its full name and its newest commit, from what
+/// `ls-remote --symref <remote> HEAD` prints. `None` when the remote has none.
+pub(crate) fn tip_in<'a>(repo: &Repo, said: &'a str) -> Option<(&'a str, &'a str)> {
     let (mut branch, mut tip) = (None, None);
     for line in said.lines() {
         if let Some((left, "HEAD")) = line.split_once('\t') {
@@ -37,32 +61,38 @@ pub(crate) fn fetch_tip(repo: &Repo) -> Result<String, String> {
             }
         }
     }
+    // The server chose both: see [`Repo::is_branch_ref`].
     let branch = branch.filter(|name| repo.is_branch_ref(name));
     let tip = tip.filter(|id| is_object_id(id));
-    let (Some(branch), Some(tip)) = (branch, tip) else {
-        return Err(format!(
-            "`{remote}` has no default branch with a commit. Look at it with `git remote show {remote}`."
-        ));
-    };
-    if !has_commit(repo, tip) {
-        // Nothing after the colon: the fetch writes no ref.
-        let spec = format!("{branch}:");
-        let fetch = [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            "--refmap=",
-            "--end-of-options",
-            remote,
-            &spec,
-        ];
-        ask_remote(repo, &fetch, FETCH_TIMEOUT)
-            .filter(|_| has_commit(repo, tip))
-            .ok_or_else(unreadable)?;
-    }
-    Ok(tip.to_string())
+    Some((branch?, tip?))
+}
+
+/// The commits that git may tell `remote` it has: only those that `remote` gave this clone. Without
+/// this git also names commits that were never pushed.
+pub(crate) fn only_theirs(remote: &str) -> String {
+    format!("--negotiation-tip=refs/remotes/{remote}/*")
+}
+
+/// Gets the commits of `spec`, which [`nowhere`] made, and moves no ref of the user, `FETCH_HEAD`
+/// included.
+pub(crate) fn fetch_of<'a>(only: &'a str, remote: &'a str, spec: &'a str) -> [&'a str; 10] {
+    [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--refmap=",
+        only,
+        "--end-of-options",
+        remote,
+        spec,
+    ]
+}
+
+/// The refspec of `branch` with nothing after the colon: the fetch writes no ref.
+pub(crate) fn nowhere(branch: &str) -> String {
+    format!("{branch}:")
 }
 
 /// The merge base of `HEAD` and `tip`, which is from [`fetch_tip`]. The error says what to do.
@@ -77,16 +107,22 @@ pub(super) fn point(repo: &Repo, tip: &str) -> Result<String, String> {
     })
 }
 
-fn has_commit(repo: &Repo, id: &str) -> bool {
+pub(crate) fn has_commit(repo: &Repo, id: &str) -> bool {
     let spec = format!("{id}^{{commit}}");
-    let mut ask = repo.command();
-    let out = ask.args(["cat-file", "-e", &spec]).output();
+    // Offline: in a clone without all files, git would otherwise fetch a missing commit by itself,
+    // for as long as it takes.
+    let mut ask = repo.offline().command();
+    let out = ask
+        .args(["cat-file", "-e", &spec])
+        .held_output(Input::Nothing);
     out.is_ok_and(|o| o.status.success())
 }
 
 pub(crate) fn is_shallow(repo: &Repo) -> bool {
     let mut ask = repo.command();
-    let out = ask.args(["rev-parse", "--is-shallow-repository"]).output();
+    let out = ask
+        .args(["rev-parse", "--is-shallow-repository"])
+        .held_output(Input::Nothing);
     out.is_ok_and(|o| o.stdout.starts_with(b"true"))
 }
 

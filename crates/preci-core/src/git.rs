@@ -2,14 +2,15 @@
 //! own `git` does (config, hooks-free plumbing, worktrees).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use sha2::{Digest, Sha256};
 
-use crate::proc::{command, git_as_called};
-use crate::retry::{PAUSE, again};
+use crate::proc::{Held, Input, NeverStarted, command, git_as_called};
+use crate::retry::{PAUSE, again_unless};
 
 /// Settings that keep `git commit`, `git fetch` and others from cleaning up the user's repo on the
 /// side. That clean-up also forgets worktrees whose folder can't be seen right now.
@@ -69,6 +70,9 @@ pub enum GitError {
         "could not start `git` ({0}). Install git and make sure it is on your PATH, then run `git --version`."
     )]
     Spawn(#[from] std::io::Error),
+    /// See [`crate::proc::Held`].
+    #[error("{0}")]
+    NeverStarted(String),
     /// Without a next step: whoever shows it knows a better one than to run git by hand.
     #[error("`git {args}` failed (exit {code}): {}", said(.stderr))]
     Failed {
@@ -130,6 +134,14 @@ impl GitError {
     }
 }
 
+/// The remote branches that this process has seen, by repo: see [`Repo::exact`].
+static REMOTE_BRANCHES: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+/// [`crate::retry::again`] for git. [`crate::proc::Held`] has started a frozen one twice already.
+fn again_git<T>(read: impl FnMut() -> Result<T>) -> Result<T> {
+    again_unless(|e| matches!(e, GitError::NeverStarted(_)), read)
+}
+
 /// A discovered repository: the working tree root and the shared `.git` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
@@ -138,6 +150,19 @@ pub struct Repo {
     /// Set when git cannot find the repo from `root` by itself, because it was named with
     /// `GIT_DIR` and `GIT_WORK_TREE` (or `git --git-dir=... --work-tree=...`).
     git_dir: Option<PathBuf>,
+    /// See [`Repo::offline`].
+    offline: bool,
+    /// Where the index is, once git was asked: a `git` for each look at it is one too many.
+    index: OnceLock<PathBuf>,
+}
+
+/// What [`Repo::objects`] finds for a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub id: String,
+    /// `commit`, `tree`, `blob` or `tag`.
+    pub kind: String,
+    pub content: Vec<u8>,
 }
 
 /// An entry of a commit's file list.
@@ -235,13 +260,23 @@ fn in_dir(mut git: Command, dir: &Path) -> Command {
     git
 }
 
-fn run(mut git: Command, args: &[&str]) -> Result<Output> {
+fn run(git: Command, args: &[&str]) -> Result<Output> {
+    run_reading(git, args, Input::Nothing)
+}
+
+fn run_reading(mut git: Command, args: &[&str], input: Input<'_>) -> Result<Output> {
     let out = git
         .args(args)
         // Stable English messages: we match on a few of them below.
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .output()?;
+        .held_output(input)
+        .map_err(
+            |e| match e.get_ref().is_some_and(|e| e.is::<NeverStarted>()) {
+                true => GitError::NeverStarted(e.to_string()),
+                false => e.into(),
+            },
+        )?;
     Ok(Output {
         code: out.status.code().unwrap_or(-1),
         stdout: out.stdout,
@@ -249,13 +284,9 @@ fn run(mut git: Command, args: &[&str]) -> Result<Output> {
     })
 }
 
-/// [`run`] with `stdin`. It comes from a file, so that neither side waits for the other.
-fn run_with(mut git: Command, args: &[&str], stdin: &str) -> Result<Output> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(stdin.as_bytes())?;
-    file.seek(SeekFrom::Start(0))?;
-    git.stdin(file);
-    run(git, args)
+/// [`run`] with `stdin`. A git that is started again gets all of it again.
+fn run_with(git: Command, args: &[&str], stdin: &str) -> Result<Output> {
+    run_reading(git, args, Input::Bytes(stdin.as_bytes()))
 }
 
 fn failed(args: &[&str], out: &Output) -> GitError {
@@ -365,8 +396,8 @@ fn not_trusted(stderr: &str) -> Option<GitError> {
 fn find(git: impl Fn() -> Command, start: &Path) -> Result<Option<(Repo, PathBuf)>> {
     let found = find_once(&git, start);
     match found {
-        // This won't change by itself.
-        Err(GitError::NotTrusted { .. }) | Ok(_) => found,
+        // This won't change by itself, and a git that never started was tried twice already.
+        Err(GitError::NotTrusted { .. } | GitError::NeverStarted(_)) | Ok(_) => found,
         Err(_) => {
             std::thread::sleep(PAUSE);
             find_once(&git, start)
@@ -409,6 +440,8 @@ fn find_once(git: &dyn Fn() -> Command, start: &Path) -> Result<Option<(Repo, Pa
         root,
         common_dir,
         git_dir: None,
+        offline: false,
+        index: OnceLock::new(),
     };
     Ok(Some((repo, git_dir)))
 }
@@ -529,11 +562,66 @@ impl Repo {
     pub fn command(&self) -> Command {
         let mut git = in_dir(command("git"), &self.root);
         git.args(NO_UPKEEP);
+        if self.offline {
+            // The first needs git 2.45. The second makes an older one fail instead of asking anyone.
+            git.env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "none");
+        }
         if let Some(dir) = &self.git_dir {
             git.arg("--git-dir").arg(dir);
             git.arg("--work-tree").arg(&self.root);
         }
         git
+    }
+
+    /// The same repo for reading only what is on this computer. In a clone without all files git
+    /// would otherwise fetch a missing one on its own, for as long as it takes and with a question
+    /// for a password.
+    pub fn offline(&self) -> Repo {
+        Repo {
+            offline: true,
+            ..self.clone()
+        }
+    }
+
+    /// What each of `names` stands for, such as `<commit>:<path>`, from one git. `None` for one that
+    /// is not there, and also for one that a clone without all files lacks.
+    pub fn objects(&self, names: &[&str]) -> Result<Vec<Option<Object>>> {
+        let args = ["cat-file", "--batch"];
+        let out = run_with(self.command(), &args, &(names.join("\n") + "\n"))?;
+        let mut rest = out.stdout.as_slice();
+        let mut found = Vec::new();
+        for _ in names {
+            let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+                return Err(failed(&args, &out));
+            };
+            let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+            rest = &rest[end + 1..];
+            // `<id> <kind> <size>`, else the name and what is wrong with it.
+            let mut parts = head.split(' ');
+            let (id, kind, size) = (parts.next(), parts.next(), parts.next());
+            let size = size.and_then(|size| size.parse::<usize>().ok());
+            let (Some(id), Some(kind), Some(size), None) = (id, kind, size, parts.next()) else {
+                found.push(None);
+                continue;
+            };
+            if rest.len() < size + 1 {
+                return Err(failed(&args, &out));
+            }
+            found.push(Some(Object {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                content: rest[..size].to_vec(),
+            }));
+            rest = &rest[size + 1..];
+        }
+        Ok(found)
+    }
+
+    /// Whether the commit `rev` has the file `path`, also when its text is not here. An error when
+    /// the list of files isn't here either.
+    pub fn has_file(&self, rev: &str, path: &str) -> Result<bool> {
+        Ok(!self.git_ok(&["ls-tree", "-z", rev, "--", path])?.is_empty())
     }
 
     /// The checkout that `git worktree add` made of this repo in `root`. It has a git folder and an
@@ -543,6 +631,8 @@ impl Repo {
             root,
             common_dir: self.common_dir.clone(),
             git_dir: None,
+            offline: self.offline,
+            index: OnceLock::new(),
         }
     }
 
@@ -559,7 +649,7 @@ impl Repo {
 
     /// Ask git, and once more when `answer` finds none in what it said. See [`again`].
     fn ask<T>(&self, args: &[&str], answer: impl Fn(Output) -> Result<T>) -> Result<T> {
-        again(|| answer(self.git(args)?))
+        again_git(|| answer(self.git(args)?))
     }
 
     /// What git prints. A complaint is an error, also with exit code 0.
@@ -568,7 +658,7 @@ impl Repo {
     }
 
     /// [`Repo::git_ok`] for a question that can have the answer "there is none".
-    fn git_if_any(&self, args: &[&str]) -> Result<Option<String>> {
+    pub fn git_if_any(&self, args: &[&str]) -> Result<Option<String>> {
         self.ask(args, |out| match has_answer(args, &out)? {
             true => Ok(Some(text(args, out.stdout)?.trim().to_string())),
             false => Ok(None),
@@ -588,6 +678,18 @@ impl Repo {
             && self
                 .git(&["check-ref-format", name])
                 .is_ok_and(|out| out.code == 0)
+    }
+
+    /// Whether git knows the file at `path`, relative to the root, or files below it.
+    pub fn knows(&self, path: &str) -> Result<bool> {
+        // Where the file system doesn't tell `A` from `a`, neither may this.
+        let magic = if cfg!(any(windows, target_os = "macos")) {
+            ":(literal,icase)"
+        } else {
+            ":(literal)"
+        };
+        let spec = format!("{magic}{path}");
+        Ok(!self.git_ok(&["ls-files", "-z", "--", &spec])?.is_empty())
     }
 
     /// The commit id `HEAD` points at. Errors in a repo with no commits yet.
@@ -625,21 +727,19 @@ impl Repo {
     /// local branch, `None`. A remote name that does not resolve to a commit is skipped, but one of
     /// the branches that is there and can't be read is an error.
     pub fn default_branch(&self) -> Result<Option<String>> {
-        let args = [
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ];
-        if let Some(name) = self.git_if_any(&args)?
-            && !name.is_empty()
-            && (self.resolves_to_commit(&name)?
-                || self.is_branch(&format!("refs/remotes/{name}"))?)
+        let args = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
+        if let Some(full) = self.git_if_any(&args)?
+            && let Some(name) = full.strip_prefix("refs/remotes/")
+            && self.is_branch(&full)?
         {
+            let name = name.to_string();
+            self.keep_remote_branch(full);
             return Ok(Some(name));
         }
         for candidate in ["main", "master"] {
-            if self.is_branch(&format!("refs/remotes/origin/{candidate}"))? {
+            let full = format!("refs/remotes/origin/{candidate}");
+            if self.is_branch(&full)? {
+                self.keep_remote_branch(full);
                 return Ok(Some(format!("origin/{candidate}")));
             }
         }
@@ -659,7 +759,11 @@ impl Repo {
         let full = self.git_ok(&["for-each-ref", "--format=%(upstream)", refname])?;
         let full = full.trim().to_string();
         match full.strip_prefix("refs/remotes/") {
-            Some(name) if self.is_branch(&full)? => Ok(Some(name.to_string())),
+            Some(name) if self.is_branch(&full)? => {
+                let name = name.to_string();
+                self.keep_remote_branch(full);
+                Ok(Some(name))
+            }
             _ => Ok(None),
         }
     }
@@ -668,6 +772,39 @@ impl Repo {
     pub fn current_branch(&self) -> Result<Option<String>> {
         let full = self.git_if_any(&["symbolic-ref", "--quiet", "HEAD"])?;
         Ok(full.and_then(|full| Some(full.strip_prefix("refs/heads/")?.to_string())))
+    }
+
+    /// `rev` in full when it is the short name of a remote's branch: a tag or a local branch called
+    /// `origin/main` would take its place otherwise.
+    pub fn exact(&self, rev: &str) -> Result<String> {
+        if !rev.contains('/') || rev.starts_with("refs/") {
+            return Ok(rev.to_string());
+        }
+        let full = format!("refs/remotes/{rev}");
+        if self.is_remote_branch(&full) {
+            return Ok(full);
+        }
+        let args = ["show-ref", "--verify", "--quiet", &full];
+        if !self.ask(&args, |out| has_answer(&args, &out))? {
+            return Ok(rev.to_string());
+        }
+        self.keep_remote_branch(full.clone());
+        Ok(full)
+    }
+
+    fn is_remote_branch(&self, full: &str) -> bool {
+        let seen = REMOTE_BRANCHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seen.contains(&(self.common_dir.clone(), full.to_string()))
+    }
+
+    /// `full` exists, so the next [`Repo::exact`] doesn't have to ask git.
+    fn keep_remote_branch(&self, full: String) {
+        let mut seen = REMOTE_BRANCHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seen.insert((self.common_dir.clone(), full));
     }
 
     fn resolves_to_commit(&self, name: &str) -> Result<bool> {
@@ -707,6 +844,7 @@ impl Repo {
     }
 
     fn object_of(&self, rev: &str, kind: &str) -> Result<Option<String>> {
+        let rev = self.exact(rev)?;
         let spec = format!("{rev}^{{{kind}}}");
         let found = self.id_if_any(&spec);
         // `HEAD:file` is there, but it is no commit.
@@ -759,7 +897,7 @@ impl Repo {
     /// Works on a copy of the index and writes its objects to a temporary folder, so nothing in the
     /// repo changes.
     pub fn files_id(&self) -> Result<String> {
-        again(|| self.files_id_now())
+        again_git(|| self.files_id_now())
     }
 
     fn files_id_now(&self) -> Result<String> {
@@ -795,7 +933,7 @@ impl Repo {
         };
         // The copy knows which files are as they were, so git reads only the others. In a fresh
         // index it would read them all.
-        if path_of("index")?.exists() {
+        if self.index_path()?.exists() {
             self.index_that_hides_nothing(&index, true)?;
         } else if self.resolves_to_commit("HEAD")? {
             ask(&["read-tree", "HEAD"])?;
@@ -883,11 +1021,19 @@ impl Repo {
         Ok(id)
     }
 
+    fn index_path(&self) -> Result<PathBuf> {
+        if let Some(path) = self.index.get() {
+            return Ok(path.clone());
+        }
+        let path = self.git_ok(&["rev-parse", "--git-path", "index"])?;
+        // A relative answer is one from `root`.
+        let path = self.root.join(path.trim_end_matches(['\r', '\n']));
+        Ok(self.index.get_or_init(|| path).clone())
+    }
+
     /// Copy the index to `to`. `Ok(false)` when there is none yet.
     fn copy_index(&self, to: &Path) -> Result<bool> {
-        let index = self.git_ok(&["rev-parse", "--git-path", "index"])?;
-        // A relative answer is one from `root`.
-        let index = self.root.join(index.trim_end_matches(['\r', '\n']));
+        let index = self.index_path()?;
         match std::fs::copy(&index, to) {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -905,7 +1051,7 @@ impl Repo {
     /// in the index which of them only have a new time, and its lock would make a `git add` fail that
     /// runs right now. Told not to, it names those files as changed. So it gets a copy.
     pub fn look(&self, args: &[&str]) -> Result<Vec<u8>> {
-        again(|| {
+        again_git(|| {
             let place = tempfile::tempdir()?;
             let index = place.path().join("index");
             self.copy_index(&index)?;
@@ -980,7 +1126,7 @@ impl Repo {
     /// A sparse checkout marks the files that it leaves out. Those count as deleted only with
     /// `also_missing`.
     pub fn index_that_hides_nothing(&self, to: &Path, also_missing: bool) -> Result<bool> {
-        again(|| self.unhidden_index(to, also_missing))
+        again_git(|| self.unhidden_index(to, also_missing))
     }
 
     fn unhidden_index(&self, to: &Path, also_missing: bool) -> Result<bool> {
@@ -1034,26 +1180,54 @@ impl Repo {
     /// The best common ancestor of `HEAD` and `other`. `Ok(None)` when the histories are
     /// unrelated; an error when `other` does not exist.
     pub fn merge_base(&self, other: &str) -> Result<Option<String>> {
-        self.git_if_any(&["merge-base", "HEAD", other])
+        let other = self.exact(other)?;
+        self.git_if_any(&["merge-base", "HEAD", &other])
     }
 
     /// Whether `old` is part of the history of `new`, or the same commit.
     pub fn is_ancestor(&self, old: &str, new: &str) -> Result<bool> {
-        let args = ["merge-base", "--is-ancestor", old, new];
+        let (old, new) = (self.exact(old)?, self.exact(new)?);
+        let args = ["merge-base", "--is-ancestor", &old, &new];
         self.ask(&args, |out| has_answer(&args, &out))
     }
 
     /// The contents of `path` at `rev`. `Ok(None)` when the file does not exist at that rev.
     pub fn show(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        let Some((_, id)) = self.entry_at(rev, path)? else {
+            return Ok(None);
+        };
+        self.git_ok(&["cat-file", "blob", &id]).map(Some)
+    }
+
+    /// [`Repo::show`] for a file that need not be text, with what is not UTF-8 replaced. A folder
+    /// or a submodule at `path` is no file.
+    pub fn show_lossy(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        let Some((kind, id)) = self.entry_at(rev, path)? else {
+            return Ok(None);
+        };
+        if kind != "blob" {
+            return Ok(None);
+        }
+        let args = ["cat-file", "blob", &id];
+        self.ask(&args, |out| match out.code {
+            0 if !complains(&out.stderr) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            _ => Err(failed(&args, &out)),
+        })
+        .map(Some)
+    }
+
+    /// The type and the id that `rev` has for `path`.
+    fn entry_at(&self, rev: &str, path: &str) -> Result<Option<(String, String)>> {
         // `git show <rev>:<path>` says that the file isn't there also when it can't read the list of
         // files. This says nothing then, and ends with 0 only when it could.
-        let listed = self.git_ok(&["ls-tree", "-z", "--full-tree", rev, "--", path])?;
+        let rev = self.exact(rev)?;
+        let listed = self.git_ok(&["ls-tree", "-z", "--full-tree", &rev, "--", path])?;
         // `<mode> <type> <id>\t<path>`
         let Some((about, _)) = listed.split_once('\t') else {
             return Ok(None);
         };
-        let id = about.rsplit(' ').next().unwrap_or_default();
-        self.git_ok(&["cat-file", "blob", id]).map(Some)
+        let mut words = about.split(' ').skip(1).map(str::to_string);
+        Ok(words.next().zip(words.next()))
     }
 
     /// Files changed relative to `base`: committed since the merge-base with `base`, plus staged,
@@ -1072,7 +1246,10 @@ impl Repo {
 
     /// [`Repo::changed_files`], and which of them stand for more files than git names.
     pub fn changed(&self, base: &str) -> Result<Changed> {
-        let from = self.merge_base(base)?.unwrap_or_else(|| base.to_string());
+        let from = match self.merge_base(base)? {
+            Some(from) => from,
+            None => self.exact(base)?,
+        };
         let mut changed = Changed::default();
         let diffs: [Vec<&str>; 2] = [
             [&DIFF_NAMES[..], &[&from, "HEAD"]].concat(),
@@ -1144,7 +1321,7 @@ impl Repo {
         if !there.is_empty() {
             let paths: String = there.iter().map(|(path, _)| format!("{path}\n")).collect();
             let args = ["hash-object", "--stdin-paths"];
-            let now = again(|| worked(&args, run_with(self.command(), &args, &paths)?))?;
+            let now = again_git(|| worked(&args, run_with(self.command(), &args, &paths)?))?;
             let pairs = now.lines().zip(&there);
             differs.extend(
                 pairs
@@ -1459,7 +1636,10 @@ fn hunks(diff: &str) -> Vec<Hunk> {
 /// A program that Git for Windows brings along, such as `bin/bash.exe`. Asks git where it is.
 #[cfg(windows)]
 pub fn program_of_git(path: &str) -> Option<PathBuf> {
-    let out = command("git").arg("--exec-path").output().ok()?;
+    let out = command("git")
+        .arg("--exec-path")
+        .held_output(Input::Nothing)
+        .ok()?;
     let exec = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     // `Git\mingw64\libexec\git-core`, or without `mingw64`.
     let found = exec
@@ -1572,6 +1752,8 @@ mod tests {
             root: work,
             common_dir: store.clone(),
             git_dir: Some(store),
+            offline: false,
+            index: OnceLock::new(),
         };
         repo.git_ok(&["init", "-q"]).unwrap();
         repo.git_ok(&["config", "user.name", "t"]).unwrap();
@@ -1590,5 +1772,37 @@ mod tests {
         // Another root alone would use the index of `work`.
         let moved = Repo { root: side, ..repo };
         assert!(!folder(&moved).contains("worktrees"));
+    }
+
+    #[test]
+    fn a_tag_named_like_a_remote_branch_does_not_take_its_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            root: tmp.path().to_path_buf(),
+            common_dir: tmp.path().join(".git"),
+            git_dir: None,
+            offline: false,
+            index: OnceLock::new(),
+        };
+        repo.git_ok(&["init", "-q"]).unwrap();
+        repo.git_ok(&["config", "user.name", "t"]).unwrap();
+        repo.git_ok(&["config", "user.email", "t@example.com"])
+            .unwrap();
+        let commit = |text: &str| {
+            std::fs::write(tmp.path().join("a"), text).unwrap();
+            repo.git_ok(&["add", "a"]).unwrap();
+            repo.git_ok(&["commit", "-q", "-m", text]).unwrap();
+            repo.head().unwrap()
+        };
+        let main = commit("main");
+        repo.git_ok(&["update-ref", "refs/remotes/origin/main", &main])
+            .unwrap();
+        let other = commit("other");
+        repo.git_ok(&["tag", "origin/main", &other]).unwrap();
+        let name = "origin/main";
+        assert_eq!(repo.commit_of(name).unwrap(), Some(main.clone()));
+        assert_eq!(repo.show(name, "a").unwrap().as_deref(), Some("main"));
+        assert_eq!(repo.merge_base(name).unwrap(), Some(main));
+        assert_eq!(repo.changed_files(name).unwrap().len(), 1);
     }
 }

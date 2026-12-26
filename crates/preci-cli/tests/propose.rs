@@ -210,11 +210,24 @@ impl World {
         all
     }
 
+    /// The same without the remote-tracking branch of `pushed`.
+    fn snapshot_without(&self, pushed: &str) -> BTreeMap<String, String> {
+        let mut all = self.snapshot();
+        let tracking = format!("refs/remotes/origin/{pushed}");
+        let refs = all["refs"].lines().filter(|l| !l.ends_with(&tracking));
+        let refs = refs.collect::<Vec<_>>().join("\n");
+        all.insert("refs".to_string(), refs);
+        all
+    }
+
     /// A commit on the remote's `main` that the user's repo doesn't have.
     fn advance_main(&self, path: &str, content: &str) {
         let other = self.tmp.path().join("other");
         let bare = self.bare().display().to_string();
-        git(self.tmp.path(), &["clone", "-q", &bare, "other"]);
+        git(
+            self.tmp.path(),
+            &["clone", "-q", "-c", "core.autocrlf=false", &bare, "other"],
+        );
         configure(&other);
         write(&other, path, content);
         git(&other, &["add", "-A"]);
@@ -328,12 +341,7 @@ fn working_copy_is_untouched() {
     let (_, pr) = world.proposed();
 
     // git records what it pushed as a remote-tracking branch. That is the one thing added.
-    let mut after = world.snapshot();
-    let tracking = format!("refs/remotes/origin/{}", pr.head);
-    let refs = after["refs"].lines().filter(|l| !l.ends_with(&tracking));
-    let refs = refs.collect::<Vec<_>>().join("\n");
-    after.insert("refs".to_string(), refs);
-    assert_eq!(after, before);
+    assert_eq!(world.snapshot_without(&pr.head), before);
 }
 
 #[test]
@@ -779,4 +787,79 @@ fn workflow_files_are_proposed_and_other_files_stay_out() {
         said.contains("build.sh") && said.contains("src/app.js"),
         "{said}"
     );
+}
+
+/// The workflow says how a check runs. Everything else in its entry is the person's.
+#[test]
+fn update_keeps_what_a_person_set_for_a_check() {
+    let flow = |run: &str| {
+        format!(
+            "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: lint\n        run: {run}\n"
+        )
+    };
+    let file = |run: &str| {
+        format!(
+            "version: 1\nchecks:\n  # Slow on Mondays\n  \"test/lint\":\n    run: {run} # by the team\n    shell: true\n    paths: [\"src/**\"]\n    timeout: 7m # measured\n    required: false\n    fix: [npm, run, fix]\n    memory: 2GB\n  # The other one\n  unit: {{ run: [npm, test] }}\n"
+        )
+    };
+    let world = World::new(
+        "acme/app",
+        &[
+            (".preci.yml", &file("\"npm run lint\"")),
+            (".github/workflows/ci.yml", &flow("npm run lint")),
+        ],
+    );
+    world.advance_main(
+        ".github/workflows/ci.yml",
+        &flow("npm run lint -- --strict"),
+    );
+    let out = world.propose(&["--update"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let pr = &world.prs()[0];
+    let now = world.on_remote(&pr.head, ".preci.yml");
+    assert_eq!(now, file("[\"npm run lint -- --strict\"]").trim_end());
+}
+
+/// The pull request has main's `.preci.yml` with the new check, whatever the person has open.
+#[test]
+fn update_proposes_the_checks_that_the_workflows_got() {
+    let flow = |more: &str| {
+        format!(
+            "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run lint\n{more}"
+        )
+    };
+    let world = World::new(
+        "acme/app",
+        &[
+            (
+                ".preci.yml",
+                &format!("# Ours\n{CONFIG}mode: warn # soft\n"),
+            ),
+            (".github/workflows/ci.yml", &flow("")),
+        ],
+    );
+    let nothing = world.propose(&["--update"]);
+    assert!(
+        text(&nothing).contains("Nothing to propose"),
+        "{}",
+        text(&nothing)
+    );
+    world.advance_main(
+        ".github/workflows/ci.yml",
+        &flow("      - run: npm run e2e\n"),
+    );
+    write(&world.work(), ".preci.yml", EDITED);
+    let before = world.snapshot();
+    let out = world.propose(&["--update"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let prs = world.prs();
+    assert_eq!(prs.len(), 1, "{}", text(&out));
+    let pr = &prs[0];
+    assert!(pr.body.contains("npm run e2e"), "{}", pr.body);
+    assert_eq!(world.diff(&pr.head), [".preci.yml"]);
+    let file = world.on_remote(&pr.head, ".preci.yml");
+    assert!(file.starts_with("# Ours\n"), "{file}");
+    assert!(file.contains("timeout: 2m"), "{file}");
+    assert!(file.ends_with("mode: warn # soft"), "{file}");
+    assert_eq!(world.snapshot_without(&pr.head), before);
 }

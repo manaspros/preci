@@ -146,7 +146,9 @@ impl Tries {
         };
         // The second try can't excuse a failure that preci measured no shortage for: then the first
         // one is the result.
-        let retried = exec.resources.as_ref().is_some_and(|r| r.retried);
+        // A run alone for a file that was there for a moment is a second try, too.
+        let retried =
+            exec.alone_for.is_some() || exec.resources.as_ref().is_some_and(|r| r.retried);
         let at = match retried || exec.unfinished() {
             true => all.len() - 1,
             false => 0,
@@ -280,6 +282,7 @@ mod tests {
                     retried,
                     ..ResourceUse::default()
                 })),
+                alone_for: None,
             };
             tries.ended(&exec);
             let read = tries.of(&exec).unwrap().output;

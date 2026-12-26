@@ -5,9 +5,13 @@
 //! with a pull. None of them runs before a person approved that set of commands with
 //! `preci approve policy`. A set that only lost commands needs no new approval.
 //!
-//! In a repo without an org, the first base `.preci.yml` seen is the baseline: it is recorded
-//! without a question, and only later changes ask. Commands in the working copy, detected ones and
-//! those in a repo without any remote are the developer's own and need no approval.
+//! In a repo without an org, the `.preci.yml` that the checkout already has when preci first sees the
+//! repo is the baseline: it is recorded without a question, and only later changes ask. Commands in
+//! the working copy, those detected in it and those in a repo without any remote are the developer's
+//! own and need no approval.
+//!
+//! What only the remote's default branch has is in no checkout yet, so it always asks, the first time
+//! too. That holds for its `.preci.yml` and for its workflows.
 //!
 //! What a person approved for a central repo holds in every repo on this computer that shares its
 //! checks, and for no other central repo.
@@ -22,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use preci_client::state::{Saved, lock, read_json, state_dir};
-use preci_core::config::{CheckDef, Config, EvalSpec, Where};
+use preci_core::config::{CheckDef, Config, EvalSpec, Trigger, Where};
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::repo_name::RepoName;
@@ -38,10 +42,20 @@ pub struct Source {
     pub commands: Vec<Command>,
     /// Where it comes from, as shown to the person.
     pub from: String,
-    /// Record the first set seen in this repo without asking.
-    pub baseline: bool,
+    pub own: Own,
     /// The central repo they are from. An approval then counts for all repos that share it.
     pub shared: Option<RepoName>,
+}
+
+/// Which commands of a [`Source`] the person already has in the own checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Own {
+    /// None that would matter: all of them ask.
+    Nothing,
+    /// These need no question as long as nothing was recorded for this repo. They are recorded then.
+    AtFirst(Vec<Command>),
+    /// These never need one.
+    Always(Vec<Command>),
 }
 
 /// One command with everything that decides what it does.
@@ -275,6 +289,17 @@ pub(crate) fn quoted(text: &str) -> String {
     }
 }
 
+/// Add what `more` has beyond `all`, so that two equal ones in one list stay two.
+pub(crate) fn add_missing(all: &mut Vec<Command>, more: &[Command]) {
+    let mut spare = all.clone();
+    for command in more {
+        match spare.iter().position(|c| c == command) {
+            Some(i) => drop(spare.remove(i)),
+            None => all.push(command.clone()),
+        }
+    }
+}
+
 /// Which of `asked` the `approved` cover.
 fn matched(approved: &[Command], asked: &[&Command]) -> Vec<bool> {
     // Who holds each approval of an eval. One that is taken moves to another if it can.
@@ -314,17 +339,7 @@ fn matched(approved: &[Command], asked: &[&Command]) -> Vec<bool> {
 /// Every command of `config` that could run on this computer: `setup`, and each check that isn't
 /// left to hosted CI. Sorted, so that only their content counts.
 pub(crate) fn commands_of(config: &Config) -> Vec<Command> {
-    let setup = config.setup.iter().map(|run| Command {
-        run: run.clone(),
-        shell: false,
-        cwd: None,
-        env: BTreeMap::new(),
-        fix: false,
-        report: None,
-        eval: None,
-        host: false,
-        host_needs: None,
-    });
+    let setup = config.setup.iter().map(|run| setup_command(run));
     let checks = config
         .checks
         .values()
@@ -333,31 +348,49 @@ pub(crate) fn commands_of(config: &Config) -> Vec<Command> {
             let run = std::iter::once((def, &def.run, false));
             run.chain(def.fix.iter().map(move |run| (def, run, true)))
         })
-        .map(|(def, run, fix)| Command {
-            fix,
-            // `preci fix` runs here.
-            host: def.r#where == Where::Host && !fix,
-            host_needs: host_needs(def).filter(|_| !fix),
-            // `preci fix` reads and writes no report, and runs no eval.
-            report: def
-                .report
-                .as_ref()
-                .filter(|_| !fix)
-                .map(|r| (written(&r.format), r.path.to_string_lossy().into_owned())),
-            eval: def.eval.as_ref().filter(|_| !fix).map(Spend::of),
-            run: run.clone(),
-            shell: def.shell,
-            cwd: def
-                .cwd
-                .as_ref()
-                .map(|dir| dir.to_string_lossy().into_owned()),
-            env: def.env.clone(),
-        });
+        .map(|(def, run, fix)| check_command(def, run, fix));
     let mut all: Vec<Command> = setup.chain(checks).collect();
     all.sort();
     // Each eval costs money of its own, so equal ones stay apart.
     all.dedup_by(|a, b| a == b && a.eval.is_none());
     all
+}
+
+fn setup_command(run: &[String]) -> Command {
+    Command {
+        run: run.to_vec(),
+        shell: false,
+        cwd: None,
+        env: BTreeMap::new(),
+        fix: false,
+        report: None,
+        eval: None,
+        host: false,
+        host_needs: None,
+    }
+}
+
+pub(crate) fn check_command(def: &CheckDef, run: &[String], fix: bool) -> Command {
+    Command {
+        fix,
+        // `preci fix` runs here.
+        host: def.r#where == Where::Host && !fix,
+        host_needs: host_needs(def).filter(|_| !fix),
+        // `preci fix` reads and writes no report, and runs no eval.
+        report: def
+            .report
+            .as_ref()
+            .filter(|_| !fix)
+            .map(|r| (written(&r.format), r.path.to_string_lossy().into_owned())),
+        eval: def.eval.as_ref().filter(|_| !fix).map(Spend::of),
+        run: run.to_vec(),
+        shell: def.shell,
+        cwd: def
+            .cwd
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+        env: def.env.clone(),
+    }
 }
 
 /// `commands` with where their evals send the model calls: the server of an org with a
@@ -460,6 +493,9 @@ struct TrustFile {
     lost_entries: bool,
     /// What [`key_of`] gives, then the hash of a set, then an [`Entry`].
     repos: BTreeMap<String, BTreeMap<String, Value>>,
+    /// By repo, when this computer first saw its checks wait for a person, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting_since: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -467,6 +503,10 @@ struct Entry {
     commands: Vec<Command>,
     how: How,
     at: String,
+    /// The commit of the default branch whose checks these are. Without one the set can't be run
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
     /// How the person said yes. Older approvals don't have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<Via>,
@@ -477,7 +517,7 @@ struct Entry {
 pub enum How {
     /// A person said yes.
     Person,
-    /// The first set seen in a repo without an org.
+    /// What the checkout had when preci first saw a repo without an org.
     Baseline,
 }
 
@@ -506,9 +546,11 @@ fn key_of(repo: &Repo, shared: Option<&RepoName>) -> String {
 
 enum Standing {
     Approved,
-    /// Nothing was ever recorded for this repo, and its source allows a baseline.
+    /// Nothing was ever recorded for this repo, and the checkout has all of them.
     FirstSight,
-    Pending(PendingSet),
+    /// The commands to record as the baseline, if this is the first time, so that what waits now
+    /// still asks once it is in the checkout.
+    Pending(PendingSet, Option<Vec<Command>>),
 }
 
 /// The entries whose content fits their hash.
@@ -540,7 +582,20 @@ pub(crate) fn given(repo: &Repo, shared: Option<&RepoName>) -> Vec<(String, usiz
 
 fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     let commands = &source.commands;
+    // Nothing to ask about, as with shared checks that only switch one off.
     if commands.is_empty() {
+        return Ok(Standing::Approved);
+    }
+    let own: &[Command] = match &source.own {
+        Own::Nothing => &[],
+        Own::AtFirst(own) | Own::Always(own) => own,
+    };
+    let always = matches!(source.own, Own::Always(_));
+    let in_own = |set: &[Command]| {
+        let asked: Vec<&Command> = set.iter().collect();
+        matched(own, &asked).iter().all(|m| *m)
+    };
+    if always && in_own(commands) {
         return Ok(Standing::Approved);
     }
     let (file, damaged) = match read_json::<TrustFile>(&trust_file()?) {
@@ -549,7 +604,11 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         Saved::Damaged => (TrustFile::default(), true),
     };
     let entries = file.repos.get(&key_of(repo, source.shared.as_ref()));
-    if entries.is_none() && source.baseline && !damaged && !file.lost_entries {
+    let first = entries.is_none()
+        && matches!(source.own, Own::AtFirst(_))
+        && !damaged
+        && !file.lost_entries;
+    if first && in_own(commands) {
         return Ok(Standing::FirstSight);
     }
     let valid = valid(entries);
@@ -558,58 +617,329 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
     let valid: Vec<Vec<Command>> = valid.into_iter().map(|e| e.commands).collect();
     // One set has to have them all: a person saw those together.
     let asked: Vec<&Command> = commands.iter().collect();
-    if valid
+    let own_has = match always || first {
+        true => matched(own, &asked),
+        false => vec![false; asked.len()],
+    };
+    // What the checkout doesn't cover has to come from one set: a person saw those together.
+    let rest: Vec<&Command> = asked
         .iter()
-        .any(|set| matched(set, &asked).iter().all(|m| *m))
-    {
+        .zip(&own_has)
+        .filter_map(|(c, own)| (!own).then_some(*c))
+        .collect();
+    let with = |set: &[Command]| -> Vec<bool> {
+        let mut found = matched(set, &rest).into_iter();
+        let one = |own: &bool| *own || found.next() == Some(true);
+        own_has.iter().map(one).collect()
+    };
+    if valid.iter().any(|set| with(set).iter().all(|m| *m)) {
         return Ok(Standing::Approved);
     }
     // For the mark on new ones only. The same command from two approvals counts once.
     let mut seen: Vec<Command> = Vec::new();
     for set in &valid {
-        let mut spare = seen.clone();
-        for command in set {
-            match spare.iter().position(|c| c == command) {
-                Some(i) => drop(spare.remove(i)),
-                None => seen.push(command.clone()),
-            }
-        }
+        add_missing(&mut seen, set);
     }
-    let known = matched(&seen, &asked);
+    let known = with(&seen);
     let still = |old: &Command| asked.iter().any(|new| old.covers(new));
     let gone = newest.into_iter().filter(|old| !still(old)).collect();
-    Ok(Standing::Pending(PendingSet {
+    let set = PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
         shared: source.shared.clone(),
         known,
         gone,
-    }))
+    };
+    Ok(Standing::Pending(set, first.then(|| own.to_vec())))
 }
 
 /// The commands that wait for a person. Reads only.
 pub fn pending(repo: &Repo, r: &Resolved) -> Result<Option<Pending>> {
-    look(repo, r, false)
+    look(repo, r, false, false)
 }
 
 /// [`pending`] for a caller that is about to run the commands: records the baseline.
 pub fn gate(repo: &Repo, r: &Resolved) -> Result<Option<Pending>> {
-    look(repo, r, true)
+    look(repo, r, true, true)
 }
 
-fn look(repo: &Repo, r: &Resolved, about_to_run: bool) -> Result<Option<Pending>> {
+fn look(repo: &Repo, r: &Resolved, about_to_run: bool, note: bool) -> Result<Option<Pending>> {
     let mut waiting = Pending::default();
     for source in &r.sources {
         match standing(repo, source)? {
-            Standing::Pending(set) => waiting.sets.push(set),
+            Standing::Pending(set, baseline) => {
+                waiting.sets.push(set);
+                if let Some(own) = baseline.filter(|_| about_to_run) {
+                    let commit = crate::resolve::main_commits(repo)?.1;
+                    let _ = record(repo, None, own, How::Baseline, commit, None);
+                }
+            }
             Standing::FirstSight if about_to_run => {
                 // Without a place to write, the next run sees this repo for the first time again.
-                let _ = record(repo, None, source.commands.clone(), How::Baseline, None);
+                let commit = crate::resolve::main_commits(repo)?.0;
+                let _ = record(
+                    repo,
+                    None,
+                    source.commands.clone(),
+                    How::Baseline,
+                    commit,
+                    None,
+                );
             }
             Standing::Approved | Standing::FirstSight => {}
         }
     }
+    if waiting.sets.is_empty() && note && r.org.is_none() {
+        // Without a place to write, the set stays the one from before.
+        let _ = note_approved(repo, r);
+    }
     Ok((!waiting.sets.is_empty()).then_some(waiting))
+}
+
+/// Nothing waits. So what the default branch has now counts, and is the set that stands in for
+/// later changes, which needs no yes; a set only moves forward. The seven days of the next change
+/// that waits start over.
+fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
+    let path = trust_file()?;
+    let key = repo_key(repo);
+    // A file that isn't the one of the newest commit says nothing about that commit.
+    let own = r
+        .sources
+        .iter()
+        .find(|s| s.shared.is_none() && matches!(s.own, Own::AtFirst(_)))
+        .filter(|_| r.broken.is_none());
+    let note = own.zip(crate::resolve::main_commits(repo)?.0);
+    let noted = |file: &TrustFile| {
+        let Some((source, commit)) = &note else {
+            return true;
+        };
+        let sets = file.repos.get(&key);
+        sets.is_none_or(|sets| {
+            let set = sets.get(&canonical_hash(&source.commands));
+            set.is_some_and(|set| set["commit"].as_str() == Some(commit))
+        })
+    };
+    match read_json::<TrustFile>(&path) {
+        Saved::Found(file) if file.waiting_since.contains_key(&key) || !noted(&file) => {}
+        _ => return Ok(()),
+    }
+    let _lock = lock(&path)?;
+    let Saved::Found(mut file) = read_json::<TrustFile>(&path) else {
+        return Ok(());
+    };
+    file.waiting_since.remove(&key);
+    if !noted(&file)
+        && let Some((source, commit)) = &note
+        // With a mistake in its file, the checks here are another one's, not that commit's.
+        && crate::resolve::reads_whole(repo, commit)
+        && let Some(sets) = file.repos.get_mut(&key)
+        && let Some(last) = newest(repo, sets)?
+        && crate::resolve::contains(repo, commit, &last)?
+    {
+        let hash = canonical_hash(&source.commands);
+        let before = sets.get(&hash).cloned();
+        let before = before.and_then(|set| serde_json::from_value::<Entry>(set).ok());
+        let entry = Entry {
+            commands: source.commands.clone(),
+            how: before.as_ref().map_or(How::Baseline, |set| set.how),
+            at: now_text(),
+            commit: Some(commit.clone()),
+            via: before.and_then(|set| set.via),
+        };
+        sets.insert(hash, serde_json::to_value(entry)?);
+    }
+    Ok(preci_core::atomic::write(
+        &path,
+        serde_json::to_vec_pretty(&file)?,
+    )?)
+}
+
+fn now_text() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// What may run while something waits for a person.
+pub enum Admission {
+    /// Nothing waits.
+    All,
+    /// The checks that were approved earlier run instead, all of them as they were: this.
+    Earlier(Box<Resolved>),
+    /// Nothing can run.
+    Nothing(Pending),
+}
+
+/// The command that approves what waits.
+pub const APPROVE: &str = "preci approve policy";
+
+/// How long the earlier checks stand in for the newer ones.
+const EARLIER_FOR: i64 = 7 * 24 * 60 * 60;
+
+/// [`gate`] for a caller that can run the checks approved earlier, for a push or a pull request.
+pub fn admit(repo: &Repo, r: &Resolved, trigger: Trigger) -> Result<Admission> {
+    decide(repo, r, gate(repo, r)?, trigger, true)
+}
+
+/// [`admit`] for the Stop hook, which runs at the end of each turn: it leaves the note about the
+/// set approved last to whoever runs or pushes, because asking for the newest commit takes gits.
+pub fn admit_at_stop(repo: &Repo, r: &Resolved) -> Result<Admission> {
+    decide(repo, r, look(repo, r, true, false)?, Trigger::Push, true)
+}
+
+/// [`admit`] for a caller that only tells. Reads only.
+pub fn admission(repo: &Repo, r: &Resolved) -> Result<Admission> {
+    decide(repo, r, pending(repo, r)?, Trigger::Push, false)
+}
+
+fn decide(
+    repo: &Repo,
+    r: &Resolved,
+    waiting: Option<Pending>,
+    trigger: Trigger,
+    about_to_run: bool,
+) -> Result<Admission> {
+    let Some(waiting) = waiting else {
+        return Ok(Admission::All);
+    };
+    Ok(match earlier(repo, r, &waiting, trigger, about_to_run)? {
+        Some(earlier) => Admission::Earlier(Box::new(earlier)),
+        None => Admission::Nothing(waiting),
+    })
+}
+
+/// The last set that may run while `waiting` waits, resolved as a whole. `None` holds everything:
+/// for an org's or shared checks, after [`EARLIER_FOR`], and when there is no such set.
+fn earlier(
+    repo: &Repo,
+    r: &Resolved,
+    waiting: &Pending,
+    trigger: Trigger,
+    about_to_run: bool,
+) -> Result<Option<Resolved>> {
+    if r.org.is_some() || waiting.sets.iter().any(|set| set.shared.is_some()) {
+        return Ok(None);
+    }
+    // An address that nobody agreed to: nothing goes on without what it names.
+    if !crate::resolve::held_addresses(repo)?.is_empty() {
+        return Ok(None);
+    }
+    let path = trust_file()?;
+    let Saved::Found(file) = read_json::<TrustFile>(&path) else {
+        return Ok(None);
+    };
+    let key = repo_key(repo);
+    let commit = match file.repos.get(&key) {
+        Some(sets) => newest(repo, sets)?,
+        None => None,
+    };
+    let Some(commit) = commit else {
+        return Ok(None);
+    };
+    let now = crate::shared::now();
+    match file.waiting_since.get(&key) {
+        // Also a time that is still to come: nobody knows how long this has waited.
+        Some(&since) if since > now || now - since >= EARLIER_FOR => return Ok(None),
+        Some(_) => {}
+        // Without a place to write, the seven days start again the next time.
+        None if about_to_run => {
+            let _ = note_waiting(&path, key, now);
+        }
+        None => {}
+    }
+    let Some(mut earlier) = crate::resolve::resolve_at(repo, &commit)? else {
+        return Ok(None);
+    };
+    // A set without checks would let everything through, and one that lacks its shared checks some.
+    if earlier.config.checks.is_empty() || earlier.shared_missing.is_some() {
+        return Ok(None);
+    }
+    // A set that doesn't run for this would let it go unchecked, while the checks that count now ask
+    // for it.
+    let runs = |c: &Config| c.triggers.contains(&trigger);
+    if runs(&r.config) && !r.config.checks.is_empty() && !runs(&earlier.config) {
+        return Ok(None);
+    }
+    // Shared checks count as they are now, and they may wait themselves.
+    if pending(repo, &earlier)?.is_some() {
+        return Ok(None);
+    }
+    earlier.held_back(repo, &r.config);
+    // What the newer file says about addresses is still true.
+    for line in &r.addresses {
+        if !earlier.addresses.contains(line) {
+            earlier.addresses.push(line.clone());
+        }
+    }
+    Ok(Some(earlier))
+}
+
+/// The commit of the set whose commit comes last on the default branch. `None` when a set can't be
+/// read, or when their commits don't all lie on one line of its history.
+fn newest(repo: &Repo, sets: &BTreeMap<String, Value>) -> Result<Option<String>> {
+    let entries = sets.iter().map(|(hash, value)| {
+        let entry: Entry = serde_json::from_value(value.clone()).ok()?;
+        (canonical_hash(&entry.commands) == *hash).then_some(entry)
+    });
+    let Some(entries) = entries.collect::<Option<Vec<Entry>>>() else {
+        return Ok(None);
+    };
+    // A set from before commits were noted: it holds, until a person has approved since.
+    let approved = |e: &&Entry| e.how == How::Person && e.commit.is_some();
+    let since = entries.iter().filter(approved).map(|e| &e.at).max();
+    let lost = |e: &Entry| e.commit.is_none() && since.is_none_or(|since| e.at >= *since);
+    if entries.iter().any(lost) {
+        return Ok(None);
+    }
+    let mut newest: Option<&String> = None;
+    for commit in entries.iter().filter_map(|e| e.commit.as_ref()) {
+        if !crate::resolve::is_on_main(repo, commit) {
+            return Ok(None);
+        }
+        newest = match newest {
+            Some(last) if crate::resolve::contains(repo, commit, last)? => Some(commit),
+            Some(last) if !crate::resolve::contains(repo, last, commit)? => return Ok(None),
+            Some(last) => Some(last),
+            None => Some(commit),
+        };
+    }
+    // Comparable in pairs, in any order.
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+    for commit in entries.iter().filter_map(|e| e.commit.as_ref()) {
+        if !crate::resolve::contains(repo, newest, commit)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(newest.clone()))
+}
+
+fn note_waiting(path: &Path, key: String, now: i64) -> Result<()> {
+    let _lock = lock(path)?;
+    let Saved::Found(mut file) = read_json::<TrustFile>(path) else {
+        return Ok(());
+    };
+    file.waiting_since.entry(key).or_insert(now);
+    Ok(preci_core::atomic::write(
+        path,
+        serde_json::to_vec_pretty(&file)?,
+    )?)
+}
+
+impl Admission {
+    /// What runs before the approval.
+    pub fn until_then(&self) -> String {
+        until_then(matches!(self, Admission::Nothing(_)))
+    }
+}
+
+/// See [`Admission::until_then`].
+pub fn until_then(nothing_runs: bool) -> String {
+    match nothing_runs {
+        true => "Until then nothing runs.".to_string(),
+        false => "Until then the checks that were approved earlier run.".to_string(),
+    }
 }
 
 /// Commands of the checks and of `setup` that nobody has approved in this repo yet, all of them
@@ -632,6 +962,7 @@ pub(crate) fn record(
     shared: Option<&RepoName>,
     commands: Vec<Command>,
     how: How,
+    commit: Option<String>,
     via: Option<Via>,
 ) -> Result<()> {
     let path = trust_file()?;
@@ -658,17 +989,41 @@ pub(crate) fn record(
     if how == How::Baseline && !sets.is_empty() {
         return Ok(());
     }
-    let at = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
+    // A person on the newest commit decides which line of history counts.
+    if how == How::Person
+        && let Some(new) = &commit
+        && shared.is_none()
+        && crate::resolve::main_commits(repo)?.0.as_ref() == Some(new)
+    {
+        sets.retain(|_, set| {
+            set["commit"].as_str().is_none_or(|c| {
+                // Unknown keeps the set, which holds more, not less.
+                crate::resolve::contains(repo, new, c).unwrap_or(true)
+                    || crate::resolve::contains(repo, c, new).unwrap_or(true)
+            })
+        });
+    }
+    let at = now_text();
     let hash = canonical_hash(&commands);
+    // Approving the same commands while an older commit is what is known doesn't move the set back.
+    let before = sets.get(&hash).and_then(|v| v["commit"].as_str());
+    let commit = match (before, commit) {
+        (Some(before), Some(new)) if crate::resolve::contains(repo, before, &new)? => {
+            Some(before.to_string())
+        }
+        (_, new) => new,
+    };
     let entry = Entry {
         commands,
         how,
         at,
+        commit,
         via,
     };
     sets.insert(hash, serde_json::to_value(entry)?);
+    if how == How::Person && shared.is_none() {
+        file.waiting_since.remove(&repo_key(repo));
+    }
     preci_core::atomic::write(&path, serde_json::to_vec_pretty(&file)?).map_err(failed)
 }
 

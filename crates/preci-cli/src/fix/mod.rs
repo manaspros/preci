@@ -24,6 +24,7 @@ use crate::pipeline::{
     guard_config, run_pipeline_full,
 };
 use crate::resolve::resolve;
+use crate::trust::Admission;
 use state::{Phase, Refused, Store};
 
 /// What a fix did, and what the check said afterwards.
@@ -139,9 +140,13 @@ pub(crate) async fn run(
         .into());
     }
     let resolved = resolve(repo)?;
-    if let Some(waiting) = crate::trust::gate(repo, &resolved)? {
-        return Err(PipelineError::NotApproved(waiting.message()).into());
-    }
+    let resolved = match crate::trust::admit(repo, &resolved, preci_core::config::Trigger::Push)? {
+        Admission::All => resolved,
+        Admission::Earlier(earlier) => *earlier,
+        Admission::Nothing(all) => {
+            return Err(PipelineError::NotApproved(all.message()).into());
+        }
+    };
     let fixes = choose(repo, &resolved.config, only)?;
     let cfg = guard_config(resolved.approved());
 

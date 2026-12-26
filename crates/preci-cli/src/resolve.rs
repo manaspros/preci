@@ -1,20 +1,28 @@
 //! Which checks to run, and whether they are the ones the base branch and the org or the shared
 //! checks define (spec §6.3 and §8).
 
+use preci_core::proc::{Held as _, Input};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::contacts::{self, Held};
+use crate::main_branch;
 use crate::pipeline::PipelineError;
 use crate::shared;
-use crate::trust::{Source, commands_of, through_proxy};
+use crate::trust::{
+    APPROVE, Command, Own, Source, add_missing, check_command, commands_of, through_proxy,
+};
 use crate::verify::fork::{fetch_tip, is_shallow};
 use anyhow::{Result, anyhow};
 use indexmap::IndexMap;
 use preci_client::bundle::{BundleState, Current, bundle_with_notes};
-use preci_core::config::{Config, ConfigError, GuardMode, Mode, OrgRef, Trigger, parse_config};
-use preci_core::git::{self, GitError, Repo};
+use preci_core::config::{
+    CheckDef, Config, ConfigError, GuardMode, Mode, OrgRef, Trigger, Where, parse_config,
+};
+use preci_core::git::{self, GitError, Object, Repo};
 use preci_core::hash::canonical_hash;
 use preci_core::policy::{
     Effective, NoEffect, Off, OrgPolicy, PolicyLayer, PolicySet, Stage, check_names, effective,
@@ -33,6 +41,8 @@ pub const DEFAULT_GUARD: GuardMode = GuardMode::Warn;
 
 /// What to run, and how it relates to the approved config.
 pub struct Resolved {
+    /// What to say about shared checks or a server that the default branch names or dropped.
+    pub addresses: Vec<String>,
     pub config: Config,
     pub compliance: Compliance,
     pub base: Option<String>,
@@ -42,6 +52,8 @@ pub struct Resolved {
     pub shared: Option<SharedContext>,
     /// That the shared checks do not run, and why.
     pub shared_missing: Option<String>,
+    /// That these are not the newest checks of the default branch, and why.
+    pub broken: Option<String>,
     /// Set when the repo belongs to an org and there is no policy to apply.
     pub no_policy: Option<NoPolicy>,
     /// Where the config comes from, as far as an error later in a push needs to know.
@@ -57,9 +69,37 @@ pub struct Resolved {
     pub hash: String,
     /// The approved commands that a person has to agree to. See [`crate::trust`].
     pub sources: Vec<Source>,
+    /// Set when these are checks that were approved earlier, because newer ones wait: what to say.
+    pub waits: Option<String>,
 }
 
 impl Resolved {
+    /// Say that these stand in for `newer`, which wait for a person. The result is no pass of the
+    /// checks of the default branch as they are now.
+    pub(crate) fn held_back(&mut self, repo: &Repo, newer: &Config) {
+        let changed = |(name, def): (&String, &CheckDef)| {
+            let before = self.config.checks.get(name);
+            let same = before.is_some_and(|b| {
+                check_command(b, &b.run, false) == check_command(def, &def.run, false)
+            });
+            (!same && def.r#where != Where::Remote).then(|| format!("`{name}`"))
+        };
+        let names: Vec<String> = newer.checks.iter().filter_map(changed).collect();
+        let names = match names.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", names.join(", ")),
+        };
+        let branch = repo.default_branch().ok().flatten();
+        let branch = branch.as_deref().unwrap_or("the default branch");
+        let line = format!(
+            "newer checks from {branch} wait for a person{names}, so the ones approved earlier ran. Ask the user to run in a terminal: {APPROVE}"
+        );
+        // The human view shows the notes, an agent's the remarks.
+        self.notes.insert(0, line.clone());
+        self.waits = Some(line);
+        self.compliance = Compliance::Stale;
+    }
+
     /// What the org policy or the shared checks say for this repo, without edits made here.
     pub fn approved(&self) -> Option<&Effective> {
         let org = self.org.as_ref().map(|org| &org.approved);
@@ -81,6 +121,7 @@ impl Resolved {
         let approved = self.approved();
         Remarks {
             old: self.shared.as_ref().and_then(|shared| shared.old.clone()),
+            broken: self.broken.clone(),
             no_effect: approved.map_or_else(Vec::new, |a| a.no_effect.clone()),
             whose: if self.org.is_some() {
                 "org's"
@@ -88,6 +129,7 @@ impl Resolved {
                 "shared"
             },
             edited: self.compliance == Compliance::Modified,
+            waits: self.waits.clone(),
         }
     }
 
@@ -206,13 +248,220 @@ pub struct SharedContext {
     pub approved: Effective,
 }
 
-/// The commit the change is measured against: the merge-base of `HEAD` and the default branch.
-/// `None` when there is no default branch or no common history (a shallow clone, a new repo).
-fn base_commit(repo: &Repo) -> Result<Option<String>> {
-    let Some(branch) = read(repo.default_branch())? else {
-        return Ok(None);
-    };
-    read(repo.merge_base(&tip_of(repo, &branch)?))
+/// What a commit has as `.preci.yml`. `None`: no such file. The error says why nobody can tell, which
+/// is something else: a commit that is not here, or a file that a clone without all files lacks.
+type Text = Result<Option<String>, String>;
+
+/// The default branch, as far as this computer knows it.
+struct Main {
+    /// Its name here, such as `origin/main`.
+    branch: Option<String>,
+    /// The commit to read it at: see [`Main::of`].
+    tip: Option<String>,
+    /// The commit the change is measured against: the merge-base of `HEAD` and the branch. `None`
+    /// when there is no default branch or no common history (a shallow clone, a new repo).
+    base: Option<String>,
+    /// `.preci.yml` at `tip`.
+    now: Text,
+    /// The same at `base`, once someone needs it.
+    before: OnceCell<Text>,
+}
+
+/// The `.preci.yml` that everybody goes by.
+#[derive(Default)]
+struct Approved {
+    text: Option<String>,
+    /// Why it isn't the one on the default branch now.
+    note: Option<String>,
+}
+
+impl Main {
+    /// The commit that [`ask_for_tip`] or [`main_branch::look`] found, unless the local copy of the
+    /// branch has moved past it since. One that was ahead already is wrong: the server sees the
+    /// remote.
+    ///
+    /// Nothing here goes over the network, also in a clone without all files.
+    fn of(repo: &Repo) -> Result<Main> {
+        let quiet = &repo.offline();
+        let known = read(main_branch::known(quiet))?;
+        let asked = {
+            let tips = TIPS.lock().unwrap_or_else(PoisonError::into_inner);
+            tips.get(&repo.root).cloned()
+        };
+        let (id, local) = match asked {
+            Some(Tip { id, local }) => (Some(id), local),
+            None => (known.tip, known.local),
+        };
+        let mut main = Main {
+            branch: known.branch.clone(),
+            tip: None,
+            base: None,
+            now: Ok(None),
+            before: OnceCell::new(),
+        };
+        let Some(branch) = known.branch else {
+            return Ok(main);
+        };
+        let own = known.own.as_deref().unwrap_or(&branch);
+        // In full: a tag named like the branch must not be read for it.
+        let (full, own_full) = (read(quiet.exact(&branch))?, read(quiet.exact(own))?);
+        let spec = |id: &str| (format!("{id}^{{commit}}"), format!("{id}:{REPO_CONFIG}"));
+        // An empty name is there to keep the places: it stands for nothing.
+        let (tip, tip_file) = spec(id.as_deref().unwrap_or("0000000"));
+        let (local_tip, local_file) = spec(&full);
+        let (own_tip, own_file) = spec(&own_full);
+        let mut names = vec![&*tip, &tip_file, &local_tip, &local_file];
+        if own != branch {
+            names.extend([&*own_tip, &own_file]);
+        }
+        let mut found = read(quiet.objects(&names))?.into_iter();
+        let mut next = || {
+            let (commit, file) = (found.next().flatten(), found.next().flatten());
+            commit.map(|commit| (commit.id, file))
+        };
+        let (tip, here, own_here) = (next(), next(), next());
+        // Not the older one that is here: nobody would hear of it.
+        if let (Some(id), None) = (&id, &tip) {
+            return Err(Blocked(format!(
+                "git can't read {id}, the newest commit of `{branch}`, so nobody can tell which checks count. Run `git fetch`, then try again."
+            ))
+            .into());
+        }
+        let here_id = here.as_ref().map(|(id, _)| id.clone());
+        let is_past = |tip: &str| {
+            let moved = here_id.is_some() && here_id != local && here_id.as_deref() != Some(tip);
+            Ok::<_, anyhow::Error>(moved && !known.renamed && read(quiet.is_ancestor(tip, &full))?)
+        };
+        let found = match tip {
+            Some(tip) if !is_past(&tip.0)? => Some(tip),
+            _ => here,
+        };
+        let found = found.or_else(|| {
+            // A fork whose parent was never fetched.
+            main.branch = known.own.clone();
+            own_here
+        });
+        let Some((tip, file)) = found else {
+            main.now = Err("no commit of it is here".into());
+            return Ok(main);
+        };
+        main.now = text_of(quiet, &tip, file);
+        main.base = read(quiet.merge_base(&tip))?;
+        main.tip = Some(tip);
+        Ok(main)
+    }
+
+    fn at_base(&self, repo: &Repo) -> &Text {
+        self.before.get_or_init(|| match &self.base {
+            None => Ok(None),
+            Some(base) if Some(base) == self.tip.as_ref() => self.now.clone(),
+            Some(base) => read_at(&repo.offline(), base),
+        })
+    }
+
+    /// The approved `.preci.yml`: the one on the default branch now, wherever this branch started, so
+    /// that everybody runs the same. What a branch changes is still counted from `base`.
+    ///
+    /// When it can't be used, the one that this branch started from counts, also if that means there
+    /// was none: a mistake that someone merged would stop everyone's pushes otherwise. The note says
+    /// so. When nobody can tell what is there, that is an error, because the push would choose its
+    /// own checks otherwise.
+    fn approved(&self, repo: &Repo) -> Result<Approved> {
+        let branch = self.branch.as_deref().unwrap_or_default();
+        let (why, broken) = match &self.now {
+            Ok(None) => return Ok(Approved::default()),
+            Ok(Some(text)) => match parse_config(text) {
+                Ok(_) => {
+                    return Ok(Approved {
+                        text: Some(text.clone()),
+                        note: None,
+                    });
+                }
+                Err(why) => (why.to_string(), Some(text)),
+            },
+            Err(why) => (why.clone(), None),
+        };
+        // A sentence goes on after it.
+        let why = why.lines().next().unwrap_or_default().trim_end_matches('.');
+        let as_it_is = |text: &String| Approved {
+            text: Some(text.clone()),
+            note: None,
+        };
+        let older = match (self.at_base(repo), &self.base) {
+            _ if self.base == self.tip => None,
+            (Ok(Some(text)), _) => parse_config(text).is_ok().then(|| Some(text.clone())),
+            // The branch began before the file did. Only with a mistake in it is that sure.
+            (Ok(None), Some(_)) if broken.is_some() => Some(None),
+            _ => None,
+        };
+        match (older, broken) {
+            (Some(text), Some(_)) => {
+                let used = match text {
+                    Some(_) => "the one from where this branch began is used",
+                    None => "this branch, which began before it, goes on without it",
+                };
+                Ok(Approved {
+                    text,
+                    note: Some(format!(
+                        "the .preci.yml on `{branch}` can't be read, so {used}. The reason: {why}. Correct it there, or run `preci propose` with a correct one."
+                    )),
+                })
+            }
+            (Some(text), None) => {
+                // A fetch gets no file into a clone without all files; this does.
+                let at = self.tip.as_deref().unwrap_or(branch);
+                Ok(Approved {
+                    text,
+                    note: Some(format!(
+                        "the newest .preci.yml of `{branch}` is not on this computer, so the one from where this branch began is used. The reason: {why}. To get it, run `git show {at}:{REPO_CONFIG}`"
+                    )),
+                })
+            }
+            // A person repairs it here.
+            (None, Some(text)) => Ok(as_it_is(text)),
+            (None, None) => {
+                let at = self.tip.as_deref().unwrap_or(branch);
+                Err(Blocked(format!(
+                    "the .preci.yml of `{branch}` is not on this computer, so nobody can tell which checks count ({why}). Get it with `git show {at}:{REPO_CONFIG}`, then push again."
+                ))
+                .into())
+            }
+        }
+    }
+}
+
+/// `file` is what git gave for `.preci.yml` at the commit `rev`.
+fn text_of(quiet: &Repo, rev: &str, file: Option<Object>) -> Text {
+    if let Some(file) = file {
+        return String::from_utf8(file.content)
+            .map(Some)
+            .map_err(|_| "it is not UTF-8 text".to_string());
+    }
+    match quiet.has_file(rev, REPO_CONFIG) {
+        Ok(false) => Ok(None),
+        Ok(true) => Err("this clone lacks some files, and this one could not be fetched".into()),
+        Err(e) => Err(format!("git can't read that commit: {e}")),
+    }
+}
+
+fn read_at(quiet: &Repo, rev: &str) -> Text {
+    let spec = format!("{rev}:{REPO_CONFIG}");
+    let found = quiet.objects(&[&spec]).map_err(|e| e.to_string())?;
+    text_of(quiet, rev, found.into_iter().next().flatten())
+}
+
+/// The commit the change is measured against, see [`Main::base`], and the default branch.
+pub(crate) fn base_and_branch(repo: &Repo) -> Option<(String, String)> {
+    let main = Main::of(repo).ok()?;
+    Some((main.base?, main.branch?))
+}
+
+/// The newest commit of the remote's default branch, as far as it is known here. `None` when that is
+/// a local branch.
+pub(crate) fn tip(repo: &Repo) -> Option<String> {
+    let main = Main::of(repo).ok()?;
+    main.branch?.contains('/').then_some(())?;
+    main.tip
 }
 
 /// The default branch's newest commit as the remote gave it.
@@ -231,7 +480,7 @@ static TIPS: Mutex<BTreeMap<PathBuf, Tip>> = Mutex::new(BTreeMap::new());
 /// local copy of the branch is used then.
 pub(crate) fn ask_for_tip(repo: &Repo) -> Result<String, String> {
     // Without the local commit, nobody could tell later whether the branch moved past the tip.
-    let local = repo.default_branch().and_then(|branch| match branch {
+    let local = main_branch::known(repo).and_then(|known| match known.branch {
         Some(branch) => repo.commit_of(&branch),
         None => Ok(None),
     });
@@ -252,23 +501,6 @@ pub(crate) fn ask_for_tip(repo: &Repo) -> Result<String, String> {
     tip
 }
 
-/// What to read the default `branch` by: the commit that [`ask_for_tip`] found, unless the local
-/// copy has moved past it since. One that was ahead already is wrong: the server sees the remote.
-fn tip_of(repo: &Repo, branch: &str) -> Result<String> {
-    let tips = TIPS.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(tip) = tips.get(&repo.root).cloned() else {
-        return Ok(branch.to_string());
-    };
-    drop(tips);
-    if read(repo.commit_of(branch))? == tip.local {
-        return Ok(tip.id);
-    }
-    Ok(match read(repo.is_ancestor(&tip.id, branch))? {
-        true => branch.to_string(),
-        false => tip.id,
-    })
-}
-
 /// Whether a remote has `commit`, as far as this computer knows.
 pub(crate) fn on_a_remote(repo: &Repo, commit: &str) -> bool {
     if preci_agents::signoff::is_pushed(repo, commit).unwrap_or(false) {
@@ -282,7 +514,9 @@ pub(crate) fn on_a_remote(repo: &Repo, commit: &str) -> bool {
     drop(tips);
     let mut ask = repo.command();
     let asked = ask.args(["merge-base", "--is-ancestor", commit, &tip]);
-    asked.output().is_ok_and(|out| out.status.success())
+    asked
+        .held_output(Input::Nothing)
+        .is_ok_and(|out| out.status.success())
 }
 
 /// The commit whose own failures may be called "also fails on the base branch", given the commit
@@ -321,8 +555,8 @@ pub fn resolve_approved(repo: &Repo) -> Result<Resolved> {
     resolve_with(repo, |at_base| at_base.cloned())
 }
 
-/// What a push is checked with: the version on the base branch, so that a push can't choose its own
-/// checks. The first `.preci.yml` of a repo is used as it is written, and so is one that repairs a
+/// What a push is checked with: the version on the default branch now, so that a push can't choose its
+/// own checks. The first `.preci.yml` of a repo is used as it is written, and so is one that repairs a
 /// file which can't be read.
 pub fn resolve_for_push(repo: &Repo) -> Result<Resolved> {
     match has_approved(repo)? {
@@ -331,10 +565,26 @@ pub fn resolve_for_push(repo: &Repo) -> Result<Resolved> {
     }
 }
 
-/// Whether the base branch has a `.preci.yml` that can be used.
+/// Whether the default branch has a `.preci.yml` that can be used. Also when nobody can tell what is
+/// in it: then it is not up to the push.
 pub(crate) fn has_approved(repo: &Repo) -> Result<bool> {
-    let text = config_at(repo, base_commit(repo)?.as_deref())?;
-    Ok(text.is_some_and(|text| parse_config(&text).is_ok()))
+    Ok(match Main::of(repo)?.approved(repo) {
+        Ok(approved) => approved
+            .text
+            .is_some_and(|text| parse_config(&text).is_ok()),
+        Err(_) => true,
+    })
+}
+
+/// Whether the remote's default branch contains `rev`, as far as it is known here.
+pub(crate) fn is_on_main(repo: &Repo, rev: &str) -> bool {
+    tip(repo).is_some_and(|tip| contains(repo, &tip, rev).unwrap_or(false))
+}
+
+/// Whether the default branch surely has no `.preci.yml` at all.
+pub(crate) fn has_no_config(repo: &Repo) -> bool {
+    let approved = Main::of(repo).and_then(|main| main.approved(repo));
+    approved.is_ok_and(|approved| approved.text.is_none())
 }
 
 /// `.preci.yml` at `rev`. `None` when it isn't there, or without a `rev`.
@@ -351,32 +601,130 @@ fn resolve_with(
     working: impl Fn(Option<&String>) -> Option<String>,
 ) -> Result<Resolved> {
     preci_core::proc::tripwire("config");
-    let base = base_commit(repo)?;
-    let at_base = config_at(repo, base.as_deref())?;
-    let Some((home, branch)) = home_of(repo)? else {
-        let working = working(at_base.as_ref());
-        return without_org(repo, base, at_base, working);
+    resolve_from(repo, Main::of(repo)?, working)
+}
+
+/// The checks as the default branch had them at `commit`, the whole `.preci.yml` and nothing of
+/// the one now or of the one here. `None` when it can't be read.
+pub(crate) fn resolve_at(repo: &Repo, commit: &str) -> Result<Option<Resolved>> {
+    let Ok(Some(text)) = read_at(&repo.offline(), commit) else {
+        return Ok(None);
     };
-    match (&home.org, &home.shared) {
-        (Some(org), shared) => {
-            let mut resolved = in_org(repo, base, at_base, working, org, &branch)?;
-            if let Some(shared) = shared {
-                resolved.notes.push(format!(
-                    "`shared` is not used, because the signed policy of `org.server` counts here. Remove one of the two from .preci.yml (shared: {}), then run `preci propose`.",
-                    shared::shown(shared)
-                ));
-            }
-            Ok(resolved)
-        }
-        (None, Some(shared)) => {
-            let working = working(at_base.as_ref());
-            with_shared(repo, base, at_base, working, shared, &branch)
-        }
-        (None, None) => {
-            let working = working(at_base.as_ref());
-            without_org(repo, base, at_base, working)
-        }
+    if parse_config(&text).is_err() {
+        return Ok(None);
     }
+    let mut main = Main::of(repo)?;
+    // Asked before that text stands in for what the checkout itself names.
+    if !home_of(repo, &main, Some(&text))?.held.is_empty() {
+        return Ok(None);
+    }
+    main.now = Ok(Some(text.clone()));
+    main.before = OnceCell::from(Ok(Some(text.clone())));
+    resolve_from(repo, main, move |_| Some(text.clone())).map(Some)
+}
+
+/// Whether the `.preci.yml` of `commit` can be read, or surely is not there.
+pub(crate) fn reads_whole(repo: &Repo, commit: &str) -> bool {
+    match read_at(&repo.offline(), commit) {
+        Ok(Some(text)) => parse_config(&text).is_ok(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// The commit of the default branch as known here, and the one where this branch started from it.
+pub(crate) fn main_commits(repo: &Repo) -> Result<(Option<String>, Option<String>)> {
+    let main = Main::of(repo)?;
+    Ok((main.tip, main.base))
+}
+
+/// Whether the history of `newer` has `older`.
+pub(crate) fn contains(repo: &Repo, newer: &str, older: &str) -> Result<bool> {
+    read(repo.offline().is_ancestor(older, newer))
+}
+
+fn resolve_from(
+    repo: &Repo,
+    main: Main,
+    working: impl Fn(Option<&String>) -> Option<String>,
+) -> Result<Resolved> {
+    let Approved {
+        text: approved,
+        note: broken,
+    } = main.approved(repo)?;
+    let home = home_of(repo, &main, approved.as_deref())?;
+    let Home {
+        config: home,
+        held,
+        removed,
+    } = home;
+    let before = || main.at_base(repo).as_ref().ok().cloned().flatten();
+    if let Some((home, branch)) = &home
+        && let Some(org) = &home.org
+    {
+        // Never "no file" for one that can't be read: that would take the repo's own checks away.
+        let at_base = main.at_base(repo).clone().map_err(|why| {
+            let base = main.base.as_deref().unwrap_or("HEAD");
+            Blocked(format!(
+                "the .preci.yml where this branch began is not on this computer, so nobody can tell which checks count ({why}). Get it with `git show {base}:{REPO_CONFIG}`, then push again."
+            ))
+        })?;
+        // The server goes by the default branch as it is now, mistakes included.
+        let on_tip = main.now.clone().ok().flatten().or(approved);
+        let mut resolved = in_org(
+            repo,
+            main.base.clone(),
+            at_base,
+            on_tip,
+            working,
+            org,
+            branch,
+        )?;
+        if let Some(shared) = &home.shared {
+            resolved.notes.push(format!(
+                "`shared` is not used, because the signed policy of `org.server` counts here. Remove one of the two from .preci.yml (shared: {}), then run `preci propose`.",
+                shared::shown(shared)
+            ));
+        }
+        resolved.notes.extend(broken.clone());
+        resolved.broken = broken;
+        say_held(&mut resolved, &held, removed);
+        return Ok(resolved);
+    }
+    let local = working(approved.as_ref());
+    // A file that nobody edited here is no edit, although the default branch has a newer one by now.
+    let local = match same_text(approved.as_ref(), local.as_ref())
+        || same_text(before().as_ref(), local.as_ref())
+    {
+        true => approved.clone(),
+        false => local,
+    };
+    let mut resolved = match home {
+        Some((
+            Config {
+                shared: Some(shared),
+                ..
+            },
+            branch,
+        )) => with_shared(repo, &main, approved, local, &shared, &branch)?,
+        _ => without_org(repo, &main, approved, local)?,
+    };
+    resolved.notes.extend(broken.clone());
+    resolved.broken = broken.or(resolved.broken);
+    say_held(&mut resolved, &held, removed);
+    Ok(resolved)
+}
+
+/// A run that goes by another address than the default branch names is not one of its checks.
+fn say_held(resolved: &mut Resolved, held: &[Held], removed: Vec<String>) {
+    if !held.is_empty() {
+        resolved.compliance = Compliance::Modified;
+    }
+    resolved.addresses = held.iter().map(Held::line).chain(removed).collect();
+}
+
+fn same_text(a: Option<&String>, b: Option<&String>) -> bool {
+    a.map(|text| lines(text)) == b.map(|text| lines(text))
 }
 
 /// [`with_org`] with the `.preci.yml` that the server goes by.
@@ -384,13 +732,11 @@ fn in_org(
     repo: &Repo,
     base: Option<String>,
     at_base: Option<String>,
+    on_tip: Option<String>,
     working: impl Fn(Option<&String>) -> Option<String>,
     org: &OrgRef,
     branch: &str,
 ) -> Result<Resolved> {
-    // The server goes by the default branch as it is now. A branch chooses where it starts, so an
-    // older version there proves nothing.
-    let on_tip = config_at(repo, Some(&tip_of(repo, branch)?))?;
     // Without the commit where the branch started, a shallow clone can't tell whether it is
     // outdated. Signing asks for the history then.
     let unknown = base.is_none();
@@ -404,11 +750,7 @@ fn in_org(
         );
     // A file that nobody edited here is no edit, although the default branch has a newer comment
     // or key by now.
-    let untouched = match (&at_base, working(at_base.as_ref())) {
-        (Some(on_base), Some(local)) => lines(on_base) == lines(&local),
-        (None, None) => true,
-        _ => false,
-    };
+    let untouched = same_text(at_base.as_ref(), working(at_base.as_ref()).as_ref());
     let (approved, outdated) = if unrelated {
         (on_tip, Some(no_common_commit(branch)))
     } else if current {
@@ -469,39 +811,69 @@ fn merge_command(branch: &str, option: &str) -> String {
 
 /// The `org` block of this repo and the default branch it was read from.
 pub fn org_of(repo: &Repo) -> Result<Option<(OrgRef, String)>> {
-    Ok(home_of(repo)?.and_then(|(config, branch)| Some((config.org?, branch))))
+    let main = Main::of(repo)?;
+    let home = home_of(repo, &main, main.approved(repo)?.text.as_deref())?.config;
+    Ok(home.and_then(|(config, branch)| Some((config.org?, branch))))
 }
 
 /// The central repo whose checks this repo uses. `None` also when an org policy counts instead.
 pub fn shared_of(repo: &Repo) -> Result<Option<RepoName>> {
-    let home = home_of(repo)?.map(|(config, _)| config);
+    let main = Main::of(repo)?;
+    let home = home_of(repo, &main, main.approved(repo)?.text.as_deref())?;
+    let home = home.config.map(|(config, _)| config);
     Ok(home.filter(|c| c.org.is_none()).and_then(|c| c.shared))
 }
 
-/// `.preci.yml` at the tip of the default branch, and that branch.
-fn home_of(repo: &Repo) -> Result<Option<(Config, String)>> {
-    let Some(branch) = read(repo.default_branch())? else {
-        return Ok(None);
+/// The addresses of the default branch that a person has to approve before preci contacts them.
+pub(crate) fn held_addresses(repo: &Repo) -> Result<Vec<Held>> {
+    let main = Main::of(repo)?;
+    Ok(home_of(repo, &main, main.approved(repo)?.text.as_deref())?.held)
+}
+
+struct Home {
+    /// Where the policy is, with only addresses that may be contacted, and the default branch.
+    config: Option<(Config, String)>,
+    held: Vec<Held>,
+    /// What the default branch has dropped, which the checkout still has.
+    removed: Vec<String>,
+}
+
+/// What the approved `.preci.yml` says about where the policy is.
+fn home_of(repo: &Repo, main: &Main, approved: Option<&str>) -> Result<Home> {
+    let mut home = Home {
+        config: None,
+        held: Vec::new(),
+        removed: Vec::new(),
     };
-    let tip = tip_of(repo, &branch)?;
-    let Some(text) = config_at(repo, Some(&tip))? else {
-        return Ok(None);
+    let (Some(branch), Some(text)) = (main.branch.clone(), approved) else {
+        return Ok(home);
     };
-    match parse_config(&text) {
-        Ok(config) => Ok(Some((config, branch))),
+    let mut config = match parse_config(text) {
+        Ok(config) => config,
         // A policy must not go missing because of a mistake elsewhere in the file.
         Err(e)
             if text
                 .lines()
                 .any(|l| l.starts_with("org:") || l.starts_with("shared:")) =>
         {
-            Err(e.into())
+            return Err(e.into());
         }
-        Err(_) => Ok(None),
-    }
+        Err(_) => return Ok(home),
+    };
+    // What the checkout itself names, and the person has in front of them.
+    let working = read_working_copy(repo).ok().flatten();
+    let before = main.at_base(repo).as_ref().ok().cloned().flatten();
+    let here: Vec<Config> = [working, before]
+        .into_iter()
+        .flatten()
+        .filter_map(|text| parse_config(&text).ok())
+        .collect();
+    (home.held, home.removed) = contacts::hold_new(repo, &mut config, &here);
+    home.config = Some((config, branch));
+    Ok(home)
 }
 
-/// Precedence without an org: `.preci.yml` on the base branch, then the repo's CI entry point,
+/// Precedence without an org: `.preci.yml` on the default branch (`at_base`), then the repo's CI entry point,
 /// then workflow `run:` steps, with the scripts of the repo for what these lack (both come from
 /// `preci_discover`).
 ///
@@ -514,18 +886,24 @@ fn home_of(repo: &Repo) -> Result<Option<(Config, String)>> {
 /// opts out.
 fn without_org(
     repo: &Repo,
-    base: Option<String>,
+    main: &Main,
     at_base: Option<String>,
     working: Option<String>,
 ) -> Result<Resolved> {
+    let mut old = None;
     // When the base file can't be used, the working copy is likely a repair of it, and may hold
     // commands that came with a pull.
-    let source = at_base.as_deref().and_then(|text| {
+    let mut source = at_base.as_deref().and_then(|text| {
         let repaired = || parse_config(working.as_deref()?).ok();
         let config = parse_config(text).ok().or_else(repaired)?;
-        own_source(repo, commands_of(&switch_off(&config).0))
+        let own = checkout(repo, main, |config| {
+            Some(commands_of(&switch_off(config).0))
+        });
+        own_source(repo, commands_of(&switch_off(&config).0), Own::AtFirst(own))
     });
     let mut basis = Basis::Unsure;
+    // What the default branch names already, a held address too, needs no `preci propose`.
+    let there = at_base.as_deref().and_then(|text| parse_config(text).ok());
     let (config, compliance) = match (at_base, working) {
         (Some(on_base), Some(local)) => {
             if lines(&on_base) == lines(&local) {
@@ -542,37 +920,56 @@ fn without_org(
         (None, Some(local)) => (parse_config(&local)?, Compliance::Unknown),
         (None, None) => {
             basis = Basis::Found;
-            (discovered(repo)?, Compliance::Unknown)
+            let found = discovered(repo, main)?;
+            old = found.old;
+            source = found.own.and_then(|own| {
+                let commands = commands_of(&found.config);
+                own_source(repo, commands, Own::Always(own)).map(|source| Source {
+                    from: "the workflows on the default branch".into(),
+                    ..source
+                })
+            });
+            (found.config, Compliance::Unknown)
         }
     };
     if compliance == Compliance::Compliant {
         basis = Basis::Approved;
     }
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = old.iter().cloned().collect();
     if config.org.is_some() {
         config.check_names()?;
-        notes.push(
+        if there.as_ref().is_none_or(|there| there.org != config.org) {
+            notes.push(
             "the `org` block in .preci.yml counts once it is on the default branch. To get it there, run `preci propose`."
-                .to_string(),
-        );
+                    .to_string(),
+            );
+        }
     } else if let Some(shared) = &config.shared {
         config.check_names()?;
-        notes.push(format!(
+        if there
+            .as_ref()
+            .is_none_or(|there| there.shared != config.shared)
+        {
+            notes.push(format!(
             "`shared` in .preci.yml counts once it is on the default branch, so the shared checks of {} do not run yet. To get it there, run `preci propose`.",
             shared::shown(shared)
-        ));
+            ));
+        }
     }
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
     notes.extend(same_commands(&off));
     Ok(Resolved {
+        waits: None,
+        addresses: Vec::new(),
         hash,
         config,
         compliance,
-        base,
+        base: main.base.clone(),
         org: None,
         shared: None,
         shared_missing: None,
+        broken: old,
         no_policy: None,
         basis,
         off,
@@ -582,20 +979,40 @@ fn without_org(
     })
 }
 
-/// Commands of the repo's own `.preci.yml`. The first ones seen need no approval.
-fn own_source(repo: &Repo, commands: Vec<crate::trust::Command>) -> Option<Source> {
+/// Commands of the repo itself. `own` are those that the person already has.
+fn own_source(repo: &Repo, commands: Vec<Command>, own: Own) -> Option<Source> {
     has_remote(repo).then(|| Source {
         commands,
         from: "`.preci.yml` on the default branch".into(),
-        baseline: true,
+        own,
         shared: None,
     })
+}
+
+/// The commands that the person has in the own checkout, as `commands` finds them in a `.preci.yml`:
+/// those of the commit where the branch began, and those of the file here. Never those of the newest
+/// commit of the default branch, which nobody here has seen.
+fn checkout(
+    repo: &Repo,
+    main: &Main,
+    commands: impl Fn(&Config) -> Option<Vec<Command>>,
+) -> Vec<Command> {
+    let before = main.at_base(repo).as_ref().ok().cloned().flatten();
+    let here = read_working_copy(repo).ok().flatten();
+    let texts = before.into_iter().chain(here);
+    let configs = texts.filter_map(|text| parse_config(&text).ok());
+    let mut all: Vec<Command> = Vec::new();
+    for list in configs.filter_map(|c| commands(&c)) {
+        add_missing(&mut all, &list);
+    }
+    all.sort();
+    all
 }
 
 /// Without any remote, the default branch is a local one that holds the developer's own commits:
 /// nothing arrived from anyone else. When git can't tell, commands are asked about.
 fn has_remote(repo: &Repo) -> bool {
-    let out = repo.command().arg("remote").output();
+    let out = repo.command().arg("remote").held_output(Input::Nothing);
     out.map_or(true, |o| !o.status.success() || !o.stdout.is_empty())
 }
 
@@ -640,10 +1057,13 @@ const EDITED_NOTE: &str = "your .preci.yml gives other checks than the approved 
 /// What a run has to say about the shared checks it used.
 pub struct Remarks {
     old: Option<String>,
+    broken: Option<String>,
     no_effect: Vec<NoEffect>,
     whose: &'static str,
     /// Something else than the approved checks may have run.
     edited: bool,
+    /// See [`Resolved::waits`].
+    waits: Option<String>,
 }
 
 impl Remarks {
@@ -679,7 +1099,13 @@ impl Remarks {
                 count_of(more, "more setting")
             ));
         }
-        self.old.iter().cloned().chain(tried).collect()
+        let first = self
+            .waits
+            .iter()
+            .chain(&self.broken)
+            .chain(&self.old)
+            .cloned();
+        first.chain(tried).collect()
     }
 
     /// For the human view, whose notes already say which settings have no effect: which of those
@@ -739,7 +1165,7 @@ fn running(
 /// releases a version, and a file without `stage` counts as `enforce`.
 fn with_shared(
     repo: &Repo,
-    base: Option<String>,
+    main: &Main,
     at_base: Option<String>,
     working: Option<String>,
     central: &RepoName,
@@ -758,14 +1184,14 @@ fn with_shared(
             Ok(set) => Ok((copy, set)),
             // This preci is older than the one that saved the copy.
             Err(e) => Err(format!(
-                "this preci can't read them. Update preci, then run `preci doctor`. The reason: {e}"
+                "this preci can't read them. The reason: {e}. Update preci, then run `preci doctor`"
             )),
         });
     let (copy, mut set) = match read {
         Ok(read) => read,
         Err(why) => {
             let config = local.unwrap_or_else(|| on_base.clone());
-            return without_shared(repo, config, &on_base, base, edited, &shown, &why);
+            return without_shared(repo, config, &on_base, main, edited, &shown, &why);
         }
     };
     let mut notes = current.notes;
@@ -806,9 +1232,12 @@ fn with_shared(
     let there = Source {
         commands: from_there,
         from: format!("the shared checks of {shown} (version {})", copy.short()),
-        baseline: false,
+        own: Own::Nothing,
         shared: Some(central.clone()),
     };
+    let own = checkout(repo, main, |config| {
+        Some(commands_of(&effective(&set, &name, config).ok()?.config))
+    });
     let hash = running.hash();
     let mut config = running.config;
     if stage == Stage::Report {
@@ -816,15 +1245,17 @@ fn with_shared(
         config.guard = GuardMode::Warn;
     }
     Ok(Resolved {
+        waits: None,
+        addresses: Vec::new(),
         config,
         compliance,
-        base,
+        base: main.base.clone(),
         notes,
         hash,
         off: running.off,
         origins: running.origins,
         sources: std::iter::once(there)
-            .chain(own_source(repo, from_here))
+            .chain(own_source(repo, from_here, Own::AtFirst(own)))
             .collect(),
         org: None,
         shared: Some(SharedContext {
@@ -835,6 +1266,7 @@ fn with_shared(
             approved,
         }),
         shared_missing: None,
+        broken: None,
         no_policy: None,
         basis: match compliance {
             Compliance::Compliant => Basis::Approved,
@@ -849,7 +1281,7 @@ fn without_shared(
     repo: &Repo,
     config: Config,
     on_base: &Config,
-    base: Option<String>,
+    main: &Main,
     edited: bool,
     shown: &str,
     why: &str,
@@ -860,6 +1292,8 @@ fn without_shared(
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
     Ok(Resolved {
+        waits: None,
+        addresses: Vec::new(),
         hash,
         config,
         compliance: if edited {
@@ -867,16 +1301,20 @@ fn without_shared(
         } else {
             Compliance::Unknown
         },
-        base,
+        base: main.base.clone(),
         org: None,
         shared: None,
         notes: same_commands(&off),
         off,
         origins: BTreeMap::new(),
-        sources: own_source(repo, commands_of(&switch_off(on_base).0))
-            .into_iter()
-            .collect(),
+        sources: {
+            let of = |config: &Config| commands_of(&switch_off(config).0);
+            let own = checkout(repo, main, |config| Some(of(config)));
+            let source = own_source(repo, of(on_base), Own::AtFirst(own));
+            source.into_iter().collect()
+        },
         shared_missing: Some(missing),
+        broken: None,
         no_policy: None,
         basis: Basis::Unsure,
     })
@@ -979,6 +1417,8 @@ fn with_org(
         ),
     };
     Ok(Resolved {
+        waits: None,
+        addresses: Vec::new(),
         config,
         compliance,
         base,
@@ -988,6 +1428,7 @@ fn with_org(
         origins: running.origins,
         shared: None,
         shared_missing: None,
+        broken: None,
         no_policy: None,
         basis: match (&current.state, modified) {
             (BundleState::Fresh(_), false) => Basis::Approved,
@@ -999,7 +1440,7 @@ fn with_org(
                 approved.model_proxy.as_ref().map(|_| &org.server),
             ),
             from,
-            baseline: false,
+            own: Own::Nothing,
             shared: None,
         }],
         org: Some(OrgContext {
@@ -1035,6 +1476,8 @@ fn without_policy(
     let hash = canonical_hash(&config);
     let (config, off) = switch_off(&config);
     Ok(Resolved {
+        waits: None,
+        addresses: Vec::new(),
         hash,
         config,
         compliance: if edited {
@@ -1049,12 +1492,13 @@ fn without_policy(
         )],
         shared: None,
         shared_missing: None,
+        broken: None,
         off,
         origins: BTreeMap::new(),
         sources: vec![Source {
             commands: commands_of(&switch_off(on_base).0),
             from: "`.preci.yml` on the default branch".into(),
-            baseline: false,
+            own: Own::Nothing,
             shared: None,
         }],
         no_policy: Some(missing),
@@ -1214,16 +1658,97 @@ fn read_working_copy(repo: &Repo) -> Result<Option<String>> {
     })
 }
 
-fn discovered(repo: &Repo) -> Result<Config> {
-    let found = preci_discover::discover(repo).map_err(|e| match e {
+/// What [`discovered`] found.
+struct Detected {
+    config: Config,
+    /// The commands that are in the checkout. `None` when all of them are.
+    own: Option<Vec<Command>>,
+    /// Why the newest workflows don't count, if there are newer ones.
+    old: Option<String>,
+}
+
+/// Workflows are read from the default branch as it is now, as `.preci.yml` is, unless this branch
+/// changes one. The other places where checks are found are the project's own files, which belong to
+/// the change.
+fn discovered(repo: &Repo, main: &Main) -> Result<Detected> {
+    use crate::drift::Newer;
+    // Not `discover`: a `.preci.yml` here is one that the default branch has removed.
+    let here = preci_discover::discover_detected(repo).map_err(|e| match e {
         DiscoverError::Config(_) => anyhow::Error::from(e),
         e => Unsearched(e.to_string()).into(),
     })?;
+    let newer = match (&main.base, &main.tip) {
+        (Some(base), Some(tip)) if base != tip => {
+            crate::drift::newer_workflows(&repo.offline(), base, tip)
+        }
+        _ => Newer::No,
+    };
+    let branch = main.branch.as_deref().unwrap_or_default();
+    let old = match newer {
+        Newer::No => None,
+        Newer::Edited => Some(format!(
+            "the workflows on `{branch}` have changed since this branch began, and it changes them as well, so the checks are the ones of its own workflows"
+        )),
+        Newer::Unknown(why) => Some(format!(
+            "the newest workflows on `{branch}` can't be used, so the checks are the ones from where this branch began. The reason: {why}. To see them, run `git show {branch}`"
+        )),
+        Newer::These(files) => match preci_discover::discover_with_workflows(repo, &files) {
+            Ok(found) => {
+                // What a step runs is in the workflow. The other places are files of the checkout.
+                let mut own = commands_of(&detected(here));
+                let elsewhere = found.iter().cloned();
+                let elsewhere = elsewhere.filter(|c| c.source != preci_discover::Source::Workflow);
+                own.extend(commands_of(&detected(elsewhere.collect())));
+                return Ok(Detected {
+                    config: detected(found),
+                    own: Some(own),
+                    old: None,
+                });
+            }
+            Err(e) => Some(format!(
+                "a workflow on `{branch}` can't be used, so the checks are the ones from where this branch began. The reason: {e}. To see the workflows, run `git show {branch}:.github/workflows`"
+            )),
+        },
+    };
+    let old = old.or_else(|| not_compared(repo, main, &here));
+    Ok(Detected {
+        config: detected(here),
+        own: None,
+        old,
+    })
+}
+
+/// Says that nobody can tell whether the workflows here are old ones.
+fn not_compared(
+    repo: &Repo,
+    main: &Main,
+    here: &[preci_discover::DiscoveredCheck],
+) -> Option<String> {
+    let workflows = here
+        .iter()
+        .any(|c| c.source == preci_discover::Source::Workflow);
+    if main.base.is_some() || main.tip.is_none() || !workflows || repo.head().is_err() {
+        return None;
+    }
+    let branch = main.branch.as_deref().unwrap_or_default();
+    Some(if is_shallow(repo) {
+        format!(
+            "this clone doesn't have the history to tell where this branch left `{branch}`, so the checks are the ones of its own workflows. To get the history, run `git fetch --unshallow`"
+        )
+    } else {
+        format!(
+            "this branch and `{branch}` have no commit in common, so the checks are the ones of its own workflows. To join them, run {}",
+            merge_command(branch, "--allow-unrelated-histories ")
+        )
+    })
+}
+
+/// As in the file that `preci init` writes.
+fn detected(found: Vec<preci_discover::DiscoveredCheck>) -> Config {
     let found = preci_discover::grouped(found);
-    // As in the file that `preci init` writes.
     let checks = found.into_iter().filter(|c| c.is_check());
     let checks: IndexMap<_, _> = checks.map(|c| (c.name, c.def)).collect();
-    Ok(Config {
+    Config {
         version: preci_core::config::CONFIG_VERSION,
         checks,
         triggers: vec![Trigger::Push, Trigger::Pr],
@@ -1240,5 +1765,23 @@ fn discovered(repo: &Repo) -> Result<Config> {
         hosted_pull_requests: Default::default(),
         shared: None,
         disabled: vec![],
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newest_commit_that_git_cannot_read_is_an_error() {
+        let fx = preci_testkit::fixture("empty");
+        let id = "1".repeat(40);
+        let tip = Tip {
+            id: id.clone(),
+            local: None,
+        };
+        TIPS.lock().unwrap().insert(fx.repo.root.clone(), tip);
+        let why = Main::of(&fx.repo).err().map(|e| e.to_string());
+        assert!(why.as_ref().is_some_and(|why| why.contains(&id)), "{why:?}");
+    }
 }

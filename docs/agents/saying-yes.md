@@ -1,7 +1,7 @@
 # Saying yes to new commands
 
 Some things only you may agree to: commands that came with shared checks, an org's policy or a pull, another history of the
-shared checks, and a finding of the [test guard](../concepts.md#test-guard) that blocks. Until you do, preci runs nothing or
+shared checks, a `shared` or `org.server` address that only the default branch names, and a finding of the [test guard](../concepts.md#test-guard) that blocks. Until you do, preci runs nothing or
 holds the push. An agent can start the question, but never answer it.
 
 ## In Claude Code

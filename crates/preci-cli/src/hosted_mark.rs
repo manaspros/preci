@@ -16,7 +16,7 @@ use preci_agents::signoff::{is_pushed, other_files};
 use preci_core::config::{Config, Os, PullRequests};
 use preci_core::git::{self, GitError, Repo, with_next_step};
 use preci_core::paths::PreciPaths;
-use preci_core::proc::command;
+use preci_core::proc::{Held, Input, command};
 use preci_core::repo_name::RepoName;
 use preci_core::report::{CheckResult, CheckStatus, RunReport, SkipReason, name_some};
 use preci_core::retry::PAUSE;
@@ -717,7 +717,7 @@ fn bases(gh: &Gh, slug: &str, branch: &str) -> Result<Vec<String>, String> {
 /// Why a plain checkout of `rev` on GitHub has other files than one here. `None`: it has the same.
 pub(crate) fn not_whole(repo: &Repo, rev: &str) -> Option<String> {
     let cannot = || Some(format!("git can't list the files of `{rev}`"));
-    let ask = |args: &[&str]| repo.command().args(args).output().ok();
+    let ask = |args: &[&str]| repo.command().args(args).held_output(Input::Nothing).ok();
     let Some(files) = ask(&["ls-tree", "-r", "-z", "--full-tree", rev]) else {
         return cannot();
     };
@@ -956,7 +956,7 @@ fn changed_files(repo: &Repo, rev: &str) -> Result<Vec<String>, String> {
             "HEAD",
             "--",
         ])
-        .output();
+        .held_output(Input::Nothing);
     match out {
         Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout)
             .split('\0')
@@ -989,7 +989,7 @@ fn has_main(repo: &Repo, gh: &Gh, default: &str, commit: &str) -> Result<(), Str
     let mut ask = repo.command();
     let asked = ask
         .args(["merge-base", "--is-ancestor", tip, commit])
-        .output();
+        .held_output(Input::Nothing);
     match asked.ok().and_then(|out| out.status.code()) {
         Some(0) => Ok(()),
         // 1: not in it. Else the commit isn't in this clone yet.

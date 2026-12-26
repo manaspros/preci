@@ -14,6 +14,7 @@ use serde_json::json;
 use super::store::{fail, print_json};
 use crate::install_state::{Problem, look};
 use crate::resolve::Resolved;
+use crate::trust::Admission;
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
@@ -274,6 +275,7 @@ pub fn status(args: StatusArgs) -> i32 {
     let mut guard: Option<&'static str> = None;
     let mut org: Option<Org> = None;
     let mut waiting = 0;
+    let mut nothing_runs = true;
     let mut checks = Checks::default();
     if let Some(repo) = &repo {
         let paths = PreciPaths::for_repo(repo);
@@ -300,6 +302,10 @@ pub fn status(args: StatusArgs) -> i32 {
                     .ok()
                     .flatten()
                     .map_or(0, |p| p.count());
+                nothing_runs = !matches!(
+                    crate::trust::admission(repo, &r),
+                    Ok(Admission::All | Admission::Earlier(_))
+                );
                 let (config, compliance) = (r.config, r.compliance);
                 guard = Some(match config.guard {
                     _ if !settings.guard => "off",
@@ -458,8 +464,9 @@ pub fn status(args: StatusArgs) -> i32 {
     }
     checks.print();
     if waiting > 0 {
+        let until = crate::trust::until_then(nothing_runs);
         println!(
-            "  approval: {} from the policy or .preci.yml must be approved by a person before anything runs.",
+            "  approval: a person has to approve {} from the policy or .preci.yml. {until}",
             count_of(waiting, "command")
         );
     }

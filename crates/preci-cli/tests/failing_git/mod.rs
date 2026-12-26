@@ -33,3 +33,24 @@ impl FailingGit {
         cmd.env("PATH", std::env::join_paths(folders).unwrap());
     }
 }
+
+// Not every test that has a failing git looks at what it was asked.
+#[allow(dead_code)]
+impl FailingGit {
+    /// The questions so far, without the options that are for all of git.
+    pub fn questions(&self) -> Vec<Vec<String>> {
+        let read = |at: usize| std::fs::read(self.0.path().join(format!("call-{at}"))).ok();
+        (1..).map_while(read).map(|call| question(&call)).collect()
+    }
+}
+
+#[allow(dead_code)]
+fn question(call: &[u8]) -> Vec<String> {
+    let args: Vec<String> = serde_json::from_slice(call).unwrap();
+    let mut rest = args.as_slice();
+    while let Some(first) = rest.first().filter(|a| a.starts_with('-')) {
+        let with_value = ["-c", "-C", "--git-dir", "--work-tree"].contains(&first.as_str());
+        rest = &rest[if with_value { 2 } else { 1 }..];
+    }
+    rest.to_vec()
+}

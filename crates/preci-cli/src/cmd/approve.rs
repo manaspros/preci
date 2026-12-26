@@ -96,8 +96,8 @@ fn approve_policy() -> i32 {
     loop {
         match Question::of_policy(&repo) {
             Ok(Some(question)) => {
-                // Another history of the shared checks comes first. Its commands can wait as well.
-                let more = matches!(question, Question::Replaced { .. });
+                // An address or another history of the shared checks comes first. Commands can wait too.
+                let more = !matches!(question, Question::Commands(..));
                 let code = agree(&repo, question, POLICY);
                 if code != 0 || !more {
                     return code;

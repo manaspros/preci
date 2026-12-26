@@ -6,8 +6,8 @@ sends. The code is open, and this page is short on purpose.
 ## One push, step by step
 
 1. You or your agent run `git push`. A hook starts preci before anything is sent.
-2. preci reads the checks from `.preci.yml` on your base branch. If there is none, it finds them in your scripts and
-   workflows.
+2. preci asks the remote where your default branch is now, and reads the checks from `.preci.yml` there. If there is no
+   such file, it finds them in your scripts and workflows.
 3. It leaves out the checks that your change doesn't touch, and takes over those that passed before with the same files.
 4. It runs the rest side by side, as far as memory allows, and keeps the full logs.
 5. **All passed:** the push goes on. **One failed:** the push stops, and you get a report of a few lines.
@@ -19,7 +19,8 @@ Without a push, `preci run` does steps 2 to 4 with your own copy of `.preci.yml`
 - **Your checks**, with your permissions and your environment variables, as if you had typed them.
 - **Failed tests a second time**, and a few of them on a clean copy of the base branch, to tell your failures from older
   and flaky ones.
-- **`git`**, always. **`gh`**, only for signoff, `preci hosted`, `preci ci`, `preci stats`, `preci propose` and `preci policy`.
+- **`git`**, always. **`gh`**, only for signoff, `preci hosted`, `preci ci`, `preci stats`, `preci propose` and
+  `preci policy`, and in a repo with more than one GitHub remote, to find the one it is a fork of.
   **`claude mcp`**, when you add or remove the part for Claude Code or the search tools.
 
 ### It is not a sandbox
@@ -31,13 +32,13 @@ stranger's pull request: if you check it out and run `preci run`, its commands r
 
 | The commands come from | preci asks a person |
 |---|---|
-| checks it found, or your own copy of `.preci.yml` | no |
-| `.preci.yml` on the base branch, the first time | no |
-| `.preci.yml` on the base branch, when a command is new | yes, in a repo with a remote |
+| checks it found, or a `.preci.yml` that your checkout has (your copy, or where your branch left the default branch) | no |
+| `.preci.yml` or a workflow on the default branch, when your checkout doesn't have the command, also the first time | yes, in a repo with a remote |
 | [shared checks](concepts.md#shared-checks) or an org's policy | yes, before the first run and for each new command |
+| a `shared` or `org.server` address that only the default branch names | yes, before preci contacts it |
 
-While something waits for an answer, nothing runs. A person [says yes](agents/saying-yes.md), in Claude Code or in a
-terminal. An agent can't.
+Until then the new command doesn't run, and the approved ones [go on without it](concepts.md#new-commands). A person [says
+yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't.
 
 ## What it writes
 
@@ -61,10 +62,19 @@ terminal. An agent can't.
 
 ## What leaves your computer
 
-With what the guided setup ticks for you (the git hook, your coding agent, the search tools and the test guard): **nothing.** preci has no telemetry, no update check and no server of its own. What
-your checks do on the network is up to them.
+With what the guided setup ticks for you (the git hook, your coding agent, the search tools and the test guard), preci
+**sends none of your code, logs or results** anywhere. It has no telemetry, no update check and no server of its own.
 
-These go out only when you turn them on or use them:
+It does one thing on the network: before it runs checks (a push, `preci run`, `preci fix`, your agent's run tool),
+it fetches the newest commit of your default branch from your own remote with `git`, at most every five minutes, and
+one minute after a failure. That is how everybody runs the same checks.
+For that fetch git sends your login for the remote, the name of the branch, and ids of commits that this clone already
+has from that remote. It sends no file and no id of a commit that you haven't pushed.
+With more than one GitHub remote it also asks GitHub with `gh`, once a day, which of them `origin` is a fork of, and
+again while `gh` gives no answer.
+Without a connection it takes what it knows. What your checks do on the network is up to them.
+
+These use the network only when you turn them on or use them:
 
 | You use | What happens | Through |
 |---|---|---|

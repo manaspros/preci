@@ -4,6 +4,7 @@
 //! been pushed. It is saved as `<repo state>/outbox/<commit>.json`, and a background process waits
 //! for the push. One that could not be sent stays there with the reason, for `preci status`.
 
+use preci_core::proc::{Held, Input};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -225,7 +226,7 @@ fn any_ref(repo: &Repo, commit: &str, under: &str) -> Option<bool> {
 
 /// What git prints, or `None` when it fails.
 fn lines(repo: &Repo, args: &[&str]) -> Option<Vec<String>> {
-    let out = repo.command().args(args).output().ok()?;
+    let out = repo.command().args(args).held_output(Input::Nothing).ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     out.status
         .success()

@@ -1,5 +1,6 @@
 //! A temporary `git worktree` at the base commit, used to ask "does this test fail on base too?".
 
+use preci_core::proc::{Held, Input};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,7 +35,7 @@ pub fn has_file(repo: &Repo, commit: &str, path: &str) -> Result<bool> {
     let out = git(repo)
         .args(["ls-tree", "--full-tree", "--name-only", commit, "--"])
         .arg(path)
-        .output()
+        .held_output(Input::Nothing)
         .context("could not start git")?;
     if !out.status.success() {
         bail!("git could not read {commit}");
@@ -47,7 +48,7 @@ pub fn is_tracked(repo: &Repo, path: &str) -> bool {
     let out = git(repo)
         .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--"])
         .arg(path)
-        .output();
+        .held_output(Input::Nothing);
     out.is_ok_and(|o| o.status.success())
 }
 
@@ -74,7 +75,7 @@ impl BaseWorktree {
             .args(["worktree", "add", "--detach", "--quiet"])
             .arg(&dir)
             .arg(base)
-            .output()
+            .held_output(Input::Nothing)
             .context("could not start git")?;
         if !out.status.success() {
             bail!(
@@ -187,7 +188,7 @@ fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
         .args(["/C", "mklink", "/J"])
         .arg(native(link))
         .arg(native(target))
-        .output()?;
+        .held_output(Input::Nothing)?;
     if out.status.success() {
         Ok(())
     } else {

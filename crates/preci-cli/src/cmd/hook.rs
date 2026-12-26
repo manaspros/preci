@@ -3,6 +3,7 @@
 //! Keep the start of this file cheap. A call that is not a push or PR command must parse stdin
 //! and exit without opening SQLite, reading config or running git (spec: under 20 ms).
 
+use preci_core::proc::{Held, Input};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -18,7 +19,7 @@ use preci_core::git::{GitError, Repo};
 use preci_core::paths::PreciPaths;
 use preci_core::proc::command;
 use preci_core::report::{CheckStatus, RunReport, SkipReason};
-use preci_core::retry::again;
+use preci_core::retry::again_unless;
 use preci_runner::Deadline;
 
 use crate::fix::state::key;
@@ -28,6 +29,7 @@ use crate::pipeline::{PipelineError, PipelineOpts, new_run_id, run_pipeline_full
 use crate::resolve::{
     Blocked, NoPolicy, Resolved, Unread, Unsearched, has_approved, head_of, resolve_for_push,
 };
+use crate::trust::Admission;
 
 mod agents;
 mod memory;
@@ -415,11 +417,17 @@ impl HookBackend for CliBackend {
         if !has_commits(&repo)? {
             return Ok(None);
         }
-        let resolved = resolve_as(&repo, |repo| {
-            // Merged, it would stop everyone's checks. The approved ones can't find that.
-            crate::ci_change::no_mistake(repo)?;
-            resolve_for_push(repo)
-        })?;
+        // This is a push or a pull request, so it is worth asking what is on the default branch now.
+        crate::main_branch::look(&repo);
+        let resolved = resolve_as(
+            &repo,
+            |repo| {
+                // Merged, it would stop everyone's checks. The approved ones can't find that.
+                crate::ci_change::no_mistake(repo)?;
+                resolve_for_push(repo)
+            },
+            |repo, r| crate::trust::admit(repo, r, trigger),
+        )?;
         let config = &resolved.config;
         if config.checks.is_empty()
             && let Some(missing) = &resolved.no_policy
@@ -448,9 +456,18 @@ impl HookBackend for CliBackend {
         if !has_commits(&repo)? {
             return Ok(None);
         }
-        let config = resolve_as(&repo, resolve_for_push)?.config;
+        let resolved = resolve_as(&repo, resolve_for_push, |repo, r| {
+            crate::trust::admit(repo, r, trigger)
+        })?;
+        let config = &resolved.config;
         let none = config.checks.is_empty() && config.triggers.contains(&trigger);
-        Ok(none.then(|| unchecked_message(NO_CHECKS)))
+        // What keeps the newest checks out is why there are none, if something does.
+        let why = resolved.broken.as_deref().map(|why| {
+            let mut rest = why.chars();
+            let first = rest.next().map(|c| c.to_ascii_uppercase());
+            first.into_iter().chain(rest).collect::<String>() + "."
+        });
+        Ok(none.then(|| unchecked_message(why.as_deref().unwrap_or(NO_CHECKS))))
     }
 
     fn run(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<RunSummary, BackendError> {
@@ -553,7 +570,12 @@ impl HookBackend for CliBackend {
                 }));
             }
         }
-        let changed = again(|| crate::fix::state::differ_from_head(&repo))
+        // A git that never started was started twice already.
+        let frozen = |e: &anyhow::Error| {
+            e.chain()
+                .any(|e| matches!(e.downcast_ref(), Some(GitError::NeverStarted(_))))
+        };
+        let changed = again_unless(frozen, || crate::fix::state::differ_from_head(&repo))
             .map_err(|e| BackendError::Internal(format!("{e:#}")))?;
         let text = match changed.len() {
             0 => return Ok(None),
@@ -615,10 +637,19 @@ impl HookBackend for CliBackend {
 fn resolve_as(
     repo: &Repo,
     how: impl Fn(&Repo) -> anyhow::Result<Resolved>,
+    admit: impl Fn(&Repo, &Resolved) -> anyhow::Result<Admission>,
 ) -> Result<Resolved, BackendError> {
-    let resolved = how(repo).and_then(|r| match crate::trust::gate(repo, &r)? {
-        Some(waiting) => Err(Blocked(waiting.message()).into()),
-        None => Ok(r),
+    let resolved = how(repo).and_then(|r| match admit(repo, &r)? {
+        Admission::Nothing(waiting) => {
+            let mut message = waiting.message();
+            for line in &r.addresses {
+                message.push('\n');
+                message.push_str(line);
+            }
+            Err(Blocked(message).into())
+        }
+        Admission::Earlier(earlier) => Ok(*earlier),
+        Admission::All => Ok(r),
     });
     resolved.map_err(|e| why_not(&e))
 }
@@ -658,6 +689,17 @@ fn has_commits(repo: &Repo) -> Result<bool, BackendError> {
     }
 }
 
+/// Whether a push runs its checks for a signed result. That one speaks for the checks of the default
+/// branch as they are, so while the earlier ones stand in for them there is none.
+fn signs(repo: &Repo) -> anyhow::Result<bool> {
+    let wanted = crate::verify::wanted(repo)?;
+    let waits = || {
+        let admission = resolve_for_push(repo).and_then(|r| crate::trust::admission(repo, &r));
+        matches!(admission, Ok(Admission::Earlier(_)))
+    };
+    Ok(wanted && !waits())
+}
+
 /// What to say when `HEAD` changes only CI files, compared to the default branch.
 fn only_ci(repo: &Repo) -> Option<String> {
     let change = crate::ci_change::of_head(repo).filter(|change| change.is_only_ci(repo))?;
@@ -680,7 +722,11 @@ fn count_if_held(repo: &Repo, head: &str, report: &RunReport, exit_code: i32) {
 /// Whether `git push` without a name may send other branches than the current one.
 fn pushes_more(repo: &Repo) -> bool {
     let set = |args: &[&str]| {
-        let out = repo.command().arg("config").args(args).output();
+        let out = repo
+            .command()
+            .arg("config")
+            .args(args)
+            .held_output(Input::Nothing);
         out.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let default = set(&["--get", "push.default"]);
@@ -771,7 +817,13 @@ impl CliBackend {
         remote: Option<&str>,
     ) -> Result<RunSummary, BackendError> {
         let repo = repo_to_check(cwd)?.ok_or("git finds no repo here any more")?;
-        let deadline = Deadline::after(push_limit());
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut deadline = Deadline::after(push_limit());
+        // The runner ends it then, however slow this computer is: see `PRECI_TEST_END_AFTER`.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("PRECI_TEST_END_AFTER").is_some() {
+            deadline.at = std::time::Instant::now() + RUN_TIMEOUT;
+        }
         let run_id = new_run_id();
         let opts = PipelineOpts {
             only: Vec::new(),
@@ -786,14 +838,14 @@ impl CliBackend {
             deadline: Some(deadline),
             failed_there: None,
         };
-        let look = || {
-            Ok((
-                has_approved(&repo)?,
-                crate::verify::wanted(&repo)?,
-                head_of(&repo)?,
-            ))
-        };
+        let look = || Ok((has_approved(&repo)?, signs(&repo)?, head_of(&repo)?));
         let (approved, verified, head) = look().map_err(|e: anyhow::Error| why_not(&e))?;
+        // Taken before the run: an approval while it runs makes another set count, which this result
+        // says nothing about.
+        let agents = out == OutputMode::Agent && trigger == Trigger::Push;
+        let key = agents
+            .then(|| crate::pipeline::shared::key_of_push(&repo, ""))
+            .flatten();
         // The pipeline ends by itself at the deadline. This is for what it can't cut short, such as
         // `setup`. Dropping the pipeline future on timeout kills every check's process tree (the runner
         // wraps each check in a job object / kill-on-drop), so nothing is left running.
@@ -834,14 +886,17 @@ impl CliBackend {
                     warned: worth_a_word(&o.report),
                     digest: render(&o.report, out, &o.notes, false),
                 };
+                // Without a word to say, a green run stays silent.
+                if summary.warned || summary.exit_code != 0 {
+                    crate::main_branch::shown(&repo, &summary.digest);
+                }
                 let failed = o
                     .report
                     .checks
                     .iter()
                     .any(|c| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut));
-                let agents = out == OutputMode::Agent && trigger == Trigger::Push;
-                if agents && failed && !summary.holds(o.mode) {
-                    crate::pipeline::shared::leave_for_gits_hook(&repo, &o.report.id.0);
+                if let Some(key) = key.filter(|_| failed && !summary.holds(o.mode)) {
+                    crate::pipeline::shared::leave_for_gits_hook(&repo, &key, &o.report.id.0);
                 }
                 Ok(summary)
             }
@@ -891,7 +946,7 @@ impl CliBackend {
         remote: Option<&str>,
     ) -> Result<String, BackendError> {
         let repo = repo_to_check(cwd)?.ok_or("not a git repository")?;
-        let verified = crate::verify::wanted(&repo).map_err(|e| why_not(&e))?;
+        let verified = signs(&repo).map_err(|e| why_not(&e))?;
         let id = new_run_id();
         let dir = PreciPaths::for_repo(&repo).runs.join(&id);
         std::fs::create_dir_all(&dir)
@@ -934,7 +989,7 @@ impl CliBackend {
         if changed.is_empty() {
             return Ok(StopStatus::Nothing);
         }
-        let resolved = resolve_as(&repo, crate::resolve::resolve)?;
+        let resolved = resolve_as(&repo, crate::resolve::resolve, crate::trust::admit_at_stop)?;
         let config = resolved.config;
         if config.checks.is_empty() {
             return match resolved.no_policy {

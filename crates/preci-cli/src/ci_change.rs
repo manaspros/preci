@@ -9,6 +9,7 @@
 use preci_core::config::parse_config;
 use preci_core::git::Repo;
 use preci_core::policy::PolicySet;
+use preci_core::proc::{Held, Input};
 use preci_guard::GuardConfig;
 
 const REPO_CONFIG: &str = ".preci.yml";
@@ -27,12 +28,12 @@ pub(crate) struct Change {
 
 /// `None` when git can't tell, or when the branch has no common commit with the default branch.
 pub(crate) fn of_head(repo: &Repo) -> Option<Change> {
-    let branch = repo.default_branch().ok()??;
-    let base = repo.merge_base(&branch).ok()??;
+    // From where the branch began: what others merged since is not a change of this push.
+    let (base, branch) = crate::resolve::base_and_branch(repo)?;
     let mut cmd = repo.command();
     // Without rename detection, a file that moves is one that goes and one that comes.
     cmd.args(["diff-tree", "-r", "-z", "--raw", "--no-renames"]);
-    let out = cmd.args([&base, "HEAD"]).output().ok()?;
+    let out = cmd.args([&base, "HEAD"]).held_output(Input::Nothing).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -153,8 +154,8 @@ impl Change {
             return None;
         }
         let branch = &self.branch;
-        let has_first = self.ci.iter().any(|path| path == REPO_CONFIG)
-            && matches!(repo.show(&self.base, REPO_CONFIG), Ok(None));
+        let has_first =
+            self.ci.iter().any(|path| path == REPO_CONFIG) && crate::resolve::has_no_config(repo);
         if has_first {
             return Some(format!(
                 "`{branch}` has no .preci.yml yet, so the one of this push was used; it counts for everyone once its pull request is merged"

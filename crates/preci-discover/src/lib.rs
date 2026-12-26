@@ -293,19 +293,42 @@ pub enum DiscoverError {
 /// the user. A `.preci.yml` that exists but is invalid *is* an error, so a typo never silently
 /// falls back to guessed checks.
 pub fn discover(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
-    discover_in(repo, true)
+    discover_in(repo, true, &workflows::discover)
+}
+
+/// [`discover_detected`] with other workflows than the ones in the repo: their text by file name.
+/// All else is read from the repo, because that is what their steps would run here.
+pub fn discover_with_workflows(
+    repo: &Repo,
+    workflows: &BTreeMap<String, String>,
+) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    discover_in(repo, false, &|_| workflows::of_files(&repo.root, workflows))
 }
 
 /// [`discover`] without looking at `.preci.yml`: what preci would guess for this repo. `preci
 /// init` uses it to write a `.preci.yml`, including when one already exists and is being replaced.
 pub fn discover_detected(repo: &Repo) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
-    discover_in(repo, false)
+    discover_in(repo, false, &workflows::discover)
 }
 
-fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+/// Only the steps of the workflows under `root`, which need not be a repo. The `package.json` files
+/// there say what the scripts do that a step runs.
+pub fn discover_workflows(root: &Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+    workflows::discover(root)
+}
+
+/// Gives the checks of the workflows of the repo in `root`.
+type Workflows<'a> = dyn Fn(&Path) -> Result<Vec<DiscoveredCheck>, DiscoverError> + 'a;
+
+fn discover_in(
+    repo: &Repo,
+    with_config: bool,
+    workflows: &Workflows,
+) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     let once = || {
         shows::forget();
-        let found = search(repo.root.as_path(), with_config);
+        files::forget();
+        let found = search(repo.root.as_path(), with_config, workflows);
         let found = found.and_then(|found| files::unread(repo).map(|()| found));
         if found.is_err() {
             // Others use what is remembered, and here something is missing in it.
@@ -323,7 +346,11 @@ fn discover_in(repo: &Repo, with_config: bool) -> Result<Vec<DiscoveredCheck>, D
     }
 }
 
-fn search(root: &Path, with_config: bool) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
+fn search(
+    root: &Path,
+    with_config: bool,
+    workflows: &Workflows,
+) -> Result<Vec<DiscoveredCheck>, DiscoverError> {
     if with_config {
         let found = preci_yml(root)?;
         if !found.is_empty() {
@@ -341,7 +368,7 @@ fn search(root: &Path, with_config: bool) -> Result<Vec<DiscoveredCheck>, Discov
     }
     let mut found = match entry.iter().any(runs) {
         true => std::mem::take(&mut entry),
-        false => workflows::discover(root)?,
+        false => workflows(root)?,
     };
     if found.is_empty() {
         found = scripts::discover(root)?;

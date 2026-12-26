@@ -241,6 +241,16 @@ impl World {
 
     /// What git's hook or the one of Claude Code says about a push of `head`, with this `git`.
     fn hook(&self, who: &str, head: &str, git: &FailingGit) -> (Option<i32>, String) {
+        self.hook_with(who, head, git, &[])
+    }
+
+    fn hook_with(
+        &self,
+        who: &str,
+        head: &str,
+        git: &FailingGit,
+        env: &[(&str, &str)],
+    ) -> (Option<i32>, String) {
         use std::io::Write;
         let mut cmd = preci_testkit::preci_command();
         let input = match who {
@@ -258,6 +268,7 @@ impl World {
         };
         self.env(&mut cmd);
         git.put_on_path(&mut cmd);
+        cmd.envs(env.iter().copied());
         let piped = std::process::Stdio::piped;
         let mut child = cmd
             .stdin(piped())
@@ -1106,6 +1117,26 @@ fn an_old_mark_that_nobody_can_look_for_holds_the_push() {
     let (code, said) = w.hook("claude", &head, &git);
     assert_eq!(code, Some(0), "{said}");
     assert_eq!(w.mark(&head), None, "{said}");
+}
+
+#[cfg(debug_assertions)] // the freeze hook is for debug builds only (R7)
+#[test]
+fn a_git_that_stays_frozen_at_the_old_mark_holds_the_push() {
+    let (w, head) = marked_and_now_red();
+    let git = FailingGit::new(0, (0, ""));
+    let frozen = [
+        ("PRECI_TEST_FREEZE_GIT", "ls-tree --name-only:99"),
+        ("PRECI_TEST_FROZEN_MS", "500"),
+    ];
+    for who in ["git", "claude"] {
+        if who == "claude" {
+            w.preci(&["remove", "git-hook"]);
+        }
+        let (code, said) = w.hook_with(who, &head, &git, &frozen);
+        assert_ne!(code, Some(0), "{who}: {said}");
+        assert!(said.contains("never started"), "{who}: {said}");
+        assert!(w.mark(&head).is_some(), "{who}");
+    }
 }
 
 /// git says the same about a commit that isn't there and about one whose pack is locked.

@@ -4,12 +4,12 @@
 //! has landed, preci posts the `preci` commit status to GitHub through `gh` ([`post_status`]). It
 //! is information and skips nothing. Signoff is honor-system; see [`TRUST_NOTE`].
 
+use preci_core::proc::{Held, Input};
 use std::path::Path;
-use std::process::Stdio;
 
 use preci_core::config::Config;
 use preci_core::git::{HiddenChange, Repo};
-use preci_core::report::{CheckStatus, RunReport, SkipReason, name_some};
+use preci_core::report::{CheckStatus, Compliance, RunReport, SkipReason, name_some};
 
 use crate::process::command_for;
 use crate::{Edit, Error, InstallCtx, Part, Result};
@@ -85,6 +85,9 @@ pub enum WhyNot {
         base: String,
         remote: String,
     },
+    /// The run used older checks than the default branch has, for example because newer ones wait
+    /// for a person.
+    Older,
     /// The run checked other files than those of the commit, or it doesn't say which.
     OtherFiles,
     /// These files of the commit are not on the disk, as in a sparse checkout.
@@ -135,6 +138,10 @@ impl WhyNot {
                 name_some(files),
                 file = files.first().map_or("<file>", String::as_str)
             )),
+            WhyNot::Older => Some(
+                "preci: not marked: the run used older checks than the default branch has now. If newer ones wait, a person has to approve them with `preci approve policy`. Then run `preci run` and push again."
+                    .to_string(),
+            ),
             WhyNot::OtherFiles => Some(
                 "preci: not marked: the checks ran with other files than those of this commit. Commit or remove what is left over (`git status`), then run `preci run`."
                     .to_string(),
@@ -174,6 +181,9 @@ pub fn why_not(
 ) -> Result<Option<WhyNot>> {
     if !is_green(run) {
         return Ok(Some(WhyNot::NotGreen));
+    }
+    if run.compliance == Compliance::Stale {
+        return Ok(Some(WhyNot::Older));
     }
     let required = |name: &str| config.checks.get(name).is_none_or(|def| def.required);
     let in_run = run
@@ -297,8 +307,7 @@ fn git(repo: &Repo, args: &[&str]) -> Result<String> {
         .command()
         .args(args)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
+        .held_output(Input::Nothing)
         .map_err(|e| failed(e.to_string()))?;
     if !out.status.success() {
         return Err(failed(
@@ -463,7 +472,7 @@ fn run_gh(gh: &str, argv: &[String], cwd: &Path, sha: &str) -> Result<()> {
     })?;
     let out = command
         .current_dir(cwd)
-        .output()
+        .held_output(Input::Nothing)
         .map_err(|e| Error::CommandFailed {
             command: display.clone(),
             detail: format!(

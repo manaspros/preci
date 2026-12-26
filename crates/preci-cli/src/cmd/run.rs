@@ -184,6 +184,10 @@ async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Sa
                 }
             } else {
                 said.out = render(&outcome.report, mode, &outcome.notes, use_color());
+                // The result of a background run may never be read.
+                if args.run_id.is_none() || args.leashed {
+                    crate::main_branch::shown(repo, &said.out);
+                }
             }
             said
         }

@@ -155,6 +155,7 @@ pub(super) fn plan(repo: &Repo, args: &HostedArgs) -> Outcome<i32> {
             crate::cmd::propose::ProposeArgs {
                 title: Some("Skip jobs on GitHub that passed before the push".into()),
                 dry_run: false,
+                update: false,
             },
         ));
     }

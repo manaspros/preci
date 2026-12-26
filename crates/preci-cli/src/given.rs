@@ -100,6 +100,14 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
             how: via.to_string(),
         });
     }
+    for (at, address, via) in crate::contacts::given(repo) {
+        found.push(Given {
+            at,
+            what: format!("the address {}", harmless(&address)),
+            in_harness: via.harness.is_some(),
+            how: via.to_string(),
+        });
+    }
     if let Some((at, commit, via)) = shared.and_then(crate::shared::accepted) {
         found.push(Given {
             at,

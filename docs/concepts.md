@@ -147,6 +147,28 @@ branch is the first of these that exists:
 3. The remote branch your local `main` or `master` follows.
 4. Your local `main` or `master`.
 
+Before it runs checks (a push, `preci run`, `preci fix`, the agent's run tool), preci asks the remote where
+that branch is now. It asks at most every five minutes (one minute after a failure), takes at most ten seconds and never asks for a password. It gets the new
+commits, but moves no branch of yours, `origin/main` included, and changes no file. If the remote
+can't be asked, the push goes on with what is known, and the result says how old that is. A fetch that
+takes longer goes on in the background, and a later push uses it. After you change the address of the
+remote or the default branch, preci asks again at once. With an
+[org server](getting-started/org-self-host.md), the signed run asks the remote itself.
+
+In a fork, the pull request goes to the repo you forked. If that repo is one of your remotes, such as
+`upstream`, its default branch is the one that counts. preci asks GitHub once a day with `gh` which
+remote it is. Without an answer, `origin` counts.
+
+Two commits matter from then on:
+
+| For | preci uses | Because |
+| --- | --- | --- |
+| The checks of a push | the newest commit of the default branch | Everybody then runs the same checks, however old their branch is. |
+| What you changed, the test guard, and "already fails on base" | the merge-base | What others merged since is not your change, and your branch doesn't have it. |
+
+If the default branch has commits that yours lacks, the result says how many and the command that gets
+them. If merging them would conflict, it names the files. Neither holds a push.
+
 In a repo without a remote, work on `main` itself has nothing to be compared with. The run then
 reports no base, and no failure is labelled as failing on base. The test guard still compares
 uncommitted changes with the last commit.
@@ -161,8 +183,16 @@ doesn't run if it is off, has a false `when`, is for another operating system, o
 or on a build host that isn't there. Commands that wait for your approval still wait. The answer names
 what didn't run. A push runs only what its changed files need.
 
-Your `.preci.yml` is compared with the one on the base. If they differ, `preci run` uses your copy and
-the run is marked `modified`. A push is checked with the one on the base.
+A push is checked with the `.preci.yml` that is on the default branch now. `preci run` uses it too,
+unless you edited the file on your branch: then your copy runs, and the run is marked `modified`. If
+the newest one has a mistake or isn't on your computer, the one from the merge-base is used, and the
+result says so. If nobody can tell what is in it, the push waits, with the command that gets the file.
+
+In a repo without `.preci.yml`, the workflows are read from the default branch in the same way. If your
+branch changes a workflow too, or a new one can't be read, the workflows of your branch count, and the
+result says so. What their steps run, such as the scripts in `package.json`, is always what your branch has.
+
+What only the default branch has runs [after a person agreed to it](#new-commands).
 
 ## Changes to the checks
 
@@ -177,12 +207,24 @@ These are the CI files:
   `repos/`
 
 preci compares the files of your branch with those of the base. A file that is moved counts in both
-places. If anything else changes, or if preci can't tell, the checks of the base branch run. That is
+places. If anything else changes, or if preci can't tell, the checks of the default branch run. That is
 also so when an agent commits and pushes in one command. A push that breaks a good `.preci.yml` is
 held, because once it is merged nobody's checks could run.
 
 The first `.preci.yml` of a repo has nothing on the base to be compared with. Until it is merged,
 pushes with other changes are checked with it as it is written.
+
+## Checks that only hosted CI has
+
+Someone may add a check to a workflow and forget `.preci.yml`, or change its command there. preci
+compares the workflows on the default branch with how they were when `.preci.yml` last changed on that
+branch. It names a check that is new or has another command since then, once. `preci propose --update`
+opens a pull request that adds it to `.preci.yml`. Of a check that changed, it replaces only what the
+workflow says: `run`, and the folder, the variables or the place if those changed. Your comments and
+settings, such as `paths` and `timeout`, stay.
+
+A check that was in the workflows when `.preci.yml` last changed, and isn't in it, counts as left out
+on purpose, whatever that change was about. preci doesn't name it, nor one in `disabled`, nor one whose command you wrote yourself.
 
 ## Shared checks
 
@@ -201,6 +243,38 @@ person [agrees](agents/saying-yes.md).
 
 An [org server](getting-started/org-self-host.md) is optional. If a repo names one, its signed policy
 counts instead of `shared`, and preci says so.
+
+## New commands
+
+Commands from the default branch, from shared checks or from an org run on your computer as you, and
+others write them. So a command that is new there waits until a person looked at it, whether it comes
+from `.preci.yml` or from a workflow.
+
+The commands that your checkout already has when preci first sees the repo need no approval. That is
+the `.preci.yml` in your folder and the one your branch began with. What only the newest commit of the
+default branch has waits also the first time. Workflows in your checkout never ask.
+
+While newer checks in your own `.preci.yml` on the default branch wait, the checks that were approved
+earlier run as a whole and decide about the push:
+
+- It is the `.preci.yml` as it was then, with its commands, paths, variables, reports and what needs
+  what. Nothing of the newer file is mixed in. A check that the newer file removes still runs.
+- The set is the one that a person approved, or the first one preci saw, whose commit is the newest
+  on the default branch. A run says that newer checks wait, and how to approve them:
+  `preci approve policy`. A person [says yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't.
+- Such a run never counts as verified. The commit isn't marked as checked, so hosted CI runs.
+
+Nothing runs and the push is held when there is no such set: nothing was approved yet, the file of
+approvals can't be read, the commit of the set isn't part of the default branch, or two sets lie on
+different lines of its history. The same after seven days of waiting, and when shared checks or an
+org's policy wait, and also when the set has no checks, lacks its shared checks, or an address waits
+for a person. A set approved with an older preci says nothing about its commit, so approve once.
+
+Whenever nothing waits, the newest `.preci.yml` becomes that set. After the default branch was
+rewritten, one approval on its newest commit is enough.
+
+`preci verify` and an org's signed results need the newest checks, so they wait for the approval.
+`preci status` shows what waits, and `preci propose` says so when a change will ask for it.
 
 ## Checks that are off
 
@@ -457,6 +531,12 @@ It works from text patterns, so it can miss things and can flag honest changes. 
 that git was told to skip (`git update-index --skip-worktree`), but not what a `clean` filter keeps
 out of the commit. `preci explain
 <rule>` explains a rule. It is on by default. `preci remove guard` turns it off.
+
+A submodule has no lines of its own. The guard still sees the old lines of a file that became a submodule or a link.
+
+If git gives no answer when the guard asks what changed, the guard doesn't take that for "no changes". It reports
+`could-not-look`, which nobody can approve. With `guard: block` the push is held. With `guard: warn` it goes ahead, and
+the run counts neither for signoff nor for `preci verify`. Run `preci run` again, and `preci doctor` if it stays.
 
 ## Approving a guard finding
 

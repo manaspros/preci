@@ -41,9 +41,14 @@ preci explain r_1a2b3c4d
 Undo the change. If it is right as it is, a **person** has to [say yes](agents/saying-yes.md): in Claude Code
 in the session, everywhere else with `preci approve r_1a2b3c4d` in a terminal. See [Test guard](concepts.md#test-guard).
 
+### `the guard could not look at the whole change`
+
+git gave no answer when the [test guard](concepts.md#test-guard) asked what changed. Run `preci run` again. If it
+stays, run `preci doctor`. Nobody can approve this one.
+
 ### `nothing ran, because a person has not approved these commands on this computer yet`
 
-The commands come from shared checks, an org's policy, or a change to `.preci.yml` that somebody merged. Nobody at this
+The commands come from shared checks, an org's policy, or a change to `.preci.yml` or a workflow that somebody merged. Nobody at this
 computer has seen them yet. In Claude Code, tell your agent to have you asked. Everywhere else, run this in a terminal:
 
 ```sh
@@ -55,6 +60,10 @@ It lists the commands. If you trust them, type the code that it shows, then push
 An agent gets `needs a person's yes`, and the message says how it can have you asked. If you get it yourself, a variable that
 coding agents set, such as `AGENT`, is set in your terminal. The message names it. Open a terminal that no
 agent started, or unset the variable there.
+
+While newer checks in your own `.preci.yml` wait, the ones approved earlier run instead, and the run says
+`newer checks from origin/main wait for a person`. After seven days, and for shared checks or an org's
+policy, nothing runs until the approval. [Which checks run](concepts.md#new-commands) has the rules.
 
 ### `the checks take longer than your tool may wait`
 
@@ -237,8 +246,8 @@ and the column. After the change, `preci doctor` reads the file again.
 
 ### `checks modified locally`
 
-Your `.preci.yml` differs from the one on the base branch. `preci run` uses yours. A push is checked with the
-one on the base branch until your change is merged. `preci propose` opens the pull request.
+Your branch or working copy changed `.preci.yml`. `preci run` uses yours. A push is checked with the
+one on the default branch until your change is merged. `preci propose` opens the pull request.
 
 ### `in .preci.yml without effect`
 

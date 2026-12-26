@@ -701,7 +701,7 @@ fn table(head: [&str; 3], rows: impl Iterator<Item = [String; 3]>, width: usize)
 
 /// `value` as a YAML flow value. JSON is valid YAML, so strings, lists and maps are written in
 /// their JSON form, which needs no quoting rules of our own.
-fn flow<T: Serialize + ?Sized>(value: &T) -> String {
+pub(crate) fn flow<T: Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).expect("a check value serializes")
 }
 
@@ -729,7 +729,7 @@ fn key(name: &str) -> String {
     if plain { name.to_string() } else { flow(name) }
 }
 
-fn render_check(out: &mut String, name: &str, def: &CheckDef, note: Option<&Note>) {
+pub(crate) fn render_check(out: &mut String, name: &str, def: &CheckDef, note: Option<&Note>) {
     // A new field stops this from compiling: write it out below, or say why not.
     let CheckDef {
         run: _,

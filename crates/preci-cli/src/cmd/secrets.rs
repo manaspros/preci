@@ -11,6 +11,7 @@
 //! A word like a key can still be the name of something that runs. When there is such a file in the
 //! repo or a program on the `PATH`, it is shown. A package of that name in a registry is not looked for.
 
+use preci_core::proc::{Held, Input};
 use std::sync::LazyLock;
 
 use preci_core::git::Repo;
@@ -65,7 +66,7 @@ pub(super) fn is_name(repo: &Repo, word: &str) -> bool {
     // Ignored files too: a build could have made it.
     let listed = git
         .args(["ls-files", "-z", "--cached", "--others"])
-        .output();
+        .held_output(Input::Nothing);
     let in_repo = listed.map_or(true, |out| {
         let names = String::from_utf8_lossy(&out.stdout).into_owned();
         !out.status.success() || names.split('\0').any(|name| same(name.as_ref()))

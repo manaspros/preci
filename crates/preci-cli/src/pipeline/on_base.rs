@@ -9,9 +9,7 @@
 //! at the end, when it is clear that no file changed meanwhile.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,7 +17,7 @@ use indexmap::IndexMap;
 use preci_core::config::{CheckDef, CheckKind, OnNoResources};
 use preci_core::git::{Line, Moved, Repo};
 use preci_core::hash::canonical_hash;
-use preci_core::proc::command;
+use preci_core::proc::{Held, Input, command};
 use preci_core::report::{CheckStatus, Failure, Novelty, OnBase, Resource};
 use preci_flaky::{History, fingerprint};
 use preci_index::Index;
@@ -890,17 +888,11 @@ impl Surroundings {
     fn ignored(&self, files: &[String]) -> Result<Option<String>, String> {
         let fails = |e: std::io::Error| format!("git can't say which files it ignores ({e})");
         let mut git = self.repo.command();
-        git.args(["check-ignore", "-z", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = git.spawn().map_err(fails)?;
+        git.args(["check-ignore", "-z", "--stdin"]);
         let input = files.join("\0") + "\0";
-        let stdin = child.stdin.take();
-        let write =
-            std::thread::spawn(move || stdin.map(|mut pipe| pipe.write_all(input.as_bytes())));
-        let out = child.wait_with_output().map_err(fails)?;
-        let _ = write.join();
+        let out = git
+            .held_output(Input::Bytes(input.as_bytes()))
+            .map_err(fails)?;
         match out.status.code() {
             Some(1) => Ok(None),
             Some(0) => {
@@ -917,8 +909,7 @@ impl Surroundings {
             let program = name.split(' ').next().unwrap_or(name);
             let out = command(program)
                 .arg("--version")
-                .stdin(Stdio::null())
-                .output();
+                .held_output(Input::Nothing);
             let out = out.ok().filter(|out| out.status.success());
             let out = out.ok_or_else(|| format!("`{program} --version` doesn't work"))?;
             return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());

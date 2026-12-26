@@ -93,6 +93,9 @@ impl World {
         }
         fs::write(w.path("gitconfig"), config).unwrap();
         w.create_central("ci", central);
+        // What `origin` names. preci asks it for its newest `main`.
+        fs::create_dir_all(w.bare("app")).unwrap();
+        git(&w.bare("app"), &["init", "-q", "--bare", "-b", "main"]);
         git(&w.app(), &["init", "-q", "-b", "main"]);
         git(&w.app(), &["config", "core.autocrlf", "false"]);
         let url = "https://github.com/acme/app.git";
@@ -155,6 +158,8 @@ impl World {
     fn commit_on_main(&self) {
         git(&self.app(), &["add", "-A"]);
         git(&self.app(), &["commit", "-q", "-m", "x"]);
+        let bare = self.bare("app").display().to_string();
+        git(&self.app(), &["push", "-q", &bare, "HEAD:refs/heads/main"]);
         let main = "refs/remotes/origin/main";
         git(&self.app(), &["update-ref", main, "HEAD"]);
     }
@@ -880,6 +885,38 @@ else { console.log("src/a.ts(4,5): error TS2304: Cannot find name 'x'."); proces
     }
 }
 
+/// The central repo says that the push needs it, and nobody has looked at it yet.
+#[test]
+fn a_new_shared_check_holds_the_push_until_a_person_approved_it() {
+    let own = format!("shared: acme/ci\n{}", checks(&[("unit", 0)]));
+    let new = |more: &str, mode: &str| {
+        // Not the command of `lint`, which is approved.
+        let more = check("more", 0)
+            .replace("\"--exit\"", "\"--say\", \"more\", \"--exit\"")
+            .replace(" }", &format!("{more} }}"));
+        org_yml(&format!("{mode}{}{more}", checks(&[("lint", 0)])))
+    };
+    // Shared checks that wait hold the push, whether they are required or not.
+    for (more, mode) in [("", ""), (", required: false", ""), ("", "mode: warn\n")] {
+        let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("lint", 0)])))]);
+        w.approved();
+        assert!(w.run().status.success());
+        w.merge(&new(more, mode));
+        w.later(3600);
+        w.commit_on_a_branch();
+        for out in [w.agent_push(), w.git_push()] {
+            assert!(!out.status.success(), "{}", text(&out));
+            assert!(
+                text(&out).contains("preci approve policy"),
+                "{}",
+                text(&out)
+            );
+        }
+        w.approved();
+        assert!(w.agent_push().status.success());
+    }
+}
+
 /// It says nothing about the change, whatever kept it from running.
 #[test]
 fn a_required_shared_check_that_was_skipped_holds_the_push() {
@@ -1049,6 +1086,59 @@ fn status_shows_where_each_check_comes_from_and_what_is_off() {
     assert_eq!(json["off"][0]["name"], "e2e", "{json}");
 }
 
+#[test]
+fn a_central_repo_that_only_the_default_branch_names_is_asked_after_a_person_said_so() {
+    let w = World::new(&checks(&[("unit", 0)]), &[("org.yml", &org_yml(""))]);
+    // Merged on the default branch; this checkout doesn't have it.
+    w.write(
+        ".preci.yml",
+        &format!("shared: acme/ci\n{}", checks(&[("unit", 0)])),
+    );
+    w.commit_on_main();
+    git(&w.app(), &["reset", "-q", "--hard", "HEAD~1"]);
+    let trace = w.path("trace");
+    let contacted = || fs::read_to_string(&trace).is_ok_and(|t| t.contains("acme/ci"));
+    for args in [&["run"][..], &["fix"], &["doctor"], &["status"]] {
+        let mut cmd = w.preci();
+        let out = cmd.args(args).env("GIT_TRACE", &trace).output().unwrap();
+        assert!(!contacted(), "{args:?}: {}", text(&out));
+    }
+    let mut cmd = w.preci();
+    let out = cmd.arg("run").output().unwrap();
+    assert!(
+        text(&out).contains("preci approve policy"),
+        "{}",
+        text(&out)
+    );
+    let mut cmd = w.preci();
+    cmd.args(["approve", "policy"]).env("GIT_TRACE", &trace);
+    let out = cmd
+        .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
+        .output()
+        .unwrap();
+    assert!(text(&out).contains("acme/ci"), "{}", text(&out));
+    assert!(contacted(), "{}", text(&out));
+}
+
+/// The default branch drops `shared:` and defines the same name itself. The check that was approved
+/// runs on, and what a branch breaks of it holds the push.
+#[test]
+fn a_shared_check_redefined_by_the_repo_itself_still_holds_until_approved() {
+    let lint = checks(&[("lint", 0)]);
+    let own = format!("shared: acme/ci\n{lint}");
+    let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("unit", 1)])))]);
+    w.approved();
+    w.run();
+    let unit = check("unit", 0).replace("\"--exit\"", "\"--say\", \"mine\", \"--exit\"");
+    w.write(".preci.yml", &format!("{lint}{unit}"));
+    w.commit_on_main();
+    w.commit_on_a_branch();
+    for out in [w.agent_push(), w.git_push()] {
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("newer checks"), "{}", text(&out));
+    }
+}
+
 /// Nobody knows whether it passes, however long the push waited.
 #[cfg(debug_assertions)]
 #[test]
@@ -1073,5 +1163,60 @@ fn a_required_shared_check_that_is_not_finished_in_time_holds_the_push() {
         assert_eq!(!out.status.success(), held, "{}", text(&out));
         let says = "The push is held: the shared rules require e2e.";
         assert_eq!(notes(&out).contains(says), held, "{}", text(&out));
+    }
+}
+
+/// An address that only the newest commit names stays held, also when the set approved earlier is
+/// the one of that commit.
+#[cfg(debug_assertions)]
+#[test]
+fn the_set_approved_earlier_does_not_name_an_address_for_the_checkout() {
+    let lint = checks(&[("lint", 0)]);
+    let w = World::new(&lint, &[("org.yml", &org_yml(""))]);
+    let start = git(&w.app(), &["rev-parse", "HEAD"]);
+    let named = format!("shared: acme/ci\n{lint}");
+    w.write(".preci.yml", &named);
+    w.commit_on_main();
+    let first = git(&w.app(), &["rev-parse", "HEAD"]);
+    git(&w.app(), &["reset", "-q", "--hard", &start]);
+    let trace = w.path("trace");
+    let run = |args: &[&str]| {
+        let mut cmd = w.preci();
+        cmd.args(args).env("GIT_TRACE", &trace).output().unwrap()
+    };
+    // Records what that commit has, which is `lint` alone.
+    run(&["run", "--agent"]);
+    git(&w.app(), &["reset", "-q", "--hard", &first]);
+    let new = check("new", 0).replace("\"--exit\"", "\"--say\", \"new\", \"--exit\"");
+    w.write(".preci.yml", &format!("{named}{new}"));
+    w.commit_on_main();
+    git(&w.app(), &["reset", "-q", "--hard", &start]);
+    w.commit_on_a_branch();
+    for out in [run(&["run", "--agent"]), w.agent_push(), w.git_push()] {
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("acme/ci"), "{}", text(&out));
+    }
+    let traced = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!traced.contains("acme/ci"), "{traced}");
+    assert!(!w.path("config/preci/shared").exists());
+    assert!(w.approved().contains("acme/ci"));
+}
+
+/// The set approved earlier is not run without its shared checks.
+#[test]
+fn an_earlier_set_without_its_shared_checks_holds_the_push() {
+    let lint = checks(&[("lint", 0)]);
+    let own = format!("shared: acme/ci\n{lint}");
+    let w = World::new(&own, &[("org.yml", &org_yml(&checks(&[("unit", 1)])))]);
+    w.approved();
+    w.run();
+    let new = check("new", 0).replace("\"--exit\"", "\"--say\", \"new\", \"--exit\"");
+    w.write(".preci.yml", &format!("{own}{new}"));
+    w.commit_on_main();
+    w.commit_on_a_branch();
+    fs::remove_dir_all(w.path("config/preci/shared")).unwrap();
+    w.offline();
+    for out in [w.agent_push(), w.git_push()] {
+        assert!(!out.status.success(), "{}", text(&out));
     }
 }

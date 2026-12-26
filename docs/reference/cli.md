@@ -441,6 +441,7 @@ Turn your local edit of the checks into a pull request
 ###### **Options:**
 
 * `--title <TITLE>` — Title of the pull request
+* `--update` — Propose the checks that the workflows on the default branch got since `.preci.yml` last changed there. Your own files stay as they are, and nothing of yours is proposed
 * `--dry-run` — Show what would be proposed and change nothing
 
 ## `preci policy`

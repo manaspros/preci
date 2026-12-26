@@ -374,6 +374,7 @@ mod tests {
             log_path: PathBuf::new(),
             not_started: None,
             resources: None,
+            alone_for: None,
         })
     }
 

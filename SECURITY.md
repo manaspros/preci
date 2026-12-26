@@ -4,13 +4,15 @@
 
 - **Your repo's checks**, with your permissions and your environment variables. They come from
   `.preci.yml`, or a CI script, workflow `run:` steps or package scripts. **For your own copy of
-  them preci does not ask.** A `.preci.yml` in your working copy runs even if it differs from the base
-  branch, also when it is a stranger's pull request that you checked out. A person has to approve the
-  commands of shared checks and of an org's policy, and new ones in the `.preci.yml` of the base branch. Do not run preci, or let an agent push, in a repo you would not run tests in.
+  them preci does not ask.** A `.preci.yml` that your branch or working copy changed runs, also when
+  it is a stranger's pull request that you checked out. A person has to approve the
+  commands of shared checks and of an org's policy, and those that only the newest commit of the default branch
+  has, in its `.preci.yml` or in a workflow. Do not run preci, or let an agent push, in a repo you would not run tests in.
   preci never deletes or writes a file at a report path that a config names. An approval covers what runs, where it runs (this computer or which kind of build host), the report file it reads, and what an eval may spend and where its model calls go. It does not cover whether a failure counts (`required`, `mode`, `when` and the score limits of an eval), how long or how often a check runs, or that a check was removed.
 - Some failing tests again on the base branch, in a temporary git worktree.
 - `git`, always. `gh`, only for signoff, `preci hosted` and the workflows it changed, `preci ci`, `preci stats`,
-  `preci propose` and the `preci policy` commands. `claude mcp add` and `claude mcp remove`, when you add or
+  `preci propose` and the `preci policy` commands, and in a repo with more than one GitHub remote to find the one
+  it is a fork of. `claude mcp add` and `claude mcp remove`, when you add or
   remove the Claude Code part or the search tools.
 
 ## What preci writes
@@ -58,6 +60,12 @@ the server, and with `cache_hours` it keeps the answers that long.
 
 These can use the network:
 
+- Before it runs checks (a push, `preci run`, `preci fix`, your agent's run tool), preci fetches the newest
+  commit of the default branch from the repo's own remote with `git`, at most every five minutes, and one
+  minute after a failure. It never asks for a password there. What
+  takes longer than ten seconds goes on in the background, for at most five minutes. In a repo with more than one
+  GitHub remote, `gh` is asked once a day which one `origin` is a fork of, and again the next time while it
+  gives no answer.
 - Your checks do whatever your commands do.
 - In a repo whose workflows were changed with `preci hosted`: `gh` sets a variable of the repo with
   the commit id, the branch, the jobs that passed and the id of the run, and deletes old ones.
