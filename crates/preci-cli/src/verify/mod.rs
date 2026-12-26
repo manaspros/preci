@@ -987,6 +987,7 @@ fn setup_failed(
         tree_after: None,
         clean: true,
         base_pushed: false,
+        hosted: Vec::new(),
     };
     let exit_code = report.exit_code();
     let mut notes = resolved.notes.clone();

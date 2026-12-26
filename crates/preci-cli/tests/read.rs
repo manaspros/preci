@@ -500,6 +500,7 @@ fn seed_history(env: &Env) -> String {
             own_notes: Vec::new(),
             tests_not_compared: None,
             base_pushed: false,
+            hosted: Vec::new(),
         };
         index.ingest(&report, false).unwrap();
     }

@@ -55,6 +55,7 @@ fn report(checks: Vec<CheckResult>, guard: Vec<GuardFlag>) -> RunReport {
         own_notes: Vec::new(),
         tests_not_compared: None,
         base_pushed: false,
+        hosted: Vec::new(),
     }
 }
 

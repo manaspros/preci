@@ -100,6 +100,7 @@ fn green_report(repo: &Repo, commit: &str) -> RunReport {
         own_notes: Vec::new(),
         tests_not_compared: None,
         base_pushed: true,
+        hosted: Vec::new(),
     }
 }
 

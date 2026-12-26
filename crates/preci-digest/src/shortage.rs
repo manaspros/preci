@@ -46,11 +46,19 @@ fn slowest(report: &RunReport) -> Option<String> {
         secs @ 0..=99 => format!("{secs}s"),
         secs => format!("{} min", (secs + 30) / 60),
     };
-    Some(format!(
-        "Slowest: {} ({took}). To leave it to hosted CI from now on, run `{}`.",
-        slow.name,
-        crate::command::ci_only(&slow.name)
-    ))
+    let name = &slow.name;
+    let then = match report.hosted.contains(name) {
+        true => format!(
+            "Left to hosted CI it counts as hosted minutes: `{}`. If you are an agent, ask the user first.",
+            crate::command::ci_only(name)
+        ),
+        // Nothing else would run it.
+        false => {
+            "To make it shorter, give it `paths`, so that it runs only when those files change."
+                .to_string()
+        }
+    };
+    Some(format!("Slowest: {name} ({took}). {then}"))
 }
 
 /// What may lie behind a failure, without a proof. It never replaces the failure.
