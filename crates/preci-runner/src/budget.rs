@@ -206,7 +206,7 @@ fn fits(
     let fewest = if running.is_empty() {
         workers.min(2)
     } else {
-        workers.div_ceil(2)
+        workers.div_ceil(2).max(2).min(workers)
     };
     while workers > fewest && me.need.with(workers) > free {
         workers -= 1;
@@ -987,6 +987,39 @@ mod tests {
             };
             assert_eq!(workers, 2, "{total} MB");
         }
+    }
+
+    /// One of cargo's would start with one worker, wait for the lock of the other, and then build
+    /// alone at half the speed.
+    #[test]
+    fn a_second_check_on_two_cores_waits_for_two_workers() {
+        const MB: u64 = 1 << 20;
+        let small = Machine {
+            total: 4096 * MB,
+            available: 4096 * MB,
+            room: 4096 * MB,
+            cores: 2,
+            own_limit: false,
+        };
+        let build = |n| {
+            let mut c = claim(n, "a", 0);
+            c.need = Need {
+                base: 750 * MB,
+                per_worker: 525 * MB,
+            };
+            c
+        };
+        let mut first = running(build(1));
+        first.planned = 1600 * MB;
+        let me = build(2);
+        let all = [first.clone(), me.clone()];
+        assert!(!starts(&me, &all, &small, 5), "enough for one worker only");
+        first.used = 1600 * MB;
+        let answer = decide(&me, &[first, me.clone()], &small, 5);
+        assert!(
+            matches!(answer, Answer::Start { workers: 2, .. }),
+            "{answer:?}"
+        );
     }
 
     #[test]
