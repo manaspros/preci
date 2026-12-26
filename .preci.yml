@@ -129,12 +129,19 @@ checks:
   # kit) starts only the groups that also name it: here test-cli-unit covers it, and ci.yml runs every
   # test on a pull request. That is Linux and macOS; Windows is run there for a release, or by hand
   # (gh workflow run ci.yml). xtask/tests/preci_yml.rs holds each test file to one group.
-  # `preci verify` and clean runs. The slowest: about 15 minutes.
+  # `preci verify`. The slowest file: about a fifth of the time of all of them.
   test-cli-verify:
     kind: test
-    run: ["sh", "tests/run.sh", "--test", "clean_run", "--test", "verify", "preci-cli"]
+    run: ["sh", "tests/run.sh", "--test", "verify", "preci-cli"]
     depends_on: [build]
-    paths: ["crates/preci-cli/tests/{clean_run,verify}.rs", "crates/preci-cli/src/verify/**", "crates/preci-cli/src/cmd/{verify,clean}.rs", "crates/preci-cli/tests/failing_git/**", "crates/preci-client/tests/support/**", "tests/run.sh"]
+    paths: ["crates/preci-cli/tests/verify.rs", "crates/preci-cli/src/verify/**", "crates/preci-cli/src/cmd/verify.rs", "crates/preci-cli/tests/failing_git/**", "crates/preci-client/tests/support/**", "tests/run.sh"]
+    timeout: 40m
+  # Clean runs.
+  test-cli-clean:
+    kind: test
+    run: ["sh", "tests/run.sh", "--test", "clean_run", "preci-cli"]
+    depends_on: [build]
+    paths: ["crates/preci-cli/tests/clean_run.rs", "crates/preci-cli/src/verify/**", "crates/preci-cli/src/cmd/clean.rs", "tests/run.sh"]
     timeout: 40m
   # Checks from the default branch and from a shared repo.
   test-cli-sync:

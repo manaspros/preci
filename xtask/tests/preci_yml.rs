@@ -34,8 +34,11 @@ fn every_test_of_preci_cli_is_in_exactly_one_check() {
             files.len() * 2 + 3,
             "{id}: write it as sh tests/run.sh --test <file>... preci-cli"
         );
-        assert!(files.len() > 1, "{id}: the braces below need two files");
-        let own = format!("crates/preci-cli/tests/{{{}}}.rs", files.join(","));
+        let names = match files[..] {
+            [one] => one.to_string(),
+            _ => format!("{{{}}}", files.join(",")),
+        };
+        let own = format!("crates/preci-cli/tests/{names}.rs");
         let paths = check["paths"].as_sequence().expect("paths");
         assert!(
             paths.iter().any(|path| path.as_str() == Some(own.as_str())),
