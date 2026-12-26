@@ -220,7 +220,7 @@ pub struct Shortage {
 
 impl Shortage {
     /// In `why` of a check that no amount of this computer's memory is enough for.
-    pub const NEVER_FITS: &str = "with a larger one";
+    pub const NEVER_FITS: &str = "with a larger one it did not fit either";
 
     /// `not enough memory`, as every view calls it.
     pub fn title(&self) -> &'static str {

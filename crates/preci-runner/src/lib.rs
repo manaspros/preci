@@ -37,7 +37,7 @@ use futures_util::stream::FuturesUnordered;
 use indexmap::IndexMap;
 use preci_core::config::CheckDef;
 use preci_core::report::{
-    CheckStatus, NotStarted, Resource, ResourceUse, Shortage, SkipReason, count_of,
+    CheckStatus, NotStarted, Resource, ResourceUse, Shortage, SkipReason, count_of, size_of,
 };
 
 use crate::dag::Dag;
@@ -576,9 +576,9 @@ async fn run_in_turn(
                 // of this check, so it holds the push.
                 (shortage.proven, shortage.computer) = (true, false);
                 shortage.why = format!(
-                    "Node.js reached the memory limit of one process, and {} {}",
+                    "Node.js reached the memory limit of one process, and {}. It used up to {}",
                     Shortage::NEVER_FITS,
-                    shortage.why
+                    size_of(peak)
                 );
             }
         }

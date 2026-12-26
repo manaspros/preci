@@ -185,9 +185,12 @@ fn fits(
     machine: &Machine,
 ) -> Option<(usize, u64)> {
     let most = me.most_workers.clamp(1, machine.cores.max(1));
+    // Never fewer than two where there are two: with one, a build takes twice as long, and checks
+    // that wait for one lock, such as two of cargo, take as long as one after the other.
     let mut workers = machine
         .cores
         .div_ceil(sharers.clamp(1, SHARERS))
+        .max(2)
         .clamp(1, most);
     let promised: u64 = running
         .iter()
@@ -982,7 +985,7 @@ mod tests {
             let Answer::Start { workers, .. } = answer else {
                 panic!("{answer:?}")
             };
-            assert_eq!(workers, if total < 4096 { 2 } else { 1 }, "{total} MB");
+            assert_eq!(workers, 2, "{total} MB");
         }
     }
 

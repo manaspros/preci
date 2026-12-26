@@ -1469,3 +1469,15 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: when git gives the guard no answer, the run gets the flag `could-not-look`. Nobody can approve it. Such a run has no `tree`, so signoff and the Stop hook don't count it, and `preci verify` signs nothing.
 - Decision: preci's git may open a login window only in `preci propose` at a terminal; there it stays when preci ends, with the browser it opened. Everywhere else `GCM_INTERACTIVE=never`.
 - Affects: `retry::again_unless`, `Held::held_asking`, `GuardRule::CouldNotLook`.
+
+## A small sandbox or container
+
+- Date: 2026-12-26
+- Problem: nobody had measured preci in a container with 1 to 4 GB. It measured only a part of a check, was twice as slow with cargo, and called a `tsc` that can't fit a failure of the code.
+- Decision: on Linux the memory of a check is that of its process group and of everything those processes started. pnpm gives a script a group of its own, so preci counted 30 MB of 1 GB.
+- Decision: only checks that fit side by side share the cores. A check never gets fewer than two workers where there are two. A second try after a shortage still gets a quarter, at least one.
+- Decision: when Node.js ended itself at the limit of its heap, and the second try with a larger heap ran out too, there is no result: `not enough memory`, and the push is held. Words alone never do this: the first try must have ended with `abort`. A first failure that only words explain still stands.
+- Decision: the larger heap for a second try is at most three quarters of the computer. It was never below 2 GB, also in a container of 1 GB.
+- Decision: a sandbox that allows no more threads or processes gets one sentence that says so, in place of Rust's panic or beside a failed check. preci uses at most 8 threads of its own.
+- Measured, not changed: the first guess of what a cargo check needs is far above what `bat` used. The guess is right for larger builds, and history corrects it after one run.
+- Affects: `watch::of_check`, `budget::decide`, `governor::heap_mb`, `lib::heap_ended_it`, `Shortage::NEVER_FITS`, `cmd::say_when_threads_run_out`.
