@@ -115,8 +115,8 @@ and ESLint.
 
 | Memory | Without preci | With preci |
 |---|---|---|
-| 1 GB | 86 s, all passed | 83 s, all passed |
-| 2 GB | 93 s, all passed | 92 s, all passed |
+| 1 GB | 107 s, all passed | 107 s, all passed |
+| 2 GB | 94 s, all passed | 94 s, all passed |
 | 4 GB | 110 s, all passed | 111 s, all passed |
 
 What this says:
