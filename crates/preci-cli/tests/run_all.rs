@@ -66,7 +66,7 @@ fn run(fx: &FixtureRepo, args: &[&str]) -> Output {
 
 fn report(fx: &FixtureRepo, args: &[&str]) -> Value {
     let out = run(fx, &[args, &["--json"]].concat());
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+    preci_testkit::json_of(&out)
 }
 
 /// The newest report on disk.
@@ -278,7 +278,7 @@ fn all_does_not_take_the_result_of_a_plain_run_that_is_going_on() {
     std::fs::File::create(&go).unwrap().flush().unwrap();
     let report = |child: std::process::Child| -> Value {
         let out = child.wait_with_output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+        preci_testkit::json_of(&out)
     };
     assert_eq!(
         statuses(&report(plain)),

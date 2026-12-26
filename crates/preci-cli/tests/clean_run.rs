@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use preci_testkit::{
-    FixtureRepo, fake_tool_path, fixture, preci_command, sandboxed, write_program,
+    FixtureRepo, fake_tool_path, fixture, preci_command, sandboxed, told, write_program,
 };
 use serde_json::Value;
 
@@ -58,15 +58,14 @@ fn preci(fx: &FixtureRepo, args: &[&str]) -> Command {
 #[track_caller]
 fn says(cmd: &mut Command, code: i32) -> String {
     let out = cmd.output().unwrap();
-    let said = text(&out);
-    assert_eq!(out.status.code(), Some(code), "{said}");
-    said
+    assert_eq!(out.status.code(), Some(code), "{}", told(&out));
+    text(&out)
 }
 
 fn report(fx: &FixtureRepo, args: &[&str]) -> Value {
     let args = [&["run", "--json"], args].concat();
     let out = preci(fx, &args).output().unwrap();
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)))
+    preci_testkit::json_of(&out)
 }
 
 /// The log of check `test` in the newest run.
@@ -429,7 +428,7 @@ fn a_clean_run_and_a_plain_one_do_not_share_a_test_count() {
         ]
         .concat();
         let out = preci(fx, &args).env("MY_DB", "x").output().unwrap();
-        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|e| panic!("{e} {out:?}"))
+        preci_testkit::json_of(&out)
     };
     // The newest run of the base is a clean one with 5 tests, the plain one had 10.
     let fx = counted();
@@ -1958,8 +1957,7 @@ fn asked_for_ids(fx: &FixtureRepo) -> (usize, Value) {
     let trace = to.path().join("trace");
     let mut cmd = preci(fx, &["run", "--json"]);
     let out = cmd.env("GIT_TRACE", &trace).output().unwrap();
-    let run: Value =
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)));
+    let run: Value = preci_testkit::json_of(&out);
     let trace = std::fs::read_to_string(&trace).unwrap();
     let asks =
         |line: &&str| line.contains("built-in: git hash-object") && line.contains("--no-filters");

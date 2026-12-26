@@ -183,7 +183,7 @@ impl World {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", all(&out));
+            assert!(out.status.success(), "{}", preci_testkit::told(&out));
         }
         self
     }
@@ -218,7 +218,7 @@ impl World {
 }
 
 fn json_of(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(out)))
+    preci_testkit::json_of(out)
 }
 
 #[test]

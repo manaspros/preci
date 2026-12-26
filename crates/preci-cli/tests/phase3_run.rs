@@ -384,7 +384,7 @@ impl World {
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         w
     }
 
@@ -559,7 +559,7 @@ impl World {
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         let remote = format!("acme/web={}", slashes(self.remote.path()));
         let log = std::fs::File::create(self.sign("host.log")).unwrap();
         let child = host(&["run", &server.url, "--remote", &remote])

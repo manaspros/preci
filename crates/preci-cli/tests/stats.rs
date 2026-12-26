@@ -91,7 +91,7 @@ impl World {
     fn json(&self, args: &[&str]) -> Value {
         let out = self.preci(&[&["stats", "--json"], args].concat());
         assert_eq!(out.status.code(), Some(0), "{}", all(&out));
-        serde_json::from_slice(&out.stdout).unwrap()
+        preci_testkit::json_of(&out)
     }
 }
 
@@ -241,7 +241,7 @@ fn with_the_ci_part_lengths_come_from_gh_and_a_public_repo_costs_nothing() {
         .env("PRECI_TEST_GH", preci_stubs::gh_path())
         .output()
         .unwrap();
-    let s: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", all(&out)));
+    let s: Value = preci_testkit::json_of(&out);
     assert_eq!(s["minutes_not_spent"], 6.0, "{s}");
     assert_eq!(s["money"], Value::Null, "public repos cost nothing: {s}");
     assert_eq!(s["public_repo"], true, "{s}");

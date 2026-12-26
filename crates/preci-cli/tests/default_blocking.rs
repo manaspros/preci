@@ -333,7 +333,7 @@ fn a_warning_guard_is_never_described_as_blocking() {
     let env = skipped_test(Setup::InitFile);
     let run = env.preci(&["run", "--json"]);
     assert_eq!(run.status.code(), Some(0), "{run:?}");
-    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&run);
     assert_eq!(report["guard_mode"], "warn", "{report}");
     let id = report["id"].as_str().unwrap();
 
@@ -365,7 +365,7 @@ fn a_warning_guard_is_never_described_as_blocking() {
 fn a_blocking_guard_says_that_it_blocked() {
     let env = skipped_test(Setup::Settings("mode: block"));
     let run = env.preci(&["run", "--json"]);
-    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&run);
     assert_eq!(report["guard_mode"], "block", "{report}");
     let id = report["id"].as_str().unwrap();
 

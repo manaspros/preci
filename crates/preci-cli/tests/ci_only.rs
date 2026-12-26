@@ -36,11 +36,11 @@ fn one_line_is_added_and_taken_back() {
     for name in ["e2e", "lint"] {
         fx.write(".preci.yml", FILE);
         let out = ci_only(fx.dir.path(), &[name]);
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         assert_eq!(place(&fx, name), Where::Remote);
         assert!(file(&fx).contains("# Needs a browser"), "{}", file(&fx));
         let out = ci_only(fx.dir.path(), &[name, "--undo"]);
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         assert_eq!(file(&fx), FILE);
     }
 }
@@ -50,7 +50,7 @@ fn a_file_with_windows_line_ends_keeps_them() {
     let fx = fixture("empty");
     fx.write(".preci.yml", &FILE.replace('\n', "\r\n"));
     let out = ci_only(fx.dir.path(), &["e2e"]);
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert_eq!(place(&fx, "e2e"), Where::Remote);
     assert!(!file(&fx).replace("\r\n", "").contains('\n'));
 }
@@ -74,7 +74,7 @@ fn detected_checks_are_saved_first() {
         "{\"scripts\": {\"lint\": \"eslint .\", \"test\": \"vitest run\"}}\n",
     );
     let out = ci_only(fx.dir.path(), &["test"]);
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert_eq!(place(&fx, "test"), Where::Remote);
     assert_eq!(place(&fx, "lint"), Where::Local);
 }
@@ -123,7 +123,7 @@ fn a_workflow_that_may_not_run_the_check_is_warned_about() {
         fx.write(".preci.yml", FILE);
         fx.write(".github/workflows/ci.yml", &workflow(on));
         let out = ci_only(fx.dir.path(), &["lint"]);
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         assert_eq!(
             text(&out).contains("nothing does now"),
             warned,

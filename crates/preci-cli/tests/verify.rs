@@ -184,7 +184,7 @@ impl Clone {
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
 
     /// `preci verify <args>`, which must end with `code`.
@@ -277,7 +277,7 @@ impl Org {
             .args(["login", &org.fake.url, "--enroll-token", "once"])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         org
     }
 
@@ -442,7 +442,7 @@ fn attestation_binds_commit_tree_and_nonce() {
     assert!(rust.starts_with(|c: char| c.is_ascii_digit()), "{rust}");
 
     let out = c.preci(&["run", "--json"]).output().unwrap();
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&out);
     assert_eq!(report["config_hash"], p.config_hash.as_str());
     // The nonce was asked for before the result was sent.
     let calls = org.fake.requests();
@@ -459,7 +459,7 @@ fn cached_pass_is_not_reused() {
         assert_eq!(c.preci(&["run"]).status().unwrap().code(), Some(0));
     }
     let out = c.preci(&["run", "--json"]).output().unwrap();
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&out);
     assert_eq!(report["checks"][0]["status"], "cached", "{report}");
     for _ in 0..2 {
         let said = c.verify(0, &[]);
@@ -498,13 +498,17 @@ fn local_guard_approval_is_not_used() {
     c.push();
     let out = c.preci(&["run", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&out);
     let approve = c
         .preci(&["approve", report["id"].as_str().unwrap()])
         .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
         .output()
         .unwrap();
-    assert!(approve.status.success(), "{}", text(&approve));
+    assert!(
+        approve.status.success(),
+        "{}",
+        preci_testkit::told(&approve)
+    );
     assert_eq!(c.preci(&["run"]).status().unwrap().code(), Some(0));
 
     c.verify(2, &[]);
@@ -1090,7 +1094,7 @@ fn clean_removes_worktrees_here_and_of_repos_that_are_gone() {
     assert_eq!(c.worktrees().len(), 3, "of all repos of this test");
     drop(gone);
     let out = c.preci(&["clean"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert_eq!(c.worktrees().len(), 1, "the repo that was not asked about");
     let known = git(c.path(), &["worktree", "list"]);
     assert_eq!(known.lines().count(), 1, "{known}");
@@ -1115,10 +1119,10 @@ fn removing_a_worktree_keeps_what_its_links_point_to() {
             .args([&link, store.path()].map(|p| p.components().collect::<PathBuf>()))
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
     let out = c.preci(&["clean"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(c.worktrees().is_empty());
     assert!(store.path().join("keep.txt").is_file());
 }
@@ -1324,7 +1328,7 @@ fn git_push_from_a_linked_worktree_is_verified() {
     git(&linked, &["commit", "-q", "-m", "fix"]);
     let sha = git(&linked, &["rev-parse", "HEAD"]);
     let out = push();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     wait_until("the result is sent", || {
         org.submitted().iter().any(|s| s.commit == sha)
     });
@@ -1370,7 +1374,7 @@ fn a_repo_named_by_git_dir_is_verified() {
     named(&mut approve);
     approve.env("PRECI_TEST_APPROVE_CODE", "amber-fern");
     let out = approve.output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 
     std::fs::create_dir_all(c.path().join("tests")).unwrap();
     c.write(
@@ -1627,7 +1631,7 @@ fn unapproved_commands_run_nothing() {
 fn signoff_is_off_in_an_org_repo() {
     let (org, c) = Org::with(&enforced(&check("test", 0)));
     let out = c.preci(&["add", "signoff"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     let head = c.head();
     c.hook(0);
     assert_eq!(c.head(), head, "the signed commit must stay as it is");
@@ -1684,7 +1688,7 @@ impl Server {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         let said = String::from_utf8(out.stdout).unwrap();
         said.lines().next().expect("a token").to_string()
     }
@@ -1822,7 +1826,7 @@ fn real_server_accepts_the_result() {
         .env("PRECI_CONFIG_DIR", host.path())
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     let host = Client::for_server_in(&host.path().join("preci"), &server.url).unwrap();
     c.approved();
     c.push();
@@ -2090,7 +2094,7 @@ fn other_worktrees_of_the_user_are_kept() {
         .args(["log", "--oneline", "-1"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 }
 
 #[test]

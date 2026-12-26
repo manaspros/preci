@@ -87,7 +87,7 @@ fn run_with(fx: &FixtureRepo, args: &[&str]) -> Value {
     let mut cmd = preci_testkit::preci_command();
     cmd.args(args).current_dir(fx.dir.path());
     let out = cmd.output().unwrap();
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+    preci_testkit::json_of(&out)
 }
 
 /// The status of `lint`, and how often it ran.

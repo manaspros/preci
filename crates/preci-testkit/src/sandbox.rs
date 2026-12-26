@@ -47,6 +47,7 @@ pub fn sandboxed(program: impl AsRef<OsStr>) -> Command {
          run them without --release"
         );
     }
+    crate::ended::keep_failures();
     let mut cmd = Command::new(program);
     HOME.with(|home| point_at(&mut cmd, home.path()));
     cmd

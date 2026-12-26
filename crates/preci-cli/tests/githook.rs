@@ -117,11 +117,7 @@ fn githook_blocks_push_to_local_remote() {
 fn githook_lets_a_passing_push_through() {
     let (fx, remote) = repo("block", 0);
     let out = git(fx.dir.path(), &["push", "origin", "main"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(remote_has_main(remote.path()));
 }
 
@@ -164,11 +160,7 @@ fn githook_script_does_not_block_when_preci_is_gone() {
         &["remote", "add", "origin", &remote.path().to_string_lossy()],
     );
     let out = git(fx.dir.path(), &["push", "origin", "main"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 }
 
 fn codex_payload(dir: &Path, command: &str) -> String {
@@ -216,11 +208,7 @@ fn githook_delete_only_push_passes_in_block_mode() {
         &["push", "--no-verify", "origin", "main:feature"],
     );
     let out = git(fx.dir.path(), &["push", "origin", "--delete", "feature"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(
         !git(
             remote.path(),

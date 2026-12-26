@@ -124,6 +124,6 @@ fn a_pass_does_not_count_for_a_script_that_may_no_longer_run() {
     git_out(w.dir(), &["update-index", "--chmod=-x", "tool.sh"]);
     git_out(w.dir(), &["commit", "-q", "-m", "may not run"]);
     let out = w.preci(&["run", "--json"]);
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: serde_json::Value = preci_testkit::json_of(&out);
     assert_eq!(report["checks"][0]["status"], "passed", "{report}");
 }

@@ -139,7 +139,7 @@ impl Clone {
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
 
     /// `preci verify <args>`, which must end with `code`.
@@ -185,7 +185,7 @@ impl Org {
             .args(["login", &org.fake.url, "--enroll-token", "once"])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         org
     }
 
@@ -347,7 +347,7 @@ fn f_time_of_setup_inputs() {
             .current_dir(c.path())
             .output()
             .unwrap();
-        assert!(lock.status.success(), "{}", text(&lock));
+        assert!(lock.status.success(), "{}", preci_testkit::told(&lock));
         c.commit();
         c.push();
         for n in 0..5 {

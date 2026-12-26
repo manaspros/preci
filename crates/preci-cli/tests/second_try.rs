@@ -171,8 +171,7 @@ impl Env {
 
     fn check(&self) -> Value {
         let out = self.preci(&["run", "--json"]);
-        let report: Value =
-            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        let report: Value = preci_testkit::json_of(&out);
         report["checks"][0].clone()
     }
 

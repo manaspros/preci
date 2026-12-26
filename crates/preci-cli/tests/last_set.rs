@@ -59,7 +59,7 @@ impl World {
         w.git(&["remote", "add", "origin", "https://github.com/acme/app"]);
         w.merged(&check("lint", 0, ""));
         let out = w.agent(&["run", "--agent"]);
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         w
     }
 
@@ -142,13 +142,13 @@ impl World {
         cmd.args(["approve", "policy"])
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern");
         let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
 
     /// Name and status of each check in the last run.
     fn last(&self) -> Vec<(String, Value)> {
         let out = self.agent(&["digest", "--json"]);
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report: Value = preci_testkit::json_of(&out);
         let checks = report["checks"].as_array().unwrap().iter();
         checks
             .map(|c| (c["name"].as_str().unwrap().to_string(), c["status"].clone()))
@@ -600,7 +600,7 @@ fn a_set_that_runs_on_no_pull_request_holds_one_while_newer_checks_wait() {
         unseen("first")
     ));
     let out = pr();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     w.merged(&(lint.clone() + &unseen("new")));
     let out = pr();
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
@@ -654,7 +654,7 @@ fn a_run_that_began_before_an_approval_is_not_left_for_gits_hook() {
         first.join().unwrap();
     });
     let out = w.agent(&["hook", "git", "pre-push", "origin", "x"]);
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert_eq!(w.ran(), ["lint", "new"], "{}", text(&out));
 }
 

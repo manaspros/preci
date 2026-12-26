@@ -1001,7 +1001,7 @@ fn hostile_commit_runs_nothing_outside_its_check() {
             .args([key, &value])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
     let bare = slashes(w.remote.path());
     w.write(

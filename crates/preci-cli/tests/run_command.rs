@@ -349,7 +349,7 @@ fn a_program_of_git_bash_that_a_signal_ended_has_failed() {
     );
     let mut run = desk.with_env(preci_command(), repo.dir.path());
     let out = run.args(["run", "--json"]).output().unwrap();
-    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let said: Value = preci_testkit::json_of(&out);
     let check = &said["checks"][0];
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert_eq!(check["status"], "failed", "{said}");
@@ -1171,7 +1171,7 @@ fn it_never_counts_as_a_run_of_the_checks() {
     let json = |args: &[&str]| -> Value {
         let mut cmd = desk.with_env(preci_command(), dir);
         let out = cmd.args(args).output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", err(&out)))
+        preci_testkit::json_of(&out)
     };
     assert!(json(&["status", "--json"])["last_run"].is_null());
     assert_eq!(json(&["run", "--json"])["checks"][0]["status"], "passed");

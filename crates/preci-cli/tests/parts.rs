@@ -205,7 +205,7 @@ fn guard_off_asks_git_nothing_about_edited_files() {
         let trace = env.home.path().join("trace");
         let mut cmd = env.cmd(dir, &["run", "--json"]);
         let out = cmd.env("GIT_TRACE", &trace).output().unwrap();
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report: Value = preci_testkit::json_of(&out);
         assert_eq!(report["open_changes"]["edited"], true, "{report}");
         let said = fs::read_to_string(&trace).unwrap();
         fs::remove_file(&trace).unwrap();
@@ -228,7 +228,7 @@ fn guard_off_stops_the_guard_in_the_pipeline() {
     assert!(env.preci(dir, &["remove", "guard"]).status.success());
     let run = env.preci(dir, &["run", "--json"]);
     assert_eq!(run.status.code(), Some(0), "{run:?} {}", text(&run.stderr));
-    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&run);
     assert!(report["guard"].as_array().unwrap().is_empty(), "{report}");
 
     assert!(env.preci(dir, &["add", "guard"]).status.success());

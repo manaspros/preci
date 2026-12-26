@@ -117,12 +117,12 @@ impl Clone {
     /// The report of a run that must get as far as making one.
     fn report(&self) -> Value {
         let out = self.preci().args(["run", "--json"]).output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)))
+        preci_testkit::json_of(&out)
     }
 
     fn status(&self) -> Value {
         let out = self.preci().args(["status", "--json"]).output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)))
+        preci_testkit::json_of(&out)
     }
 
     fn approve(&self) -> Output {
@@ -134,7 +134,7 @@ impl Clone {
 
     fn approved(&self) {
         let out = self.approve();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
 
     fn push_hook(&self) -> Output {
@@ -178,7 +178,7 @@ impl Org {
             .args(["login", &self.fake.url, "--enroll-token", "once"])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
     }
 
     fn block(&self) -> String {
@@ -466,9 +466,9 @@ fn offline_uses_cached_bundle_and_without_one_is_unknown() {
         cmd.output().unwrap()
     };
     let out = alone(&["approve", "policy"]);
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     let out = alone(&["run", "--json"]);
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&out);
     assert_eq!(report["compliance"], "unknown");
     assert_eq!(names(&report), ["own"]);
 }
@@ -896,10 +896,9 @@ fn a_repo_named_by_git_dir_keeps_its_org_and_its_approval() {
             .env("PRECI_TEST_APPROVE_CODE", "amber-fern")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         let out = preci(&["run", "--json"]).output().unwrap();
-        let report: Value =
-            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)));
+        let report: Value = preci_testkit::json_of(&out);
         assert!(names(&report).contains(&"secrets"), "{report}");
 
         // Back to one folder, with nothing approved, for the next round.
@@ -1044,7 +1043,7 @@ fn doctor_checks_server_login_clock_and_policy() {
     c.approved();
     let findings = |c: &Clone| -> Vec<Value> {
         let out = c.preci().args(["doctor", "--json"]).output().unwrap();
-        let all: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let all: Value = preci_testkit::json_of(&out);
         all["findings"].as_array().unwrap().clone()
     };
     let find = |all: &[Value], name: &str| all.iter().find(|f| f["check"] == name).cloned();
@@ -1128,7 +1127,7 @@ fn shared_flaky_still_fails_the_run() {
     });
     let out = c.preci().args(["run", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    let after: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let after: Value = preci_testkit::json_of(&out);
     assert_eq!(
         after["checks"][0]["failures"][0]["novelty"], "flaky",
         "{after}"

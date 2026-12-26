@@ -121,7 +121,7 @@ impl Env {
 
     fn json_run(&self) -> Value {
         let out = self.preci(&["run", "--json"]);
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+        preci_testkit::json_of(&out)
     }
 
     fn with_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {

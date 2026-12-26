@@ -191,7 +191,7 @@ impl World {
 
     fn report(&self) -> Value {
         let out = self.preci().args(["run", "--json"]).output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)))
+        preci_testkit::json_of(&out)
     }
 
     fn approve(&self) -> Output {
@@ -203,7 +203,7 @@ impl World {
 
     fn approved(&self) -> String {
         let out = self.approve();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         text(&out)
     }
 
@@ -415,7 +415,7 @@ fn nothing_shared_runs_before_a_person_has_seen_the_repo_and_the_commands() {
         .args(["run", "--json"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
 
     // Fewer commands are nothing new. Another one is.
     w.merge(&org_yml(&format!("{}{E2E_OFF}", checks(&[("lint", 0)]))));
@@ -508,7 +508,7 @@ fn offline_the_last_copy_runs_and_says_its_age() {
     w.offline();
     w.later(3 * 60 * 60);
     let out = w.run();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     let said = notes(&out);
     assert!(said.contains("3 hours"), "{said}");
     assert!(said.contains("acme/ci"), "{said}");
@@ -568,7 +568,7 @@ fn clean_deletes_a_copy_that_no_repo_uses_any_more() {
     let copy = w.copy();
     let clean = || {
         let out = w.preci().arg("clean").output().unwrap();
-        assert!(out.status.success(), "{}", text(&out));
+        assert!(out.status.success(), "{}", preci_testkit::told(&out));
         text(&out)
     };
     w.later(29 * DAY);
@@ -739,8 +739,8 @@ fn all_runs_no_check_that_is_off() {
     let own = format!("shared: acme/ci\n{}", checks(&[("unit", 0), ("e2e", 1)]));
     let w = World::new(&own, &[("org.yml", &org_yml(E2E_OFF))]);
     let out = w.preci().args(["run", "--all", "--json"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
+    let report: Value = preci_testkit::json_of(&out);
     assert_eq!(names(&report), ["unit"]);
     assert_eq!(report["off"][0]["name"], "e2e");
 }
@@ -1050,7 +1050,7 @@ fn a_proposal_may_name_what_the_shared_checks_define() {
         &format!("shared: acme/ci\nchecks:\n  unit: {{ run: [{tool}], depends_on: [lint] }}\n"),
     );
     let out = w.preci().args(["propose", "--dry-run"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.status.success(), "{}", preci_testkit::told(&out));
     assert!(text(&out).contains("`unit`: added"), "{}", text(&out));
 }
 
@@ -1080,7 +1080,7 @@ fn status_shows_where_each_check_comes_from_and_what_is_off() {
     );
 
     let out = w.preci().args(["status", "--json"]).output().unwrap();
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: Value = preci_testkit::json_of(&out);
     assert_eq!(json["checks"][0]["name"], "lint", "{json}");
     assert_eq!(json["checks"][0]["from"], "org.yml in acme/ci", "{json}");
     assert_eq!(json["off"][0]["name"], "e2e", "{json}");

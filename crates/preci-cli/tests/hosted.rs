@@ -468,8 +468,7 @@ fn an_agent_gets_json_and_writes_only_on_a_branch() {
     git(&w, &["branch", "-M", "main"]);
     let agent = |args: &[&str]| w.command(args).env("CLAUDECODE", "1").output().unwrap();
     let out = agent(&["hosted", "--agent"]);
-    let json: Value =
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(&out)));
+    let json: Value = preci_testkit::json_of(&out);
     assert_eq!(
         json["jobs"][0]["result"], "skipped_after_a_pass_here",
         "{json}"
@@ -560,7 +559,7 @@ fn the_setup_asks_where_ci_should_run() {
 fn an_agent_is_told_that_a_person_decides_where_ci_runs() {
     let w = world_to_skip();
     let out = w.preci(&["setup", "--agent"]);
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: Value = preci_testkit::json_of(&out);
     assert!(
         json["person_must"].to_string().contains("preci hosted off"),
         "{json}"

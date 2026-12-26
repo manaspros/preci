@@ -746,7 +746,7 @@ fn a_job_that_never_started_gets_githubs_reason_once() {
 
     let out = w.preci(&["ci", "--json", &RUN.to_string()]);
     assert_eq!(out.status.code(), Some(1), "{}", all(&out));
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: Value = preci_testkit::json_of(&out);
     assert_eq!(json["state"], "failed");
     assert_eq!(json["not_started"][0]["reason"], UNPAID);
     assert_eq!(
@@ -767,7 +767,7 @@ fn without_an_annotation_github_gives_no_reason() {
     assert!(text.contains("no check ran"), "{text}");
     assert!(text.contains("next: `preci run`"), "{text}");
     let out = w.preci(&["ci", "--json", &RUN.to_string()]);
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: Value = preci_testkit::json_of(&out);
     assert_eq!(json["not_started"][0]["reason"], Value::Null);
 }
 
@@ -1105,8 +1105,7 @@ fn skipped_with_mark(w: &World, id: &str) {
 /// The id and the exit code of a new run of the checks.
 fn local_run(w: &World) -> (String, Option<i32>) {
     let out = w.preci(&["run", "--json"]);
-    let report: Value =
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", all(&out)));
+    let report: Value = preci_testkit::json_of(&out);
     (report["id"].as_str().unwrap().into(), out.status.code())
 }
 

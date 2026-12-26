@@ -69,7 +69,7 @@ fn preci(fx: &FixtureRepo) -> Cmd {
 fn flagged_run(fx: &FixtureRepo) -> String {
     let out = preci(fx).args(["run", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&out);
     assert!(!report["guard"].as_array().unwrap().is_empty(), "{report}");
     report["id"].as_str().unwrap().to_string()
 }
@@ -207,7 +207,7 @@ fn run_without_flags_is_explained() {
     git(fx.dir.path(), &["commit", "-q", "-m", "checks"]);
     let out = preci(&fx).args(["run", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["id"]
+    let id = preci_testkit::json_of(&out)["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -251,7 +251,7 @@ fn approved_flags_stay_in_the_report_and_do_not_block() {
 
     let out = preci(&fx).args(["run", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report: Value = preci_testkit::json_of(&out);
     assert!(report["guard"].as_array().unwrap().is_empty(), "{report}");
     assert_eq!(
         report["approved"][0]["rule"], "protected_file_edited",
