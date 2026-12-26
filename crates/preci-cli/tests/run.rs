@@ -611,6 +611,7 @@ fn run_after_a_base_run_with_more_tests(
             tree: None,
             tree_after: None,
             base_pushed: false,
+            hosted: Vec::new(),
         })
         .unwrap();
     drop(index);
@@ -700,6 +701,7 @@ fn guard_ignores_test_checks_that_did_not_run() {
             tree: None,
             tree_after: None,
             base_pushed: false,
+            hosted: Vec::new(),
         })
         .unwrap();
     drop(index);

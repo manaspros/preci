@@ -202,6 +202,8 @@ impl Turn {
             }
             .min(self.most),
             alone: self.retry.is_some(),
+            limited: self.by.governor.most_cores != usize::MAX,
+            workers: 0,
             planned: 0,
             used: 0,
             typed: self.typed.clone(),
@@ -258,7 +260,9 @@ impl Turn {
                 tell(line_of(&waiting));
                 told = Some(waiting.clone());
             }
-            if waiting.for_others_only {
+            // Cores come free when a check ends. Only one that may be a server can hold them for
+            // ever, and then the check goes on as it would without memory.
+            if waiting.for_others_only && (!waiting.cores || !waiting.unsure.is_empty()) {
                 if behind_others >= self.by.governor.wait_limit {
                     let need = self.least_need();
                     if machine.room > need.saturating_add(machine.low()) {
@@ -430,8 +434,12 @@ fn line_of(w: &Waiting) -> String {
         }
         None => String::new(),
     };
+    let what = match w.cores {
+        true => "a free core",
+        false => "memory",
+    };
     format!(
-        "waiting for memory, number {} in line, after {}{more}{server}",
+        "waiting for {what}, number {} in line, after {}{more}{server}",
         w.place,
         shown.collect::<Vec<_>>().join(", ")
     )
@@ -482,6 +490,81 @@ mod tests {
             let jobs = share.limits.env.get("CARGO_BUILD_JOBS").cloned();
             assert_eq!(jobs, set.then(|| "11".to_string()), "{most:?}");
         }
+    }
+
+    /// Two that start together under one limit get a part of it each.
+    #[tokio::test]
+    async fn checks_that_start_together_divide_the_limit_on_cores() {
+        let gib = 1u64 << 30;
+        let machine = Machine {
+            total: 64 * gib,
+            available: 32 * gib,
+            room: 32 * gib,
+            cores: 22,
+            own_limit: false,
+        };
+        let def = preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [x]\n")
+            .unwrap()
+            .checks["x"]
+            .clone();
+        let folder = tempfile::tempdir().unwrap();
+        let by = Governed {
+            governor: Governor::limited(Some(machine), Some(folder.path().to_path_buf()), Some(4)),
+            run: "r_1".into(),
+            place: "here".into(),
+            scope: "repo".into(),
+        };
+        let mut both = ["a", "b"].map(|n| Turn::join(&by, n, &def, folder.path(), None, |_| None));
+        for turn in &mut both {
+            let share = turn.wait(&def, folder.path(), |_| None, |_| {});
+            let share = tokio::time::timeout(Duration::from_secs(5), share).await;
+            assert_eq!(share.expect("both fit").ok().unwrap().workers, 2);
+        }
+    }
+
+    /// Two preci processes with one folder, as for two repos.
+    #[tokio::test]
+    async fn the_workers_of_two_processes_stay_within_the_limit_on_cores() {
+        let gib = 1u64 << 30;
+        let machine = Machine {
+            total: 64 * gib,
+            available: 32 * gib,
+            room: 32 * gib,
+            cores: 22,
+            own_limit: false,
+        };
+        let def = preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [x]\n")
+            .unwrap()
+            .checks["x"]
+            .clone();
+        let folder = tempfile::tempdir().unwrap();
+        let turn = |run: &str| {
+            let by = Governed {
+                governor: Governor::limited(
+                    Some(machine),
+                    Some(folder.path().to_path_buf()),
+                    Some(2),
+                ),
+                run: run.into(),
+                place: run.into(),
+                scope: run.into(),
+            };
+            Turn::join(&by, "t", &def, folder.path(), None, |_| None)
+        };
+        let mut first = turn("r_1");
+        let share = first.wait(&def, folder.path(), |_| None, |_| {}).await;
+        assert_eq!(share.ok().unwrap().workers, 2);
+        let mut second = turn("r_2");
+        let told = std::sync::Mutex::new(String::new());
+        let tell = |line: String| *told.lock().unwrap() = line;
+        let early = second.wait(&def, folder.path(), |_| None, tell);
+        let early = tokio::time::timeout(Duration::from_millis(1500), early).await;
+        assert!(early.is_err(), "it must wait while no core is free");
+        let said = told.lock().unwrap().clone();
+        assert!(said.starts_with("waiting for a free core"), "{said}");
+        first.leave();
+        let share = second.wait(&def, folder.path(), |_| None, |_| {}).await;
+        assert_eq!(share.ok().unwrap().workers, 2);
     }
 
     /// A check can be over before anyone looked at its memory.

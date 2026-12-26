@@ -113,6 +113,7 @@ fn report(checks: Vec<CheckResult>) -> RunReport {
         tree: None,
         tree_after: None,
         base_pushed: false,
+        hosted: Vec::new(),
     }
 }
 

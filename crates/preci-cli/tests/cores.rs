@@ -35,7 +35,15 @@ fn a_value_that_means_nothing_is_said_and_one_next_step_is_named() {
     let cores = |args: &[&str]| {
         let mut cmd = preci_command();
         cmd.arg("cores").args(args).current_dir(fx.dir.path());
-        for name in ["PRECI_HOME", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "PRECI_CONFIG_DIR"] {
+        for name in [
+            "PRECI_HOME",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "PRECI_CONFIG_DIR",
+        ] {
             cmd.env(name, home.path());
         }
         let out = cmd.output().unwrap();
@@ -54,7 +62,11 @@ fn a_value_that_means_nothing_is_said_and_one_next_step_is_named() {
     let (_, shown) = cores(&[]);
     assert!(shown.contains(" 1 of "), "{shown}");
     let file = find(home.path(), "settings.toml").expect("the settings file");
-    for bad in ["[cores]\nmost = \"3\"\n", "[cores]\nmost = -4\n", "[cores\n"] {
+    for bad in [
+        "[cores]\nmost = \"3\"\n",
+        "[cores]\nmost = -4\n",
+        "[cores\n",
+    ] {
         std::fs::write(&file, bad).unwrap();
         let (ok, said) = cores(&[]);
         assert!(!ok && said.contains("preci cores half"), "{bad}: {said}");
@@ -62,7 +74,11 @@ fn a_value_that_means_nothing_is_said_and_one_next_step_is_named() {
     }
     let (ok, said) = cores(&["half"]);
     assert!(!ok, "{said}");
-    assert_eq!(said.matches("preci ").count() - said.matches("preci can't").count(), 1, "{said}");
+    assert_eq!(
+        said.matches("preci ").count() - said.matches("preci can't").count(),
+        1,
+        "{said}"
+    );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "[cores\n");
 }
 

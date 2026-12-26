@@ -120,6 +120,12 @@ pub struct Claim {
     pub most_workers: usize,
     /// Nothing may run beside it.
     pub alone: bool,
+    /// The person limits the cores of this computer: the workers of all that run stay within it.
+    #[serde(default)]
+    pub limited: bool,
+    /// Once it runs: the workers that its tools were asked to start at most.
+    #[serde(default)]
+    pub workers: usize,
     /// Once it runs: what it may use and what it uses now.
     pub planned: u64,
     pub used: u64,
@@ -167,12 +173,30 @@ pub enum Answer {
 pub struct Waiting {
     /// 1 for the next in line.
     pub place: usize,
+    /// It waits for a free core, not for memory.
+    pub cores: bool,
     /// What runs now.
     pub for_: Vec<String>,
     /// Something of another preci runs, and nothing of this one.
     pub for_others_only: bool,
     /// Those of `for_` that may be servers.
     pub unsure: Vec<String>,
+}
+
+/// The cores that `running` leaves free for `me`, where the person limits them. Else all.
+fn free_cores(me: &Claim, running: &[&Claim], machine: &Machine) -> usize {
+    if !me.limited {
+        return usize::MAX;
+    }
+    let taken: usize = running.iter().map(|c| c.workers).sum();
+    machine.cores.max(1).saturating_sub(taken)
+}
+
+/// Whether too few cores are free to start `me` beside `running`: fewer than two, where there are
+/// two.
+fn no_core_left(me: &Claim, running: &[&Claim], machine: &Machine) -> bool {
+    let least = machine.cores.min(me.most_workers).clamp(1, 2);
+    !running.is_empty() && free_cores(me, running, machine) < least
 }
 
 /// The workers and the memory `me` would start with beside `running`. `None`: it doesn't fit.
@@ -192,6 +216,11 @@ fn fits(
         .div_ceil(sharers.clamp(1, SHARERS))
         .max(2)
         .clamp(1, most);
+    if no_core_left(me, running, machine) {
+        return None;
+    }
+    // One check always runs, also when servers hold every core.
+    workers = workers.min(free_cores(me, running, machine).max(1));
     let promised: u64 = running
         .iter()
         .map(|c| c.planned.saturating_sub(c.used))
@@ -289,6 +318,7 @@ pub fn decide(me: &Claim, claims: &[Claim], machine: &Machine, now: u64) -> Answ
     };
     Answer::Wait(Waiting {
         place: before.len() + 1,
+        cores: no_core_left(me, &running, machine),
         for_: ahead.iter().map(|c| c.what.clone()).collect(),
         for_others_only: ahead.iter().all(|c| c.owner != me.owner),
         unsure: ahead
@@ -412,13 +442,14 @@ impl Slot {
                 (c.passed, c.asked) = (place.passed, place.asked);
             }
             let answer = decide(me, &all, machine, now);
-            if let Answer::Start { planned, .. } = answer {
+            if let Answer::Start { workers, planned } = answer {
                 for passed in before(me, &all, now) {
                     line.entry(passed.key()).or_default().passed += 1;
                 }
                 line.remove(&me.key());
                 me.running = true;
                 me.planned = planned;
+                me.workers = workers;
             }
             answer
         };
@@ -458,6 +489,7 @@ impl Slot {
         if let Some(me) = lock(&self.budget.mine).iter_mut().find(|c| c.n == self.n) {
             me.running = true;
             me.planned = planned;
+            me.workers = 1;
         }
         self.budget.publish();
     }
@@ -663,6 +695,8 @@ mod tests {
             },
             most_workers: usize::MAX,
             alone: false,
+            limited: false,
+            workers: 0,
             planned: 0,
             used: 0,
             typed: None,
@@ -748,6 +782,68 @@ mod tests {
 
     fn starts(me: &Claim, all: &[Claim], m: &Machine, now: u64) -> bool {
         matches!(decide(me, all, m, now), Answer::Start { .. })
+    }
+
+    fn on(cores: usize) -> Machine {
+        Machine {
+            cores,
+            ..machine(64)
+        }
+    }
+
+    fn limited(n: u64, owner: &str) -> Claim {
+        let mut c = claim(n, owner, 1);
+        c.limited = true;
+        c
+    }
+
+    fn holding(mut c: Claim, workers: usize) -> Claim {
+        c.workers = workers;
+        running(c)
+    }
+
+    #[test]
+    fn with_a_limit_on_cores_a_check_that_finds_none_free_waits() {
+        let me = limited(3, "c");
+        let all = [
+            holding(limited(1, "a"), 2),
+            holding(limited(2, "b"), 2),
+            me.clone(),
+        ];
+        let answer = decide(&me, &all, &on(4), 5);
+        let Answer::Wait(waiting) = answer else {
+            panic!("{answer:?}")
+        };
+        assert!(waiting.cores);
+        // All that is free is one, and a check never gets fewer than two where there are two.
+        let all = [holding(limited(1, "a"), 3), me.clone()];
+        assert!(!starts(&me, &all, &on(4), 5));
+        let all = [holding(limited(1, "a"), 2), me.clone()];
+        assert!(matches!(
+            decide(&me, &all, &on(4), 5),
+            Answer::Start { workers: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn without_a_limit_running_workers_keep_nobody_waiting() {
+        let me = claim(2, "b", 1);
+        let all = [holding(claim(1, "a", 1), 4), me.clone()];
+        assert!(matches!(
+            decide(&me, &all, &on(4), 5),
+            Answer::Start { workers: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn a_limit_on_cores_never_keeps_the_only_check_waiting() {
+        // A server never ends, so nothing waits for its cores.
+        let mut server = holding(typed(limited(1, "a"), None, None, 1), 4);
+        server.typed.as_mut().unwrap().ends = Ends::No;
+        let me = limited(2, "b");
+        assert!(starts(&me, &[server, me.clone()], &on(4), 5));
+        let me = limited(1, "a");
+        assert!(starts(&me, std::slice::from_ref(&me), &on(1), 5));
     }
 
     #[test]

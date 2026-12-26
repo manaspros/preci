@@ -88,8 +88,10 @@ fn leads_to(root: &Path, dir: &str, command: &str, wanted: &str, deep: usize) ->
 
 /// Whether `map` has no other keys than the words of `known`.
 fn only(map: &Mapping, known: &str) -> bool {
-    map.keys()
-        .all(|key| key.as_str().is_some_and(|k| known.split_whitespace().any(|w| w == k)))
+    map.keys().all(|key| {
+        key.as_str()
+            .is_some_and(|k| known.split_whitespace().any(|w| w == k))
+    })
 }
 
 fn absent_or_false(value: Option<&Value>) -> bool {
@@ -169,9 +171,9 @@ fn job_surely_runs(jobs: &Value, id: &str, seen: &mut BTreeSet<String>) -> bool 
     // A job that needs itself never starts.
     known
         && seen.insert(id.to_string())
-        && needs.iter().all(|need| {
-            need.is_some_and(|need| job_surely_runs(jobs, need, &mut seen.clone()))
-        })
+        && needs
+            .iter()
+            .all(|need| need.is_some_and(|need| job_surely_runs(jobs, need, &mut seen.clone())))
 }
 
 /// The folder of the step, if it surely runs and its failure counts.
@@ -424,8 +426,14 @@ mod tests {
         for (why, yml) in &yes {
             assert!(runs(&[(WF, yml)], "cargo test"), "{why}:\n{yml}");
         }
-        assert!(!runs(&[(WF, &ci("push", "", STEP))], "cargo test --workspace"));
-        assert!(!runs(&[(WF, &ci("workflow_dispatch", "", STEP))], "cargo test"));
+        assert!(!runs(
+            &[(WF, &ci("push", "", STEP))],
+            "cargo test --workspace"
+        ));
+        assert!(!runs(
+            &[(WF, &ci("workflow_dispatch", "", STEP))],
+            "cargo test"
+        ));
         assert!(!runs(&[], "cargo test"));
     }
 
@@ -433,18 +441,36 @@ mod tests {
     fn scripts_are_followed_under_the_same_rules_and_folders_count() {
         let yml = ci("push", "", "      - run: npm run ci\n");
         let with = |script: &str| {
-            format!(r#"{{"scripts":{{"ci":"{script}","lint":"eslint .","test":"playwright test"}}}}"#)
+            format!(
+                r#"{{"scripts":{{"ci":"{script}","lint":"eslint .","test":"playwright test"}}}}"#
+            )
         };
         let moved = with("cd web && npm run lint && npm test");
         let plain = with("npm run lint && npm test");
         for command in ["npm test", "npm run lint", "playwright test"] {
-            assert!(!runs(&[(WF, &yml), ("package.json", &moved)], command), "{command}");
-            assert!(runs(&[(WF, &yml), ("package.json", &plain)], command), "{command}");
+            assert!(
+                !runs(&[(WF, &yml), ("package.json", &moved)], command),
+                "{command}"
+            );
+            assert!(
+                runs(&[(WF, &yml), ("package.json", &plain)], command),
+                "{command}"
+            );
         }
-        let web = ci("push", "", "      - run: npm test\n        working-directory: web\n");
+        let web = ci(
+            "push",
+            "",
+            "      - run: npm test\n        working-directory: web\n",
+        );
         let dir = repo(&[(WF, &web)]);
         let at = |cwd: Option<&str>| {
-            hosted_runs(dir.path(), &argv("npm test"), cwd.map(Path::new), &[], "main")
+            hosted_runs(
+                dir.path(),
+                &argv("npm test"),
+                cwd.map(Path::new),
+                &[],
+                "main",
+            )
         };
         assert!(at(Some("web")) && !at(None) && !at(Some("api")));
     }
@@ -459,13 +485,36 @@ mod tests {
             hosted_runs(dir.path(), &argv("x"), None, &[claim.to_string()], "main")
         };
         assert!(says(&good, &claim), "{claim}");
-        assert!(!says(&good, "ci.yml/t"), "a job alone says nothing about its steps");
+        assert!(
+            !says(&good, "ci.yml/t"),
+            "a job alone says nothing about its steps"
+        );
         for (why, yml) in [
             ("step gone", ci("push", "", "      - run: echo nothing\n")),
-            ("job off", ci("push", "    if: false\n", "      - run: make all\n")),
-            ("job on main only", ci("push", IF_MAIN, "      - run: make all\n")),
-            ("push to main only", ci("\n  push:\n    branches: [main]", "", "      - run: make all\n")),
-            ("docs only", ci("\n  push:\n    paths: ['docs/**']", "", "      - run: make all\n")),
+            (
+                "job off",
+                ci("push", "    if: false\n", "      - run: make all\n"),
+            ),
+            (
+                "job on main only",
+                ci("push", IF_MAIN, "      - run: make all\n"),
+            ),
+            (
+                "push to main only",
+                ci(
+                    "\n  push:\n    branches: [main]",
+                    "",
+                    "      - run: make all\n",
+                ),
+            ),
+            (
+                "docs only",
+                ci(
+                    "\n  push:\n    paths: ['docs/**']",
+                    "",
+                    "      - run: make all\n",
+                ),
+            ),
         ] {
             assert!(!says(&yml, &claim), "{why}");
         }

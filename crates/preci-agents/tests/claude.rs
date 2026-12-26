@@ -918,3 +918,53 @@ fn a_push_without_any_check_says_so() {
     let unknown = NoChecks(Err(BackendError::Unknown("git".into())));
     assert_eq!(pre_tool_use(&push, &unknown).exit_code, 2);
 }
+
+/// A run that fails, with something said before its digest.
+struct Offers {
+    exit: i32,
+    offered: Mutex<Vec<String>>,
+}
+
+impl HookBackend for Offers {
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
+        Ok(Some(Mode::Warn.into()))
+    }
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
+        Ok(RunSummary {
+            exit_code: self.exit,
+            digest: "digest\n".into(),
+            warned: false,
+            unchecked: false,
+        })
+    }
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+        Ok("r_abc".into())
+    }
+    fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
+        Ok(StopStatus::Nothing)
+    }
+    fn unchecked_note(
+        &self,
+        _: Option<&Path>,
+        _: &[String],
+    ) -> Result<Option<String>, BackendError> {
+        Ok(Some("note".into()))
+    }
+    fn under(&self, text: String) -> String {
+        self.offered.lock().unwrap().push(text.clone());
+        format!("{text}offer\n")
+    }
+}
+
+#[test]
+fn a_line_under_the_result_is_added_after_all_else_and_only_where_the_run_speaks() {
+    for (exit, asked) in [(1, vec!["note\ndigest\n"]), (0, vec![])] {
+        let b = Offers {
+            exit,
+            offered: Mutex::default(),
+        };
+        let r = pre_tool_use(&payload("Bash", "git push origin main"), &b);
+        assert_eq!(*b.offered.lock().unwrap(), asked);
+        assert_eq!(r.stdout.contains("offer"), exit != 0, "{}", r.stdout);
+    }
+}

@@ -614,17 +614,13 @@ fn saved(
         .flatten()
         .filter_map(|n| n.as_str().map(String::from))
         .collect();
-    let mut summary = RunSummary {
+    let summary = RunSummary {
         exit_code: report.exit_code(),
         warned: super::worth_a_word(&report),
         unchecked: report.lets_push_through(),
         digest: crate::output::render(&report, out, &notes, false),
     };
-    // A green push without a word stays silent, so the offer waits for the next one that speaks.
-    if summary.warned || summary.exit_code != 0 {
-        let agent = out == OutputMode::Agent;
-        summary.digest = crate::heavy::under(repo, &report, agent, summary.digest);
-    }
+    super::offer_later(repo, &report, out == OutputMode::Agent);
     Some((report, summary))
 }
 
@@ -669,15 +665,18 @@ fn check_head(mode: Mode, remote: Option<&str>, refs: &str) -> Result<Verdict, B
         if let Some(line) = tell_github(refs, remote) {
             said.push_str(&format!("{line}\n"));
         }
-        // A guard warning is shown, but the push goes ahead.
+        // A guard warning is shown, but the push goes ahead. A green push without a word stays
+        // silent, so the offer waits for the next one that speaks.
         if summary.warned {
             said.push_str(&summary.digest);
+            said = super::with_offer(said);
         }
         return Ok(Verdict::goes(Goes::Checked, said));
     }
+    let text = super::with_offer(summary.digest.clone());
     Ok(match summary.holds(mode) {
-        true => Verdict::held(summary.digest),
-        false => Verdict::goes(Goes::Checked, summary.digest),
+        true => Verdict::held(text),
+        false => Verdict::goes(Goes::Checked, text),
     })
 }
 

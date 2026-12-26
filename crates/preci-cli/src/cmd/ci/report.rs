@@ -535,6 +535,7 @@ pub(super) fn digest(
         tree: None,
         tree_after: None,
         base_pushed: false,
+        hosted: Vec::new(),
     };
     let mut save_notes = notes.clone();
     crate::pipeline::save_report(

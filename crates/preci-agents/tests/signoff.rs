@@ -97,6 +97,7 @@ fn green_report(repo: &Repo, commit: &str) -> RunReport {
         tree: repo.tree_of("HEAD").unwrap(),
         tree_after: None,
         base_pushed: true,
+        hosted: Vec::new(),
     }
 }
 

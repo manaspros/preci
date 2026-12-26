@@ -52,6 +52,7 @@ fn report(checks: Vec<CheckResult>, guard: Vec<GuardFlag>) -> RunReport {
         tree: None,
         tree_after: None,
         base_pushed: false,
+        hosted: Vec::new(),
     }
 }
 

@@ -437,6 +437,10 @@ pub struct RunReport {
     /// of `.preci.yml` that changes nothing, or shared checks that are an old copy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks_notes: Vec<String>,
+    /// The checks that did not finish in time and that a workflow surely runs, too. Only those can
+    /// be offered to hosted CI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted: Vec<String>,
     /// Tells apart the worktrees of a repo, by a hash of the folder. `None` when the checks ran on
     /// a clean copy of a commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]

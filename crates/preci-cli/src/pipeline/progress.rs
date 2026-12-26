@@ -190,12 +190,20 @@ impl State {
         }
         // They differ only in their place in line, and there can be dozens. `preci status` has them.
         let mut for_memory = Vec::new();
+        let mut cores = 0;
         for (name, why) in &self.waiting {
-            match why.starts_with("waiting for memory") {
+            let core = why.starts_with("waiting for a free core");
+            cores += usize::from(core);
+            match core || why.starts_with("waiting for memory") {
                 true => for_memory.push(name.as_str()),
                 false => line.push_str(&format!("; {name}: {why}")),
             }
         }
+        // They are of one kind, unless memory and cores are both short.
+        let what = match cores == for_memory.len() {
+            true => "a free core",
+            false => "memory",
+        };
         match for_memory.len() {
             0 => {}
             // One line has room for what holds the memory.
@@ -204,10 +212,10 @@ impl State {
                 line.push_str(&format!("; {name}: {}", self.waiting[name]));
             }
             n @ 2..=3 => line.push_str(&format!(
-                "; {n} waiting for memory: {}",
+                "; {n} waiting for {what}: {}",
                 for_memory.join(", ")
             )),
-            n => line.push_str(&format!("; {n} waiting for memory")),
+            n => line.push_str(&format!("; {n} waiting for {what}")),
         }
         let idle = self.running.is_empty() && self.waiting.is_empty();
         if idle && self.done >= self.total {

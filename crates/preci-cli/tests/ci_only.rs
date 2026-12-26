@@ -97,8 +97,16 @@ fn keep_says_when_the_check_is_left_to_hosted_ci_already() {
     fx.write(".preci.yml", FILE);
     assert!(ci_only(fx.dir.path(), &["lint"]).status.success());
     let out = ci_only(fx.dir.path(), &["lint", "--keep"]);
-    assert!(!text(&out).contains("stays on this computer"), "{}", text(&out));
-    assert!(text(&out).contains("`preci ci-only lint --undo`"), "{}", text(&out));
+    assert!(
+        !text(&out).contains("stays on this computer"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        text(&out).contains("`preci ci-only lint --undo`"),
+        "{}",
+        text(&out)
+    );
     assert_eq!(place(&fx, "lint"), Where::Remote);
 }
 
@@ -108,11 +116,19 @@ fn a_workflow_that_may_not_run_the_check_is_warned_about() {
     let workflow = |on: &str| {
         format!("on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: a\n")
     };
-    for (on, warned) in [("{ push: { paths: ['docs/**'] } }", true), ("[push]", false)] {
+    for (on, warned) in [
+        ("{ push: { paths: ['docs/**'] } }", true),
+        ("[push]", false),
+    ] {
         fx.write(".preci.yml", FILE);
         fx.write(".github/workflows/ci.yml", &workflow(on));
         let out = ci_only(fx.dir.path(), &["lint"]);
         assert!(out.status.success(), "{}", text(&out));
-        assert_eq!(text(&out).contains("nothing does now"), warned, "{on}: {}", text(&out));
+        assert_eq!(
+            text(&out).contains("nothing does now"),
+            warned,
+            "{on}: {}",
+            text(&out)
+        );
     }
 }

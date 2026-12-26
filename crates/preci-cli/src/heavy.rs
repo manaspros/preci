@@ -159,7 +159,11 @@ fn lock_said(repo: &Repo) -> Result<LockFile, String> {
     let open = || {
         std::fs::create_dir_all(PreciPaths::for_repo(repo).state)?;
         let mut options = std::fs::File::options();
-        let file = options.create(true).truncate(false).write(true).open(&file)?;
+        let file = options
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&file)?;
         let lock = LockFile::new(file);
         lock.lock()?;
         Ok::<_, std::io::Error>(lock)
@@ -481,7 +485,10 @@ mod tests {
         let most = max - line.chars().count() - 1;
         let full = format!("{}\n", "x".repeat(most));
         assert_eq!(under(&repo, &report, true, full.clone()), full);
-        assert!(read_said(&repo).unwrap().is_empty(), "not shown, so not said");
+        assert!(
+            read_said(&repo).unwrap().is_empty(),
+            "not shown, so not said"
+        );
         let fits = format!("{}\n", "x".repeat(most - 1));
         let out = under(&repo, &report, true, fits.clone());
         assert_eq!(out, format!("{fits}{line}\n"));
@@ -526,7 +533,10 @@ mod tests {
         std::fs::write(said_file(&repo), "{broken").unwrap();
         assert_eq!(line(&repo, &report, true, usize::MAX), None);
         assert!(keep(&repo, "e2e").is_err());
-        assert_eq!(std::fs::read_to_string(said_file(&repo)).unwrap(), "{broken");
+        assert_eq!(
+            std::fs::read_to_string(said_file(&repo)).unwrap(),
+            "{broken"
+        );
     }
 
     #[test]
@@ -578,6 +588,27 @@ mod tests {
         assert!(text.contains("`preci ci-only b`"), "{text}");
         assert!(text.contains("ask the user first"), "{text}");
         assert!(!likely_text(&[one("a", false)]).contains("preci ci-only"));
+    }
+
+    #[test]
+    fn an_unfinished_check_is_hosted_only_when_a_workflow_runs_it() {
+        use preci_core::report::Shortage;
+        let (fx, repo, _report) = heavy_repo();
+        let mut cut = run(CheckStatus::Failed, 180_000);
+        cut.resources = Some(ResourceUse {
+            shortage: Some(Shortage {
+                of: Resource::Time,
+                proven: true,
+                computer: true,
+                why: "over 25 minutes".into(),
+                running: vec![],
+            }),
+            ..ResourceUse::default()
+        });
+        let checks = [cut];
+        assert_eq!(hosted_unfinished(&repo, &checks), ["e2e"]);
+        fx.write(".github/workflows/ci.yml", "on: push\njobs: {}\n");
+        assert!(hosted_unfinished(&repo, &checks).is_empty());
     }
 
     #[test]

@@ -51,7 +51,13 @@ checks:
 
 preci knows how long each check took here. A check is heavy when it took 2 minutes or more three times in a row
 (not counting the first run), or lacked memory. If a hosted workflow runs it too, the next result that preci shows ends
-with one line that offers to leave it there. There it uses hosted minutes again, so preci only offers it:
+with one line that offers to leave it there. There it uses hosted minutes again, so preci only offers it.
+
+preci says that a workflow runs a check only where that is sure. Every push, or every pull request into the default
+branch, has to start it, with no `paths` or `types` filter. No job or step on the way may have `if:` or
+`continue-on-error`, and the command has to be on a line of its own (`cd`, `||` and the like make it unsure). With
+`replaces`, the claimed step has to be there still.
+
 
 ```text
 preci: `e2e` usually takes 6 min here and hosted CI runs it too. To leave it there, where it counts as hosted minutes: `preci ci-only e2e`. To keep it here and not be asked again: `preci ci-only e2e --keep`.
@@ -77,8 +83,10 @@ preci cores half
 ```
 
 The setting is yours, for this computer, and never in the repo. `preci cores all` takes it back, and a number such as
-`preci cores 4` works too. The tools are told how many workers to start (`preci explain memory` lists how). A number of
-jobs that you or the repo set still wins.
+`preci cores 4` works too. preci asks the tools of all running checks for at most that many workers together (`preci
+explain memory` lists how). A check that finds too few cores free waits for its turn, also behind a check of another
+repo, and never gets fewer than two where the limit has two. One check always runs, and two commands in one pipeline
+don't wait for each other. A number of jobs that you or the repo set still wins.
 
 The number is read when a preci starts its first check: a run that is already going, an agent's MCP server and a
 build host keep the old one until they start again, and a build host goes by what was set on that host. Only the tools

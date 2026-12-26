@@ -66,11 +66,11 @@ fn says(set: Option<Cores>, cores: usize) -> String {
     match set {
         None => format!("Checks may use all {cores} cores. For less, run `preci cores half`."),
         Some(Cores::Half) => format!(
-            "Checks use at most half of the cores, {} of {cores}, on this computer. To take it back, run `preci cores all`.",
+            "preci asks the tools of all running checks for at most half of the cores, {} of {cores}, on this computer. To take it back, run `preci cores all`.",
             Cores::Half.of(cores)
         ),
         Some(limit) => format!(
-            "Checks use at most {} of {cores} cores on this computer. To take it back, run `preci cores all`.",
+            "preci asks the tools of all running checks for at most {} of {cores} cores on this computer. To take it back, run `preci cores all`.",
             limit.of(cores)
         ),
     }
