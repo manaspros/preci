@@ -1324,3 +1324,16 @@ fn a_check_without_a_count_does_not_hide_the_lost_tests_of_another() {
         assert!(drops(&run), "{run}");
     }
 }
+
+/// Tests that are deleted on `main` itself, before a commit.
+#[test]
+fn a_run_with_open_changes_is_no_run_of_the_base() {
+    let fx = counted();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    says(&mut preci(&fx, &["run"]), 0);
+    fx.write("tests.txt", "3");
+    for _ in 0..3 {
+        let run = report(&fx, &["--fresh"]);
+        assert!(drops(&run), "{run}");
+    }
+}

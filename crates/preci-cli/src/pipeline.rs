@@ -1213,10 +1213,12 @@ impl Ctx<'_> {
         }
         // A saved run of the base commit is a better count than a probe's.
         let saved_base = self.base_sha.as_deref().and_then(|b| {
+            // With other files than the commit's it is no run of the commit.
+            let files = self.repo.tree_of(b).ok()??;
             let report = index
                 .as_ref()
                 .ok()?
-                .latest_for_commit(b, self.opts.at.is_some())
+                .latest_for_commit(b, &files, self.opts.at.is_some())
                 .ok()??;
             (!report.changed_during_run.invalidates()).then_some(report)
         });
@@ -1505,7 +1507,10 @@ impl Ctx<'_> {
         let short = &sha[..sha.len().min(7)];
         let why = match base {
             None => {
-                let kind = if clean { "clean run" } else { "run" };
+                let kind = match clean {
+                    true => "clean run",
+                    false => "run without open changes",
+                };
                 format!(
                     "the base {short} has no {kind} yet. Next time you are on it, run `{again}`"
                 )
