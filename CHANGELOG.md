@@ -28,8 +28,9 @@
 - In a container too small for a larger heap, a Node.js check that ran out of its own is `not enough memory`, not a
   failure of your code.
 - Where the system allows no more processes or threads, preci says so.
-- A check that is stopped leaves no process behind on Linux and macOS, also not one in a process group or session of
-  its own, such as a script of pnpm.
+- A check that is stopped on Linux and macOS also ends what runs in a process group or session of its own, such as
+  a script of pnpm. It leaves your own browser, editor or app that the check opened, and it names in the check's log
+  what else it ended.
 
 ## 0.1.0 (2026-12-26)
 

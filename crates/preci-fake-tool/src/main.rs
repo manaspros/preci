@@ -414,13 +414,13 @@ fn main() {
             if let Some(how) = &o.child_away {
                 away(&mut cmd, how);
             }
-            #[allow(clippy::zombie_processes)]
             if o.child_clean {
                 cmd.env_remove("PRECI_TREE");
             }
             if o.child_headless {
                 cmd.arg("--headless");
             }
+            #[allow(clippy::zombie_processes)]
             let child = cmd
                 .args(["--child-sleep", &ms.to_string()])
                 .env_remove("PRECI_FAKE_ARGS")
