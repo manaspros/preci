@@ -14,21 +14,31 @@ const HANG: Duration = Duration::from_secs(120);
 /// pass by ending on its own.
 const GONE: Duration = Duration::from_secs(30);
 
-fn repo_with(away: &str, pids: &Path) -> FixtureRepo {
+fn quoted(p: &Path) -> String {
+    serde_json::to_string(&p.to_string_lossy().replace('\\', "/")).unwrap()
+}
+
+/// A repo with one check, of which `check` says the rest.
+fn repo_of(check: &str) -> FixtureRepo {
     let fx = fixture("empty");
-    let quoted = |p: &Path| serde_json::to_string(&p.to_string_lossy().replace('\\', "/")).unwrap();
-    let config = format!(
-        "version: 1\nchecks:\n  away:\n    run: [{}, --spawn-child-sleep-ms, \"600000\", --child-away, {away}, --pid-file, {}, --sleep-ms, \"120000\"]\n",
-        quoted(&fake_tool_path()),
-        quoted(pids),
+    fx.write(
+        ".preci.yml",
+        &format!("version: 1\nchecks:\n  away:\n    {check}\n"),
     );
-    fx.write(".preci.yml", &config);
     for args in [&["add", "-A"][..], &["commit", "-q", "-m", "checks"]] {
         let mut git = preci_testkit::sandboxed("git");
         let done = git.args(args).current_dir(fx.dir.path()).status();
         assert!(done.unwrap().success());
     }
     fx
+}
+
+fn repo_with(away: &str, pids: &Path) -> FixtureRepo {
+    repo_of(&format!(
+        "run: [{}, --spawn-child-sleep-ms, \"600000\", --child-away, {away}, --pid-file, {}, --sleep-ms, \"120000\"]",
+        quoted(&fake_tool_path()),
+        quoted(pids),
+    ))
 }
 
 fn pids(file: &Path) -> Vec<String> {
@@ -103,4 +113,93 @@ fn ctrl_c_ends_what_left_the_group() {
 #[test]
 fn preci_that_is_killed_leaves_nothing_behind() {
     ended_by("-KILL");
+}
+
+/// The same rules in the shell that stops the checks of a killed preci: a person's browser that a
+/// check opened lives on, one that a test drives does not.
+#[cfg(unix)]
+#[test]
+fn a_killed_preci_leaves_a_persons_browser() {
+    for driven in [false, true] {
+        let extra = tempfile::tempdir().unwrap();
+        let file = extra.path().join("pids");
+        let firefox = extra.path().join("firefox");
+        std::fs::copy(fake_tool_path(), &firefox).unwrap();
+        let headless = if driven { ", --child-headless" } else { "" };
+        let run = format!(
+            "[{}, --spawn-child-sleep-ms, \"600000\", --child-away, session, --pid-file, {}, --sleep-ms, \"120000\"{headless}]",
+            quoted(&firefox),
+            quoted(&file),
+        );
+        let fx = repo_of(&format!("run: {run}"));
+        killed(&fx, extra.path(), || !pids(&file).is_empty());
+        for pid in pids(&file) {
+            if driven {
+                wait_until(&format!("{pid} ends"), GONE, || !alive(&pid));
+            } else {
+                std::thread::sleep(Duration::from_secs(10));
+                assert!(alive(&pid), "{pid} was ended");
+                kill(&pid);
+            }
+        }
+    }
+}
+
+/// An app of our own, opened as `open` opens any: launchd is its parent.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_killed_preci_leaves_an_app_that_the_check_opened() {
+    let extra = tempfile::tempdir().unwrap();
+    let app = extra.path().join("Stand In.app");
+    let programs = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::copy(fake_tool_path(), programs.join("stand-in")).unwrap();
+    let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+        <key>CFBundleExecutable</key><string>stand-in</string>\
+        <key>CFBundleIdentifier</key><string>dev.preci.stand-in-2</string>\
+        <key>CFBundlePackageType</key><string>APPL</string></dict></plist>";
+    std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+    let open = format!(
+        "open -n -a '{}' --args --sleep-ms 120000; sleep 100",
+        app.display()
+    );
+    let fx = repo_of(&format!(
+        "shell: true\n    run: [{}]",
+        serde_json::to_string(&open).unwrap()
+    ));
+    let opened = || {
+        let found = Command::new("pgrep")
+            .args(["-f", "Contents/MacOS/stand-in --sleep-ms"])
+            .output()
+            .unwrap();
+        let found = String::from_utf8_lossy(&found.stdout);
+        found.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    killed(&fx, extra.path(), || !opened().is_empty());
+    std::thread::sleep(Duration::from_secs(10));
+    let all = opened();
+    assert!(!all.is_empty(), "the app was ended");
+    all.iter().for_each(|pid| kill(pid));
+}
+
+/// Start `preci run`, wait until the check runs, and kill preci.
+#[cfg(unix)]
+fn killed(fx: &FixtureRepo, extra: &Path, running: impl Fn() -> bool) {
+    let mut cmd = preci_testkit::preci_command();
+    cmd.arg("run")
+        .current_dir(fx.dir.path())
+        .env("PRECI_HOME", extra.join("home"))
+        .env("PRECI_HUMAN", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut preci = cmd.spawn().unwrap();
+    wait_until("the check runs", HANG, running);
+    preci.kill().unwrap();
+    preci.wait().unwrap();
+}
+
+#[cfg(unix)]
+fn kill(pid: &str) {
+    let _ = Command::new("kill").args(["-9", pid]).status();
 }
