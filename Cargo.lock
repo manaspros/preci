@@ -2667,6 +2667,7 @@ dependencies = [
  "globset",
  "hex",
  "indexmap 2.15.0",
+ "libc",
  "memory-stats",
  "num_cpus",
  "os_pipe",

@@ -30,12 +30,11 @@ use std::time::{Duration, Instant};
 /// of it those of the checks around this preci.
 pub(crate) const TREE: &str = "PRECI_TREE";
 
-/// How old the shared list may be for a measurement. macOS has to start a program for it, which
-/// takes over 10 ms of a processor: once a second was more than 2 % of one.
+/// How old the shared list may be for a measurement.
 const AGE: Duration = if cfg!(target_os = "linux") {
     Duration::from_millis(450)
 } else {
-    Duration::from_millis(1950)
+    Duration::from_millis(950)
 };
 /// A stop is over after so many looks in a row with nothing new: a program that hands on to a
 /// successor and ends can be between the two at one look.
@@ -85,7 +84,7 @@ pub(crate) struct Row {
     /// It may hold a person's work, see [`persons`].
     pub persons: bool,
     /// Memory in bytes, where the list of the system says it.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub rss: u64,
 }
 
@@ -229,27 +228,6 @@ fn of_stat(stat: &str) -> Option<Row> {
     })
 }
 
-/// A line of `ps -o pid=,ppid=,pgid=,rss=,lstart=,ucomm=`. `lstart` is five words.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
-fn row_of_ps(line: &str) -> Option<Row> {
-    let mut words = line.split_whitespace();
-    let mut number = || words.next()?.parse::<u64>().ok();
-    let (id, parent, group, kb) = (number()?, number()?, number()?, number()?);
-    let mut start = std::hash::DefaultHasher::new();
-    for _ in 0..5 {
-        std::hash::Hash::hash(words.next()?, &mut start);
-    }
-    Some(Row {
-        id: u32::try_from(id).ok()?,
-        parent: u32::try_from(parent).ok()?,
-        group: u32::try_from(group).ok()?,
-        start: start.finish(),
-        name: words.collect::<Vec<_>>().join(" "),
-        rss: kb * 1024,
-        ..Row::default()
-    })
-}
-
 /// What was read about one process, once.
 #[derive(Debug, Default)]
 struct Read {
@@ -382,13 +360,48 @@ fn ps(args: &[&str]) -> Option<String> {
     crate::machine::told_by(&mut cmd)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Asked of the system directly: to start `ps` for it costs over 10 ms of a processor each time.
+/// The processes of other users are not in the list, as preci can neither measure nor end them.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn stats() -> Option<Vec<Row>> {
-    let said = ps(&["-axo", "pid=,ppid=,pgid=,rss=,lstart=,ucomm="])?;
-    // Not the `ps` that preci itself runs for this list.
-    let ours = |r: &Row| r.parent == std::process::id() && r.name == "ps";
-    let all = said.lines().filter_map(row_of_ps);
-    Some(all.filter(|r| !ours(r)).collect())
+    use std::ffi::{CStr, c_int, c_void};
+    let one = size_of::<libc::pid_t>();
+    // SAFETY: with no buffer, only the number of processes is returned.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Room for those that start meanwhile.
+    let mut ids: Vec<libc::pid_t> = vec![0; usize::try_from(count).ok()? + 128];
+    let room = c_int::try_from(ids.len() * one).ok()?;
+    // SAFETY: the buffer is as long as said, and the number of ids written is returned.
+    let count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast::<c_void>(), room) };
+    ids.truncate(usize::try_from(count).ok().filter(|n| *n > 0)?);
+    let size = c_int::try_from(size_of::<libc::proc_taskallinfo>()).ok()?;
+    let row = |id: libc::pid_t| {
+        // SAFETY: a struct of numbers and arrays of bytes, for which zeros are a value.
+        let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
+        let to = std::ptr::from_mut(&mut info).cast::<c_void>();
+        // SAFETY: `to` points to `size` bytes that may be written.
+        let got = unsafe { libc::proc_pidinfo(id, libc::PROC_PIDTASKALLINFO, 0, to, size) };
+        // Less: it is gone, or another user's.
+        (got == size).then_some(())?;
+        let bsd = &info.pbsd;
+        let name: Vec<u8> = bsd.pbi_name.iter().map(|c| c.to_ne_bytes()[0]).collect();
+        let short: Vec<u8> = bsd.pbi_comm.iter().map(|c| c.to_ne_bytes()[0]).collect();
+        let text = |bytes: &[u8]| {
+            let name = CStr::from_bytes_until_nul(bytes).ok()?;
+            Some(name.to_string_lossy().into_owned()).filter(|n| !n.is_empty())
+        };
+        Some(Row {
+            id: u32::try_from(id).ok()?,
+            parent: bsd.pbi_ppid,
+            group: bsd.pbi_pgid,
+            start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec,
+            name: text(&name).or_else(|| text(&short)).unwrap_or_default(),
+            rss: info.ptinfo.pti_resident_size,
+            ..Row::default()
+        })
+    };
+    Some(ids.into_iter().filter_map(row).collect())
 }
 
 /// Number and the rest of each line.
@@ -814,20 +827,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_what_linux_and_macos_say() {
+    fn reads_what_linux_says() {
         let stat = of_stat("7 (a) b (c) S 3 5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 42 0").unwrap();
         assert_eq!(
             (stat.id, stat.parent, stat.group, stat.start),
             (7, 3, 5, 42)
         );
         assert_eq!(stat.name, "a) b (c");
-        let one = row_of_ps(" 9 1 9 4 Sat Dec 26 13:00:00 2026 Google Chrome").unwrap();
-        assert_eq!(
-            (one.id, one.rss, one.name.as_str()),
-            (9, 4096, "Google Chrome")
-        );
-        let later = row_of_ps(" 9 1 9 4 Sat Dec 26 13:00:01 2026 Google Chrome").unwrap();
-        assert_ne!(one.start, later.start);
     }
 
     #[test]
