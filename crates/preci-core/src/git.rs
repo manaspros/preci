@@ -1,7 +1,7 @@
 //! Git access by shelling out to `git`. No git library, so behavior matches what the user's
 //! own `git` does (config, hooks-free plumbing, worktrees).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1464,16 +1464,26 @@ impl Repo {
         Ok(Some(hex::encode(Sha256::digest(std::fs::read(&full)?))))
     }
 
-    /// The id of the bytes of the file at `path`, without what git would change in them on `git add`.
-    /// `Ok(None)` when it is no regular file.
-    pub fn blob_id(&self, path: &str) -> Result<Option<String>> {
-        let full = self.root.join(path);
-        if !std::fs::symlink_metadata(&full).is_ok_and(|about| about.is_file()) {
-            return Ok(None);
+    /// The ids of the bytes of these files, in the same order, without what git would change in them on
+    /// `git add`. One question to git for all of them, however many there are.
+    pub fn blob_ids(&self, paths: &[&str]) -> Result<Vec<String>> {
+        // git reads one path per line, and one that starts with a quote in another way.
+        let (lines, odd): (Vec<&str>, Vec<&str>) =
+            paths.iter().partition(|path| !path.contains(['\n', '"']));
+        let mut ids: HashMap<&str, String> = HashMap::new();
+        if !lines.is_empty() {
+            let args = ["hash-object", "--no-filters", "--stdin-paths"];
+            let input = lines.join("\n") + "\n";
+            let said = again_git(|| worked(&args, run_with(self.command(), &args, &input)?))?;
+            ids.extend(lines.into_iter().zip(said.lines().map(str::to_string)));
         }
-        let full = full.to_string_lossy();
-        let id = self.git_ok(&["hash-object", "--no-filters", "--", &full])?;
-        Ok(Some(id.trim_end().to_string()))
+        for path in odd {
+            let id = self.git_ok(&["hash-object", "--no-filters", "--", path])?;
+            ids.insert(path, id.trim_end().to_string());
+        }
+        // Without one for each path the answer is not about these files.
+        let found = paths.iter().map(|path| ids.get(path).cloned());
+        Ok(found.map(Option::unwrap_or_default).collect())
     }
 
     /// The commit that the next commit pins each submodule to, by path.
