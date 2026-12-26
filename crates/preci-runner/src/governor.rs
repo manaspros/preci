@@ -184,6 +184,7 @@ impl Turn {
             since: 0,
             running: false,
             need,
+            measured: known.is_some(),
             most_workers: match &self.retry {
                 Some(retry) => retry.workers,
                 None => remembered.unwrap_or(usize::MAX),
@@ -507,6 +508,54 @@ mod tests {
         };
         let turn = Turn::join(&by, "t", &def, dir.path(), None, get);
         assert!(turn.guess.per_worker > 0, "{}", turn.guess.per_worker);
+    }
+
+    /// 2 GB and 2 cores: the guess for cargo says that two workers don't fit. It gets two all the
+    /// same. When that ends for lack of memory, the second try has one, and what it showed decides
+    /// from then on.
+    #[tokio::test]
+    async fn a_guess_keeps_two_workers_until_a_run_shows_better() {
+        let dir = tempfile::tempdir().unwrap();
+        let mb = 1 << 20;
+        let machine = Machine {
+            total: 2048 * mb,
+            available: 2048 * mb,
+            room: 2048 * mb,
+            cores: 2,
+            own_limit: false,
+        };
+        let by = Governed {
+            governor: Governor::on(Some(machine), Some(dir.path().to_path_buf())),
+            run: "r_1".into(),
+            place: "here".into(),
+            scope: "repo".into(),
+        };
+        let def =
+            preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [cargo, test]\n")
+                .unwrap()
+                .checks["x"]
+                .clone();
+        let get = |_: &str| None;
+        let mut first = Turn::join(&by, "t", &def, dir.path(), None, get);
+        let share = first
+            .wait(&def, dir.path(), get, |_| {})
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(share.workers, 2);
+        // It ran out of memory: again, alone.
+        assert!(first.again(share.workers, false));
+        let then = first
+            .wait(&def, dir.path(), get, |_| {})
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(then.workers, 1);
+        first.learn(true, 900 * mb, 1, then.workers);
+        first.leave();
+        let mut next = Turn::join(&by, "t", &def, dir.path(), None, get);
+        let share = next.wait(&def, dir.path(), get, |_| {}).await.ok().unwrap();
+        assert_eq!(share.workers, 1, "history decides");
     }
 
     /// Inside a check of another preci, which said that it gave this one `outer` workers.
