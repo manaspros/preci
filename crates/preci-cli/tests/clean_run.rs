@@ -1353,3 +1353,28 @@ fn git_settings_that_name_the_working_copy_reach_setup_whole() {
         says(&mut cmd, 0);
     }
 }
+
+/// Each run has another `setup`, and so a copy of its own.
+#[test]
+fn red_runs_do_not_pile_up_copies() {
+    let fx = repo("checks: {}\n");
+    let mut copies = Vec::new();
+    for n in 0..5 {
+        let run = tool("--exit, \"1\"");
+        fx.write(
+            ".preci.yml",
+            &format!(
+                "version: 1\nsetup: [[node, -e, \"{n}\"]]\nchecks:\n  test: {{ run: {run} }}\n"
+            ),
+        );
+        commit(&fx);
+        says(&mut preci(&fx, &["run", "--clean", "--approved"]), 1);
+        let list = sandboxed("git")
+            .current_dir(fx.dir.path())
+            .args(["worktree", "list"])
+            .output()
+            .unwrap();
+        copies.push(text(&list).lines().count() - 1);
+    }
+    assert_eq!(copies, [1, 2, 2, 2, 2]);
+}

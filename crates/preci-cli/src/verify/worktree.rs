@@ -733,9 +733,13 @@ impl<'a> Worktree<'a> {
         let _ = std::fs::write(ready_file(&self.home, &self.key), ready);
     }
 
-    /// Keep this worktree for later runs, and drop the oldest ones.
+    /// Keep this worktree for later runs.
     pub fn keep(&self) {
         self.write(&self.ready);
+    }
+
+    /// Drop the oldest of the other worktrees.
+    pub fn drop_old(&self) {
         let mut others: Vec<(std::time::SystemTime, String)> = keys(&self.home)
             .into_iter()
             .filter(|k| *k != self.key)

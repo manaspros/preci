@@ -376,6 +376,7 @@ pub(crate) async fn run_clean(
     if nothing_failed(&outcome.report) {
         tree.keep();
     }
+    tree.drop_old();
     Ok(outcome)
 }
 
@@ -572,6 +573,7 @@ async fn run_on_copy(
         if nothing_failed(&outcome.report) {
             tree.keep();
         }
+        tree.drop_old();
         predicate.tree = worktree::tree_of(worktree::git(&tree.dir), commit)?;
         let result = result_of(&outcome.report, &checks, &may_skip);
         (outcome, result)
