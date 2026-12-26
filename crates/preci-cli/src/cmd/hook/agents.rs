@@ -618,7 +618,7 @@ fn saved(
         exit_code: report.exit_code(),
         warned: super::worth_a_word(&report),
         unchecked: report.lets_push_through(),
-        digest: crate::output::render(&report, out, &notes, false),
+        digest: super::digest_for_push(&report, out, &notes),
     };
     Some((report, summary))
 }

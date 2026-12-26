@@ -894,7 +894,7 @@ impl CliBackend {
                     exit_code: o.exit_code,
                     unchecked: o.report.lets_push_through(),
                     warned: worth_a_word(&o.report),
-                    digest: render(&o.report, out, &o.notes, false),
+                    digest: digest_for_push(&o.report, out, &o.notes),
                 };
                 // Without a word to say, a green run stays silent.
                 if summary.warned || summary.exit_code != 0 {
@@ -1037,6 +1037,22 @@ impl CliBackend {
             StopStatus::NeedsRun(config.mode)
         })
     }
+}
+
+/// The result of a push. A green one with nothing but tests that were not compared gets one line.
+fn digest_for_push(report: &RunReport, out: OutputMode, notes: &[String]) -> String {
+    if out == OutputMode::Human
+        && report.exit_code() == 0
+        && let Some(why) = &report.tests_not_compared
+        && report.checks_notes == std::slice::from_ref(why)
+    {
+        let mut rest = report.clone();
+        rest.checks_notes.clear();
+        if !worth_a_word(&rest) {
+            return format!("preci: the checks passed, but {why}\n");
+        }
+    }
+    render(report, out, notes, false)
 }
 
 /// Whether a green run still has to be shown: a guard finding, shared checks that did not run or

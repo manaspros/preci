@@ -915,6 +915,9 @@ fn a_push_says_that_tests_were_not_compared_only_with_a_strict_guard() {
         assert_eq!(code, Some(0), "{said}");
         let told = said.matches("the number of tests was not compared").count();
         assert_eq!(told, usize::from(guard == "block"), "{guard}: {said}");
+        assert!(!said.contains("Next step"), "{said}");
+        let lines = said.lines().filter(|l| l.contains("check")).count();
+        assert_eq!(lines, told, "one line: {said}");
     }
 }
 
