@@ -26,7 +26,8 @@
 - Fixed: on Windows a check or `setup` that names its program by a path, such as `.venv/Scripts/python.exe`, starts the one
   in the folder that it runs in. Until now it was looked for from the folder that preci was started in.
 - Fixed: when its output could not be written, such as to a full disk, preci ended without a word, and with exit code 0 when
-  the checks had passed. Now it says so and exits with 1.
+  the checks had passed. Now it says so and exits with 1. A hook that could not write that it holds a push let the push
+  through in Copilot, Cursor and Grok Build. Now it holds it.
 - Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed
   to open it, and gave a command that could not help.
 - A check that is long or short of memory here, and that a workflow of this repo runs too, gets one line that offers

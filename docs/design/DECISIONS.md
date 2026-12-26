@@ -1587,5 +1587,7 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 
 - Date: 2026-12-26
 - Problem: `preci run` ignored an error while writing to stdout. On a full disk it said nothing and exited with 0.
-- Decision: preci says so on stderr, and exits with 1 when the checks had passed. A pipe that the reader closed is no error, because `preci run | head -1` is a normal use. The answers of the hooks follow the same rule.
+- Decision: preci says so on stderr, and exits with 1 when the checks had passed. A pipe that the reader closed is no error, because `preci run | head -1` is a normal use.
+- Decision for the hooks: a no that can't be written ends with exit code 2 and the reason on stderr, so that no push gets through that preci would have held. By their docs that is a no before a command in Claude Code, Codex, Copilot, Cursor and the agents like Claude Code. Any other answer ends with 1: the command goes ahead, and the message is on stderr. For a hook a closed pipe is an error too. Git holds a push at any code but 0, so its hook keeps 1.
+- Limit: the message that Cursor gets at the end of a turn is no refusal, and its docs name no exit code for it. When it can't be written, the hook ends with 1.
 - Limit: when a program ends preci from outside, or Windows can't start it, nothing of preci runs that could say so. Only the exit code tells, such as 143 for `timeout` in Git Bash. The tests print that code, in hex too, and each failure is also in `target/failed-tests`.

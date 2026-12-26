@@ -636,7 +636,8 @@ Other commands exit 0 when they worked and 1 when they did not. `preci ci` also 
 
 The hooks preci installs have their own codes. The Claude Code and Codex hooks exit 2 to block
 the agent. The git `pre-push` hook exits 1 to block the push. They do the same when preci itself breaks
-before a push. At the end of a turn an error blocks nothing.
+before a push. At the end of a turn an error blocks nothing. A hook that cannot write its answer exits 2 when
+the answer was a no, and 1 otherwise.
 
 ## Environment variables
 

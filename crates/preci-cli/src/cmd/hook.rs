@@ -299,8 +299,24 @@ fn append_capped(path: &Path, line: &str, cap: u64) {
 }
 
 fn emit(r: &HookResponse) -> i32 {
-    let next = "Run `preci run` before you push.";
-    crate::output::say(&r.stdout, &r.stderr, r.exit_code, next)
+    use crate::output::{tell, write};
+    let written = write(&r.stdout);
+    tell(&r.stderr);
+    let Err(e) = written else {
+        return r.exit_code;
+    };
+    // Exit code 2 is a no for every agent that reads one on stdout, with stderr as the reason.
+    let no = r.refusal();
+    if let Some(reason) = &no {
+        tell(&format!("{}\n", reason.trim_end()));
+    }
+    tell(&format!(
+        "preci: could not write its answer: {e}. Run `preci digest` to see the last run.\n"
+    ));
+    match no {
+        Some(_) => 2,
+        None => r.exit_code.max(1),
+    }
 }
 
 /// Hook input is one small JSON document; cap what is read so a bad caller cannot stall us.
