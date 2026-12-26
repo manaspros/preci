@@ -206,7 +206,9 @@ fn opened_app(program: &str, command: &str) -> bool {
 /// [`in_app`] for text of a command line, where the path may be a later argument's: a bundle with a
 /// second path or a flag before it is not taken. So a name with ` -` or ` /` is not recognised here.
 fn in_command(text: &str) -> bool {
-    let before = text.split_once(".app/Contents/").map_or("", |(before, _)| before);
+    let before = text
+        .split_once(".app/Contents/")
+        .map_or("", |(before, _)| before);
     !before.contains(" /") && !before.contains(" -") && in_app(text)
 }
 

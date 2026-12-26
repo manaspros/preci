@@ -296,7 +296,7 @@ async fn a_stop_leaves_an_app_that_the_check_opened() {
     std::thread::sleep(Duration::from_secs(1));
     let found = Command::new("pgrep")
         // The number is this test's own: the other app tests run beside it.
-            .args(["-f", "Contents/MacOS/stand-in --sleep-ms 120000"])
+        .args(["-f", "Contents/MacOS/stand-in --sleep-ms 120000"])
         .output()
         .unwrap();
     let found = String::from_utf8_lossy(&found.stdout);
