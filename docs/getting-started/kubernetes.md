@@ -10,8 +10,8 @@ No image and no chart are published. Build the image from the repo root and push
 your cluster can pull from:
 
 ```sh
-docker build -f deploy/Dockerfile -t registry.example.com/preci-server:0.1.0 .
-docker push registry.example.com/preci-server:0.1.0
+docker build -f deploy/Dockerfile -t registry.example.com/preci-server:0.1.1 .
+docker push registry.example.com/preci-server:0.1.1
 ```
 
 Then install. `publicUrl` is the address people and GitHub use:
