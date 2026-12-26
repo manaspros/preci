@@ -218,7 +218,8 @@ pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<Ru
         Admission::All => resolved,
         Admission::Earlier(earlier) => *earlier,
         Admission::Nothing(all) => {
-            let mut message = all.message();
+            let may = crate::agent_yes::may(repo, &resolved);
+            let mut message = all.message_for(may);
             for line in &resolved.addresses {
                 message.push('\n');
                 message.push_str(line);

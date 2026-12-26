@@ -2,7 +2,9 @@
 //! `preci approve policy`: a person accepts the commands of the org policy or of a changed base
 //! `.preci.yml` (see [`crate::trust`]).
 //!
-//! Only a person can do this, in one of two ways. Inside Claude Code the MCP tool `preci_approve` asks
+//! Only a person can do this, unless a person allowed agents to approve check commands on this
+//! computer (`preci approve agents on`, see [`super::agent_approve`]). Without that there are two
+//! ways. Inside Claude Code the MCP tool `preci_approve` asks
 //! them ([`super::in_harness`]). This command asks at a terminal: preci checks that both stdin and
 //! stdout are terminals, then talks to the controlling terminal directly (`/dev/tty` on Unix, `CONOUT$` and
 //! `CONIN$` on Windows): the random five-word code is written there and the answer is read from
@@ -45,7 +47,21 @@ use crate::given::Via;
 pub struct ApproveArgs {
     /// The run to approve, such as `r_1a2b3c4d`, or `r_1a2b3c4d:skip-marker-added` for one rule.
     /// `policy` approves the commands that came with shared checks, the org policy or a `git pull`.
+    /// `agents` lets agents approve check commands, and `undo` takes back what an agent approved.
+    #[arg(value_name = "WHAT")]
     pub run: String,
+    /// After `agents`: `on` or `off`. After `undo`: the id of one approval, or nothing for all that
+    /// agents gave in this repo.
+    pub value: Option<String>,
+    /// For an agent, after `policy`: the code that stands below the commands.
+    #[arg(long)]
+    pub code: Option<String>,
+    /// For an agent, after `policy`: why, in one line. The user reads it.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// With `agents`: in all repos on this computer, not only in this one.
+    #[arg(long)]
+    pub all_repos: bool,
 }
 
 /// Words the code is drawn from. 64 of them, [`CODE_WORDS`] per code: easy to read aloud and to type.
@@ -60,9 +76,27 @@ const WORDS: [&str; 64] = [
     "winter", "yarrow", "zephyr", "ripple", "ginger", "marble",
 ];
 
+const AGENTS: &str = "agents";
+const UNDO: &str = "undo";
+
 pub fn approve(args: ApproveArgs) -> i32 {
-    if args.run == POLICY {
-        return approve_policy();
+    let by_agent = args.code.is_some() || args.reason.is_some();
+    let takes_value = matches!(args.run.as_str(), AGENTS | UNDO);
+    if (args.all_repos && args.run != AGENTS) || (args.value.is_some() && !takes_value) {
+        return fail(
+            "that does not go with what you named, so nothing was done. --all-repos goes with `preci approve agents on`, and a second word with `preci approve agents` or `preci approve undo`",
+        );
+    }
+    if by_agent && args.run != POLICY {
+        return fail(
+            "an agent can approve check commands only, with `preci approve policy`. Guard findings stay with a person, and so does everything else. Nothing was approved.",
+        );
+    }
+    match args.run.as_str() {
+        AGENTS => return super::agent_approve::switch(args.value.as_deref(), args.all_repos),
+        UNDO => return super::agent_approve::undo(args.value.as_deref()),
+        POLICY => return policy(args.code.as_deref(), args.reason.as_deref()),
+        _ => {}
     }
     // Look for the run first, so each mistake gets its own message.
     if let Err(message) = split_spec(&args.run) {
@@ -80,6 +114,27 @@ pub fn approve(args: ApproveArgs) -> i32 {
         Ok(question) => agree(&repo, question, &args.run),
         Err(message) => fail(message),
     }
+}
+
+/// `preci approve policy`: of a person at a terminal, or of an agent where a person allowed that.
+fn policy(code: Option<&str>, reason: Option<&str>) -> i32 {
+    let repo = super::open_repo().ok().flatten();
+    let allowed = repo.filter(crate::agent_yes::is_on);
+    let named = code.is_some() || reason.is_some();
+    match allowed {
+        Some(repo) if named || agent_started_this() || !at_a_terminal() => {
+            super::agent_approve::policy(&repo, code, reason)
+        }
+        None if named => fail(
+            "agents may not approve here, so nothing was approved. A person can turn that on with `preci approve agents on`",
+        ),
+        _ => approve_policy(),
+    }
+}
+
+/// Whether a person could type a code. Debug builds let the test hook stand in for that.
+fn at_a_terminal() -> bool {
+    test_code().is_some() || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
 }
 
 /// Approve what waits in this repo.
@@ -117,7 +172,7 @@ fn approve_policy() -> i32 {
     }
 }
 
-fn repo_here() -> Result<Repo, i32> {
+pub(super) fn repo_here() -> Result<Repo, i32> {
     match super::open_repo() {
         Ok(Some(repo)) => Ok(repo),
         Ok(None) => Err(fail(super::NOT_A_REPO.trim_start_matches("preci: "))),
@@ -187,7 +242,7 @@ impl std::fmt::Display for Asks<'_> {
 }
 
 impl<'a> Asks<'a> {
-    fn approve(spec: &'a str) -> Self {
+    pub(super) fn approve(spec: &'a str) -> Self {
         Asks {
             command: APPROVE,
             spec,
@@ -196,7 +251,8 @@ impl<'a> Asks<'a> {
 
     /// How an agent gets the person asked without sending them to a terminal.
     fn for_agents(&self) -> String {
-        if self.command != APPROVE {
+        // Only a person turns the switch, so there is nothing to ask them through the agent.
+        if self.command != APPROVE || self.spec.starts_with(AGENTS) {
             return " An agent can't give it: ask the user to run it.".into();
         }
         let what = match self.spec {

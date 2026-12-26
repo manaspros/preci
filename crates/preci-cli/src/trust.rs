@@ -20,6 +20,10 @@
 //! content. An entry whose content does not match its hash counts for nothing. The file is not
 //! tamper-proof: whoever can write it can also recompute a hash. What it keeps out is an agent
 //! that goes through preci, because approving needs a person (see [`crate::cmd::approve`]).
+//!
+//! A person can let agents approve commands too (see [`crate::agent_yes`]). What an agent approved
+//! is in a file of its own and counts beside these sets. It never counts where an org has a say, and
+//! never for a command that is not named in [`agent_may`] and that no person approved.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -435,6 +439,10 @@ pub struct PendingSet {
     pub(crate) known: Vec<bool>,
     /// What the newest approval had and nothing asked now is.
     pub(crate) gone: Vec<Command>,
+    /// Those of `commands` and of `gone` that only an agent approved.
+    pub(crate) agents_only: Vec<Command>,
+    /// A person said no to one of them, so no agent's yes counts.
+    pub(crate) said_no: bool,
 }
 
 impl PendingSet {
@@ -467,8 +475,18 @@ impl Pending {
         from.join(", and from ")
     }
 
+    /// Whether a person said no to one of them when preci asked.
+    pub(crate) fn said_no(&self) -> bool {
+        self.sets.iter().any(|set| set.said_no)
+    }
+
     /// Why nothing ran, for a person or an agent. Ends with the command to run.
     pub fn message(&self) -> String {
+        self.message_for(false)
+    }
+
+    /// [`Pending::message`] where `agents_may` approve the commands themselves.
+    pub fn message_for(&self, agents_may: bool) -> String {
         // Agents have a budget of 1600 characters for all of it. New commands come first.
         const ROOM: usize = 1000;
         let mut text = "nothing ran, because a person has not approved these commands on this computer yet. They come from ".to_string();
@@ -494,9 +512,17 @@ impl Pending {
                 text.push_str(&format!("  … and {} more\n", total - shown));
             }
         }
-        text.push_str(
-            "An agent can't approve them, a person has to say yes. In Claude Code, call the MCP tool preci_waiting: they are asked there. Everywhere else, they run this in a terminal: preci approve policy",
-        );
+        text.push_str(match (self.said_no(), agents_may) {
+            (true, _) => {
+                "A person said no to one of them when preci asked, so no agent can approve them, and what an agent approved of them does not count. In Claude Code, call the MCP tool preci_waiting: they are asked there. Everywhere else, they run this in a terminal: preci approve policy"
+            }
+            (false, false) => {
+                "An agent can't approve them, a person has to say yes. A person can change that with `preci approve agents on`. In Claude Code, call the MCP tool preci_waiting: they are asked there. Everywhere else, they run this in a terminal: preci approve policy"
+            }
+            (false, true) => {
+                "A person lets agents approve check commands here. Call the MCP tool preci_approve_commands, or see all of them and how to approve with: preci approve policy"
+            }
+        });
         text
     }
 }
@@ -545,7 +571,7 @@ fn trust_file() -> Result<PathBuf> {
 }
 
 /// A repo is its `.git` folder, which all its worktrees share.
-fn repo_key(repo: &Repo) -> String {
+pub(crate) fn repo_key(repo: &Repo) -> String {
     let dir: &Path = &repo.common_dir;
     let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     real.to_string_lossy().into_owned()
@@ -562,6 +588,8 @@ fn key_of(repo: &Repo, shared: Option<&RepoName>) -> String {
 
 enum Standing {
     Approved,
+    /// Only what an agent approved makes it so.
+    ApprovedByAgent,
     /// Nothing was ever recorded for this repo, and the checkout has all of them.
     FirstSight,
     /// The commands to record as the baseline, if this is the first time, so that what waits now
@@ -596,7 +624,117 @@ pub(crate) fn given(repo: &Repo, shared: Option<&RepoName>) -> Vec<(String, usiz
         .collect()
 }
 
-fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
+/// Whether an agent may approve `command`, where a person lets agents approve. Every field is named
+/// here, so that a new one does not compile until somebody has decided about it. An eval spends
+/// money, a build host is another computer, and a name of `pass_env` hands out a variable of the
+/// person.
+fn agent_may(command: &Command) -> bool {
+    let Command {
+        run: _,
+        shell: _,
+        cwd: _,
+        env: _,
+        fix: _,
+        report: _,
+        eval,
+        host,
+        host_needs,
+        passes,
+    } = command;
+    eval.is_none() && !host && host_needs.is_none() && passes.is_none()
+}
+
+/// Whether one set that a person approved has all of `asked` that no agent may approve.
+fn person_saw_the_rest(person: &[Vec<Command>], asked: &[&Command]) -> bool {
+    let theirs: Vec<&Command> = asked.iter().copied().filter(|c| !agent_may(c)).collect();
+    theirs.is_empty()
+        || person
+            .iter()
+            .any(|set| matched(set, &theirs).iter().all(|m| *m))
+}
+
+/// The sets that a person approved for what comes from `shared`, a first baseline among them.
+fn person_sets(repo: &Repo, shared: Option<&RepoName>) -> Vec<Vec<Command>> {
+    let file = trust_file().ok().map(|path| read_json::<TrustFile>(&path));
+    let file = match file {
+        Some(Saved::Found(file)) => file,
+        _ => TrustFile::default(),
+    };
+    let sets = file.repos.get(&key_of(repo, shared));
+    valid(sets).into_iter().map(|e| e.commands).collect()
+}
+
+/// Whether a no to `refused` is also one to `asked`: the same words in the same folder. An added
+/// `--`, variable or report makes no other command of it. This is narrower than what marks a
+/// command as changed in the question, by which `cargo test` would be `cargo clippy` too.
+fn a_no_binds(refused: &Command, asked: &Command) -> bool {
+    let words = |c: &Command| -> Vec<String> {
+        let all = c.run.iter().flat_map(|w| w.split_whitespace());
+        all.filter(|w| *w != "--").map(String::from).collect()
+    };
+    // By the text, as `web/`, `./web` and `Web` for `web`: the folder need not exist here.
+    let folder = |c: &Command| -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for part in c.cwd.as_deref().unwrap_or_default().split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." if parts.last().is_some_and(|last| last != "..") => {
+                    parts.pop();
+                }
+                _ => parts.push(part.to_lowercase()),
+            }
+        }
+        parts
+    };
+    refused == asked || (words(refused) == words(asked) && folder(refused) == folder(asked))
+}
+
+/// Whether one of `asked` from `shared` is bound by a no to `refused`. What a person approved is
+/// not.
+pub(crate) fn said_no(
+    repo: &Repo,
+    shared: Option<&RepoName>,
+    refused: &[Command],
+    asked: &[&Command],
+) -> bool {
+    let bound: Vec<&Command> = asked
+        .iter()
+        .copied()
+        .filter(|c| refused.iter().any(|no| a_no_binds(no, c)))
+        .collect();
+    if bound.is_empty() {
+        return false;
+    }
+    let person = person_sets(repo, shared);
+    let approved = |c: &&Command| person.iter().any(|set| matched(set, &[*c])[0]);
+    !bound.iter().all(approved)
+}
+
+/// Why only a person may approve `set`, or `None` when an agent may too, where a person allowed it.
+pub(crate) fn person_only(repo: &Repo, r: &Resolved, set: &PendingSet) -> Option<&'static str> {
+    if crate::resolve::org_may_have_a_say(repo, r) {
+        return Some("an org has a say in this repo, or may have");
+    }
+    let PendingSet {
+        commands,
+        from: _,
+        shared,
+        known: _,
+        gone: _,
+        agents_only: _,
+        said_no,
+    } = set;
+    if *said_no {
+        return Some("the person said no to one of them when preci asked");
+    }
+    let person = person_sets(repo, shared.as_ref());
+    let asked: Vec<&Command> = commands.iter().collect();
+    (!person_saw_the_rest(&person, &asked)).then_some(
+        "an eval, which spends money, a command for a build host or a name in `pass_env` is new among them",
+    )
+}
+
+fn standing(repo: &Repo, source: &Source, r: &Resolved) -> Result<Standing> {
     let commands = &source.commands;
     // Nothing to ask about, as with shared checks that only switch one off.
     if commands.is_empty() {
@@ -628,8 +766,13 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         return Ok(Standing::FirstSight);
     }
     let valid = valid(entries);
-    let newest = valid.iter().max_by_key(|e| e.at.clone());
-    let newest = newest.map_or_else(Vec::new, |e| e.commands.clone());
+    let agents = crate::agent_yes::sets(repo, source.shared.as_ref());
+    let by_person = valid.iter().map(|e| (&e.at, &e.commands));
+    let by_agent = agents.iter().map(|(at, commands)| (at, commands));
+    let newest = by_person
+        .chain(by_agent)
+        .max_by_key(|(at, _)| (*at).clone());
+    let newest = newest.map_or_else(Vec::new, |(_, commands)| commands.clone());
     let valid: Vec<Vec<Command>> = valid.into_iter().map(|e| e.commands).collect();
     // One set has to have them all: a person saw those together.
     let asked: Vec<&Command> = commands.iter().collect();
@@ -648,23 +791,41 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         let one = |own: &bool| *own || found.next() == Some(true);
         own_has.iter().map(one).collect()
     };
-    if valid.iter().any(|set| with(set).iter().all(|m| *m)) {
+    let has_all = |set: &Vec<Command>| with(set).iter().all(|m| *m);
+    if valid.iter().any(has_all) {
         return Ok(Standing::Approved);
+    }
+    let agents: Vec<Vec<Command>> = agents.into_iter().map(|(_, commands)| commands).collect();
+    // A no of a person beats what an agent approved, also what it approved before or meanwhile.
+    let refused = crate::agent_yes::refused(repo);
+    let said_no = said_no(repo, source.shared.as_ref(), &refused, &rest);
+    if !said_no
+        && agents.iter().any(has_all)
+        && person_saw_the_rest(&valid, &rest)
+        && !crate::resolve::org_may_have_a_say(repo, r)
+    {
+        return Ok(Standing::ApprovedByAgent);
     }
     // For the mark on new ones only. The same command from two approvals counts once.
     let mut seen: Vec<Command> = Vec::new();
-    for set in &valid {
+    for set in valid.iter().chain(&agents) {
         add_missing(&mut seen, set);
     }
     let known = with(&seen);
     let still = |old: &Command| asked.iter().any(|new| old.covers(new));
-    let gone = newest.into_iter().filter(|old| !still(old)).collect();
+    let gone: Vec<Command> = newest.into_iter().filter(|old| !still(old)).collect();
+    let in_any = |sets: &[Vec<Command>], c: &Command| sets.iter().any(|set| matched(set, &[c])[0]);
+    let by_an_agent_only = |c: &&Command| in_any(&agents, c) && !in_any(&valid, c);
+    let agents_only = commands.iter().chain(&gone).filter(by_an_agent_only);
+    let agents_only = agents_only.cloned().collect();
     let set = PendingSet {
         commands: commands.clone(),
         from: source.from.clone(),
         shared: source.shared.clone(),
         known,
         gone,
+        agents_only,
+        said_no,
     };
     Ok(Standing::Pending(set, first.then(|| own.to_vec())))
 }
@@ -681,8 +842,9 @@ pub fn gate(repo: &Repo, r: &Resolved) -> Result<Option<Pending>> {
 
 fn look(repo: &Repo, r: &Resolved, about_to_run: bool, note: bool) -> Result<Option<Pending>> {
     let mut waiting = Pending::default();
+    let mut by_agent = false;
     for source in &r.sources {
-        match standing(repo, source)? {
+        match standing(repo, source, r)? {
             Standing::Pending(set, baseline) => {
                 waiting.sets.push(set);
                 if let Some(own) = baseline.filter(|_| about_to_run) {
@@ -702,12 +864,19 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool, note: bool) -> Result<Opt
                     None,
                 );
             }
+            Standing::ApprovedByAgent => by_agent = true,
             Standing::Approved | Standing::FirstSight => {}
         }
     }
     if waiting.sets.is_empty() && note && r.org.is_none() {
         // Without a place to write, the set stays the one from before.
-        let _ = note_approved(repo, r);
+        // For a test: an `undo` that comes while a run is on its way.
+        if cfg!(debug_assertions) && std::env::var_os("PRECI_TEST_UNDO_BEFORE_NOTE").is_some() {
+            let _ = crate::agent_yes::take_back(repo, None);
+        }
+        // What only an agent approved must not become a set of this file. By what was read above:
+        // the agent's yes may be gone by now.
+        let _ = note_approved(repo, r, !by_agent);
     }
     Ok((!waiting.sets.is_empty()).then_some(waiting))
 }
@@ -715,7 +884,7 @@ fn look(repo: &Repo, r: &Resolved, about_to_run: bool, note: bool) -> Result<Opt
 /// Nothing waits. So what the default branch has now counts, and is the set that stands in for
 /// later changes, which needs no yes; a set only moves forward. The seven days of the next change
 /// that waits start over.
-fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
+fn note_approved(repo: &Repo, r: &Resolved, a_persons: bool) -> Result<()> {
     let path = trust_file()?;
     let key = repo_key(repo);
     // A file that isn't the one of the newest commit says nothing about that commit.
@@ -744,7 +913,8 @@ fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
         return Ok(());
     };
     file.waiting_since.remove(&key);
-    if !noted(&file)
+    if a_persons
+        && !noted(&file)
         && let Some((source, commit)) = &note
         // With a mistake in its file, the checks here are another one's, not that commit's.
         && crate::resolve::reads_whole(repo, commit)
@@ -770,7 +940,7 @@ fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
     )?)
 }
 
-fn now_text() -> String {
+pub(crate) fn now_text() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
@@ -880,7 +1050,7 @@ fn earlier(
     if pending(repo, &earlier)?.is_some() {
         return Ok(None);
     }
-    earlier.held_back(repo, &r.config);
+    earlier.held_back(repo, &r.config, waiting.said_no());
     // What the newer file says about addresses is still true.
     for line in &r.addresses {
         if !earlier.addresses.contains(line) {
@@ -1134,6 +1304,24 @@ mod tests {
     }
 
     #[test]
+    fn a_no_binds_the_same_folder_however_it_is_written() {
+        let at = |cwd: Option<&str>| {
+            let mut command = commands("checks: { a: { run: [x, y] } }").remove(0);
+            command.cwd = cwd.map(String::from);
+            command
+        };
+        for same in [Some("."), Some("./"), Some(""), Some("web/..")] {
+            assert!(a_no_binds(&at(None), &at(same)), "{same:?}");
+        }
+        for same in ["web/", "./web", "web/.", ".\\web", "Web", "a/../web"] {
+            assert!(a_no_binds(&at(Some("web")), &at(Some(same))), "{same}");
+        }
+        for other in [None, Some("web2"), Some("web/a"), Some("../web")] {
+            assert!(!a_no_binds(&at(Some("web")), &at(other)), "{other:?}");
+        }
+    }
+
+    #[test]
     fn a_command_for_a_fix_is_another_one_than_the_same_for_a_check() {
         let check = commands("checks: { a: { run: [x, y] } }");
         let fix = commands("checks: { a: { run: [z], fix: [x, y] } }");
@@ -1312,6 +1500,8 @@ mod tests {
             shared: None,
             known: vec![false],
             gone: Vec::new(),
+            agents_only: Vec::new(),
+            said_no: false,
         };
         let text = Pending { sets: vec![set] }.message();
         assert!(text.contains("$0.009") && text.contains("r.json"), "{text}");
@@ -1343,6 +1533,8 @@ mod tests {
                 shared: None,
                 known,
                 gone: Vec::new(),
+                agents_only: Vec::new(),
+                said_no: false,
             }],
         };
         let text = p.message();

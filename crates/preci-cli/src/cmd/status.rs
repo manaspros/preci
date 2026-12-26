@@ -240,6 +240,22 @@ impl Checks {
     }
 }
 
+/// One approval. That of an agent says so, with what it covers.
+fn approval_json(given: &crate::given::Given) -> serde_json::Value {
+    let mut all = json!({"at": given.at, "what": given.what, "how": given.how});
+    if let Some(yes) = &given.agent {
+        all["agent"] = json!({
+            "id": yes.id,
+            "by": yes.by,
+            "reason": yes.reason,
+            "commit": yes.commit,
+            "taken_back": yes.taken_back,
+            "commands": yes.commands.iter().map(crate::trust::Command::describe).collect::<Vec<_>>(),
+        });
+    }
+    all
+}
+
 pub fn status(args: StatusArgs) -> i32 {
     let now = match super::add::install_ctx() {
         Ok(ctx) => match look(&ctx) {
@@ -363,6 +379,9 @@ pub fn status(args: StatusArgs) -> i32 {
         crate::given::all(repo, shared.as_ref())
     });
 
+    // Whether a person let agents approve check commands, here.
+    let agents_may = repo.as_ref().is_some_and(crate::agent_yes::is_on);
+
     if args.json {
         let parts_json: Vec<_> = parts
             .iter()
@@ -384,7 +403,7 @@ pub fn status(args: StatusArgs) -> i32 {
                 "guard_flags": r.guard.len(),
             })
         });
-        return print_json(&json!({
+        let mut all = json!({
             "parts": parts_json,
             "in_repo": repo.is_some(),
             "mode": mode,
@@ -397,10 +416,7 @@ pub fn status(args: StatusArgs) -> i32 {
                 "on_default_branch": s.waits_for.is_none(), "last": s.last})),
             "hosted_off": hosted_off.as_ref().map(super::hosted::Off::names).unwrap_or_default(),
             "waiting_for_approval": waiting,
-            "approvals": approvals
-                .iter()
-                .map(|g| json!({"at": g.at, "what": g.what, "how": g.how}))
-                .collect::<Vec<_>>(),
+            "approvals": approvals.iter().map(approval_json).collect::<Vec<_>>(),
             "last_run": last_json,
             "running_now": here_now()
                 .iter()
@@ -420,7 +436,12 @@ pub fn status(args: StatusArgs) -> i32 {
                 .collect::<Vec<_>>(),
             "notes": now.parts.iter().flat_map(|p| &p.notes).collect::<Vec<_>>(),
             "next": next,
-        }));
+        });
+        // Only when it is on, so that nothing changes where it is not.
+        if agents_may {
+            all["agents_may_approve"] = json!(true);
+        }
+        return print_json(&all);
     }
 
     println!("preci status");
@@ -467,21 +488,46 @@ pub fn status(args: StatusArgs) -> i32 {
         org.print();
     }
     checks.print();
+    if agents_may {
+        let wide = match crate::agent_yes::is_on_for_all(repo.as_ref()) {
+            true => "all repos on this computer",
+            false => "this repo",
+        };
+        println!(
+            "  agents may approve check commands: on for {wide}. Turn it off: `preci approve agents off`"
+        );
+    }
     if waiting > 0 {
         let until = crate::trust::until_then(nothing_runs);
+        let now = repo.as_ref().and_then(|repo| {
+            let r = crate::resolve::resolve(repo).ok()?;
+            let pending = crate::trust::pending(repo, &r).ok().flatten();
+            let said_no = pending.is_some_and(|pending| pending.said_no());
+            Some((said_no, crate::agent_yes::may(repo, &r)))
+        });
+        let who = match now {
+            Some((true, _)) => "you said no to one of them when preci asked, so a person has",
+            Some((false, true)) => "a person, or an agent with `preci approve policy`, has",
+            _ => "a person has",
+        };
         println!(
-            "  approval: a person has to approve {} from the policy or .preci.yml. {until}",
+            "  approval: {who} to approve {} from the policy or .preci.yml. {until}",
             count_of(waiting, "command")
         );
     }
+    // What an agent approved is never folded away.
     const SHOWN: usize = 3;
-    for given in approvals.iter().take(SHOWN) {
-        println!("  {given}");
+    let mut persons = 0;
+    for given in &approvals {
+        persons += usize::from(given.agent.is_none());
+        if given.agent.is_some() || persons <= SHOWN {
+            println!("  {given}");
+        }
     }
-    if approvals.len() > SHOWN {
+    if persons > SHOWN {
         println!(
             "  {} more. Run `preci status --json` to see all.",
-            count_of(approvals.len() - SHOWN, "older approval")
+            count_of(persons - SHOWN, "older approval")
         );
     }
     if let Some(p) = &settings_problem {

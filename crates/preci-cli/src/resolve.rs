@@ -76,7 +76,7 @@ pub struct Resolved {
 impl Resolved {
     /// Say that these stand in for `newer`, which wait for a person. The result is no pass of the
     /// checks of the default branch as they are now.
-    pub(crate) fn held_back(&mut self, repo: &Repo, newer: &Config) {
+    pub(crate) fn held_back(&mut self, repo: &Repo, newer: &Config, said_no: bool) {
         let changed = |(name, def): (&String, &CheckDef)| {
             let before = self.config.checks.get(name);
             let same = before.is_some_and(|b| {
@@ -91,9 +91,17 @@ impl Resolved {
         };
         let branch = repo.default_branch().ok().flatten();
         let branch = branch.as_deref().unwrap_or("the default branch");
-        let line = format!(
-            "newer checks from {branch} wait for a person{names}, so the ones approved earlier ran. Ask the user to run in a terminal: {APPROVE}"
-        );
+        let line = match (said_no, crate::agent_yes::may(repo, self)) {
+            (true, _) => format!(
+                "newer checks from {branch} wait for a person{names}, who said no to one of their commands when preci asked, so the ones approved earlier ran. Ask the user to run in a terminal: {APPROVE}"
+            ),
+            (false, false) => format!(
+                "newer checks from {branch} wait for a person{names}, so the ones approved earlier ran. Ask the user to run in a terminal: {APPROVE}"
+            ),
+            (false, true) => format!(
+                "newer checks from {branch} are not approved yet{names}, so the ones approved earlier ran. A person lets agents approve them: {APPROVE}"
+            ),
+        };
         // The human view shows the notes, an agent's the remarks.
         self.notes.insert(0, line.clone());
         self.waits = Some(line);
@@ -822,6 +830,25 @@ pub fn shared_of(repo: &Repo) -> Result<Option<RepoName>> {
     let home = home_of(repo, &main, main.approved(repo)?.text.as_deref())?;
     let home = home.config.map(|(config, _)| config);
     Ok(home.filter(|c| c.org.is_none()).and_then(|c| c.shared))
+}
+
+/// Whether an org has a say in this repo, or might: with a policy, with one that can't be had, or
+/// with a server that only the default branch names. Where that can't be told, it might.
+pub(crate) fn org_may_have_a_say(repo: &Repo, r: &Resolved) -> bool {
+    // A file that can't be read may be the one that brings the `org`.
+    if r.org.is_some() || r.no_policy.is_some() || r.broken.is_some() {
+        return true;
+    }
+    let home =
+        Main::of(repo).and_then(|main| home_of(repo, &main, main.approved(repo)?.text.as_deref()));
+    let Ok(home) = home else {
+        return true;
+    };
+    let held = home.held.iter().any(|held| match held {
+        Held::Server { .. } => true,
+        Held::Shared { .. } => false,
+    });
+    held || home.config.is_some_and(|(config, _)| config.org.is_some())
 }
 
 /// The addresses of the default branch that a person has to approve before preci contacts them.

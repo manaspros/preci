@@ -261,7 +261,9 @@ earlier run as a whole and decide about the push:
   what. Nothing of the newer file is mixed in. A check that the newer file removes still runs.
 - The set is the one that a person approved, or the first one preci saw, whose commit is the newest
   on the default branch. A run says that newer checks wait, and how to approve them:
-  `preci approve policy`. A person [says yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't.
+  `preci approve policy`. A person [says yes](agents/saying-yes.md), in Claude Code or in a terminal. An agent can't,
+  unless a person [lets agents approve check commands](agents/saying-yes.md#let-your-agents-approve-check-commands).
+  What an agent approved doesn't become this set.
 - Such a run never counts as verified. The commit isn't marked as checked, so hosted CI runs.
 
 Nothing runs and the push is held when there is no such set: nothing was approved yet, the file of

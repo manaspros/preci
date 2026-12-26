@@ -326,6 +326,10 @@ struct NoBackend;
 
 impl Backend for NoBackend {
     /// The reference lists every tool.
+    fn offers_agent_approval(&self) -> bool {
+        true
+    }
+
     fn offers_ci(&self) -> bool {
         true
     }
