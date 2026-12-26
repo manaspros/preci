@@ -470,8 +470,7 @@ pub struct RunReport {
     /// could not tell. Nothing takes such a run for one of a commit or of the files as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    /// What was not committed when the run started. `None` in reports saved before this field existed,
-    /// and when nobody asked git whether only line ends differ, because the guard is off.
+    /// What was not committed when the run started. `None` in reports saved before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_changes: Option<OpenChanges>,
     /// The same as `tree` at the end of the run, when the checks wrote files that git doesn't ignore.

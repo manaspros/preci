@@ -968,3 +968,25 @@ fn a_line_under_the_result_is_added_after_all_else_and_only_where_the_run_speaks
         assert_eq!(r.stdout.contains("offer"), exit != 0, "{}", r.stdout);
     }
 }
+
+#[test]
+fn a_no_on_stdout_is_found_in_the_words_of_each_agent() {
+    let answer = |body: serde_json::Value| HookResponse {
+        stdout: format!("{body}\n"),
+        ..HookResponse::pass()
+    };
+    let no = Some("why".to_string());
+    for body in [
+        serde_json::json!({"decision": "block", "reason": "why"}),
+        serde_json::json!({"permission": "deny", "agent_message": "why"}),
+        serde_json::json!({"permissionDecision": "deny", "permissionDecisionReason": "why"}),
+        serde_json::json!({"hookSpecificOutput":
+            {"permissionDecision": "deny", "permissionDecisionReason": "why"}}),
+    ] {
+        assert_eq!(answer(body.clone()).refusal(), no, "{body}");
+    }
+    let allowed = serde_json::json!({"hookSpecificOutput":
+        {"permissionDecision": "allow", "permissionDecisionReason": "why"}});
+    assert_eq!(answer(allowed).refusal(), None);
+    assert_eq!(HookResponse::context("PreToolUse", "text").refusal(), None);
+}

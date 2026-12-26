@@ -1525,7 +1525,26 @@ fn a_run_of_the_base_counts_with_line_ends_that_git_would_write_in_another_way()
     still_finds_lost_tests(prepare, None);
 }
 
-/// Without the guard nobody asked git about the line ends, so nobody knows whether a file was edited.
+/// The two tests are gone on `main` too, only not committed there.
+#[test]
+fn a_run_of_the_base_with_an_edit_does_not_count_without_the_guard() {
+    let fx = counted();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    says(&mut preci(&fx, &["remove", "guard"]), 0);
+    fx.write("tests.txt", "3");
+    let base = report(&fx, &[]);
+    says(&mut preci(&fx, &["add", "guard"]), 0);
+    git(fx.dir.path(), &["checkout", "-q", "--", "tests.txt"]);
+    on_a_branch(&fx, "3");
+    let run = report(&fx, &[]);
+    let why = run["tests_not_compared"].as_str().unwrap_or("nothing");
+    assert!(
+        why.contains("files were edited in each run"),
+        "{why}: {run}"
+    );
+    assert_eq!(base["open_changes"]["edited"], true, "{base}");
+}
+
 #[test]
 fn a_run_of_the_base_without_the_guard_still_counts() {
     let fx = counted();
@@ -1541,7 +1560,7 @@ fn a_run_of_the_base_without_the_guard_still_counts() {
     assert_eq!(fx.repo.changed_files("HEAD").unwrap(), ["lines.txt"]);
     says(&mut preci(&fx, &["remove", "guard"]), 0);
     let base = report(&fx, &[]);
-    assert_eq!(base["open_changes"], Value::Null, "{base}");
+    assert_eq!(base["open_changes"]["edited"], false, "{base}");
     says(&mut preci(&fx, &["add", "guard"]), 0);
     git(dir, &["checkout", "-qf", "-B", "feature", "main"]);
     fx.write("tests.txt", "3");
@@ -1694,7 +1713,12 @@ fn a_run_of_the_base_from_an_older_preci_still_counts() {
         assert_eq!(index.report(&id).unwrap().unwrap().open_changes, None);
         drop(index);
         on_a_branch(&fx, "3");
-        assert!(drops(&report(&fx, &[])), "{same_files}");
+        let run = report(&fx, &[]);
+        assert!(drops(&run), "{same_files}");
+        let said = run["guard"].to_string();
+        let unsure = "preci can't tell whether files were edited there";
+        assert_eq!(said.contains(unsure), !same_files, "{said}");
+        assert!(!said.contains("not committed"), "{said}");
     }
 }
 
@@ -2090,6 +2114,8 @@ fn many_edited_files_cost_one_question_to_git() {
     assert!(fx.repo.changed_files("HEAD").unwrap().len() == 30);
     assert_eq!(asked_for_ids(&fx), (1, false.into()));
     fx.write("many/29.txt", "b\r\n");
+    assert_eq!(asked_for_ids(&fx), (1, true.into()));
+    says(&mut preci(&fx, &["remove", "guard"]), 0);
     assert_eq!(asked_for_ids(&fx), (1, true.into()));
     // Nobody needs an answer from git here.
     std::fs::remove_file(fx.dir.path().join("many/7.txt")).unwrap();
