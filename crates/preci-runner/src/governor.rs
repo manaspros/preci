@@ -313,13 +313,8 @@ impl Turn {
             return false;
         }
         self.leave();
-        let js_heap_mb = js_heap.then(Machine::read).flatten().map(|m| {
-            // Node takes 2 to 4 GB by itself, depending on its version and the computer.
-            let mb = |bytes: u64| bytes >> 20;
-            mb(m.available / 4 * 3)
-                .min(mb(m.total / 2))
-                .clamp(2048, 8192)
-        });
+        let machine = js_heap.then(|| self.by.governor.machine.or_else(Machine::read));
+        let js_heap_mb = machine.flatten().map(|m| heap_mb(m.available, m.total));
         self.retry = Some(Retry {
             workers: (workers / 4).max(1),
             js_heap_mb,
@@ -383,6 +378,14 @@ impl Turn {
             hint: None,
         }
     }
+}
+
+/// The heap for one Node.js process after it ran out of its own. Node takes up to 4 GB by itself,
+/// depending on its version and the computer, and less in a container.
+fn heap_mb(available: u64, total: u64) -> u64 {
+    let mb = |bytes: u64| bytes >> 20;
+    let heap = mb(available / 4 * 3).min(mb(total / 2));
+    heap.clamp(2048, 8192).min(mb(total / 4 * 3))
 }
 
 fn minutes(d: Duration) -> String {
@@ -464,6 +467,16 @@ mod tests {
         turn.learn(true, 0, 50, 1);
         let known = history::recall(dir.path(), &turn.key).unwrap();
         assert_eq!((known.most_workers, known.peak), (Some(1), 0));
+    }
+
+    #[test]
+    fn a_larger_heap_for_node_stays_inside_the_computer() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(heap_mb(GIB / 2, GIB), 768);
+        assert_eq!(heap_mb(GIB, 2 * GIB), 1536);
+        assert_eq!(heap_mb(3 * GIB, 4 * GIB), 2048);
+        assert_eq!(heap_mb(12 * GIB, 16 * GIB), 8192);
+        assert_eq!(heap_mb(6 * GIB, 16 * GIB), 4608);
     }
 
     #[test]

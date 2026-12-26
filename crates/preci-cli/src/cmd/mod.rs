@@ -210,13 +210,61 @@ pub(crate) fn open_repo() -> anyhow::Result<Option<Repo>> {
 }
 
 pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    // A thread for each core of a large host is more than a sandbox with a limit on processes
+    // gives, and preci mostly waits.
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(preci_runner::machine::cores().min(8))
         .enable_all()
         .build()
         .expect("the tokio runtime starts")
 }
 
+/// A sandbox that allows no more threads makes Rust panic, in words that say little to a person.
+pub fn say_when_threads_run_out() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let text = payload.downcast_ref::<String>().map(String::as_str);
+        match no_threads(text.or_else(|| payload.downcast_ref::<&str>().copied())) {
+            Some(say) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{say}");
+            }
+            None => before(info),
+        }
+    }));
+}
+
+fn no_threads(panic: Option<&str>) -> Option<&'static str> {
+    let text = panic?;
+    let refused = text.contains("WouldBlock") || text.contains("Resource temporarily unavailable");
+    (refused && text.contains("thread")).then_some(
+        "preci: the system refused to start another thread, so there is no result. Raise the limit \
+         on processes of this sandbox (`docker run --pids-limit`, `ulimit -u`), then run the same \
+         command again",
+    )
+}
+
 /// What went wrong, and `preci doctor` as the next step when the text has none.
 pub(crate) fn with_doctor(e: &anyhow::Error) -> String {
     preci_core::git::with_next_step(&format!("{e:#}"), "Run `preci doctor`.")
+}
+
+#[cfg(test)]
+mod no_threads_tests {
+    use super::no_threads;
+
+    /// What std and tokio say at a limit on processes, and nothing else.
+    #[test]
+    fn a_panic_for_lack_of_threads_reads_as_one_sentence() {
+        for text in [
+            "failed to spawn thread: Os { code: 11, kind: WouldBlock, message: \"Resource temporarily unavailable\" }",
+            "OS can't spawn worker thread: Resource temporarily unavailable (os error 11)",
+        ] {
+            let said = no_threads(Some(text)).unwrap();
+            assert!(said.contains("then run"), "{said}");
+        }
+        assert_eq!(no_threads(Some("index out of bounds")), None);
+        assert_eq!(no_threads(None), None);
+    }
 }

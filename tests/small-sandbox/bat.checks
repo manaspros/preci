@@ -1,3 +1,3 @@
 clippy cargo clippy --locked --all-targets
 build cargo build --locked
-test cargo test --locked
+test cargo test --locked --lib --bins --test assets --test integration_tests --test no_duplicate_extensions

@@ -70,7 +70,7 @@ summary() {
   peak=$(( $(read_or peak 0) >> 20 ))
   seconds=$(read_or seconds '?')
   if [ "$mode" = preci ]; then
-    checks=$(jq -r '[.checks[] | "\(.name)=\(.status)/\(.exit_code // "-")\(if .resources.shortage then "/short" else "" end)\(if .resources.retried then "/retried" else "" end)"] | join(" ")' "$dir/preci.json" 2>/dev/null || echo 'no report')
+    checks=$(jq -r '[.checks[] | "\(.name)=\(.status)/\(.exit_code // "-")\(if .resources.shortage then "/short" else "" end)\(if .resources.retried then "/retried" else "" end)/\((.resources.peak_bytes // 0) / 1048576 | floor)MB"] | join(" ")' "$dir/preci.json" 2>/dev/null || echo 'no report')
     checks="exit=$(read_or preci.code '?') $checks"
     cat "$dir/preci.err" || true
     jq . "$dir/preci.json" || cat "$dir/preci.json" || true

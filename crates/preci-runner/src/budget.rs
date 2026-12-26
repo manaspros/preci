@@ -198,9 +198,10 @@ fn fits(
         .saturating_sub(machine.reserve())
         .saturating_sub(promised)
         .saturating_sub(kept);
-    // With nothing beside it, waiting would not make more room. Fewer workers may help.
+    // With nothing beside it, waiting would not make more room. Fewer workers may help. Not below
+    // two: that takes twice the time and frees little, and a second try still has one.
     let fewest = if running.is_empty() {
-        1
+        workers.min(2)
     } else {
         workers.div_ceil(2)
     };
@@ -253,7 +254,23 @@ pub fn decide(me: &Claim, claims: &[Claim], machine: &Machine, now: u64) -> Answ
     let left = |c: &&Claim| c.planned.saturating_sub(c.used);
     let kept: u64 = servers.iter().map(left).sum();
     let before = before(me, claims, now);
-    let sharers = claims.len() - servers.len();
+    // Only those that fit side by side share the cores. One that has to wait takes none.
+    let room = machine
+        .room
+        .saturating_sub(machine.reserve())
+        .saturating_sub(kept);
+    let waiting = claims
+        .iter()
+        .filter(|c| !c.running && c.key() != me.key() && c.ends() != Ends::No);
+    let mut taken: u64 = running.iter().map(left).sum();
+    let beside = std::iter::once(me)
+        .chain(waiting)
+        .take_while(|c| {
+            taken = taken.saturating_add(c.need.with(1));
+            taken <= room
+        })
+        .count();
+    let sharers = running.len() + beside.max(1);
     let fits = |c: &Claim| fits(c, &running, kept, sharers, machine);
     // One that can start does so first, and one that was passed often enough is passed no more.
     let must_wait = before
@@ -937,6 +954,36 @@ mod tests {
             }
         }
         panic!("the big one never started");
+    }
+
+    /// Three builds in a container with 1 GB and 2 cores: only one can run, so it gets both.
+    #[test]
+    fn those_that_cannot_run_beside_it_take_no_share_of_the_cores() {
+        const MB: u64 = 1 << 20;
+        let small = |total: u64| Machine {
+            total: total * MB,
+            available: total * MB,
+            room: total * MB,
+            cores: 2,
+            own_limit: false,
+        };
+        let builds: Vec<Claim> = (1..=3)
+            .map(|n| {
+                let mut c = claim(n, "a", 0);
+                c.need = Need {
+                    base: 750 * MB,
+                    per_worker: 525 * MB,
+                };
+                c
+            })
+            .collect();
+        for total in [1024, 2048, 4096] {
+            let answer = decide(&builds[0], &builds, &small(total), 5);
+            let Answer::Start { workers, .. } = answer else {
+                panic!("{answer:?}")
+            };
+            assert_eq!(workers, if total < 4096 { 2 } else { 1 }, "{total} MB");
+        }
     }
 
     #[test]
