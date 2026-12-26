@@ -1054,3 +1054,105 @@ fn a_check_with_a_folder_outside_of_the_copy_does_not_run() {
     }
     says(&mut preci(&fx, &["run"]), 0);
 }
+
+/// Another git than the one of the person would check out a submodule with other line endings.
+#[test]
+fn setup_uses_the_git_settings_that_the_person_chose() {
+    let fx = repo(&format!(
+        "setup: [[git, config, --get, some.name]]\nchecks:\n  test: {{ run: {} }}\n",
+        tool("--exit, \"0\"")
+    ));
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("gitconfig");
+    std::fs::write(&file, "[some]\n\tname = value\n").unwrap();
+    for args in [&["run", "--clean"][..], &["verify", "--no-submit"]] {
+        says(preci(&fx, args).env("GIT_CONFIG_GLOBAL", &file), 0);
+    }
+}
+
+/// `setup` checks the submodule out, and preci compares its files afterwards.
+#[test]
+fn a_submodule_has_the_line_ends_that_the_person_chose() {
+    let lib = fixture("empty");
+    lib.write("lib.js", "process.exit(0)\n");
+    commit(&lib);
+    let fx = repo(
+        "setup: [[git, -c, protocol.file.allow=always, submodule, update, --init]]\nchecks:\n  test: { run: [node, lib/lib.js] }\n",
+    );
+    let url = lib.dir.path().to_string_lossy().replace('\\', "/");
+    let allow = "protocol.file.allow=always";
+    git(
+        fx.dir.path(),
+        &["-c", allow, "submodule", "add", "-q", &url, "lib"],
+    );
+    commit(&fx);
+    let place = tempfile::tempdir().unwrap();
+    for (crlf, name) in [(true, "a"), (false, "b")] {
+        let file = place.path().join(name);
+        std::fs::write(&file, format!("[core]\n\tautocrlf = {crlf}\n")).unwrap();
+        for args in [
+            &["run", "--clean", "--fresh"][..],
+            &["verify", "--no-submit", "--fresh"],
+        ] {
+            let mut cmd = preci(&fx, args);
+            cmd.env("GIT_CONFIG_GLOBAL", &file)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ALLOW_PROTOCOL", "file");
+            says(&mut cmd, 0);
+        }
+    }
+}
+
+/// Packages that are links, as npm makes them for `file:` dependencies: junctions on Windows. What they
+/// lead to belongs to the commit, or to the person.
+#[test]
+fn deleting_packages_leaves_alone_what_a_link_leads_to() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("mine"), "x").unwrap();
+    let theirs = outside.path().to_string_lossy().replace('\\', "/");
+    let link = r#"
+        const fs = require("fs"), path = require("path");
+        const link = (to, from) => {
+            fs.mkdirSync(path.dirname(from), { recursive: true });
+            fs.rmSync(from, { recursive: true, force: true });
+            for (const [kind, end] of [["junction", ""], ["dir", "-dir"]])
+                try { fs.symlinkSync(path.resolve(to), from + end, kind); }
+                catch (e) { if (e.code !== "EPERM" && e.code !== "EEXIST") throw e; }
+        };
+        for (const dir of ["node_modules", "left"]) {
+            link("tools/pkg", dir + "/pkg");
+            link("OUTSIDE", dir + "/outside");
+        }
+        link("tools/pkg", "top");
+        link("OUTSIDE", "top-outside");
+    "#;
+    let fx = repo(
+        "setup: [[node, link.js]]\nchecks:\n  test: { run: [node, t.js] }\n  links: { run: [node, link.js] }\n",
+    );
+    fx.write("link.js", &link.replace("OUTSIDE", &theirs));
+    fx.write("tools/pkg/index.js", "x\n");
+    for code in [0, 1, 0, 0] {
+        let n = std::fs::read_to_string(fx.dir.path().join("t.js")).map_or(0, |t| t.len());
+        let pad = "/".repeat(n + 2);
+        fx.write(
+            "t.js",
+            &format!(
+                "require('fs').readFileSync('tools/pkg/index.js'); process.exit({code}); {pad}"
+            ),
+        );
+        commit(&fx);
+        for args in [
+            &["run", "--clean"][..],
+            &["run", "--clean"],
+            &["verify", "--no-submit"],
+            &["verify", "--no-submit"],
+        ] {
+            let said = says(&mut preci(&fx, args), code);
+            assert!(!said.contains("changed while"), "{said}");
+            assert!(outside.path().join("mine").exists(), "{args:?}: {said}");
+        }
+    }
+    says(&mut preci(&fx, &["clean"]), 0);
+    assert!(outside.path().join("mine").exists());
+    assert!(fx.dir.path().join("tools/pkg/index.js").exists());
+}

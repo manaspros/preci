@@ -71,6 +71,9 @@ const FOR_SETUP: &[&str] = &[
 /// A config file of the person, and the variable that names another one.
 const SWITCHES: [&str; 2] = ["NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE"];
 
+/// The settings of the person's git, or where it finds them.
+const GIT_SETTINGS: [&str; 1] = ["GIT_CONFIG_"];
+
 /// The environments of one run on a clean copy.
 #[derive(Debug, Clone)]
 pub(crate) struct CleanEnv {
@@ -166,6 +169,10 @@ fn from(
     let whole = all.clone();
     let mut passed = Env::new();
     let mut chosen = Env::new();
+    let git = all
+        .iter()
+        .filter(|(name, _)| is_listed(&name.to_string_lossy(), &GIT_SETTINGS));
+    let git: Env = git.map(|(k, v)| (k.clone(), v.clone())).collect();
     for (name, value) in all {
         let Some(text) = name.to_str().map(str::to_string) else {
             continue;
@@ -189,9 +196,9 @@ fn from(
     }
     let mut base = checks.clone();
     // `setup` logs in to registries and private repos, and the logins are in these files.
-    for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] {
-        base.remove(std::ffi::OsStr::new(name));
-    }
+    base.retain(|name, _| !is_listed(&name.to_string_lossy(), &GIT_SETTINGS));
+    // git has to write files in `setup` as preci's own git reads them later, or they look changed.
+    put(&mut base, git);
     for name in SWITCHES.into_iter().filter(|name| has_login(name)) {
         base.remove(std::ffi::OsStr::new(name));
     }
