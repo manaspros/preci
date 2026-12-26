@@ -5,7 +5,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{CI, job};
-use preci_discover::discover;
+use preci_discover::{DiscoveredCheck, discover};
 use preci_testkit::fixture;
 
 const MOST: Duration = Duration::from_secs(2);
@@ -19,6 +19,10 @@ fn quick(files: &[(&str, &str)]) -> Vec<String> {
     let start = Instant::now();
     let found = discover(&fx.repo).unwrap_or_default();
     assert!(start.elapsed() < MOST, "{:?}", start.elapsed());
+    commands_here(&found)
+}
+
+fn commands_here(found: &[DiscoveredCheck]) -> Vec<String> {
     let runs = found
         .iter()
         .filter(|c| c.def.r#where == preci_core::config::Where::Local);
@@ -42,12 +46,31 @@ fn a_workspace_with_many_stars() {
     quick(&files);
 }
 
+/// Compared with as many different steps, because a busy computer slows down both. Equal ones took
+/// far longer when each was compared with all before it. The fastest of three tries counts, since
+/// load only ever adds time.
 #[test]
-fn a_thousand_equal_steps() {
-    let steps = vec!["run: eslint ."; 1000];
-    let ci = job("", &steps);
-    let runs = quick(&[(CI, &ci)]);
-    assert!(!runs.is_empty());
+fn hundreds_of_equal_steps() {
+    let equal = vec!["run: eslint .".to_string(); 300];
+    let different: Vec<String> = (0..300).map(|i| format!("run: eslint dir{i}")).collect();
+    let repos = [equal, different].map(|steps| {
+        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        let fx = fixture("empty");
+        fx.write(CI, &job("", &steps));
+        fx
+    });
+    let mut fastest = [Duration::MAX; 2];
+    for _ in 0..3 {
+        for (fx, fastest) in repos.iter().zip(&mut fastest) {
+            let start = Instant::now();
+            let found = discover(&fx.repo).unwrap();
+            *fastest = start.elapsed().min(*fastest);
+            assert!(!commands_here(&found).is_empty());
+        }
+    }
+    let [equal, different] = fastest;
+    eprintln!("equal {equal:?}, different {different:?}");
+    assert!(equal < different * 3, "{equal:?} and {different:?}");
 }
 
 #[test]
