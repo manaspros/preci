@@ -116,6 +116,9 @@ pub struct Claim {
     pub since: u64,
     pub running: bool,
     pub need: Need,
+    /// `need` is from an earlier run, not a guess before the first one.
+    #[serde(default)]
+    pub measured: bool,
     /// Never start more workers than this.
     pub most_workers: usize,
     /// Nothing may run beside it.
@@ -245,9 +248,10 @@ fn fits(
         .saturating_sub(promised)
         .saturating_sub(kept);
     // With nothing beside it, waiting would not make more room. Fewer workers may help. Down to one
-    // only when one fits and two don't: then two would end for lack of memory and run again.
+    // only when an earlier run showed that two don't fit: two would end for lack of memory and run
+    // again. A guess is too careful for that, and one worker takes twice the time.
     let fewest = if running.is_empty() {
-        if me.need.with(1) <= free {
+        if me.measured && me.need.with(1) <= free {
             1
         } else {
             workers.min(2)
@@ -711,6 +715,7 @@ mod tests {
                 base: gb * GB,
                 per_worker: 0,
             },
+            measured: false,
             most_workers: usize::MAX,
             alone: false,
             limited: false,
@@ -1139,9 +1144,7 @@ mod tests {
             let Answer::Start { workers, .. } = answer else {
                 panic!("{answer:?}")
             };
-            // With 2 GB one build fits, and two workers of it don't.
-            let expected = if total == 2048 { 1 } else { 2 };
-            assert_eq!(workers, expected, "{total} MB");
+            assert_eq!(workers, 2, "{total} MB");
         }
         // With many cores and room for one only, that one gets them all, not a third.
         let large = Machine {
@@ -1167,7 +1170,7 @@ mod tests {
 
     /// A second worker that does not fit would end in an out of memory kill and a second run.
     #[test]
-    fn one_worker_when_two_do_not_fit_and_one_does() {
+    fn one_worker_when_two_are_measured_not_to_fit_and_one_does() {
         const MB: u64 = 1 << 20;
         // 1088 MB free beside the reserve of 1 GB.
         let small = Machine {
@@ -1182,11 +1185,15 @@ mod tests {
             base: 400 * MB,
             per_worker: 500 * MB,
         };
-        let answer = decide(&check, std::slice::from_ref(&check), &small, 5);
-        let Answer::Start { workers, .. } = answer else {
-            panic!("{answer:?}")
-        };
-        assert_eq!(workers, 1);
+        // On a guess it keeps two. What an earlier run showed counts.
+        for (measured, expected) in [(false, 2), (true, 1)] {
+            check.measured = measured;
+            let answer = decide(&check, std::slice::from_ref(&check), &small, 5);
+            let Answer::Start { workers, .. } = answer else {
+                panic!("{answer:?}")
+            };
+            assert_eq!(workers, expected, "measured: {measured}");
+        }
     }
 
     /// One of cargo's would start with one worker, wait for the lock of the other, and then build

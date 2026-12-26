@@ -430,6 +430,27 @@ fn other_words_about_memory_leave_the_first_failure_standing() {
     assert!(!text.contains("does not fit the memory here"), "{text}");
 }
 
+/// A first run has only the guess, and two workers. That it ran out of memory is no pass: it runs
+/// again, alone and with one.
+#[test]
+fn a_first_run_that_runs_out_of_memory_runs_again_with_one_worker() {
+    let script = "if [ -f DIR/once ]; then exit 1; fi; touch DIR/once; echo MemoryError; cp DIR/low DIR/low.new; mv -f DIR/low.new DIR/computer; sleep 1; exit 137";
+    let place = Place::new(
+        "",
+        &format!(
+            "  unit:\n    rerun_failed: 0\n    run: [git, \"-c\", \"alias.p=!{script}\", p]\n"
+        ),
+    );
+    // Two cores.
+    std::fs::write(place.file("computer"), "16000 12000 2").unwrap();
+    std::fs::write(place.file("low"), "16000 300 2").unwrap();
+    let mut run = place.preci(&["run"]);
+    let out = run.env("PRECI_HUMAN", "1").output().unwrap();
+    let text = all(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("alone, with 1 worker"), "{text}");
+}
+
 // ---- a log that the disk has no room for ----
 
 /// `git push` with a check that says `words` and fails, on a full disk with room for `log` bytes
