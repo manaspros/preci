@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use preci_core::lock::LockFile;
+use preci_core::retry::again;
 use serde::de::DeserializeOwned;
 
 /// `<config dir>/preci`. `None` when this account has no config folder.
@@ -22,9 +23,12 @@ pub enum Saved<T> {
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Saved<T> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_or(Saved::Damaged, Saved::Found),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::Missing,
+    match again(|| match std::fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }) {
+        Ok(None) => Saved::Missing,
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes).map_or(Saved::Damaged, Saved::Found),
         Err(_) => Saved::Damaged,
     }
 }

@@ -74,7 +74,7 @@ pub fn run(args: RunArgs) -> i32 {
             return 0;
         }
         Err(e) => {
-            eprintln!("preci: {e:#}");
+            eprintln!("preci: {}", super::with_doctor(&e));
             return 1;
         }
     };
@@ -222,7 +222,13 @@ fn why_no_run(repo: &Repo, run_id: Option<&str>, e: &anyhow::Error) -> Said {
         }
     } else {
         Said {
-            err: format!("preci: {e:#}\n"),
+            err: match e
+                .chain()
+                .any(|cause| cause.is::<preci_core::git::GitError>())
+            {
+                true => format!("preci: {}\n", super::with_doctor(e)),
+                false => format!("preci: {e:#}\n"),
+            },
             code: if waits { 2 } else { 1 },
             ..Said::default()
         }

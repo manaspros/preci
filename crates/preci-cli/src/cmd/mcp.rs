@@ -57,7 +57,7 @@ impl Ctx {
                 Ok(Ctx { repo, paths })
             }
             Ok(None) => Err(super::NOT_A_REPO.to_string()),
-            Err(e) => Err(format!("preci: {e:#}. Run `preci doctor`.")),
+            Err(e) => Err(format!("preci: {}", super::with_doctor(&e))),
         }
     }
 

@@ -345,6 +345,221 @@ fn a_repo_without_commits_inside_counts() {
     assert_ne!(Some(one), repo.tree_of("HEAD").unwrap());
 }
 
+/// A branch that is there but can't be read is not a missing one.
+#[test]
+fn a_broken_default_branch_is_an_error() {
+    let dir = init_repo();
+    git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "x"]);
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    let place = dir.path().join(".git/refs/remotes/origin");
+    std::fs::create_dir_all(&place).unwrap();
+    // Names a commit that isn't here, then nothing at all.
+    for text in ["12".repeat(20) + "\n", String::new()] {
+        std::fs::write(place.join("main"), text).unwrap();
+        let said = repo.default_branch().unwrap_err().to_string();
+        assert!(said.contains("origin/main"), "{said}");
+    }
+    std::fs::remove_file(place.join("main")).unwrap();
+    // Another branch, whose name only starts the same.
+    git(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/main/x", "HEAD"],
+    );
+    assert_eq!(repo.default_branch().unwrap(), Some("main".to_string()));
+}
+
+#[test]
+fn a_repo_without_commits_has_no_head() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    assert_eq!(repo.head_if_any().unwrap(), None);
+    assert_eq!(repo.setting("preci.nothing").unwrap(), None);
+    git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert_eq!(repo.head_if_any().unwrap(), Some(repo.head().unwrap()));
+}
+
+/// `origin/HEAD` names a branch that is there, and its commit is missing. `origin/main` is another
+/// branch, so it is no answer.
+#[test]
+fn a_broken_branch_of_origin_head_is_no_reason_to_take_another() {
+    let dir = init_repo();
+    let p = dir.path();
+    git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(
+        p,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    );
+    let missing = "12".repeat(20) + "\n";
+    std::fs::write(p.join(".git/refs/remotes/origin/trunk"), missing).unwrap();
+    let repo = Repo::discover(p).unwrap().unwrap();
+    let said = repo.default_branch().unwrap_err().to_string();
+    assert!(said.contains("origin/trunk"), "{said}");
+}
+
+#[test]
+fn a_damaged_branch_is_not_a_repo_without_commits() {
+    let dir = init_repo();
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    std::fs::write(dir.path().join(".git/refs/heads/main"), "").unwrap();
+    assert!(repo.head_if_any().is_err());
+}
+
+/// The file of an object that isn't packed.
+fn object(dir: &Path, rev: &str) -> std::path::PathBuf {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(out.stdout).unwrap();
+    let (folder, file) = id.trim().split_at(2);
+    dir.join(".git/objects").join(folder).join(file)
+}
+
+/// `origin/main` has a `.preci.yml`, and `HEAD` is one commit ahead.
+fn repo_with_a_remote_branch() -> tempfile::TempDir {
+    let dir = init_repo();
+    let p = dir.path();
+    std::fs::write(p.join(".preci.yml"), "version: 1\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "config"]);
+    git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(p, &["rm", "-q", "--cached", ".preci.yml"]);
+    git(p, &["commit", "-q", "-m", "gone again"]);
+    dir
+}
+
+/// git says "exists on disk, but not in 'origin/main'" as well when it can't read the list of files.
+#[test]
+fn a_file_of_a_commit_is_missing_only_when_the_list_of_files_says_so() {
+    let dir = repo_with_a_remote_branch();
+    let p = dir.path();
+    let repo = Repo::discover(p).unwrap().unwrap();
+    let show = |rev| repo.show(rev, ".preci.yml");
+    assert_eq!(
+        show("origin/main").unwrap().as_deref(),
+        Some("version: 1\n")
+    );
+    assert_eq!(show("HEAD").unwrap(), None);
+    for rev in [
+        "origin/main^{tree}",
+        "origin/main:.preci.yml",
+        "origin/main",
+    ] {
+        let file = object(p, rev);
+        let held = preci_testkit::hold(&file);
+        assert!(show("origin/main").is_err(), "{rev} is locked");
+        drop(held);
+        // git makes these read-only, and Windows then renames them all the same.
+        std::fs::rename(&file, p.join("away")).unwrap();
+        assert!(show("origin/main").is_err(), "{rev} is missing");
+        std::fs::rename(p.join("away"), &file).unwrap();
+    }
+    assert!(show("origin/main").unwrap().is_some());
+}
+
+#[test]
+fn a_locked_branch_is_not_a_missing_one() {
+    let dir = repo_with_a_remote_branch();
+    let p = dir.path();
+    let repo = Repo::discover(p).unwrap().unwrap();
+    assert_eq!(
+        repo.default_branch().unwrap().as_deref(),
+        Some("origin/main")
+    );
+    {
+        let _held = preci_testkit::hold(&p.join(".git/refs/remotes/origin/main"));
+        assert!(repo.default_branch().is_err());
+    }
+    {
+        let _held = preci_testkit::hold(&p.join(".git/refs/heads/main"));
+        assert!(repo.head_if_any().is_err());
+    }
+    git(p, &["pack-refs", "--all"]);
+    let _held = preci_testkit::hold(&p.join(".git/packed-refs"));
+    assert!(repo.default_branch().is_err());
+    assert!(repo.head_if_any().is_err());
+}
+
+#[test]
+fn a_repo_whose_head_is_locked_is_still_a_repo() {
+    let dir = init_repo();
+    let inner = dir.path().join("a/b");
+    std::fs::create_dir_all(&inner).unwrap();
+    let held = preci_testkit::hold(&dir.path().join(".git/HEAD"));
+    assert!(Repo::discover(&inner).is_err());
+    drop(held);
+    assert!(Repo::discover(&inner).unwrap().is_some());
+    // Neither of these has files to work with.
+    assert!(Repo::discover(&dir.path().join(".git")).unwrap().is_none());
+    let bare = tempfile::tempdir().unwrap();
+    assert!(Repo::discover(bare.path()).unwrap().is_none());
+    git(bare.path(), &["init", "-q", "--bare"]);
+    assert!(Repo::discover(bare.path()).unwrap().is_none());
+}
+
+#[test]
+fn what_can_t_be_read_is_read_once_more() {
+    let mut left = 1;
+    let mut read = || match left {
+        0 => Ok("there"),
+        _ => {
+            left -= 1;
+            Err("locked")
+        }
+    };
+    assert_eq!(preci_core::retry::again(&mut read), Ok("there"));
+    let mut asked = 0;
+    let never = preci_core::retry::again(|| {
+        asked += 1;
+        Err::<(), _>("locked")
+    });
+    assert_eq!((never, asked), (Err("locked"), 2));
+}
+
+#[test]
+fn an_object_of_another_kind_is_no_commit() {
+    let dir = repo_with_a_remote_branch();
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    let file = "origin/main:.preci.yml";
+    assert_eq!(repo.commit_of(file).unwrap(), None);
+    assert_eq!(repo.tree_of(file).unwrap(), None);
+    assert_eq!(repo.commit_of("origin/main^{tree}").unwrap(), None);
+    assert_eq!(repo.commit_of("no-such-name").unwrap(), None);
+    assert!(repo.tree_of("origin/main^{tree}").unwrap().is_some());
+}
+
+#[test]
+fn an_error_says_a_thing_once() {
+    let id = "69d6b56e173d650c2f2970f71cac3e1793bf778f";
+    let linux = format!("error: unable to open {id}: denied\nfatal: loose object {id} is corrupt");
+    let e = preci_core::git::GitError::Failed {
+        args: "ls-tree".into(),
+        code: 128,
+        stderr: linux,
+    };
+    assert_eq!(
+        e.in_short(),
+        format!("`git ls-tree` failed (exit 128): error: unable to open {id}: denied")
+    );
+    let twice = "error: unable to open x\nerror: unable to open x\nfatal: bad object";
+    let e = preci_core::git::GitError::Failed {
+        args: "log".into(),
+        code: 128,
+        stderr: twice.into(),
+    };
+    assert_eq!(
+        e.in_short(),
+        "`git log` failed (exit 128): error: unable to open x; fatal: bad object"
+    );
+}
+
 /// A check that runs `git add` fails while somebody else holds the lock of the index. git takes it
 /// for a mere look when it wants to note that a file is as before.
 #[test]
@@ -428,4 +643,45 @@ fn a_file_under_a_new_name_is_found_when_nothing_in_it_changed() {
     let renamed = repo.renamed("HEAD").unwrap();
     let expected = [("c.txt".to_string(), "a.txt".to_string())];
     assert_eq!(renamed.into_iter().collect::<Vec<_>>(), expected);
+}
+
+/// git says the same about an object that isn't there and about one whose pack it can't open.
+#[test]
+fn a_repo_surely_lacks_an_object_only_when_every_pack_can_be_read() {
+    let other = init_repo();
+    git(
+        other.path(),
+        &["commit", "-q", "--allow-empty", "-m", "two"],
+    );
+    let id = Repo::discover(other.path()).unwrap().unwrap();
+    let id = id.head().unwrap();
+    let dir = init_repo();
+    let repo = Repo::discover(dir.path()).unwrap().unwrap();
+    assert!(repo.surely_lacks(&id).unwrap());
+    assert!(!repo.surely_lacks(&repo.head().unwrap()).unwrap());
+
+    // The other repo as a second place for objects.
+    let objects = other.path().join(".git/objects");
+    let borrowed = objects.to_str().unwrap().replace('\\', "/");
+    let alternates = dir.path().join(".git/objects/info/alternates");
+    std::fs::write(&alternates, format!("{borrowed}\n")).unwrap();
+    {
+        let _held = preci_testkit::hold(&objects.join(&id[..2]).join(&id[2..]));
+        assert!(!repo.surely_lacks(&id).unwrap());
+    }
+    git(other.path(), &["repack", "-adq"]);
+    assert!(!repo.surely_lacks(&id).unwrap());
+    for end in ["idx", "pack"] {
+        let files = std::fs::read_dir(objects.join("pack")).unwrap().flatten();
+        let mut files = files.map(|file| file.path());
+        let file = files.find(|file| file.extension().is_some_and(|e| e == end));
+        let _held = preci_testkit::hold(&file.unwrap());
+        assert!(!repo.surely_lacks(&id).unwrap(), "{end}");
+    }
+    assert!(repo.surely_lacks(&"1".repeat(40)).unwrap());
+    std::fs::write(&alternates, format!("\"{borrowed}\"\n")).unwrap();
+    assert!(!repo.surely_lacks(&"1".repeat(40)).unwrap());
+    // git can't send what is in a folder that is gone.
+    std::fs::write(&alternates, "/no/such/folder\n").unwrap();
+    assert!(repo.surely_lacks(&id).unwrap());
 }

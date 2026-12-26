@@ -31,7 +31,7 @@ pub fn fix(args: FixArgs) -> i32 {
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     if !preci_agents::settings::load_default().fix {
         return fail("`preci fix` is off. Turn it on with `preci add fix`.");

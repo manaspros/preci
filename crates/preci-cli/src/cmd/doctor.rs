@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use preci_agents::{Manifest, Part as _, config_dir, forget};
 use preci_client::{BundleState, ClientError};
-use preci_core::config::{Config, Mode, Trigger};
+use preci_core::config::{Config, Mode, Trigger, Where};
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_core::paths::shown;
@@ -584,12 +584,24 @@ fn check_config(repo: Option<&Repo>, now: Option<&Installed>) -> Finding {
     let Some(repo) = repo else {
         return Finding::skipped("config", "checks: skipped (not in a git repo)");
     };
-    match crate::resolve_config(repo) {
-        Ok((config, ..)) if config.checks.is_empty() => Finding::info(
+    match crate::resolve::resolve(repo).map(|r| (r.config, r.no_policy)) {
+        Ok((config, Some(missing))) if config.checks.is_empty() => Finding::bad(
+            "config",
+            "this repo has no checks of its own, and there is no org policy that says which ones count",
+            missing.why,
+        ),
+        Ok((config, _)) if config.checks.is_empty() => Finding::info(
             "config",
             "no checks were found in this repo, so pushes are not checked — add some: preci init",
         ),
-        Ok((config, ..)) => {
+        Ok((config, _)) if config.checks.values().all(|c| c.r#where == Where::Remote) => Finding {
+            unchecked: true,
+            ..Finding::info(
+                "config",
+                "every check of this repo runs only in hosted CI, so pushes are not checked on this computer — see what can run here too: preci setup --agent",
+            )
+        },
+        Ok((config, _)) => {
             let n = config.checks.len();
             let s = if n == 1 { "" } else { "s" };
             let from = if repo.root.join(".preci.yml").exists() {
@@ -923,7 +935,7 @@ fn check_hook_log(state: &Path) -> Finding {
         Finding::bad(
             "hook-errors",
             format!(
-                "{n} hook error{s} in {}, the latest below (hooks let the agent continue; read them, then clear the log)",
+                "{n} hook error{s} in {}, the latest below (read them, then clear the log)",
                 shown(&path)
             ),
             remove_file_cmd(&path),

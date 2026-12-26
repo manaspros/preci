@@ -91,3 +91,19 @@ Small files of one failed, one skipped and two or three passed tests, to see whi
 | `gotest/verbose.txt` | `go test -v ./...` |
 | `jest/vitest-verbose.txt` | `vitest run --reporter=verbose` (5.1.2) |
 | `jest/jest-verbose.txt` | `jest --verbose` |
+
+## Test files that fail as a whole
+
+In the `whole` folders (captured 2026-12-26), each file of a run is broken in one way: it throws, a file
+it loads throws, it can't be parsed, or something it loads isn't there. `odd` has rarer ends of a node
+process. Beside `/work/`, the folders of Python and node were replaced with `C:\Python312` and
+`C:\nodejs`.
+
+| Files | Command |
+| --- | --- |
+| `node-test/whole/<version>-tap.txt`, `-spec.txt` | `node --test --test-reporter=tap` or `=spec` (18.18.2, 20.19.4, 22.14.0, 26.15.1) |
+| `jest/whole/jest.txt`, `jest.json` | `jest`, `jest --json` (30.5.2) |
+| `jest/whole/jest29.txt` | `jest` (29.7.0), also with a dependency that jest can't parse |
+| `jest/whole/vitest.txt` | `vitest run` (5.1.2) |
+| `mocha/whole/*.txt` | `mocha` with one broken file each (12.0.3) |
+| `pytest/whole/pytest.txt`, `pytest.xml` | `python -m pytest --junitxml` (9.2.0, Python 3.12.11) |

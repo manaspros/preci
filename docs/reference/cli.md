@@ -292,6 +292,7 @@ Detect this repo's checks and save them as `.preci.yml`
 
 * `-y`, `--yes` — Save the detected checks as `.preci.yml` without asking
 * `--force` — Replace an existing `.preci.yml` with the detected checks
+* `--pick <NAME@NUMBER>` — Also run this check on this computer. preci lists those that it found but does not run by itself, each with the number of its text. The pick only counts for the text that was shown. Can be given several times
 * `--shared <REPO>` — Also use the shared checks of this repo, given as `owner/name` or `host/owner/name`
 
 ## `preci setup`
@@ -612,8 +613,8 @@ A guard block wins over a failed check, and a failed check wins over a time limi
 Other commands exit 0 when they worked and 1 when they did not. `preci ci` also exits 3 when there is no result yet.
 
 The hooks preci installs have their own codes. The Claude Code and Codex hooks exit 2 to block
-the agent. The git `pre-push` hook exits 1 to block the push. All of them exit 0 when preci itself
-breaks, and print `preci: internal error, not blocking (see preci doctor)`.
+the agent. The git `pre-push` hook exits 1 to block the push. They do the same when preci itself breaks
+before a push. At the end of a turn an error blocks nothing.
 
 ## Environment variables
 

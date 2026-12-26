@@ -1,11 +1,14 @@
 //! `node --test`: TAP, which older versions write to a file or pipe, and the `spec` form with its
 //! list of `failing tests` at the end.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use super::text::{block, wrap_up};
+use super::thrown::{Thrown, uncaught};
 use super::{Cx, Report, TestRun, to_u32};
 use crate::facts::own_frame;
 
@@ -30,6 +33,15 @@ static EMPTY_FILE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TEST_AT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^test at (.+):(\d+):\d+$").expect("valid regex"));
+/// The result of any test or file, in both forms.
+static RESULT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^ *(?:(?:not )?ok \d+ - |[✔✖▶﹣] |# Subtest: )").expect("valid regex")
+});
+/// The last line of a process that an error ended.
+static LAST_WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Node\.js v\d+\.\d+\.\d").expect("valid regex"));
+static SCRIPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\.[cm]?[jt]sx?$").expect("valid regex"));
 static TOOK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r" \([\d.]+ms\)$").expect("valid regex"));
 
@@ -103,6 +115,77 @@ fn spec_passed(lines: &[&str]) -> Vec<TestRun> {
     tests
 }
 
+/// All that node says about a file that fails as a whole. Why, stands in what the file printed.
+const WHOLE_FILE: &str = "test failed";
+
+/// The error that ended the process of a file, by the line of the file's result. Node puts what a file
+/// prints between the result before it and its own. An error that ends a process is the last thing
+/// there with node's version under it. Without that line nobody knows whose the output is: a test
+/// before it can print something at its end.
+fn ended_by(
+    cx: &Cx,
+    lines: &[&str],
+    result: usize,
+    said: fn(&str) -> Option<Cow<'_, str>>,
+) -> Option<(usize, Thrown)> {
+    let mut printed: Vec<(usize, Cow<'_, str>)> = Vec::new();
+    for at in (0..result).rev() {
+        if RESULT.is_match(lines[at]) {
+            break;
+        }
+        let Some(line) = said(lines[at]) else { break };
+        // What follows the last words can't be the error.
+        if !printed.is_empty() || LAST_WORDS.is_match(&line) {
+            printed.push((at, line));
+        }
+    }
+    printed.reverse();
+    // Without the last words themselves.
+    printed.pop()?;
+    let text: Vec<&str> = printed.iter().map(|(_, l)| &**l).collect();
+    let (at, thrown) = uncaught(cx, &text)?;
+    Some((printed[at].0, thrown))
+}
+
+/// What a file printed, as TAP has it: a comment, with `\\` and `\#` for the two characters.
+fn comment(line: &str) -> Option<Cow<'_, str>> {
+    let line = line.strip_prefix('#')?;
+    Some(unescaped(line.strip_prefix(' ').unwrap_or(line)))
+}
+
+fn unescaped(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.next_if(|next| c == '\\' && matches!(next, '\\' | '#')) {
+            Some(next) => out.push(next),
+            None => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The failure of a file as a whole, whose result is at `lines[result]`.
+fn whole_file(
+    cx: &Cx,
+    name: &str,
+    error: Option<(usize, Thrown)>,
+    last: u64,
+    otherwise: u64,
+) -> preci_core::report::Failure {
+    let file = cx.path(name);
+    let (from, text, place) = match error {
+        Some((at, thrown)) => (at as u64 + 1, thrown.text, thrown.place),
+        None => (otherwise, WHOLE_FILE.to_string(), None),
+    };
+    // Node says line 1 for every such file, which is no place.
+    let (at, line) = place.map_or_else(|| (file.clone(), None), |(at, line)| (at, Some(line)));
+    cx.failure(Some(file), Some(at), line, &text, None, Some((from, last)))
+}
+
 fn tap(cx: &Cx, lines: &[&str], tests: &mut Vec<TestRun>) -> Vec<preci_core::report::Failure> {
     let mut found = Vec::new();
     // The open suites and tests, each with its indentation.
@@ -165,12 +248,21 @@ fn tap(cx: &Cx, lines: &[&str], tests: &mut Vec<TestRun>) -> Vec<preci_core::rep
         if yaml.get("failureType") == Some("subtestsFailed") {
             continue;
         }
+        let own = c.get(2).map_or("", |m| m.as_str());
+        // Only a file has the exit code of a process.
+        if yaml.get("exitCode").is_some() && yaml.get("error") == Some(WHOLE_FILE) {
+            // The line with the file's name stands between the two.
+            let named = at.checked_sub(1).filter(|&i| SUBTEST.is_match(lines[i]));
+            let error = ended_by(cx, lines, named.unwrap_or(at), comment);
+            let (first, last) = (at as u64 + 1, end as u64 + 1);
+            found.push(whole_file(cx, &unescaped(own), error, last, first));
+            continue;
+        }
         let mut names: Vec<&str> = open
             .iter()
             .filter(|(d, _)| *d < depth)
             .map(|(_, name)| *name)
             .collect();
-        let own = c.get(2).map_or("", |m| m.as_str());
         names.push(own);
         let error = yaml.get("error").unwrap_or("test failed");
         let kind = yaml.get("name").filter(|n| !error.contains(n));
@@ -208,19 +300,47 @@ fn spec(cx: &Cx, lines: &[&str]) -> Vec<preci_core::report::Failure> {
     let end = (start..lines.len())
         .find(|&i| wrap_up(lines[i]))
         .unwrap_or(lines.len());
-    let tests: Vec<usize> = (start..end)
+    let mut tests: Vec<usize> = (start..end)
         .filter(|&i| TEST_AT.is_match(lines[i]))
         .collect();
+    // In node 18.18 the list has only the names.
+    let has_places = !tests.is_empty();
+    if !has_places {
+        tests = (start + 1..end)
+            .filter(|&i| lines[i].starts_with("✖ "))
+            .collect();
+    }
+    let mut results: HashMap<&str, usize> = HashMap::new();
+    for (i, line) in lines[..start].iter().enumerate() {
+        if line.starts_with("✖ ") {
+            results.entry(line).or_insert(i);
+        }
+    }
     let mut found = Vec::new();
     for (n, &at) in tests.iter().enumerate() {
         let stop = tests.get(n + 1).copied().unwrap_or(end);
-        let c = TEST_AT.captures(lines[at]).expect("matched above");
-        let named = lines.get(at + 1).and_then(|l| l.strip_prefix("✖ "));
-        let (text, last) = block(lines, at + 2, stop);
-        let place = own_frame(&text)
-            .or_else(|| Some((c[1].to_string(), c[2].parse::<u64>().ok().and_then(to_u32)?)));
+        let title = at + usize::from(has_places);
+        let named = lines.get(title).and_then(|l| l.strip_prefix("✖ "));
+        let named = named.map(|n| TOOK.replace(n, ""));
+        let (text, last) = block(lines, title + 1, stop);
+        if let Some(name) = &named
+            && SCRIPT.is_match(name)
+            && text.trim().trim_matches('\'') == WHOLE_FILE
+        {
+            let result = results.get(lines[title]).copied();
+            let error = result.and_then(|r| {
+                ended_by(cx, lines, r, |line| Some(Cow::Borrowed(line))).map(|e| (r, e))
+            });
+            let (to, error) = error.map_or((last, None), |(r, e)| (r as u64 + 1, Some(e)));
+            found.push(whole_file(cx, name, error, to, at as u64 + 1));
+            continue;
+        }
+        let place = own_frame(&text).or_else(|| {
+            let c = TEST_AT.captures(lines[at])?;
+            Some((c[1].to_string(), c[2].parse::<u64>().ok().and_then(to_u32)?))
+        });
         found.push(cx.failure(
-            named.map(|n| TOOK.replace(n, "").into_owned()),
+            named.map(Cow::into_owned),
             place.as_ref().map(|(file, _)| cx.path(file)),
             place.map(|(_, line)| line),
             &text,

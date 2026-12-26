@@ -945,3 +945,170 @@ fn whether_the_push_goes_ahead_is_a_line_of_its_own_in_every_form() {
         }
     }
 }
+
+/// The files of `node-test/whole` and what stopped each of them.
+const BROKEN: [&str; 6] = [
+    "test/b-throws.test.js:2\n        Error: this test fails\n",
+    "src/config.js:2\n        Error: SHOP_KEY is not set\n",
+    "test/d-syntax.test.js:3\n        SyntaxError: Unexpected token ';'\n",
+    "test/e-require.test.js:2\n        Error: Cannot find module '../src/shoop'\n",
+    "test/f-import.test.mjs\n        Error [ERR_MODULE_NOT_FOUND]: Cannot find module ",
+    "test/g-export.test.mjs:2\n        SyntaxError: Named export 'sub' not found.",
+];
+
+#[test]
+fn a_file_that_node_could_not_run_says_why() {
+    for name in [
+        "18.18-tap",
+        "18.18-spec",
+        "20-tap",
+        "20-spec",
+        "22-tap",
+        "22-spec",
+        "26-spec",
+    ] {
+        let rel = format!("node-test/whole/{name}.txt");
+        let said = answer(CheckKind::Test, &rel, None, "/work/app");
+        says(&said, &BROKEN);
+        // It ended without an error, after a line that can be anybody's.
+        says(&said, &["test/h-exit.test.js\n        test failed\n"]);
+        assert!(!said.contains("no database"), "{name}:\n{said}");
+        assert!(!said.contains("loading the shop"), "{name}:\n{said}");
+    }
+}
+
+#[test]
+fn a_file_that_node_could_not_run_says_why_on_linux() {
+    let tap = std::fs::read_to_string(data("node-test/whole/22-tap.txt")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("check.log");
+    std::fs::write(&log, tap.replace("\\\\\\\\", "/").replace("\\\\", "/")).unwrap();
+    let said = render_agent_with_logs(&run(vec![check(CheckKind::Test, &log, None, "/work/app")]));
+    says(&said, &BROKEN);
+    // A folder can be named like this, and it is no `[eval]`.
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replace("src/config.js", "src/[id]/config.js")).unwrap();
+    let said = render_agent_with_logs(&run(vec![check(CheckKind::Test, &log, None, "/work/app")]));
+    says(
+        &said,
+        &["src/[id]/config.js:2\n        Error: SHOP_KEY is not set\n"],
+    );
+}
+
+#[test]
+fn what_node_prints_for_each_kind_of_error_is_read() {
+    let tap = "node-test/whole/odd-22-tap.txt";
+    let said = answer(CheckKind::Test, tap, None, "/work/odd");
+    says(
+        &said,
+        &[
+            "test/a-string.test.js:1\n        no shop today\n",
+            "test/b-reject.test.js:1\n        TypeError: no answer from the shop\n",
+            "expected b: 3, received b: 2",
+            "test/d-cause.test.js:3\n        Error: config is broken\n",
+            "test/e-after.test.js:4\n        Error: after the tests were named\n",
+            "test/h-child.test.js:2\n        Error: inner\n",
+            "Cannot find package 'left-pad-that-is-not-there'",
+            "Error: first line of it\n        second line of it\n",
+            "test/k-await.test.mjs:2\n        Error: ENOENT",
+        ],
+    );
+    // The list doesn't fit completely, and neither does the output.
+    let spec = "node-test/whole/odd-22-spec.txt";
+    let long = answer(CheckKind::Test, spec, None, "/work/odd");
+    says(&long, &["Error: config is broken", "Error: ENOENT"]);
+    // The file before the silent one passed, and printed something at its end.
+    for said in [said, long] {
+        says(&said, &["test/g-silent.test.js"]);
+        assert!(!said.contains("only a warning"), "{said}");
+    }
+}
+
+#[test]
+fn an_error_in_a_file_that_the_test_file_loads_is_at_that_file() {
+    let rel = "node-test/whole/22-imported-tap.txt";
+    let said = answer(CheckKind::Test, rel, None, "/work/node2");
+    says(
+        &said,
+        &[
+            "test/own.test.js   src/broken.js:2",
+            "SyntaxError: missing ) after argument list",
+            "at test/own.test.js:1",
+        ],
+    );
+}
+
+#[test]
+fn a_file_that_jest_or_vitest_could_not_run_says_why() {
+    let jest = [
+        "this test fails   jest/b-throws.test.js:1",
+        "SHOP_KEY is not set   jest/c-deep.test.js\n        at src/config.js:2",
+        "SyntaxError: jest/d-syntax.test.js: Unexpected token (2:12)   jest/d-syntax.test.js:2",
+        "Cannot find module '../src/shoop' from 'jest/e-require.test.js'   jest/e-require.test.js:1",
+    ];
+    let json = Some((ReportFormat::JestJson, "jest/whole/jest.json"));
+    for report in [None, json] {
+        let said = answer(CheckKind::Test, "jest/whole/jest.txt", report, "/work/js");
+        says(&said, &jest);
+        assert!(!said.contains("Out of the box"), "{said}");
+    }
+    let old = answer(CheckKind::Test, "jest/whole/jest29.txt", None, "/work/j29");
+    says(
+        &old,
+        &[
+            "SyntaxError: Unexpected token 'export'   jest2/esm.test.js:1",
+            "in node_modules/only-esm/index.js:1",
+            "SyntaxError: jest/d-syntax.test.js: Unexpected token (2:12)   jest/d-syntax.test.js:2",
+            "SyntaxError: src/broken.js: Unexpected token, expected \",\" (2:39)",
+        ],
+    );
+    let vitest = answer(CheckKind::Test, "jest/whole/vitest.txt", None, "/work/js");
+    says(
+        &vitest,
+        &[
+            "Error: this test fails   vitest/b-throws.test.js:2",
+            "at src/config-esm.js:2",
+            "vitest/d-syntax.test.js:3\n        Unexpected token",
+            "Cannot find module '../src/shoop'",
+        ],
+    );
+}
+
+#[test]
+fn a_file_that_mocha_could_not_load_says_why() {
+    for (name, facts) in [
+        (
+            "syntax",
+            ["mocha/d-syntax.test.js:3", "Unexpected token ';'"],
+        ),
+        (
+            "require",
+            ["mocha/e-require.test.js", "module '../src/shoop'"],
+        ),
+        ("import", ["mocha/g-import.test.mjs", "js/src/none.mjs"]),
+    ] {
+        let rel = format!("mocha/whole/{name}.txt");
+        says(&answer(CheckKind::Test, &rel, None, "/work/js"), &facts);
+    }
+}
+
+#[test]
+fn a_file_that_pytest_could_not_load_says_why() {
+    let xml = Some((ReportFormat::Junit, "pytest/whole/pytest.xml"));
+    for report in [None, xml] {
+        let text = "pytest/whole/pytest.txt";
+        let said = answer(CheckKind::Test, text, report, "/work/py");
+        says(
+            &said,
+            &[
+                "tests/test_b_throws.py:1\n        ValueError: this test fails\n",
+                "app/config.py:2\n        KeyError: 'SHOP_KEY'\n",
+                "tests/test_d_syntax.py:2\n        SyntaxError: invalid syntax\n",
+                "tests/test_e_import.py:1\n        ModuleNotFoundError: No module named 'app.shoop'\n",
+                "tests/test_f_package.py:1\n        ModuleNotFoundError: No module named 'left_pad",
+            ],
+        );
+        assert!(!said.contains("collection failure"), "{said}");
+        assert!(!said.contains("ast.py"), "{said}");
+    }
+}

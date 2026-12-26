@@ -91,7 +91,7 @@ pub(super) fn run_command(words: Vec<String>) -> i32 {
     let typed = words.clone();
     let command = Command {
         name: name_of(&words),
-        repeatable: kind.is_some(),
+        repeatable: typed::may_repeat(&root, &dir, &words),
         ends: match kind {
             Some(_) => Ends::Yes,
             None if typed::is_endless(&root, &dir, &words) => Ends::No,

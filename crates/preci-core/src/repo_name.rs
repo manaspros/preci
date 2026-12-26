@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use serde::{Serialize, Serializer};
 
-use crate::git::Repo;
+use crate::git::{self, Repo};
 
 const GITHUB: &str = "github.com";
 const GITLAB: &str = "gitlab.com";
@@ -52,19 +52,25 @@ impl RepoName {
     /// `git remote get-url` would apply `insteadOf`, so a clone behind a mirror would get the
     /// mirror's name. The rewritten URL is used only for a shorthand such as `gh:acme/app`.
     pub fn of_remote(repo: &Repo, remote: &str) -> Option<Self> {
-        let get = |key: &str| {
-            git_line(
-                repo,
-                &["config", "--get", &format!("remote.{remote}.{key}")],
-            )
+        Self::read_of_remote(repo, remote).ok().flatten()
+    }
+
+    /// [`RepoName::of_remote`], telling a remote without such a name from one that git could not
+    /// read.
+    pub fn read_of_remote(repo: &Repo, remote: &str) -> git::Result<Option<Self>> {
+        let get = |key: &str| repo.setting(&format!("remote.{remote}.{key}"));
+        let url = match get("pushurl")? {
+            Some(url) => Some(url),
+            None => get("url")?,
         };
-        let configured = Self::from_url(&get("pushurl").or_else(|| get("url"))?)?;
+        let Some(configured) = url.as_deref().and_then(Self::from_url) else {
+            return Ok(None);
+        };
         if configured.host().contains('.') {
-            return Some(configured);
+            return Ok(Some(configured));
         }
-        git_line(repo, &["remote", "get-url", "--push", remote])
-            .and_then(|url| Self::from_url(&url))
-            .or(Some(configured))
+        let rewritten = Self::from_url(&repo.push_url(remote)?);
+        Ok(rewritten.or(Some(configured)))
     }
 
     /// The name as people write it in policy files and conditions: github.com goes without saying.
@@ -156,10 +162,4 @@ fn is_name(part: &str) -> bool {
         && part
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-fn git_line(repo: &Repo, args: &[&str]) -> Option<String> {
-    let out = repo.command().args(args).output().ok()?;
-    let line = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    (out.status.success() && !line.is_empty()).then_some(line)
 }

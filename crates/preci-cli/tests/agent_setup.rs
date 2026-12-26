@@ -55,6 +55,114 @@ fn it_lists_what_was_found_every_part_and_one_next_command() {
 }
 
 #[test]
+fn an_agent_learns_what_was_not_taken_and_why() {
+    let fx = fixture("empty");
+    fx.write(
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  j:\n    services: { db: { image: 'postgres:16' } }\n    steps:\n      - run: npm publish\n      - run: npm test\n",
+    );
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    let found = &v["found"];
+    assert_eq!(found["checks"], serde_json::json!([]));
+    assert_eq!(found["can_pick"][0]["command"], "npm test", "{found}");
+    assert_eq!(found["not_taken"][0]["name"], "j/npm-publish", "{found}");
+    for step in [&found["can_pick"][0], &found["not_taken"][0]] {
+        assert!(!step["reason"].as_str().unwrap().is_empty(), "{step}");
+    }
+    let person = v["person_must"].to_string();
+    assert!(person.contains("Only when they agree"), "{person}");
+}
+
+/// An agent reads the scripts before it proposes a check, and learns which ones nobody may pick.
+#[test]
+fn an_agent_sees_the_scripts_and_cannot_pick_a_harmful_one() {
+    let fx = fixture("empty");
+    fx.write(
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  j:\n    steps:\n      - uses: acme/test-everything@v1\n",
+    );
+    fx.write(
+        "package.json",
+        r#"{"scripts":{"lint":"acme-prepare && eslint .","test":"docker compose up -d && jest && vercel deploy --prod"}}"#,
+    );
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    let found = &v["found"];
+    let picks = found["can_pick"].as_array().unwrap();
+    assert_eq!(picks.len(), 1, "{found}");
+    assert_eq!(picks[0]["command"], "npm run lint", "{found}");
+    assert_eq!(
+        picks[0]["runs"],
+        serde_json::json!(["lint: acme-prepare && eslint ."]),
+        "{found}"
+    );
+    let not_taken = found["not_taken"].to_string();
+    assert!(not_taken.contains("vercel deploy --prod"), "{found}");
+    assert!(not_taken.contains("publishes"), "{found}");
+}
+
+/// A person says yes to the text that they read. Another text at that moment is shown again.
+#[test]
+fn a_pick_is_for_the_text_that_was_shown() {
+    let fx = fixture("empty");
+    let dir = fx.dir.path();
+    let script = |text: &str| {
+        let package = serde_json::json!({"scripts": {"test": text}});
+        fx.write("package.json", &package.to_string());
+    };
+    let offer = || {
+        let (_, v) = preci(dir, &["setup", "--agent"]);
+        v["found"]["can_pick"][0].clone()
+    };
+    let pick = |command: &str| {
+        let words = command.split(' ').skip(1);
+        let mut cmd = preci_testkit::preci_command();
+        cmd.args(words).current_dir(dir).stdin(Stdio::null());
+        let out = cmd.output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    script("acme-lint && jest");
+    let shown = offer();
+    // Nothing says that this is all.
+    let note = shown["note"].as_str().unwrap();
+    assert!(note.contains("can start more than that"), "{shown}");
+    for claim in ["shown_whole", "sensible"] {
+        assert!(shown.get(claim).is_none(), "{shown}");
+    }
+    let command = shown["pick"].as_str().unwrap();
+
+    script("other-tool --all && jest");
+    let (good, said) = pick(command);
+    assert!(!good, "{said}");
+    assert!(said.contains("other-tool --all"), "{said}");
+    assert!(!dir.join(".preci.yml").exists());
+
+    script("acme-lint && jest");
+    let (good, said) = pick(command);
+    assert!(good, "{said}");
+    let saved = std::fs::read_to_string(dir.join(".preci.yml")).unwrap();
+    assert!(saved.contains("npm"), "{saved}");
+}
+
+/// The end of a long script may be the part that matters.
+#[test]
+fn a_text_that_is_cut_says_so() {
+    let fx = fixture("empty");
+    let long: String = (0..400).map(|i| format!("acme-{i}\n")).collect();
+    fx.write("scripts/test.sh", &long);
+    fx.write(
+        "package.json",
+        r#"{"scripts":{"test":"bash scripts/test.sh && jest"}}"#,
+    );
+    let (_, v) = preci(fx.dir.path(), &["setup", "--agent"]);
+    let offer = &v["found"]["can_pick"][0];
+    assert!(offer["runs"].to_string().contains("too long"), "{offer}");
+}
+
+#[test]
 fn it_installs_exactly_the_parts_named_and_removes_them_without_leftovers() {
     let fx = fixture("empty");
     let dir = fx.dir.path();

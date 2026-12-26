@@ -1,5 +1,5 @@
 msrv/check
-    local
+    Unclear: RUSTUP_TOOLCHAIN: 1.89
 check/disable-git-autocrlf
     Settings: git config --global core.autocrlf false
 check/install-pytest
@@ -20,15 +20,15 @@ check/docs
 local/disable-git-autocrlf
     Settings: git config --global core.autocrlf false
 local/exit-test-without-a-server
-    local
+    Unclear: cargo test -p preci-e2e --test local -- --include-ignored --nocapture
 phase1/disable-git-autocrlf
     Settings: git config --global core.autocrlf false
 phase1/phase-1-exit-test
-    local
+    Unclear: cargo test -p preci-e2e --test phase1 -- --include-ignored --nocapture
 phase2/disable-git-autocrlf
     Settings: git config --global core.autocrlf false
 phase2/phase-2-exit-test
-    local
+    Unclear: cargo test -p preci-e2e --test phase2 -- --include-ignored --nocapture
 phase2-compose/disable-git-autocrlf
     Settings: git config --global core.autocrlf false
 phase2-compose/start-the-server
@@ -36,11 +36,11 @@ phase2-compose/start-the-server
 phase2-compose/phase-2-exit-test
     Publishes: COMPOSE_FILE: deploy/docker-compose.yml:tests/e2e/compose.override.yml
 phase2-compose/stop
-    Publishes: COMPOSE_FILE: deploy/docker-compose.yml:tests/e2e/compose.override.yml
+    Data: docker compose down --volumes
 phase3/disable-git-autocrlf
     Settings: git config --global core.autocrlf false
 phase3/phase-3-exit-test
-    local
+    Unclear: cargo test -p preci-e2e --test phase3 -- --include-ignored --nocapture
 version/version-sed-n-s-version-1-p-cargo-toml-h
     OnlyOnGitHub: if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
 build/sudo-apt-get-update-sudo-apt-get-install
@@ -56,21 +56,26 @@ installers/disable-git-autocrlf
 installers/check-install-sh-syntax
     Installs: sh -n install/install.sh
 installers/installer-tests
-    Installs: node --test packaging/test/installers.test.mjs packaging/test/release.test.mjs
+    local
 assemble/verify-checksums-and-fill-templates
     OnlyOnGitHub: node packaging/scripts/render.mjs --version "$VERSION" --repo "$GITHUB_REPOSITORY" --dist dist --out rendered
 release/attest-build-provenance
     Action: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+    after installers/installer-tests
 release/create-the-release
     Publishes: node packaging/scripts/github-release.mjs --tag $GITHUB_REF_NAME --repo $GITHUB_REPOSITORY dist/*
 publish-npm/node-packaging-scripts-publish-npm-mjs
     Publishes: node ../../packaging/scripts/publish-npm.mjs
+    after installers/installer-tests
 publish-homebrew/case-version-in-echo-notice-homebrew-ski
-    Repo: git add Formula/preci.rb
+    Publishes: git push
+    after installers/installer-tests
 publish-scoop/case-version-in-echo-notice-scoop-skippe
-    Repo: git add bucket/preci.json
+    Publishes: git push
+    after installers/installer-tests
 verify/curl-sh
-    Installs: sh
+    Installs: curl -fsSL "$BASE/install.sh" | sh
+    after installers/installer-tests
 verify/irm-iex
     Installs: Invoke-RestMethod "$env:BASE/install.ps1" | Invoke-Expression
 verify/npx

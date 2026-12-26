@@ -4,13 +4,15 @@
 //! if GitHub didn't run it. Whatever isn't clearly a check, or the preparation of one, is a reason
 //! to keep it.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use preci_core::git::Repo;
 use serde_norway::Value;
 
 use super::{Job, WRAPPERS, Workflow, is_setup, may_write, stringify_env};
-use crate::{NotHere, Why, package, verdict};
+use crate::{DiscoverError, NotHere, Why, files, shell, shows, verdict};
 
 /// One workflow file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,19 +145,61 @@ pub(super) fn events_of(on: Option<&Value>) -> Vec<(String, Option<&Value>)> {
 }
 
 /// Why a command is more than a check on a machine that is thrown away. To install something or to
-/// set git up is no loss when the checks don't run.
+/// set git up is no loss when the checks don't run. Of several reasons the heaviest one counts, so
+/// that harm never hides behind something that is only not understood.
 pub(super) fn not_a_check(
     root: &Path,
     text: &str,
     dir: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> Option<NotHere> {
-    let fine = [Why::Installs, Why::Settings];
-    verdict::judge_env(env)
-        .and_then(|()| verdict::judge_but(text, dir, false, &fine))
-        .err()
-        .or_else(|| verdict::production(text, env))
-        .or_else(|| package::held_back(root, dir, text))
+    const FINE: &[Why] = &[Why::Installs, Why::Settings];
+    let of_env = env.iter().filter_map(|(name, value)| {
+        let one = BTreeMap::from([(name.clone(), value.clone())]);
+        verdict::judge_env(&one).err()
+    });
+    of_env
+        .chain(verdict::judge_but(text, dir, FINE).err())
+        .chain(verdict::production(text, env))
+        .chain(shows::on_github(root, dir, text, FINE))
+        .chain(unread(root))
+        .min_by_key(|reason| Reverse(reason.why.weight()))
+}
+
+/// A file of the repo that a step may use and that can't be read now. The next question reads again.
+pub(super) fn unread(root: &Path) -> Option<NotHere> {
+    if files::all_read() {
+        return None;
+    }
+    let unknown = |path: &str| NotHere::new(Why::Unclear, format!("{path}: preci can't read it"));
+    let why = match Repo::discover(root) {
+        Ok(Some(repo)) => match files::unread(&repo) {
+            Ok(()) => return None,
+            Err(DiscoverError::Io { path, .. }) => unknown(&path),
+            Err(_) => unknown("."),
+        },
+        _ => unknown("."),
+    };
+    shows::forget();
+    Some(why)
+}
+
+/// Whether each command of a step is one that preci knows as a check, or as one that only prepares.
+/// `Some(true)` when one of them is a check. That it runs here unasked is another question, which
+/// only [`crate::known`] answers.
+fn understood(text: &str) -> Option<bool> {
+    let mut any = false;
+    for command in shell::commands(text)? {
+        let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
+        let words = verdict::without_keywords(&words);
+        let kind = crate::infer_kind(&words.join(" "));
+        let check = verdict::works_on_the_project(words, kind);
+        if !check && !verdict::is_glue(words) && !verdict::prepares_or_publishes(words) {
+            return None;
+        }
+        any |= check;
+    }
+    Some(any)
 }
 
 fn keep_jobs(root: &Path, workflow: &Workflow) -> Option<String> {
@@ -228,7 +272,13 @@ fn keep_job(root: &Path, id: &str, job: &Job, workflow: &Workflow) -> Result<boo
         if let Some(reason) = not_a_check(root, &text, dir.as_deref(), &env) {
             return Err(format!("`{}`: {}", reason.line, reason.why.text()));
         }
-        any |= verdict::judge(&text, dir.as_deref(), false).is_ok();
+        any |= understood(&text).ok_or_else(|| {
+            format!(
+                "`{}`: {}",
+                super::first_line(&text).trim(),
+                Why::Unclear.text()
+            )
+        })?;
     }
     Ok(any)
 }

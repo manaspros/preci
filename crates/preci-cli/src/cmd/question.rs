@@ -58,7 +58,11 @@ impl Question {
             }
         }
         let resolved = crate::resolve::resolve(repo)?;
-        Ok(crate::trust::pending(repo, &resolved)?.map(Question::Commands))
+        match crate::trust::pending(repo, &resolved)? {
+            Some(waiting) => Ok(Some(Question::Commands(waiting))),
+            // Commands of the policy may wait, but there is no policy to look in.
+            None => resolved.no_policy.map_or(Ok(None), |e| Err(e.into())),
+        }
     }
 
     /// The hash of all that a yes covers. The text can't stand for it, because it hides secrets.

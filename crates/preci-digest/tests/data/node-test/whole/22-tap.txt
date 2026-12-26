@@ -1,0 +1,187 @@
+TAP version 13
+# Subtest: adds
+ok 1 - adds
+  ---
+  duration_ms: 1.7489
+  ...
+# loading the shop
+# \\work\\app\\test\\b-throws.test.js:2
+# throw new Error('this test fails')
+# ^
+# Error: this test fails
+#     at Object.<anonymous> (\\work\\app\\test\\b-throws.test.js:2:7)
+#     at Module._compile (node:internal/modules/cjs/loader:1554:14)
+#     at Object..js (node:internal/modules/cjs/loader:1706:10)
+#     at Module.load (node:internal/modules/cjs/loader:1289:32)
+#     at Function._load (node:internal/modules/cjs/loader:1108:12)
+#     at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+#     at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+#     at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:170:5)
+#     at node:internal/main/run_main_module:36:49
+# Node.js v22.14.0
+# Subtest: test\\b-throws.test.js
+not ok 2 - test\\b-throws.test.js
+  ---
+  duration_ms: 88.1823
+  location: '\\work\\app\\test\\b-throws.test.js:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# \\work\\app\\src\\config.js:2
+# if (!process.env.SHOP_KEY) throw new Error('SHOP_KEY is not set');
+#                            ^
+# Error: SHOP_KEY is not set
+#     at Object.<anonymous> (\\work\\app\\src\\config.js:2:34)
+#     at Module._compile (node:internal/modules/cjs/loader:1554:14)
+#     at Object..js (node:internal/modules/cjs/loader:1706:10)
+#     at Module.load (node:internal/modules/cjs/loader:1289:32)
+#     at Function._load (node:internal/modules/cjs/loader:1108:12)
+#     at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+#     at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+#     at Module.require (node:internal/modules/cjs/loader:1311:12)
+#     at require (node:internal/modules/helpers:136:16)
+#     at Object.<anonymous> (\\work\\app\\test\\c-deep.test.js:2:17)
+# Node.js v22.14.0
+# Subtest: test\\c-deep.test.js
+not ok 3 - test\\c-deep.test.js
+  ---
+  duration_ms: 85.286
+  location: '\\work\\app\\test\\c-deep.test.js:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# \\work\\app\\test\\d-syntax.test.js:3
+#   const a = ;
+#             ^
+# SyntaxError: Unexpected token ';'
+#     at wrapSafe (node:internal/modules/cjs/loader:1486:18)
+#     at Module._compile (node:internal/modules/cjs/loader:1528:20)
+#     at Object..js (node:internal/modules/cjs/loader:1706:10)
+#     at Module.load (node:internal/modules/cjs/loader:1289:32)
+#     at Function._load (node:internal/modules/cjs/loader:1108:12)
+#     at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+#     at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+#     at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:170:5)
+#     at node:internal/main/run_main_module:36:49
+# Node.js v22.14.0
+# Subtest: test\\d-syntax.test.js
+not ok 4 - test\\d-syntax.test.js
+  ---
+  duration_ms: 78.4863
+  location: '\\work\\app\\test\\d-syntax.test.js:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# node:internal/modules/cjs/loader:1228
+#   throw err;
+#   ^
+# Error: Cannot find module '../src/shoop'
+# Require stack:
+# - \\work\\app\\test\\e-require.test.js
+#     at Function._resolveFilename (node:internal/modules/cjs/loader:1225:15)
+#     at Function._load (node:internal/modules/cjs/loader:1055:27)
+#     at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+#     at wrapModuleLoad (node:internal/modules/cjs/loader:220:24)
+#     at Module.require (node:internal/modules/cjs/loader:1311:12)
+#     at require (node:internal/modules/helpers:136:16)
+#     at Object.<anonymous> (\\work\\app\\test\\e-require.test.js:2:14)
+#     at Module._compile (node:internal/modules/cjs/loader:1554:14)
+#     at Object..js (node:internal/modules/cjs/loader:1706:10)
+#     at Module.load (node:internal/modules/cjs/loader:1289:32) {
+#   code: 'MODULE_NOT_FOUND',
+#   requireStack: [
+#     '\\\\work\\\\app\\\\test\\\\e-require.test.js'
+#   ]
+# }
+# Node.js v22.14.0
+# Subtest: test\\e-require.test.js
+not ok 5 - test\\e-require.test.js
+  ---
+  duration_ms: 89.2431
+  location: '\\work\\app\\test\\e-require.test.js:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# node:internal/modules/esm/resolve:275
+#     throw new ERR_MODULE_NOT_FOUND(
+#           ^
+# Error [ERR_MODULE_NOT_FOUND]: Cannot find module '\\work\\app\\src\\shoop.js' imported from \\work\\app\\test\\f-import.test.mjs
+#     at finalizeResolution (node:internal/modules/esm/resolve:275:11)
+#     at moduleResolve (node:internal/modules/esm/resolve:860:10)
+#     at defaultResolve (node:internal/modules/esm/resolve:984:11)
+#     at ModuleLoader.defaultResolve (node:internal/modules/esm/loader:685:12)
+#     at \#cachedDefaultResolve (node:internal/modules/esm/loader:634:25)
+#     at ModuleLoader.resolve (node:internal/modules/esm/loader:617:38)
+#     at ModuleLoader.getModuleJobForImport (node:internal/modules/esm/loader:273:38)
+#     at ModuleJob._link (node:internal/modules/esm/module_job:135:49) {
+#   code: 'ERR_MODULE_NOT_FOUND',
+#   url: 'file:///work/app/src/shoop.js'
+# }
+# Node.js v22.14.0
+# Subtest: test\\f-import.test.mjs
+not ok 6 - test\\f-import.test.mjs
+  ---
+  duration_ms: 92.9062
+  location: '\\work\\app\\test\\f-import.test.mjs:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# file:///work/app/test/g-export.test.mjs:2
+# import { sub } from '../src/config.js';
+#          ^^^
+# SyntaxError: Named export 'sub' not found. The requested module '../src/config.js' is a CommonJS module, which may not support all module.exports as named exports.
+# CommonJS modules can always be imported via the default export, for example using:
+# import pkg from '../src/config.js';
+# const { sub } = pkg;
+#     at ModuleJob._instantiate (node:internal/modules/esm/module_job:180:21)
+#     at async ModuleJob.run (node:internal/modules/esm/module_job:263:5)
+#     at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:578:26)
+#     at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:116:5)
+# Node.js v22.14.0
+# Subtest: test\\g-export.test.mjs
+not ok 7 - test\\g-export.test.mjs
+  ---
+  duration_ms: 97.5588
+  location: '\\work\\app\\test\\g-export.test.mjs:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# no database
+# Subtest: test\\h-exit.test.js
+not ok 8 - test\\h-exit.test.js
+  ---
+  duration_ms: 88.931
+  location: '\\work\\app\\test\\h-exit.test.js:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 3
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+1..8
+# tests 8
+# suites 0
+# pass 1
+# fail 7
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 187.5683

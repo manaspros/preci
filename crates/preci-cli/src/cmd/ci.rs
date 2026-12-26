@@ -269,7 +269,8 @@ impl<'a> Ci<'a> {
         }
         // This clone doesn't have every commit, such as those of someone else's pull request.
         let here = self.repo.commit_of(sha).is_ok_and(|c| c.is_some());
-        if !hosted_mark::asks(self.repo, if here { sha } else { "HEAD" })
+        // In doubt the jobs are looked at.
+        if !hosted_mark::asks(self.repo, if here { sha } else { "HEAD" }).unwrap_or(true)
             || !self.skipped_jobs(runs)?
         {
             return Ok(None);
@@ -861,7 +862,7 @@ pub fn ci(args: CiArgs) -> i32 {
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     let limit = match args.timeout.as_deref().map(humantime::parse_duration) {
         None => DEFAULT_WAIT,

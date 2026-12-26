@@ -219,7 +219,7 @@ fn log_text(fx: &FixtureRepo) -> String {
 }
 
 #[test]
-fn fail_open_on_internal_error() {
+fn an_internal_error_holds_the_push() {
     let fx = fixture("empty");
     let out = hook(
         fx.dir.path(),
@@ -227,12 +227,10 @@ fn fail_open_on_internal_error() {
         &push_payload(fx.dir.path()),
         &[("PRECI_FORCE_PANIC", "1")],
     );
-    assert_eq!(out.code, 0);
+    assert_eq!(out.code, 2);
     assert_eq!(out.stdout, "");
-    assert_eq!(
-        out.stderr.trim_end(),
-        "preci: internal error, not blocking (see preci doctor)"
-    );
+    assert!(out.stderr.contains("so this was blocked"), "{}", out.stderr);
+    assert!(out.stderr.contains("run `preci doctor`"), "{}", out.stderr);
     let log = log_text(&fx);
     assert!(log.contains("PRECI_FORCE_PANIC"), "{log}");
     assert!(log.contains("panic"), "{log}");

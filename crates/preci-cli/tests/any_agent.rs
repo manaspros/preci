@@ -409,11 +409,16 @@ fn each_agent_is_stopped_and_told_why() {
         };
         assert!(why.contains("fake"), "{name}: {why}");
 
-        // A crash of preci stops nobody, and neither does another command.
+        // A crash of preci says nothing about the checks. Another command is not held.
         let crash = [env[0], ("PRECI_FORCE_PANIC", "1")];
         let out = w.hook_with(&[name, "pre-tool-use"], &stdin, &crash);
-        assert_eq!(out.status.code(), Some(0), "{name}");
-        assert!(out.stdout.is_empty(), "{name}: {}", all(&out));
+        let code = if name == "grok" { 0 } else { 2 };
+        assert_eq!(out.status.code(), Some(code), "{name}");
+        assert!(
+            all(&out).contains("so this was blocked"),
+            "{name}: {}",
+            all(&out)
+        );
         let ls = json!({"tool_input": {"command": "ls"}, "toolInput": {"command": "ls"}});
         let out = w.hook_with(&[name, "pre-tool-use"], &ls, &env);
         assert_eq!((out.status.code(), all(&out)), (Some(0), String::new()));

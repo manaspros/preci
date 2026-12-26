@@ -137,16 +137,14 @@ fn githook_warn_mode_prints_the_digest_and_pushes() {
 
 #[cfg(debug_assertions)] // PRECI_FORCE_PANIC is honoured in debug builds only (R7)
 #[test]
-fn githook_fails_open_and_logs() {
+fn a_crash_of_the_githook_holds_the_push_and_is_logged() {
     let (fx, _remote) = repo("block", 1);
     let mut cmd = hook_cmd(fx.dir.path(), &["hook", "git", "pre-push", "origin", "x"]);
     cmd.env("PRECI_FORCE_PANIC", "1");
     let (code, _, stderr) = run_hook(cmd, "");
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("preci: internal error, not blocking (see preci doctor)"),
-        "{stderr}"
-    );
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("so this was blocked"), "{stderr}");
+    assert!(stderr.contains("run `preci doctor`"), "{stderr}");
     let log =
         std::fs::read_to_string(fx.repo.common_dir.join("preci").join("hook-errors.log")).unwrap();
     assert!(log.contains("git pre-push"), "{log}");
@@ -233,6 +231,34 @@ fn githook_delete_only_push_passes_in_block_mode() {
     );
 }
 
+/// A repo in which nothing runs: the push goes ahead, and nobody may take that for a pass.
+#[test]
+fn a_push_that_nothing_checks_says_so() {
+    let hosted = "version: 1\nchecks:\n  a:\n    run: [\"x\"]\n    where: remote\n";
+    for file in [None, Some(hosted)] {
+        let (fx, remote) = repo("block", 0);
+        match file {
+            Some(text) => fx.write(".preci.yml", text),
+            None => std::fs::remove_file(fx.dir.path().join(".preci.yml")).unwrap(),
+        }
+        git_ok(fx.dir.path(), &["add", "-A"]);
+        git_ok(fx.dir.path(), &["commit", "-q", "-m", "none"]);
+        let payload = codex_payload(fx.dir.path(), "git push origin main");
+        let cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "pre-tool-use"]);
+        let (code, stdout, stderr) = run_hook(cmd, &payload);
+        assert_eq!(code, 0, "{stderr}");
+        let agent = format!("{stdout}{stderr}");
+        assert!(agent.contains("nothing was checked"), "{file:?}: {agent}");
+
+        let out = git(fx.dir.path(), &["push", "origin", "main"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("nothing was checked"), "{file:?}: {stderr}");
+        assert!(!stderr.contains('✓'), "{stderr}");
+        assert!(remote_has_main(remote.path()));
+    }
+}
+
 #[test]
 fn githook_push_of_another_commit_is_skipped_with_a_note() {
     let (fx, remote) = repo("block", 1);
@@ -265,14 +291,14 @@ fn githook_push_of_another_commit_is_skipped_with_a_note() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn codex_hooks_fail_open() {
+fn a_crash_of_codexs_hooks_holds_the_push_and_not_the_stop() {
     let (fx, _remote) = repo("block", 1);
     let mut cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "pre-tool-use"]);
     cmd.env("PRECI_FORCE_PANIC", "1");
     let (code, stdout, stderr) =
         run_hook(cmd, &codex_payload(fx.dir.path(), "git push origin main"));
-    assert_eq!((code, stdout.as_str()), (0, ""));
-    assert!(stderr.contains("preci: internal error, not blocking (see preci doctor)"));
+    assert_eq!((code, stdout.as_str()), (2, ""));
+    assert!(stderr.contains("so this was blocked"), "{stderr}");
 
     let mut cmd = hook_cmd(fx.dir.path(), &["hook", "codex", "stop"]);
     cmd.env("PRECI_FORCE_PANIC", "1");

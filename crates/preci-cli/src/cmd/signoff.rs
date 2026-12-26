@@ -43,7 +43,7 @@ pub fn signoff(args: SignoffArgs) -> i32 {
     let repo = match super::open_repo() {
         Ok(Some(r)) => r,
         Ok(None) => return fail(super::NOT_A_REPO.trim_start_matches("preci: ")),
-        Err(e) => return fail(format!("{e:#}. Run `preci doctor`.")),
+        Err(e) => return fail(super::with_doctor(&e)),
     };
     let waiting = args.wait_remote.is_some();
     // A waiting run has no terminal: its failures are written to the hook error log.

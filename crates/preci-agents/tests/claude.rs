@@ -6,8 +6,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use preci_agents::claude::hook::{
-    BackendError, FAIL_OPEN_MESSAGE, HookBackend, HookResponse, LeftOut, Matched, RunSummary,
-    StopStatus, guarded, pre_tool_use, pre_tool_use_in_claude, stop,
+    Applies, BackendError, FAIL_OPEN_MESSAGE, Goes, HookBackend, HookResponse, LeftOut, Matched,
+    RunSummary, StopStatus, Verdict, guarded, guarded_push, may_push, pre_tool_use,
+    pre_tool_use_in_claude, stop,
 };
 use preci_agents::claude::{ClaudePart, Shell, find_trigger, is_trigger};
 use preci_agents::{InstallCtx, apply, remove};
@@ -245,14 +246,14 @@ impl Fake {
 }
 
 impl HookBackend for Fake {
-    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Mode>, BackendError> {
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
         self.calls.lock().unwrap().push("mode");
         if self.fail {
             return Err("boom".into());
         }
-        Ok(self.mode)
+        Ok(self.mode.map(Applies::from))
     }
-    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, String> {
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
         self.calls.lock().unwrap().push("run");
         Ok(RunSummary {
             exit_code: self.exit,
@@ -261,7 +262,7 @@ impl HookBackend for Fake {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, String> {
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
         self.calls.lock().unwrap().push("detach");
         Ok("r_abc".into())
     }
@@ -343,14 +344,88 @@ fn async_mode_promises_a_word_later_only_where_one_comes() {
 }
 
 #[test]
-fn backend_error_fails_open() {
+fn an_error_of_preci_holds_a_push() {
     let mut b = Fake::new(Some(Mode::Block), 1);
     b.fail = true;
     let r = pre_tool_use(&payload("Bash", "git push"), &b);
-    assert_eq!(r.exit_code, 0);
-    assert!(r.stderr.contains("not blocking"), "{}", r.stderr);
+    assert_eq!(r.exit_code, 2);
+    assert_eq!(
+        r.stderr,
+        "preci: nothing could be checked, so this was blocked. boom. Push again. If it happens again, run `preci doctor`.\n"
+    );
+    assert_eq!(r.cause.as_deref(), Some("boom"));
 }
 
+#[test]
+fn a_push_goes_ahead_only_for_a_reason() {
+    let applies = |errors_pass| {
+        Ok(Some(Applies {
+            mode: Mode::Block,
+            errors_pass,
+        }))
+    };
+    let no_exception = || Ok(None);
+    let passed = |_| Ok(Verdict::goes(Goes::Checked, ""));
+    let broken = |_| Err(BackendError::Internal("git log failed".into()));
+    let asked = |_| panic!("the first error decides");
+
+    assert_eq!(
+        may_push(applies(false), no_exception, passed).goes,
+        Some(Goes::Checked)
+    );
+    assert_eq!(
+        may_push(Ok(None), no_exception, asked).goes,
+        Some(Goes::NotUsed)
+    );
+    let ci_only = may_push(applies(false), || Ok(Some("only CI".into())), asked);
+    assert_eq!(
+        (ci_only.goes, ci_only.text.as_str()),
+        (Some(Goes::Decided), "only CI")
+    );
+    let decided = may_push(
+        Err(BackendError::Unchecked("why".into())),
+        no_exception,
+        asked,
+    );
+    assert_eq!(decided.goes, Some(Goes::Decided));
+    assert_eq!(decided.text, "preci: nothing was checked. why\n");
+
+    let config = || Err(BackendError::Config("line 2".into()));
+    assert_eq!(may_push(config(), no_exception, asked).goes, None);
+    // This push may be what repairs it.
+    assert_eq!(
+        may_push(config(), || Ok(Some("CI".into())), asked).goes,
+        Some(Goes::Decided)
+    );
+    for unknown in [BackendError::Unknown("git".into()), "boom".into()] {
+        let held = may_push(Err(unknown), || panic!("not asked"), asked);
+        assert_eq!((held.goes, held.stuck), (None, true));
+    }
+    assert_eq!(
+        may_push(applies(false), || Err("boom".into()), asked).goes,
+        None
+    );
+    let held = may_push(applies(false), no_exception, broken);
+    assert_eq!((held.goes, held.stuck), (None, true));
+    let let_through = may_push(applies(true), no_exception, broken);
+    assert_eq!(let_through.goes, Some(Goes::Decided));
+    assert!(let_through.text.starts_with("preci: nothing was checked."));
+}
+
+#[test]
+fn a_push_is_held_by_a_panic_and_by_a_timeout() {
+    let r = guarded_push(Duration::from_secs(5), || panic!("kaboom"));
+    assert_eq!(r.exit_code, 2);
+    assert!(r.stderr.contains("so this was blocked"), "{}", r.stderr);
+    assert!(r.cause.unwrap().contains("kaboom"));
+    let r = guarded_push(Duration::from_millis(50), || {
+        std::thread::sleep(Duration::from_secs(5));
+        HookResponse::pass()
+    });
+    assert_eq!(r.exit_code, 2);
+}
+
+/// Hooks that decide about no push.
 #[test]
 fn guarded_catches_panics_and_timeouts() {
     let r = guarded(Duration::from_secs(5), || panic!("kaboom"));
@@ -566,10 +641,10 @@ struct Uncommitted {
 }
 
 impl HookBackend for Uncommitted {
-    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Mode>, BackendError> {
-        Ok(Some(self.mode))
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
+        Ok(Some(self.mode.into()))
     }
-    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, String> {
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
         Ok(RunSummary {
             exit_code: 0,
             digest: "all green\n".into(),
@@ -577,17 +652,17 @@ impl HookBackend for Uncommitted {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, String> {
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
         Ok("r_abc".into())
     }
     fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
         Ok(StopStatus::Nothing)
     }
-    fn left_out(&self, _: Option<&Path>, _: &[String]) -> Option<LeftOut> {
-        Some(LeftOut {
+    fn left_out(&self, _: Option<&Path>, _: &[String]) -> Result<Option<LeftOut>, BackendError> {
+        Ok(Some(LeftOut {
             text: "a.txt is not committed\n".into(),
             holds: self.holds,
-        })
+        }))
     }
     fn after_green_push(&self, _: Option<&Path>, _: &Matched) -> Result<Option<String>, String> {
         assert!(!self.holds, "a push that is held is not signed off");
@@ -633,10 +708,10 @@ struct Greens {
 }
 
 impl HookBackend for Greens {
-    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Mode>, BackendError> {
-        Ok(Some(self.mode))
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
+        Ok(Some(self.mode.into()))
     }
-    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, String> {
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
         self.calls.lock().unwrap().push("run".into());
         Ok(RunSummary {
             exit_code: self.exit,
@@ -645,7 +720,7 @@ impl HookBackend for Greens {
             unchecked: false,
         })
     }
-    fn start_detached(&self, _: Option<&Path>) -> Result<String, String> {
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
         self.calls.lock().unwrap().push("detach".into());
         Ok("r_abc".into())
     }
@@ -770,10 +845,10 @@ fn a_push_stands_alone_when_nothing_before_or_in_it_changes_what_goes_out() {
 struct NoPass(Uncommitted);
 
 impl HookBackend for NoPass {
-    fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Mode>, BackendError> {
+    fn mode(&self, cwd: Option<&Path>, trigger: Trigger) -> Result<Option<Applies>, BackendError> {
         self.0.mode(cwd, trigger)
     }
-    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, String> {
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
         Ok(RunSummary {
             exit_code: 1,
             digest: "nothing new found\n".into(),
@@ -781,13 +856,17 @@ impl HookBackend for NoPass {
             unchecked: true,
         })
     }
-    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, String> {
+    fn start_detached(&self, cwd: Option<&Path>) -> Result<String, BackendError> {
         self.0.start_detached(cwd)
     }
     fn stop_status(&self, cwd: Option<&Path>) -> Result<StopStatus, BackendError> {
         self.0.stop_status(cwd)
     }
-    fn left_out(&self, cwd: Option<&Path>, sources: &[String]) -> Option<LeftOut> {
+    fn left_out(
+        &self,
+        cwd: Option<&Path>,
+        sources: &[String],
+    ) -> Result<Option<LeftOut>, BackendError> {
         self.0.left_out(cwd, sources)
     }
 }
@@ -805,4 +884,37 @@ fn a_push_that_goes_ahead_without_a_pass_is_asked_what_it_leaves_out() {
         assert!(said.contains("a.txt is not committed"), "{said}");
         assert!(said.contains("nothing new found"), "{said}");
     }
+}
+
+/// A repo without checks: what is said about the push, or why nobody can tell.
+struct NoChecks(Result<Option<String>, BackendError>);
+
+impl HookBackend for NoChecks {
+    fn mode(&self, _: Option<&Path>, _: Trigger) -> Result<Option<Applies>, BackendError> {
+        Ok(None)
+    }
+    fn nothing_note(&self, _: Option<&Path>, _: Trigger) -> Result<Option<String>, BackendError> {
+        self.0.clone()
+    }
+    fn run(&self, _: Option<&Path>, _: Trigger) -> Result<RunSummary, BackendError> {
+        panic!("there is nothing to run")
+    }
+    fn start_detached(&self, _: Option<&Path>) -> Result<String, BackendError> {
+        panic!("there is nothing to run")
+    }
+    fn stop_status(&self, _: Option<&Path>) -> Result<StopStatus, BackendError> {
+        Ok(StopStatus::Nothing)
+    }
+}
+
+#[test]
+fn a_push_without_any_check_says_so() {
+    let push = payload("Bash", "git push");
+    let said = pre_tool_use(&push, &NoChecks(Ok(Some("no check here\n".into()))));
+    assert_eq!(said.exit_code, 0);
+    assert!(said.stdout.contains("no check here"), "{}", said.stdout);
+    let chosen = pre_tool_use(&push, &NoChecks(Ok(None)));
+    assert_eq!((chosen.exit_code, chosen.stdout.as_str()), (0, ""));
+    let unknown = NoChecks(Err(BackendError::Unknown("git".into())));
+    assert_eq!(pre_tool_use(&push, &unknown).exit_code, 2);
 }

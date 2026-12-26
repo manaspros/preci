@@ -598,6 +598,41 @@ pub fn tool_path(package: &str, bin: &str) -> PathBuf {
     cargo_bin(package, bin, None)
 }
 
+/// Nobody can read the file at `path` while this exists, as when a virus scanner or a backup has it.
+pub struct Held {
+    #[cfg(windows)]
+    _file: fs::File,
+    #[cfg(unix)]
+    was: (PathBuf, fs::Permissions),
+}
+
+pub fn hold(path: &Path) -> Held {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new().read(true).share_mode(0).open(path);
+        Held {
+            _file: file.unwrap_or_else(|e| panic!("hold {}: {e}", path.display())),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let was = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        Held {
+            was: (path.to_path_buf(), was),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.was.0, self.was.1.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

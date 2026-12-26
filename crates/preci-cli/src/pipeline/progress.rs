@@ -123,9 +123,14 @@ pub(crate) struct Finished {
     pub failed: Vec<String>,
 }
 
-pub(crate) fn finished(run_dir: &Path) -> Finished {
+/// Without the file none is done yet.
+pub(crate) fn finished(run_dir: &Path) -> std::io::Result<Finished> {
     let mut finished = Finished::default();
-    let text = std::fs::read_to_string(run_dir.join(FINISHED)).unwrap_or_default();
+    let file = run_dir.join(FINISHED);
+    let text = preci_core::retry::again(|| match std::fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    })?;
     for (word, name) in text.lines().filter_map(|l| l.split_once('\t')) {
         if word == "old" {
             finished.failed.retain(|failed| failed != name);
@@ -136,7 +141,7 @@ pub(crate) fn finished(run_dir: &Path) -> Finished {
             finished.failed.push(name.to_string());
         }
     }
-    finished
+    Ok(finished)
 }
 
 /// While it is held, the line of a run that waits for run `other` says so. Such a run has no

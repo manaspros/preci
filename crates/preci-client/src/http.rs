@@ -359,8 +359,16 @@ impl Client {
                 )));
             }
         };
-        let Saved::Found(device) = read_json::<DeviceFile>(&device_file(state, &http.base)) else {
-            return Err(ClientError::NotLoggedIn);
+        let file = device_file(state, &http.base);
+        let device = match read_json::<DeviceFile>(&file) {
+            Saved::Found(device) => device,
+            Saved::Missing => return Err(ClientError::NotLoggedIn),
+            Saved::Damaged => {
+                return Err(ClientError::Local(format!(
+                    "the login saved in {} can't be read. Run `preci login` to make a new one.",
+                    file.display()
+                )));
+            }
         };
         // Two addresses can share a file name; the key belongs to one of them.
         if device.server != http.base {

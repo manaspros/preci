@@ -7,6 +7,9 @@
 - `preci status` shows how and when each approval was given, and the next run names a new one.
 - Lint, formatting and type errors that the base branch already has only warn: they don't hold a push. preci compares
   each finding with the base, and one that it can't prove old holds the push. A new column on an old line counts as new.
+- Without a `.preci.yml`, preci runs only direct calls of check tools that it knows, and package scripts that are just
+  that. Every other check is only offered, with the text that preci could read. You pick it with `--pick NAME@NUMBER`.
+  Tests of a repo with a driver for a database are only offered, too. What visibly deploys or deletes is never offered.
 - A push waits at most 25 minutes. What is not finished by then is named as not checked, and what failed holds the push.
 - `preci ci-only <check>` leaves a slow check to hosted CI. A workflow's plain `paths` filter decides which checks run.
 - preci asks once more for approval of commands whose check has a `report`, runs on a build host or is an eval. Other
@@ -15,6 +18,8 @@
   otherwise preci reads the output. For `go-test-json` it no longer writes go's JSON to that path.
 - When a test check's tests are no longer counted, though the base branch had a count, preci says so. It holds the push when
   the branch changed the check or committed a report that the check didn't write.
+- When a test file fails as a whole, the answer has the error that stopped it, with file and line: for `node --test`, and
+  for files that jest, vitest or pytest can't load.
 - A branch name from a git server is used only if git takes it for one, and fetching it writes no ref.
 
 ## 0.1.0

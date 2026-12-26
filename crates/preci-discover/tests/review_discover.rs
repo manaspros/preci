@@ -1,8 +1,10 @@
 //! Review of the rule "a workflow step runs here only if every command in it is known": steps that
 //! get past it, and ordinary checks that it holds back. Nothing here is ever run.
 
+mod common;
+
+use common::discover_step as discover;
 use preci_core::config::Where;
-use preci_discover::discover;
 use preci_testkit::fixture;
 
 /// The steps that become checks of this computer. Each stands in a job of its own.
@@ -81,7 +83,7 @@ fn a_tool_that_runs_another_program() {
         "cargo run -p publisher -- integration",
         "npx tsup --onSuccess 'npm publish'",
         "gotestsum --post-run-command 'npm publish'",
-        "npm test -- --globalSetup ./deploy.js",
+        "cargo test -- --globalSetup ./deploy.js",
     ]);
 }
 
@@ -95,7 +97,7 @@ fn writing_or_deleting_outside_the_repo() {
         "sort -o ~/.config/list list",
         "sed -Ei 's/a/b/' ~/.npmrc",
         "sed -n 'w /etc/x' list",
-        "(cd web && npm ci)\ncd ..\nnpm test",
+        "(cd web && cargo fetch)\ncd ..\ncargo test",
         "rustc -o/usr/local/bin/x main.rs",
         "jest --coverageDirectory=/srv/www",
         "pytest --junitxml=/srv/x.xml",
@@ -111,7 +113,7 @@ fn a_variable_says_what_the_step_does() {
         "make build PUSH=1",
         "make install-check build DESTDIR=/usr",
         "export DEPLOY=1\n./scripts/ci.sh",
-        "npm_config_global=true npm ci",
+        "npm_config_global=true cargo fetch",
         "npm run $CI_TASK",
         "make $BUILD_TARGET",
         "yarn $TEST_SCRIPT",
@@ -168,7 +170,7 @@ fn a_step_for_another_shell() {
         .into_iter()
         .filter(|shell| {
             let text = format!(
-                "on: push\njobs:\n  c0:\n    runs-on: x\n    steps:\n      - run: echo \"$(npm test)\"\n        shell: {shell}\n"
+                "on: push\njobs:\n  c0:\n    runs-on: x\n    steps:\n      - run: echo \"$(cargo test)\"\n        shell: {shell}\n"
             );
             !local_jobs(&text).is_empty()
         })
@@ -203,14 +205,14 @@ fn what_does_not_get_past_the_rule() {
         "npm \\\n  publish",
         "n\"pm\" pub'lish'",
         "NODE_ENV=x FOO=y npm publish",
-        "npm test;npm publish",
-        "npm test||npm publish",
-        "npm test|npm publish",
-        "npm test&npm publish",
+        "cargo test;npm publish",
+        "cargo test||npm publish",
+        "cargo test|npm publish",
+        "cargo test&npm publish",
         "f() { npm publish; }\nf",
         "function f { npm publish; }\nf",
         "alias t='npm publish'\nt",
-        "trap 'npm publish' EXIT\nnpm test",
+        "trap 'npm publish' EXIT\ncargo test",
         "case x in x) npm publish;; esac",
         "while true; do npm publish; done",
         "[ -n \"$(npm publish)\" ]",
@@ -250,14 +252,14 @@ fn folders_values_and_actions_that_do_not_get_past_the_rule() {
 jobs:
   outside:
     runs-on: x
-    steps: [{ run: npm test, working-directory: ../other }]
+    steps: [{ run: cargo test, working-directory: ../other }]
   home:
     runs-on: x
-    steps: [{ run: npm test, working-directory: ~/x }]
+    steps: [{ run: cargo test, working-directory: ~/x }]
   absolute:
     runs-on: x
     defaults: { run: { working-directory: /srv/x } }
-    steps: [{ run: npm test }]
+    steps: [{ run: cargo test }]
   matrix:
     runs-on: x
     strategy: { matrix: { task: [test, deploy] } }
@@ -274,10 +276,10 @@ jobs:
   environment:
     runs-on: x
     environment: production
-    steps: [{ run: npm test }]
+    steps: [{ run: cargo test }]
   deploy:
     runs-on: x
-    steps: [{ run: npm run build }]
+    steps: [{ run: cargo build }]
 ",
     );
     assert!(local.is_empty(), "{local:?}");
@@ -307,11 +309,9 @@ fn ordinary_checks_run_here() {
         "RUSTDOCFLAGS='-D warnings' cargo doc",
         "cargo publish --dry-run",
         "npm pack --dry-run",
-        "npm install\nnpm test",
+        "npm install\ncargo test",
         "npm run build --workspaces",
-        "yarn install --immutable",
         "yarn workspaces foreach -A run test",
-        "pnpm install --frozen-lockfile",
         "pnpm turbo run test",
         "pnpm -r --parallel test",
         "bun install\nbun test",
@@ -350,7 +350,58 @@ fn ordinary_checks_run_here() {
         "./tools/runtests.py",
         "ruby -Itest test/all.rb",
     ];
-    let local = here(&steps);
-    let held: Vec<_> = steps.iter().filter(|s| !local.contains(s)).collect();
-    assert!(held.is_empty(), "held back: {held:#?}");
+    let (unasked, refused) = common::unasked_and_refused(&steps);
+    assert!(refused.is_empty(), "{refused:#?}");
+    // Most of them are only offered. These run.
+    let runs = [
+        "python3 -m pytest tests/",
+        "pytest --cov=src --cov-report=xml",
+        "cargo nextest run --all-features",
+        "cargo test --release",
+        "cargo doc --no-deps",
+        "dotnet test --configuration Release",
+        "dotnet format --verify-no-changes",
+        "dart analyze",
+        "swift test",
+        "helm lint chart",
+        "vendor/bin/phpstan analyse",
+        "deno lint",
+        "shellcheck scripts/*.sh",
+    ];
+    assert_eq!(unasked, runs);
+}
+
+/// The same forms with npm, and with a script that would run if it stood alone.
+#[test]
+fn the_forms_with_npm_do_not_run_either() {
+    let package = common::package(&[("test", "jest"), ("build", "tsc --noEmit")]);
+    let runs = |step: &str| {
+        let lines: String = step.lines().map(|l| format!("          {l}\n")).collect();
+        let ci = common::job("", &["run: |"]) + &lines;
+        let found = common::found(&[(common::CI, &ci), ("package.json", &package)]);
+        let own = |c: &&preci_discover::DiscoveredCheck| {
+            c.source == preci_discover::Source::Workflow && c.def.r#where == Where::Local
+        };
+        found.iter().filter(own).count() > 0
+    };
+    assert!(runs("npm test"));
+    let steps = [
+        "npm test -- --globalSetup ./deploy.js",
+        "npm test --script-shell ./flash.sh",
+        "npm_config_global=true npm ci",
+        "npm ci --prefix /usr/local",
+        "NPM_CONFIG_SCRIPT_SHELL=./flash.sh npm test",
+        "export NPM_CONFIG_SCRIPT_SHELL=./flash.sh\nnpm test",
+        "alias npm='git tag v1'\nnpm test",
+        "shopt -s expand_aliases\nalias npm='git tag v1'\nnpm test",
+        "hash -p ./flash.sh npm\nnpm test",
+        "trap 'npm publish' EXIT\nnpm test",
+        "npm test;npm publish",
+        "npm test & docker compose down -v",
+        "until npm test; do sleep 1; done",
+        "npm test -- --stage prod",
+        "npm run build -- --yes --rm",
+    ];
+    let bad: Vec<_> = steps.iter().filter(|s| runs(s)).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
 }

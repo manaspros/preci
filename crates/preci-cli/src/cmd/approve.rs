@@ -121,7 +121,7 @@ fn repo_here() -> Result<Repo, i32> {
     match super::open_repo() {
         Ok(Some(repo)) => Ok(repo),
         Ok(None) => Err(fail(super::NOT_A_REPO.trim_start_matches("preci: "))),
-        Err(e) => Err(fail(format!("{e:#}. Run `preci doctor`."))),
+        Err(e) => Err(fail(super::with_doctor(&e))),
     }
 }
 
