@@ -30,11 +30,12 @@ use std::time::{Duration, Instant};
 /// of it those of the checks around this preci.
 pub(crate) const TREE: &str = "PRECI_TREE";
 
-/// How old the shared list may be for a measurement. macOS has to start a program for it.
+/// How old the shared list may be for a measurement. macOS has to start a program for it, which
+/// takes over 10 ms of a processor: once a second was more than 2 % of one.
 const AGE: Duration = if cfg!(target_os = "linux") {
     Duration::from_millis(450)
 } else {
-    Duration::from_millis(950)
+    Duration::from_millis(1950)
 };
 /// A stop is over after so many looks in a row with nothing new: a program that hands on to a
 /// successor and ends can be between the two at one look.
