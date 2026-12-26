@@ -190,7 +190,7 @@ pub(crate) fn persons(program: &str, command: &str, parent: u32, gio: bool, maco
 /// the shell, and the word after it is the app's.
 fn opened_app(program: &str, command: &str) -> bool {
     if program.is_empty() {
-        return in_app(command);
+        return in_command(command);
     }
     let first = |text: &str| {
         text.split_once(' ')
@@ -200,7 +200,14 @@ fn opened_app(program: &str, command: &str) -> bool {
     let rest = command
         .strip_prefix(program)
         .map_or_else(|| first(command), str::to_string);
-    in_app(program) || in_app(rest.trim_start())
+    in_app(program) || in_command(rest.trim_start())
+}
+
+/// [`in_app`] for text of a command line, where the path may be a later argument's: a bundle with a
+/// second path or a flag before it is not taken. So a name with ` -` or ` /` is not recognised here.
+fn in_command(text: &str) -> bool {
+    let before = text.split_once(".app/Contents/").map_or("", |(before, _)| before);
+    !before.contains(" /") && !before.contains(" -") && in_app(text)
 }
 
 fn of_test_tool(program: &str, command: &str) -> bool {
@@ -217,17 +224,12 @@ fn of_test_tool(program: &str, command: &str) -> bool {
     tool(program) || command.split(" -").skip(1).any(flag)
 }
 
-/// Whether the path at the start of `program` is an app's own. The first bundle of the path says
-/// so. A framework and Xcode's tools have bundles too, in which for example Python runs.
+/// Whether the path `program` is an app's own. The first bundle of the path says so. A framework and Xcode's tools have bundles too, in which for example Python runs.
 fn in_app(program: &str) -> bool {
     let bundle = program.split_once(".app/Contents/");
     program.starts_with('/')
         && bundle.is_some_and(|(before, after)| {
-            // A second path or a flag: the bundle is a later argument's.
-            !before.contains(" /")
-                && !before.contains(" -")
-                && !before.contains(".framework/")
-                && !after.starts_with("Developer/")
+            !before.contains(".framework/") && !after.starts_with("Developer/")
         })
 }
 
@@ -718,18 +720,28 @@ persons() {
     tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | grep -q -x "GIO_LAUNCHED_DESKTOP_FILE_PID=$1"
   else
     [ "$ppid" = 1 ] || return 1
-    in_app "${program:-$command}" && return
+    if [ -n "$program" ]; then
+      in_app "$program" && return
+    else
+      in_command "$command"
+      return
+    fi
     case $command in
       "$program "*) rest=${command#"$program "} ;;
       *) rest=${command#* } ;;
     esac
-    in_app "$rest"
+    in_command "$rest"
   fi
 }
 in_app() {
   case $1 in /*.app/Contents/*) ;; *) return 1 ;; esac
-  case ${1%%.app/Contents/*} in *" /"* | *" -"* | *.framework/*) return 1 ;; esac
+  case ${1%%.app/Contents/*} in *.framework/*) return 1 ;; esac
   case ${1#*.app/Contents/} in Developer/*) return 1 ;; esac
+}
+# For text of a command line, where the path may be a later argument's.
+in_command() {
+  case ${1%%.app/Contents/*} in *" /"* | *" -"*) return 1 ;; esac
+  in_app "$1"
 }
 # Sets `ids` to the check's processes, without those of a person, and adds what is spared to `conts`.
 spared=' ' asked=' ' conts=
@@ -895,6 +907,12 @@ mod tests {
         assert!(mac("/Applications/Xcode.app/Contents/MacOS/Xcode", 1));
         // The path is not to be had once the app's folder is deleted.
         assert!(persons("", app, 1, false, true));
+        // The path of a program is exact, whatever its folders are called.
+        for name in ["Setup - Tool", "Work /x"] {
+            let path = format!("/Applications/{name}.app/Contents/MacOS/x");
+            assert!(persons(&path, &path, 1, false, true), "{path}");
+            assert!(!persons("", &path, 1, false, true), "as a command: {path}");
+        }
         // An app whose program is a script: a shell runs it.
         for command in [
             "/bin/sh /Users/a/My Tools.app/Contents/MacOS/start",
