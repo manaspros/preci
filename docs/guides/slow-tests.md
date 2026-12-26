@@ -78,6 +78,10 @@ The setting is yours, for this computer, and never in the repo. `preci cores all
 `preci cores 4` works too. The tools are told how many workers to start (`preci explain memory` lists how). A number of
 jobs that you or the repo set still wins.
 
+Fewer cores mean a slower check. A first `cargo build -p preci-cli` took 52 seconds with 4 jobs and 60 seconds with
+2, on a GitHub Linux runner with 4 cores (one run of each). A build with many crates side by side loses more than one
+that waits for a few big ones.
+
 ## Rust
 
 preci runs your check in your folder, with your `target` folder and your flags, so cargo rebuilds what it would
@@ -86,9 +90,11 @@ with and without preci:
 
 | Change in | `cargo clippy --workspace --all-targets` checks again | `cargo test -p preci-flaky --no-run` builds again |
 |---|---|---|
-| nothing | no crate | no crate |
-| a crate near the top (`preci-flaky`) | 3 crates | 1 crate |
-| the crate that all use (`preci-core`) | 20 crates | 2 crates |
+| nothing | no crate, 0.3 s | no crate, 0.1 s |
+| a crate that few use (`preci-flaky`) | 3 crates, 8 s | 1 crate, 0.4 s |
+| the crate that all use (`preci-core`) | 20 crates, 18 s | 2 crates, 3 s |
+
+The times are from one run on a GitHub Linux runner with 4 cores. The first `clippy` there took 48 seconds.
 
 What makes a second run slow is mostly the repo, so this is what helps:
 
