@@ -532,7 +532,7 @@ that git was told to skip (`git update-index --skip-worktree`), but not what a `
 out of the commit. `preci explain
 <rule>` explains a rule. It is on by default. `preci remove guard` turns it off.
 
-A submodule or a link has no lines of its own. The guard still sees the old lines of a file that became one.
+A submodule has no lines of its own. The guard still sees the old lines of a file that became a submodule or a link.
 
 If git gives no answer when the guard asks what changed, the guard doesn't take that for "no changes". It reports
 `could-not-look`, which nobody can approve. With `guard: block` the push is held. With `guard: warn` it goes ahead, and
