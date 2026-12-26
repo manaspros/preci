@@ -31,6 +31,7 @@ Unknown keys are an error. The same rules are in [`schemas/preci.schema.json`](.
 | Key | Value | Default | What it does |
 |---|---|---|---|
 | `checks` | map of name to check | none | Checks to run, keyed by name. Order is kept. |
+| `clean` | `true` or `false` | `false` | `true`: a push checks a clean copy of the commit, as `preci run --clean` does, without files that git doesn't have and variables that only your shell sets. The key counts once it is on the default branch. |
 | `disabled` | list of (map with `check` and `reason`) | `[]` | Checks of this file that do not run, each with a reason. A check that the shared checks or the org policy define can only be turned off there. |
 | `guard` | `block`, `warn` | none | What a test-guard flag does. `block` stops the push, `warn` only shows it. Without it the guard blocks when `mode` is `block` and warns otherwise. |
 | `hosted` | list of (map with `id`, `name` and `os` (optional: `leg`, `runner`, `toolchain`)) | `[]` | The hosted CI jobs that checks can stand in for with `replaces`. |

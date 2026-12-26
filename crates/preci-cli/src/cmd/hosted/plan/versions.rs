@@ -11,7 +11,7 @@ use preci_core::proc::{Held, command};
 const LIMIT: Duration = Duration::from_secs(5);
 
 /// What each of `programs` says that it is. One that isn't here, or says nothing, is left out.
-pub(super) fn of(repo: &Repo, programs: BTreeSet<&'static str>) -> BTreeMap<&'static str, String> {
+pub(crate) fn of(repo: &Repo, programs: BTreeSet<&'static str>) -> BTreeMap<&'static str, String> {
     std::thread::scope(|scope| {
         let all: Vec<_> = programs
             .into_iter()

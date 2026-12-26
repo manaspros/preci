@@ -41,6 +41,7 @@ use crate::resolve::{
     OrgContext, Remarks, Resolved, head_of, label_base, resolve, resolve_for_push,
 };
 use crate::trust::Admission;
+use crate::verify::clean_env::{CleanEnv, command_text};
 
 mod condition;
 mod evals;
@@ -82,8 +83,10 @@ pub struct PipelineOpts {
     pub run_id: Option<String>,
     /// Progress events, for a spinner.
     pub on_event: Option<EventSink>,
-    /// Check this clean checkout instead of the working copy. Set by [`crate::verify`]. Every
-    /// check then runs: no cached pass, no `paths` filter, and no approval given on this computer.
+    /// Check a clean copy of `HEAD`, with a short list of variables. A push does that by itself
+    /// when the config says `clean: true`.
+    pub clean: bool,
+    /// Check this clean checkout instead of the working copy. Set by [`crate::verify`].
     pub at: Option<VerifiedAt>,
     /// Run the checks of the base branch, whatever the working copy's `.preci.yml` says. See
     /// [`crate::resolve::resolve_for_push`].
@@ -96,6 +99,30 @@ pub struct PipelineOpts {
     pub failed_there: Option<shared::FailedThere>,
 }
 
+impl PipelineOpts {
+    /// Whether the result says something to others about the commit. Every check then runs: no
+    /// cached pass, no `paths` filter, and no approval given on this computer.
+    pub(crate) fn proves(&self) -> bool {
+        self.at.as_ref().is_some_and(|at| at.why != Why::Run)
+    }
+
+    /// The environment of the checks, when they don't get that of this process.
+    fn clean_env(&self) -> Option<&CleanEnv> {
+        self.at.as_ref()?.clean_env.as_ref()
+    }
+}
+
+/// What a run on a clean checkout is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// `preci run --clean`: like any run, only somewhere else.
+    Run,
+    /// `preci verify`.
+    Proof,
+    /// The job of a build host.
+    Host,
+}
+
 /// A clean checkout of one commit.
 #[derive(Debug, Clone)]
 pub struct VerifiedAt {
@@ -104,8 +131,17 @@ pub struct VerifiedAt {
     /// Files that git calls changed right after it wrote them, by the hash of what it wrote. A
     /// file that `.gitattributes` calls `text` but that was committed with CRLF is one.
     pub odd: BTreeMap<String, String>,
+    pub why: Why,
     /// See [`RunOptions::env`]. Holds for reruns and for the base commit, too.
-    pub env: Option<BTreeMap<OsString, OsString>>,
+    pub env: BTreeMap<OsString, OsString>,
+    /// On a laptop, where `env` is from.
+    pub(crate) clean_env: Option<CleanEnv>,
+    /// Folders with packages that the working copy has and this one doesn't, for lack of a `setup`.
+    pub lacks: Vec<String>,
+    /// Remarks for everyone who reads the result.
+    pub notes: Vec<String>,
+    /// Remarks for the human view.
+    pub asides: Vec<String>,
 }
 
 /// Everything a caller needs to show and act on a finished run.
@@ -186,6 +222,10 @@ pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<Ru
             return Err(PipelineError::NotApproved(message).into());
         }
     };
+    let pushes = opts.trigger == Some(Trigger::Push);
+    if opts.clean || (pushes && resolved.config.clean) {
+        return crate::verify::run_clean(repo, resolved, opts).await;
+    }
     // Held until the report is saved.
     let _lead = match shared::join(repo, &resolved, &mut opts).await {
         shared::Shared::Took(outcome) => return Ok(*outcome),
@@ -280,7 +320,7 @@ pub(crate) async fn run_resolved(
     let partial = selected.len() < config.checks.len();
     let chosen = match () {
         () if !opts.only.is_empty() => Chosen::Named,
-        () if opts.all || opts.at.is_some() => Chosen::All,
+        () if opts.all || opts.proves() => Chosen::All,
         () => Chosen::Changed,
     };
     if let Some(t) = opts.trigger
@@ -317,11 +357,15 @@ pub(crate) async fn run_resolved(
     };
     let checks_change = change_remark(repo, &opts);
     // A signed run says itself whether the branch is behind.
-    let mut main_notes = match opts.at.is_none() && org.is_none() {
+    let mut main_notes = match !opts.proves() && org.is_none() {
         true => main_notes(repo, approved.as_ref()),
         false => Vec::new(),
     };
     main_notes.extend(addresses);
+    if let Some(at) = &opts.at {
+        main_notes.extend(at.notes.iter().cloned());
+        notes.extend(at.asides.iter().cloned());
+    }
     notes.extend(main_notes.iter().cloned());
     let ctx = Ctx {
         checks_change,
@@ -330,6 +374,7 @@ pub(crate) async fn run_resolved(
         chosen,
         remarks,
         repo: &files,
+        home: repo,
         paths: &paths,
         label_base,
         head,
@@ -378,7 +423,10 @@ fn main_notes(repo: &Repo, approved: Option<&Effective>) -> Vec<String> {
 }
 
 struct Ctx<'a> {
+    /// Its files are the ones that are checked.
     repo: &'a Repo,
+    /// The person's own working copy.
+    home: &'a Repo,
     paths: &'a PreciPaths,
     head: String,
     /// What the change is measured against: which files changed, what the guard compares.
@@ -546,7 +594,7 @@ fn retried(resources: Option<&ResourceUse>) -> bool {
 impl Ctx<'_> {
     fn run_options(&self) -> RunOptions {
         RunOptions {
-            env: self.opts.at.as_ref().and_then(|at| at.env.clone()),
+            env: self.opts.at.as_ref().map(|at| at.env.clone()),
             governed: Some(crate::machine::governed(self.repo, &self.id)),
             deadline: self.opts.deadline,
             ..RunOptions::default()
@@ -714,7 +762,7 @@ impl Ctx<'_> {
         let changed = self
             .base_sha
             .as_deref()
-            .filter(|b| *b != self.head && self.opts.at.is_none())
+            .filter(|b| *b != self.head && !self.opts.proves())
             .and_then(|b| self.repo.changed(b).ok());
         let base_pushed = self.base_sha.as_deref().is_some_and(|base| {
             let from = self.repo.merge_base(base).ok().flatten();
@@ -772,11 +820,11 @@ impl Ctx<'_> {
                 plan_checks.insert(name.clone(), def.clone());
                 continue;
             }
-            let hash = before.input_hash(def, &env).map_err(hinted(
+            let hash = self.hash_in(&before, def, &env).map_err(hinted(
                 format!("could not hash the inputs of check `{name}`"),
                 "Fix its `paths` globs in .preci.yml, then run `preci doctor`",
             ))?;
-            if self.opts.at.is_none() && !self.opts.fresh && cache.hit(name, &hash) {
+            if !self.opts.proves() && !self.opts.fresh && cache.hit(name, &hash) {
                 cached.insert(name.clone());
             }
             hashes.insert(name.clone(), hash);
@@ -791,7 +839,7 @@ impl Ctx<'_> {
                 plan_checks.insert(name.clone(), def.clone());
                 continue;
             }
-            if self.opts.at.is_none()
+            if !self.opts.proves()
                 && let Some(hash) = hashes.get(name)
             {
                 cache.forget(name, hash);
@@ -842,7 +890,8 @@ impl Ctx<'_> {
         let looks = Arc::clone(&tries);
         // Files that `run_on_hosts` and the evals are about are the same ones.
         let passes = Passes::new(
-            self.opts.at.is_none().then(|| cache.clone()),
+            (!self.opts.proves()).then(|| cache.clone()),
+            self.opts.clean_env().is_some(),
             self.repo,
             hashes
                 .iter()
@@ -921,9 +970,9 @@ impl Ctx<'_> {
         let index = Index::open(&self.paths.index_db);
         // A signed result is about the files of the commit: a check may change none of them, however
         // often it does.
-        let known_writes = match &self.opts.at {
-            Some(_) => BTreeSet::new(),
-            None => self.known_writes(&index, &prepared),
+        let known_writes = match self.opts.proves() {
+            true => BTreeSet::new(),
+            false => self.known_writes(&index, &prepared),
         };
         changes.settle(&known_writes);
         let valid = after.is_some() && !changes.invalidates();
@@ -1034,11 +1083,11 @@ impl Ctx<'_> {
             if entry.clean_pass
                 && !retried(entry.resources.as_ref())
                 && entry.exec.alone_for.is_none()
-                && self.opts.at.is_none()
+                && !self.opts.proves()
                 && let Some(hash) = hashes.get(&entry.name)
                 && let Some(now) = &after
-                && now
-                    .input_hash(&self.selected[&entry.name], &env)
+                && self
+                    .hash_in(now, &self.selected[&entry.name], &env)
                     .is_ok_and(|h| h == *hash)
             {
                 cache.record_pass(&entry.name, hash);
@@ -1115,7 +1164,7 @@ impl Ctx<'_> {
         // `preci remove guard` turns the guard off: no rule is evaluated. A signed result always
         // says what the guard found.
         let (mut guard, guard_note): (Vec<GuardFlag>, Option<String>) =
-            if settings.guard || self.opts.at.is_some() {
+            if settings.guard || self.opts.proves() {
                 preci_guard::evaluate_with_note(
                     self.repo,
                     self.base_sha.as_deref(),
@@ -1127,7 +1176,7 @@ impl Ctx<'_> {
                 (Vec::new(), None)
             };
         notes.extend(guard_note);
-        if settings.guard || self.opts.at.is_some() {
+        if settings.guard || self.opts.proves() {
             guard.extend(dropped_cases);
             if let Some((base, sha)) = saved_base.as_ref().zip(self.base_sha.as_deref()) {
                 for (name, rel, message) in uncounted_tests(&ran, &self.selected, base) {
@@ -1148,14 +1197,20 @@ impl Ctx<'_> {
         }
         // Flags a person approved for exactly these inputs no longer block. They stay in the
         // report (`approved`) as the audit trail.
-        let check_hashes: BTreeMap<String, String> =
-            hashes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        // They hold on a clean copy, too, so the hashes are those of the working copy.
+        let check_hashes: BTreeMap<String, String> = hashes
+            .iter()
+            .map(|(name, hash)| {
+                let plain = before.input_hash(&self.selected[name], &env);
+                (name.clone(), plain.unwrap_or_else(|_| hash.clone()))
+            })
+            .collect();
         let input_hash = match crate::approvals::run_input_hash(
             self.repo,
             self.base_sha.as_deref(),
             &check_hashes,
         ) {
-            _ if self.opts.at.is_some() => None,
+            _ if self.opts.proves() => None,
             Ok(h) => Some(h),
             Err(e) => {
                 notes.push(format!(
@@ -1187,7 +1242,7 @@ impl Ctx<'_> {
             old.for_each(|r| progress.old(&r.name));
         }
         let wrote = !changes.invalidates() && !changes.is_empty();
-        let tree_after = (wrote && self.opts.at.is_none())
+        let tree_after = (wrote && !self.opts.proves())
             .then(|| self.files_id(&mut notes))
             .flatten();
 
@@ -1210,12 +1265,13 @@ impl Ctx<'_> {
                 ));
             }
         }
-        let news = match self.opts.at {
-            None => {
+        left_alone.extend(self.missing_in_the_copy(&ran));
+        let news = match self.opts.proves() {
+            false => {
                 let shared = crate::resolve::shared_of(self.repo).ok().flatten();
                 crate::given::news(self.repo, shared.as_ref(), self.opts.agent)
             }
-            Some(_) => Vec::new(),
+            true => Vec::new(),
         };
         let checks: Vec<CheckResult> = ran
             .into_iter()
@@ -1266,7 +1322,7 @@ impl Ctx<'_> {
                 lines.extend(news.iter().cloned());
                 lines
             },
-            worktree: (self.opts.at.is_none()).then(|| crate::fix::state::key(&self.repo.root)),
+            worktree: (!self.opts.proves()).then(|| crate::fix::state::key(&self.home.root)),
             tree: tree.filter(|_| !blind),
             tree_after: tree_after.filter(|_| !blind),
             checks,
@@ -1309,6 +1365,57 @@ impl Ctx<'_> {
             exit_code,
             host_runs: from_hosts.statements,
         })
+    }
+
+    /// What a failed check may have needed that only the person's shell or working copy has. Names of
+    /// variables, never values.
+    fn missing_in_the_copy(&self, ran: &[Ran]) -> Vec<String> {
+        let Some(env) = self.opts.clean_env() else {
+            return Vec::new();
+        };
+        let failed: Vec<&Ran> = ran
+            .iter()
+            .filter(|r| matches!(r.status, CheckStatus::Failed | CheckStatus::TimedOut))
+            .collect();
+        let mut lines = Vec::new();
+        // An eval has the whole environment.
+        for r in failed.iter().filter(|r| r.eval.is_none()) {
+            let def = &self.selected[&r.name];
+            let set = |name: &String| def.env.contains_key(name);
+            let command = command_text(def);
+            lines.extend(crate::verify::missed(
+                env,
+                &r.name,
+                &command,
+                &r.exec.log_path,
+                &set,
+            ));
+        }
+        let lacks = self.opts.at.as_ref().map_or(&[][..], |at| &at.lacks);
+        if !failed.is_empty() && !lacks.is_empty() {
+            lines.push(format!(
+                "the clean copy has no {}, because .preci.yml doesn't say how to install it. Add the command, such as `setup: [npm ci]`, then run `preci run --clean`",
+                lacks.join(", ")
+            ));
+        }
+        if !failed.is_empty() && !self.opts.proves() {
+            lines.push(
+                "this ran on a clean copy of the commit, so commit your fix before you run `preci run --clean` again"
+                    .to_string(),
+            );
+        }
+        lines
+    }
+
+    /// The input hash of `def`. What passed or failed on a clean copy says nothing about a run with
+    /// the person's own variables, and the other way round, so the two never share a hash.
+    fn hash_in(
+        &self,
+        files: &Snapshot,
+        def: &CheckDef,
+        env: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        passes::hash_in(self.opts.clean_env().is_some(), files, def, env)
     }
 
     /// `exec` wasn't finished here, but another run of the same commit knows that the check fails.
@@ -1401,8 +1508,8 @@ impl Ctx<'_> {
     ) {
         let unknown = |r: &Ran| r.failures.iter().any(|f| f.novelty == Novelty::Unknown);
         for r in ran.iter_mut().filter(|r| unknown(r)) {
-            let passed = files
-                .input_hash(&self.selected[&r.name], env)
+            let passed = self
+                .hash_in(files, &self.selected[&r.name], env)
                 .is_ok_and(|h| cache.hit(&r.name, &h));
             if passed {
                 for f in &mut r.failures {

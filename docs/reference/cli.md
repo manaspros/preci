@@ -101,6 +101,7 @@ Run the checks for this repo
 * `--only <ONLY>` — Run only these checks (comma-separated names), also when their `paths` didn't change
 * `--all` — Run every check that can run here, also those whose `paths` didn't change. One that is off, has a false `when`, is for another operating system or another machine, or waits for approval doesn't run, and the answer names it
 * `--fresh` — Run the checks also when they passed before with the same files. Use it after a change that git doesn't see, such as in `.env` or of an installed tool
+* `--clean` — Check a clean copy of the last commit, as CI does: without files that git doesn't have, your uncommitted changes, and variables that only your shell sets. `setup` in .preci.yml installs the packages. With `--fresh` nothing of an earlier clean copy is used
 * `--detach` — Start the run in the background, print its id, and return. Use `preci wait` for the result
 * `--agent` — Print the short digest meant for coding agents
 * `--json` — Print the run report as JSON

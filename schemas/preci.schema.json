@@ -584,6 +584,11 @@
       "description": "Checks to run, keyed by name. Order is kept.",
       "type": "object"
     },
+    "clean": {
+      "default": false,
+      "description": "`true`: a push checks a clean copy of the commit, as `preci run --clean` does, without files that git doesn't have and variables that only your shell sets. The key counts once it is on the default branch.",
+      "type": "boolean"
+    },
     "disabled": {
       "default": [],
       "description": "Checks of this file that do not run, each with a reason. A check that the shared checks or the org policy define can only be turned off there.",

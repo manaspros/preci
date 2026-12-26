@@ -7,12 +7,27 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 
+use anyhow::Result;
 use preci_core::config::CheckDef;
 use preci_core::git::Repo;
 use preci_runner::cache::{PassCache, Snapshot};
 
 /// A check with the hash of its inputs from before the run.
 pub(super) type Inputs = HashMap<String, (CheckDef, String)>;
+
+/// The input hash of `def`, and another one when it runs with the variables of a clean copy.
+pub(super) fn hash_in(
+    clean: bool,
+    files: &Snapshot,
+    def: &CheckDef,
+    env: &BTreeMap<String, String>,
+) -> Result<String> {
+    let hash = files.input_hash(def, env)?;
+    Ok(match clean {
+        true => preci_core::hash::canonical_hash(&("clean", hash)),
+        false => hash,
+    })
+}
 
 /// To look at the files takes a while in a large repo, so a thread of its own does it, and the
 /// checks that still run don't wait for it.
@@ -22,9 +37,10 @@ pub(super) struct Passes {
 }
 
 impl Passes {
-    /// Without `cache` nothing is saved: a signed result keeps no passes.
+    /// Without `cache` nothing is saved: a signed result keeps no passes. `clean`: see [`hash_in`].
     pub(super) fn new(
         cache: Option<PassCache>,
+        clean: bool,
         repo: &Repo,
         inputs: Inputs,
         env: BTreeMap<String, String>,
@@ -45,7 +61,7 @@ impl Passes {
                     continue;
                 };
                 for (name, (def, hash)) in names.iter().filter_map(|n| inputs.get_key_value(n)) {
-                    if now.input_hash(def, &env).is_ok_and(|h| h == *hash) {
+                    if hash_in(clean, &now, def, &env).is_ok_and(|h| h == *hash) {
                         cache.record_pass(name, hash);
                     }
                 }

@@ -828,6 +828,8 @@ impl CliBackend {
         let opts = PipelineOpts {
             only: Vec::new(),
             all: false,
+            // `clean: true` in the config does it.
+            clean: false,
             trigger: Some(trigger),
             agent: out == OutputMode::Agent,
             run_id: Some(run_id.clone()),

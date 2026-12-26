@@ -30,6 +30,11 @@ pub struct RunArgs {
     /// git doesn't see, such as in `.env` or of an installed tool.
     #[arg(long)]
     pub fresh: bool,
+    /// Check a clean copy of the last commit, as CI does: without files that git doesn't have, your
+    /// uncommitted changes, and variables that only your shell sets. `setup` in .preci.yml installs
+    /// the packages. With `--fresh` nothing of an earlier clean copy is used.
+    #[arg(long)]
+    pub clean: bool,
     /// Start the run in the background, print its id, and return. Use `preci wait` for the result.
     #[arg(long)]
     pub detach: bool,
@@ -136,6 +141,9 @@ fn in_background(repo: &Repo, args: &RunArgs, patience: std::time::Duration) -> 
     if args.all {
         rest.push("--all".to_string());
     }
+    if args.clean {
+        rest.push("--clean".to_string());
+    }
     if args.approved {
         rest.push("--approved".to_string());
     }
@@ -161,6 +169,7 @@ async fn run_here(repo: &Repo, args: &RunArgs, mode: OutputMode, id: &str) -> Sa
     let opts = PipelineOpts {
         only: args.only.clone(),
         all: args.all,
+        clean: args.clean,
         trigger: args.for_push.then_some(preci_core::config::Trigger::Push),
         agent: mode == OutputMode::Agent,
         run_id: Some(id.to_string()),
@@ -303,6 +312,9 @@ fn detach(repo: &Repo, args: &RunArgs) -> i32 {
     }
     if args.all {
         cmd.arg("--all");
+    }
+    if args.clean {
+        cmd.arg("--clean");
     }
     if args.agent {
         cmd.arg("--agent");

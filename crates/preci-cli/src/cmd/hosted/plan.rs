@@ -19,7 +19,7 @@ use super::{FOLDER, GitHub, HostedArgs, Outcome, ask, ask_pulls};
 use crate::cmd::ci::clean_name;
 use crate::hosted_mark::{default_branch, here};
 
-mod versions;
+pub(crate) mod versions;
 
 const CHECKS: &str = ".preci.yml";
 

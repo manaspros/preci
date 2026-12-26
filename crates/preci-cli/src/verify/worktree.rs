@@ -106,6 +106,31 @@ const PACKAGE_FOLDERS: [&str; 6] = [
     "bower_components",
 ];
 
+/// The package folders of the working copy `root` that the clean copy `dir` doesn't have.
+pub(super) fn lacking(root: &Path, dir: &Path) -> Vec<String> {
+    let here = PACKAGE_FOLDERS
+        .iter()
+        .filter(|name| root.join(name).is_dir());
+    let gone = here.filter(|name| !dir.join(name).exists());
+    gone.map(|name| name.to_string()).collect()
+}
+
+/// How a folder says that a tool can make all of it again, as Cargo's `target` does.
+/// See https://bford.info/cachedir/.
+const CACHE_TAG: (&str, &[u8]) = (
+    "CACHEDIR.TAG",
+    b"Signature: 8a477f597d28d172789f06886806bc55",
+);
+
+/// What stays in a checkout of what earlier runs made there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keep {
+    /// Only [`PACKAGE_FOLDERS`]. What a signed run says may not come from an earlier build.
+    Packages,
+    /// Also the folders with a [`CACHE_TAG`], so that a build doesn't start from nothing.
+    Caches,
+}
+
 /// `<cache folder>/preci/trees`. No name in it may be one that tools skip.
 fn trees_dir() -> Result<PathBuf> {
     let set = std::env::var_os("PRECI_CONFIG_DIR").filter(|v| !v.is_empty());
@@ -273,7 +298,9 @@ async fn lock(home: &Path, key: &str) -> Result<LockFile> {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => {
                 if !told {
-                    eprintln!("preci: waiting for another verified run of this repo to finish");
+                    eprintln!(
+                        "preci: waiting for another run in the clean copy of this repo to finish"
+                    );
                     told = true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -498,17 +525,19 @@ pub(super) struct Worktree<'a> {
     /// See [`crate::pipeline::VerifiedAt::odd`].
     pub odd: BTreeMap<String, String>,
     ready: Ready,
+    keep: Keep,
     _lock: LockFile,
 }
 
 impl<'a> Worktree<'a> {
     /// Check `commit` out in the worktree `key`, once no other run uses it. Of what earlier runs
-    /// made, only [`PACKAGE_FOLDERS`] stay, and nothing when `fresh`.
+    /// made, only what `keep` says stays, and nothing when `fresh`.
     pub async fn open(
         repo: &'a Repo,
         commit: &str,
         key: String,
         fresh: bool,
+        keep: Keep,
     ) -> Result<Worktree<'a>> {
         let home = folder_of(repo)?;
         let lock = lock(&home, &key).await?;
@@ -522,12 +551,13 @@ impl<'a> Worktree<'a> {
             is_new: false,
             odd: BTreeMap::new(),
             ready: Ready::default(),
+            keep,
             _lock: lock,
         };
         let ready = std::fs::read_to_string(ready_file(&tree.home, &tree.key));
         if let Ok(ready) = ready
             && !fresh
-            && let Ok(odd) = check_out(&tree.dir, commit)
+            && let Ok(odd) = check_out_keeping(&tree.dir, commit, keep)
         {
             tree.odd = odd;
             tree.ready = serde_json::from_str(&ready).unwrap_or_default();
@@ -584,9 +614,10 @@ impl<'a> Worktree<'a> {
     /// `setup` has just worked here, for `inputs`. `files` is the id of the commit's tree.
     pub fn setup_done(&mut self, inputs: String, files: &str) -> Result<()> {
         let mut made = Vec::new();
-        let stays = only_packages(&self.dir, &self.commit, "", &mut made)?
+        let stays = only_packages(&self.dir, &self.commit, "", self.keep, &mut made)?
             && !changes(&self.dir, &self.commit, &self.odd)?.invalidates();
-        let packages = match stays && self.is_new {
+        // Only a signed run asks for the hash, and to read every package takes a while.
+        let packages = match stays && self.is_new && self.keep == Keep::Packages {
             true => packages(&self.dir, &self.commit)?,
             false => None,
         };
@@ -630,11 +661,15 @@ impl<'a> Worktree<'a> {
 
 /// Make `dir` a clean checkout of `commit`. Returns [`crate::pipeline::VerifiedAt::odd`].
 pub(crate) fn check_out(dir: &Path, commit: &str) -> Result<BTreeMap<String, String>> {
+    check_out_keeping(dir, commit, Keep::Packages)
+}
+
+fn check_out_keeping(dir: &Path, commit: &str, keep: Keep) -> Result<BTreeMap<String, String>> {
     checked(
         git(dir).args(["checkout", "--quiet", "--detach", "--force", commit]),
         "check the commit out",
     )?;
-    remove_untracked(dir, commit)?;
+    remove_untracked(dir, commit, keep)?;
     for (path, id) in submodules(dir, commit)? {
         settle_submodule(&dir.join(&path), &id).with_context(|| format!("submodule {path}"))?;
     }
@@ -686,17 +721,39 @@ fn untracked(dir: &Path, commit: &str) -> Result<(Vec<String>, Vec<String>)> {
     }))
 }
 
-/// Whether all that is in `dir` and not in `commit` is in package folders, submodules included.
-/// Adds those folders and the `.git` of each submodule to `made`, with `prefix` before their names.
-fn only_packages(dir: &Path, commit: &str, prefix: &str, made: &mut Vec<String>) -> Result<bool> {
-    let (packages, others) = untracked(dir, commit)?;
+/// Whether the entry `name` of [`untracked`] is a folder with a [`CACHE_TAG`].
+fn is_cache(dir: &Path, name: &str) -> bool {
+    let Some(folder) = name.strip_suffix('/') else {
+        return false;
+    };
+    let folder = dir.join(folder);
+    let (tag, start) = CACHE_TAG;
+    std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
+        && std::fs::read(folder.join(tag)).is_ok_and(|text| text.starts_with(start))
+}
+
+/// Whether all that is in `dir` and not in `commit` stays there, submodules included: it is in
+/// package folders, or in caches when `keep` says so. Adds those folders and the `.git` of each
+/// submodule to `made`, with `prefix` before their names.
+fn only_packages(
+    dir: &Path,
+    commit: &str,
+    prefix: &str,
+    keep: Keep,
+    made: &mut Vec<String>,
+) -> Result<bool> {
+    let (mut packages, mut others) = untracked(dir, commit)?;
+    // Those in submodules don't stay.
+    if keep == Keep::Caches && prefix.is_empty() {
+        packages.extend(others.extract_if(.., |name| is_cache(dir, name)));
+    }
     made.extend(packages.iter().map(|name| format!("{prefix}{name}")));
     let mut only = others.is_empty();
     for (path, id) in submodules(dir, commit)? {
         let inner = dir.join(&path);
         if inner.join(".git").exists() {
             made.push(format!("{prefix}{path}/.git"));
-            only &= only_packages(&inner, &id, &format!("{prefix}{path}/"), made)?;
+            only &= only_packages(&inner, &id, &format!("{prefix}{path}/"), keep, made)?;
         }
     }
     Ok(only)
@@ -706,7 +763,7 @@ fn only_packages(dir: &Path, commit: &str, prefix: &str, made: &mut Vec<String>)
 /// nobody can tell: a file can't be read, or a link leads to a folder somewhere else.
 fn packages(dir: &Path, commit: &str) -> Result<Option<String>> {
     let mut made = Vec::new();
-    only_packages(dir, commit, "", &mut made)?;
+    only_packages(dir, commit, "", Keep::Packages, &mut made)?;
     // Submodules are compared with their commit.
     made.retain(|name| name.ends_with('/'));
     made.sort();
@@ -797,8 +854,13 @@ fn hash_of(path: &Path) -> Option<String> {
     }
 }
 
-fn remove_untracked(dir: &Path, commit: &str) -> Result<()> {
-    let (_, others) = untracked(dir, commit)?;
+fn remove_untracked(dir: &Path, commit: &str, keep: Keep) -> Result<()> {
+    let goes = || -> Result<Vec<String>> {
+        let (_, mut others) = untracked(dir, commit)?;
+        others.retain(|name| keep == Keep::Packages || !is_cache(dir, name));
+        Ok(others)
+    };
+    let others = goes()?;
     if others.is_empty() {
         return Ok(());
     }
@@ -806,8 +868,7 @@ fn remove_untracked(dir: &Path, commit: &str) -> Result<()> {
         remove_any(&dir.join(name.trim_end_matches('/')));
     }
     // A name that is not UTF-8, or a file that is in use.
-    let (_, left) = untracked(dir, commit)?;
-    if let Some(name) = left.first() {
+    if let Some(name) = goes()?.first() {
         bail!("could not remove {name}");
     }
     Ok(())
@@ -852,7 +913,7 @@ fn settle_submodule(dir: &Path, id: &str) -> Result<()> {
     if let Some(name) = edits_in_submodule(dir, id)?.first() {
         bail!("{name} was changed");
     }
-    remove_untracked(dir, id)?;
+    remove_untracked(dir, id, Keep::Packages)?;
     for (path, id) in submodules(dir, id)? {
         settle_submodule(&dir.join(path), &id)?;
     }

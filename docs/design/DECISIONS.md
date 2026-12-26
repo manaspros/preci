@@ -1469,3 +1469,21 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: when git gives the guard no answer, the run gets the flag `could-not-look`. Nobody can approve it. Such a run has no `tree`, so signoff and the Stop hook don't count it, and `preci verify` signs nothing.
 - Decision: preci's git may open a login window only in `preci propose` at a terminal; there it stays when preci ends, with the browser it opened. Everywhere else `GCM_INTERACTIVE=never`.
 - Affects: `retry::again_unless`, `Held::held_asking`, `GuardRule::CouldNotLook`.
+
+## A clean run gets a list of variables, and the real home folder
+
+- Date: 2026-12-26
+- Problem: `preci verify --no-submit` ran on a clean copy, but with every variable of the shell. A check that needs one passed here and failed on GitHub. The command also spoke of signing and a server, so nobody looked for it there.
+- Decision: `preci run --clean` is `preci run` on the clean copy that `preci verify` uses: the same choice of checks, report, digest, exit codes and approvals. It needs no server.
+- Decision: the checks get the list of a build host (`host/env.rs`), and on a laptop also proxies, certificates, `DOCKER_HOST` and the places of caches (`verify/clean_env.rs`). `CI=true` is set. The `env:` of a check counts as always. `GITHUB_ACTIONS` is not set: tools then write annotations or upload.
+- Decision: `HOME` is the real one. Measured on Windows with an empty home: `cargo` does not start ("rustup could not choose a version of cargo"), and the caches of npm and `go build` are empty. A new `CARGO_HOME` doesn't hide `~/.cargo/config.toml` either, because cargo looks for it in every folder above the copy, and the copy is in the home folder.
+- Decision: what a variable can turn off is off: `~/.npmrc` (`NPM_CONFIG_USERCONFIG`), `pip.conf` (`PIP_CONFIG_FILE`), `.gitconfig`. What none can turn off is named in the human view: `config.toml` of cargo, and a `node_modules` in a folder above.
+- Decision: `setup` installs, so it keeps the config of git, and the variables that hold logins of package registries. It reads `~/.npmrc` or `pip.conf` only when that has an address or a login in it. Otherwise all it can do is make an install work here that fails on GitHub, such as `legacy-peer-deps=true`.
+- Decision: a failed check names the variables of the shell that it didn't get and that its command or log mentions. Names only, never values.
+- Decision: `preci verify` gets the same variables. A build host already ran the same checks that way, so a signed result now means the same from both. The signed statement never promised anything about variables, so its format stays. The cost: a check that needs a secret from the shell fails in `preci verify`, and has to get it another way. `CI=true` is new on hosts, too.
+- Decision: evals keep the whole environment, because the key for the model comes from there. They never run on a host.
+- Decision: folders with a `CACHEDIR.TAG`, such as Cargo's `target`, stay for the next `preci run --clean`, as `rust-cache` does on GitHub. `--fresh` starts without them. `preci verify` never keeps them: a signed result may not come from an earlier build.
+- Decision: passes of clean runs are saved, but under a hash of their own. Neither kind of run takes the pass of the other.
+- Decision: `clean: true` in `.preci.yml` makes a push check a clean copy. The default is off. It counts from the default branch like the checks, so a branch can't turn it on or off for its own push. It adds no command: `setup` already needs the approval of a person before anything runs. `preci run` doesn't follow it, because people run that on work they have not committed.
+- Limits: the operating system, the installed tools and packages for the whole computer are the ones here.
+- Affects: `run_clean` in `verify/mod.rs`, `PipelineOpts::proves`, `VerifiedAt::why`, `Config::clean`.

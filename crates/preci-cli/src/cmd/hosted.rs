@@ -28,7 +28,7 @@ use crate::ux::theme;
 
 mod plan;
 
-pub(crate) use plan::workflow_texts;
+pub(crate) use plan::{versions, workflow_texts};
 
 #[derive(Args, Debug, Default)]
 pub struct HostedArgs {

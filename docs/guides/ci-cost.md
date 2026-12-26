@@ -130,10 +130,11 @@ A check that stands in for a job runs with `CI=true`, as it does on GitHub. Some
 then: a test runner doesn't write new snapshots, for example, and some builds treat warnings as errors.
 
 Files that git ignores are in no commit, but a check on your computer sees them. So a check that
-passes only because of such a file passes here, and GitHub would have failed. `preci verify` checks a
-clean copy of the commit.
+passes only because of such a file passes here, and GitHub would have failed. The same goes for a variable
+of your shell. `preci run --clean` finds both, and `clean: true` in `.preci.yml` does it at every push:
+[Clean runs](../concepts.md#clean-runs). It doesn't replace a job on another operating system.
 
-The same is true for packages that you installed earlier. When a colleague changed the lock file and you
+The same is true for packages that you installed earlier, unless the run is a clean one. When a colleague changed the lock file and you
 pulled that change without a new install, the checks here use the old packages, and GitHub would have
 installed the new ones. Install again after such a pull.
 

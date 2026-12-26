@@ -565,6 +565,32 @@ turns it off and deletes the history of this repo.
 `preci stats` counts the pushes that preci held back and estimates the hosted minutes, on this computer only.
 [See what you saved](guides/ci-cost.md#see-what-you-saved)
 
+## Clean runs
+
+A normal run uses your working copy, so a check can pass because of something that only your computer has: a file that
+git ignores, or a variable that your shell sets. `preci run --clean` finds that before GitHub does. It checks a clean
+copy of your last commit and needs no server. The result looks like the one of `preci run`.
+
+- **Files:** those of the commit and nothing else. Your uncommitted changes are left out, and preci names them. The
+  checks themselves still come from the `.preci.yml` in front of you.
+- **Packages:** what `setup` in `.preci.yml` installs, such as `setup: [npm ci]`. preci keeps the copy, so `setup` runs
+  again only after a new commit.
+- **Variables:** a fixed list, such as `PATH`, `HOME`, proxies and where caches are. `CI` is `true`. What a check has under `env:`
+  counts as always. When a check fails and mentions a variable of your shell that it didn't get, preci names it, without its value.
+- **Settings:** npm, pip and git don't read the ones in your home folder. Only `setup` uses your git settings, and `.npmrc` or
+  `pip.conf` if they have a login or an address in them. preci names what it can't hide: Cargo's `config.toml`, and a
+  `node_modules` in a folder above the copy.
+- **Versions:** when a workflow or a version file such as `.nvmrc` asks for another version than the one here, one line says so.
+
+Build caches that mark themselves as one stay for the next clean run, such as Cargo's `target`. `preci run --clean --fresh` starts
+from nothing, and `preci clean` removes the copies.
+
+To check every push this way, write `clean: true` into `.preci.yml`. It counts once it is on the default branch.
+
+**It is not another computer.** The operating system, the tools and the packages installed for all of it are yours.
+A failure that only Linux or macOS has is still found there, so those jobs stay on GitHub. Evals keep all your
+variables, because the key for the model is one of them.
+
 ## Trust
 
 | Level | How a local pass reaches the PR | What it proves |
@@ -596,13 +622,14 @@ then skips the job again. Push a fix, and the new commit is checked as always.
 - The agent hook reads the command, not what it starts. It misses a push in a script, in a `trap`,
   behind a git alias or a variable (`$GIT push`), and `git send-pack` and `git subtree push`. The git
   hook (`preci add git-hook`) sees all of these.
-- The git hook checks your working tree as it is, including uncommitted changes.
+- The git hook checks your working tree as it is, including uncommitted changes, unless `.preci.yml` says
+  [`clean: true`](#clean-runs).
 - `git push --no-verify` skips the git hook.
 - An error is no pass: if git can't answer, or preci itself breaks, the push is blocked. With `mode: warn`
   or `async` it goes ahead and says that nothing was checked.
 - A push waits at most 25 minutes for its checks. See [Long runs](#long-runs).
 - Checks run directly on your machine, not in a sandbox.
-- A local pass says nothing about other operating systems.
+- A local pass says nothing about other operating systems, also not with [`--clean`](#clean-runs).
 
 ## Next
 

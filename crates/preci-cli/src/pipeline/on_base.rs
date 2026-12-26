@@ -186,9 +186,7 @@ impl Ctx<'_> {
     /// Whether anybody is asked about the base at all, and about which commit.
     fn base_to_ask(&self) -> Option<&str> {
         // A signed result says what the commit does, and its rules are the org's.
-        self.label_base
-            .as_deref()
-            .filter(|_| self.opts.at.is_none())
+        self.label_base.as_deref().filter(|_| !self.opts.proves())
     }
 
     /// Ask the base about the checks that fail, while others still run. `done` gives each check that

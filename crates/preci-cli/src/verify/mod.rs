@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -26,17 +26,20 @@ use preci_runner::{CheckExecution, ExecPlan, RunOptions, execute};
 use time::OffsetDateTime;
 
 use crate::pipeline::{
-    self, PipelineError, PipelineOpts, RunOutcome, VerifiedAt, current_os, new_run_id,
+    self, PipelineError, PipelineOpts, RunOutcome, VerifiedAt, Why, current_os, new_run_id,
 };
 use crate::resolve::{Resolved, ask_for_tip, head_of, org_of, resolve, resolve_approved};
 
+pub(crate) mod clean_env;
 pub(crate) mod fork;
 pub(crate) mod outbox;
 mod platform;
+mod versions;
 pub(crate) mod worktree;
 
+use clean_env::CleanEnv;
 pub use platform::detect_toolchain;
-use worktree::Worktree;
+use worktree::{Keep, Worktree};
 
 pub struct VerifiedRun {
     pub outcome: RunOutcome,
@@ -128,7 +131,7 @@ pub(crate) async fn run_verified_as(
         toolchain: detect_toolchain(&repo.root)?,
         fresh: how.fresh,
         signed: !how.unsigned,
-        env: None,
+        env: Envs::here(),
         agent: agent(),
         not_run,
     };
@@ -199,7 +202,11 @@ pub(crate) async fn run_for_host(repo: &Repo, commit: &str, job: ForHost) -> Res
         // Another job's commit, perhaps of another person, must leave nothing here.
         fresh: true,
         signed: true,
-        env: Some(job.env),
+        env: Envs {
+            checks: job.env.clone(),
+            setup: job.env,
+            from: None,
+        },
         agent: None,
         not_run: Vec::new(),
     };
@@ -219,10 +226,170 @@ struct CleanRun {
     fresh: bool,
     /// Whether the result may be signed.
     signed: bool,
-    /// `None`: that of this process.
-    env: Option<BTreeMap<OsString, OsString>>,
+    env: Envs,
     agent: Option<String>,
     not_run: Vec<String>,
+}
+
+/// What the commands of a run find in their environment.
+struct Envs {
+    checks: BTreeMap<OsString, OsString>,
+    setup: BTreeMap<OsString, OsString>,
+    /// On a laptop.
+    from: Option<CleanEnv>,
+}
+
+impl Envs {
+    fn here() -> Envs {
+        let env = CleanEnv::of_this_process();
+        Envs {
+            checks: env.checks.clone(),
+            setup: env.setup.clone(),
+            from: Some(env),
+        }
+    }
+}
+
+/// Run `setup` in `tree` if it needs that. Returns the command that failed.
+async fn prepare(
+    repo: &Repo,
+    tree: &mut Worktree<'_>,
+    setup: &[Vec<String>],
+    inputs: String,
+    files: &str,
+    run_id: &str,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<Option<FailedSetup>> {
+    if setup.is_empty() || !tree.needs_setup(&inputs) {
+        return Ok(None);
+    }
+    tree.setup_starts();
+    let mut failed = set_up(repo, &tree.dir, setup, run_id, env).await?;
+    if failed.is_some() && !tree.is_new {
+        // Perhaps because of the packages that were there already.
+        tree.start_over()?;
+        failed = set_up(repo, &tree.dir, setup, run_id, env).await?;
+    }
+    if failed.is_none() {
+        tree.setup_done(inputs, files)?;
+    }
+    Ok(failed)
+}
+
+/// `preci run --clean`: run the checks of `resolved`, all of which are approved, on a clean copy of
+/// `HEAD` and with the variables of [`CleanEnv`]. In all else it is a run like any other.
+pub(crate) async fn run_clean(
+    repo: &Repo,
+    resolved: Resolved,
+    mut opts: PipelineOpts,
+) -> Result<RunOutcome> {
+    let config = &resolved.config;
+    let pushes = opts.trigger.is_some();
+    let runs = !config.checks.is_empty()
+        && opts.trigger.is_none_or(|t| config.triggers.contains(&t))
+        && opts
+            .only
+            .iter()
+            .all(|name| config.checks.contains_key(name));
+    if !runs {
+        // It says why, and starts nothing.
+        return pipeline::run_resolved(repo, resolved, opts).await;
+    }
+    let commit = head_of(repo)?;
+    let run_id = opts.run_id.get_or_insert_with(new_run_id).clone();
+    let setup = config.setup.clone();
+    let env = Envs::here();
+
+    let key = worktree::key(repo, &commit, &detect_toolchain(&repo.root)?, &setup)?;
+    let inputs = worktree::setup_inputs(repo, &commit, &setup, &config.setup_inputs)?;
+    let files = worktree::tree_of(repo.command(), &commit)?;
+    let mut tree = Worktree::open(repo, &commit, key, opts.fresh, Keep::Caches).await?;
+    let failed = prepare(repo, &mut tree, &setup, inputs, &files, &run_id, &env.setup).await?;
+    if let Some(failed) = failed {
+        let from = env.from.as_ref();
+        let mut outcome = setup_failed(repo, &commit, &resolved, &opts, &run_id, failed, from);
+        if let Err(e) = tree.discard() {
+            outcome.notes.push(format!("{e:#}"));
+        }
+        return Ok(outcome);
+    }
+    tree.keep();
+
+    let copy = repo.linked_worktree(tree.dir.clone());
+    let mut notes = Vec::new();
+    let mut asides = Vec::new();
+    let left = repo.not_committed()?;
+    if !left.is_empty() {
+        notes.push(format!(
+            "this is about commit {}, without what you have not committed: {}",
+            short(&commit),
+            name_some(&left)
+        ));
+    }
+    // A push that passes has nothing to say about what is the same at each push.
+    let same_each_time = if pushes { &mut asides } else { &mut notes };
+    same_each_time.extend(versions::others(&copy));
+    asides.extend(seen_outside(repo, &commit, &tree.dir)?);
+    let lacks = match setup.is_empty() {
+        true => worktree::lacking(&repo.root, &tree.dir),
+        false => Vec::new(),
+    };
+    opts.at = Some(VerifiedAt {
+        root: tree.dir.clone(),
+        commit,
+        odd: tree.odd.clone(),
+        why: Why::Run,
+        env: env.checks,
+        clean_env: env.from,
+        lacks,
+        notes,
+        asides,
+    });
+    pipeline::run_resolved(repo, resolved, opts).await
+}
+
+/// Names the settings and packages of this computer that the checks in `dir` can still find.
+fn seen_outside(repo: &Repo, commit: &str, dir: &Path) -> Result<Option<String>> {
+    let names: BTreeSet<String> = repo
+        .tree_entries(commit)?
+        .into_iter()
+        .filter_map(|e| e.path.rsplit('/').next().map(str::to_string))
+        .collect();
+    let seen: Vec<PathBuf> = clean_env::still_seen(dir, &|name| names.contains(name));
+    let seen: Vec<String> = seen.iter().map(|p| preci_core::paths::shown(p)).collect();
+    Ok((!seen.is_empty()).then(|| {
+        format!(
+            "the checks can still find {}, which GitHub doesn't have",
+            seen.join(", ")
+        )
+    }))
+}
+
+/// One line about the variables of the person's shell that `check` didn't get, when its command or
+/// its log mentions them. `set`: those that its own `env:` sets.
+pub(crate) fn missed(
+    env: &CleanEnv,
+    check: &str,
+    command: &str,
+    log: &Path,
+    set: &dyn Fn(&String) -> bool,
+) -> Option<String> {
+    /// The end of a longer log is where a check says why it failed.
+    const MOST: usize = 4 * 1024 * 1024;
+    let log = std::fs::read(log).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log[log.len().saturating_sub(MOST)..]);
+    let mut names: Vec<String> = env.missed([command, &*log]).into_iter().collect();
+    names.retain(|name| !set(name));
+    (!names.is_empty()).then(|| {
+        let place = match check {
+            SETUP => "Set it in the workflow and here",
+            _ => "If it needs one, set it under `env:` of the check in .preci.yml",
+        };
+        format!(
+            "`{check}`: these variables of your shell were not passed: {}. GitHub doesn't have them either. {place}. To run with your whole shell, run `preci run`",
+            name_some(&names)
+        )
+    })
 }
 
 async fn run_on_copy(
@@ -260,7 +427,7 @@ async fn run_on_copy(
     let named = named.map_or(&[][..], |a| &a.setup_inputs);
     let inputs = worktree::setup_inputs(repo, commit, &setup, named)?;
     let files = worktree::tree_of(repo.command(), commit)?;
-    let mut tree = Worktree::open(repo, commit, key, run.fresh).await?;
+    let mut tree = Worktree::open(repo, commit, key, run.fresh, Keep::Packages).await?;
     if run.signed {
         tree.only_from_setup(&setup, &files)?;
     }
@@ -287,9 +454,9 @@ async fn run_on_copy(
             os: current_os(),
             arch: std::env::consts::ARCH.to_string(),
             // On a host not in the commit's files, which could make a version manager run something.
-            toolchain: match run.env {
-                None => detect_toolchain(&tree.dir)?,
-                Some(_) => run.toolchain,
+            toolchain: match run.env.from {
+                Some(_) => detect_toolchain(&tree.dir)?,
+                None => run.toolchain,
             },
         },
         agent: run.agent,
@@ -299,26 +466,31 @@ async fn run_on_copy(
         host_runs: Vec::new(),
     };
 
-    let mut failed_setup = None;
-    if !setup.is_empty() && tree.needs_setup(&inputs) {
-        tree.setup_starts();
-        failed_setup = set_up(repo, &tree.dir, &setup, &run_id, run.env.as_ref()).await?;
-        if failed_setup.is_some() && !tree.is_new {
-            // Perhaps because of the packages that were there already.
-            tree.start_over()?;
-            failed_setup = set_up(repo, &tree.dir, &setup, &run_id, run.env.as_ref()).await?;
-        }
-        if failed_setup.is_none() {
-            tree.setup_done(inputs, &files)?;
-        }
-    }
+    let failed_setup = prepare(
+        repo,
+        &mut tree,
+        &setup,
+        inputs,
+        &files,
+        &run_id,
+        &run.env.setup,
+    )
+    .await?;
     // `setup` can install tools, so this comes after it.
     let toolchains = match (&failed_setup, &ticket) {
-        (None, Ok(_)) => platform::toolchains(&tree.dir, &checks, run.env.as_ref())?,
+        (None, Ok(_)) => platform::toolchains(&tree.dir, &checks, Some(&run.env.checks))?,
         _ => Default::default(),
     };
     let (outcome, result) = if let Some(failed) = failed_setup {
-        let mut outcome = setup_failed(repo, commit, &resolved, &opts, &run_id, failed);
+        let mut outcome = setup_failed(
+            repo,
+            commit,
+            &resolved,
+            &opts,
+            &run_id,
+            failed,
+            run.env.from.as_ref(),
+        );
         if let Err(e) = tree.discard() {
             outcome.notes.push(format!("{e:#}"));
         }
@@ -330,7 +502,15 @@ async fn run_on_copy(
             root: tree.dir.clone(),
             commit: commit.to_string(),
             odd: tree.odd.clone(),
-            env: run.env,
+            why: match run.env.from {
+                Some(_) => Why::Proof,
+                None => Why::Host,
+            },
+            env: run.env.checks,
+            clean_env: run.env.from,
+            lacks: Vec::new(),
+            notes: Vec::new(),
+            asides: Vec::new(),
         });
         let outcome = pipeline::run_resolved(repo, resolved, opts).await?;
         predicate.tree = worktree::tree_of(worktree::git(&tree.dir), commit)?;
@@ -585,7 +765,7 @@ async fn set_up(
     dir: &Path,
     commands: &[Vec<String>],
     run_id: &str,
-    env: Option<&BTreeMap<OsString, OsString>>,
+    env: &BTreeMap<OsString, OsString>,
 ) -> Result<Option<FailedSetup>> {
     let run_dir = PreciPaths::for_repo(repo).runs.join(run_id);
     pipeline::start_run(&run_dir)?;
@@ -598,7 +778,7 @@ async fn set_up(
             skip: Default::default(),
         };
         let opts = RunOptions {
-            env: env.cloned(),
+            env: Some(env.clone()),
             governed: Some(crate::machine::governed(repo, run_id)),
             ..RunOptions::default()
         };
@@ -635,10 +815,15 @@ fn setup_failed(
     opts: &PipelineOpts,
     run_id: &str,
     failed: FailedSetup,
+    env: Option<&CleanEnv>,
 ) -> RunOutcome {
     let paths = PreciPaths::for_repo(repo);
     let FailedSetup { command, exec } = failed;
     let kind = CheckKind::Other;
+    let missed = env.and_then(|env| {
+        let given = |name: &String| env.setup.contains_key(std::ffi::OsStr::new(name));
+        missed(env, SETUP, &command, &exec.log_path, &given)
+    });
     let mut failures = Vec::new();
     if exec.not_started.is_none() {
         // The log says which command it is from, so that a search for it finds something.
@@ -726,7 +911,11 @@ fn setup_failed(
         partial: false,
         checks_chosen: preci_core::report::Chosen::All,
         // Nothing ran.
-        checks_notes: resolved.remarks().lines(&[]),
+        checks_notes: {
+            let mut lines = resolved.remarks().lines(&[]);
+            lines.extend(missed.iter().cloned());
+            lines
+        },
         worktree: None,
         tree: None,
         tree_after: None,
@@ -734,6 +923,7 @@ fn setup_failed(
     };
     let exit_code = report.exit_code();
     let mut notes = resolved.notes.clone();
+    notes.extend(missed);
     pipeline::save_report(
         &run_dir,
         opts.agent,

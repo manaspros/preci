@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `preci run --clean` checks a clean copy of the last commit, without files that git doesn't have and variables that only
+  your shell sets. No server needed. `clean: true` in `.preci.yml` does it at every push.
+  [Clean runs](docs/concepts.md#clean-runs).
+- Changed: `preci verify` no longer passes all variables of your shell to the checks. If one is missing, the run names it.
+  Set it under `env:` of the check.
+- Changed: checks in `preci verify` and on build hosts run with `CI=true`.
+
 ## 0.1.0 (2026-12-26)
 
 The first release. preci runs your CI checks on your computer before `git push`. A push that fails there never reaches

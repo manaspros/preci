@@ -54,11 +54,11 @@ impl Ctx<'_> {
             };
             // Kept only for the files that were there from the first trial to the last.
             entry.clean_pass &= Snapshot::take(self.repo)
-                .and_then(|now| now.input_hash(&self.selected[name], env))
+                .and_then(|now| self.hash_in(&now, &self.selected[name], env))
                 .is_ok_and(|now| hashes.get(name) == Some(&now));
             // Right away: the next one may take long, and this one may have cost money.
             if entry.clean_pass
-                && self.opts.at.is_none()
+                && !self.opts.proves()
                 && let Some(hash) = hashes.get(name)
             {
                 cache.record_pass(name, hash);

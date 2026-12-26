@@ -334,3 +334,17 @@ fn partial_fails_whatever_the_setting() {
     assert!(!Inconclusive.fails(OnInconclusive::Warn));
     assert!(Inconclusive.fails(OnInconclusive::Fail));
 }
+
+/// A file without it hashes as before there was the key, so no approval is asked for again.
+#[test]
+fn clean_is_off_and_not_in_the_json_until_someone_says_so() {
+    let checks = "checks: { a: { run: [x] } }\n";
+    let json = |text: &str| {
+        let config = preci_core::config::parse_config(text).unwrap();
+        (config.clean, serde_json::to_value(&config).unwrap())
+    };
+    let (clean, value) = json(&format!("version: 1\n{checks}"));
+    assert!(!clean && value.get("clean").is_none(), "{value}");
+    let (clean, value) = json(&format!("version: 1\nclean: true\n{checks}"));
+    assert!(clean && value["clean"] == true, "{value}");
+}

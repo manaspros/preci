@@ -62,6 +62,9 @@ pub struct Config {
     /// Whether GitHub may skip the jobs of a pull request, too.
     #[serde(skip_serializing_if = "PullRequests::is_run")]
     pub hosted_pull_requests: PullRequests,
+    /// Whether a push checks a clean copy of the commit instead of the working copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
     /// The central repo whose checks this repo shares.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<RepoName>,
@@ -527,6 +530,9 @@ struct RawConfig {
     /// What GitHub does with the jobs of a pull request that `preci hosted` can skip. `run` runs them, unless the default branch only takes branches that are up to date. `skip` skips them always: a pull request that is opened after the default branch moved is then not tested with the newest one.
     #[serde(default)]
     hosted_pull_requests: PullRequests,
+    /// `true`: a push checks a clean copy of the commit, as `preci run --clean` does, without files that git doesn't have and variables that only your shell sets. The key counts once it is on the default branch.
+    #[serde(default)]
+    clean: bool,
 }
 
 fn default_version() -> u32 {
@@ -839,6 +845,7 @@ impl RawConfig {
             setup_inputs: Vec::new(),
             hosted,
             hosted_pull_requests: self.hosted_pull_requests,
+            clean: self.clean,
             shared,
             disabled,
         };
