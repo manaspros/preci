@@ -1395,3 +1395,19 @@ fn a_repo_without_a_default_branch_is_told_why_no_variable_is_passed() {
     );
     assert!(!said.contains("put `pass_env"), "{said}");
 }
+
+/// Clean copies lie deep, and Windows has a limit for the path of a program.
+#[cfg(windows)]
+#[test]
+fn a_program_with_a_long_path_starts() {
+    let deep = format!("node_modules/{}/{}", "a".repeat(120), "b".repeat(120));
+    let fx = repo(&format!(
+        "checks:\n  exe: {{ run: [{deep}/x.exe, --exit, \"0\"] }}\n  bare: {{ run: [{deep}/../{0}/x, --exit, \"0\"] }}\n",
+        "b".repeat(120)
+    ));
+    let root = fx.dir.path().to_string_lossy().into_owned();
+    let folder = format!(r"\\?\{root}\{}", deep.replace('/', "\\"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::copy(fake_tool_path(), format!(r"{folder}\x.exe")).unwrap();
+    says(&mut preci(&fx, &["run"]), 0);
+}

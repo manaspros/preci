@@ -239,11 +239,30 @@ fn start_tree(
 #[cfg(windows)]
 fn from_folder(program: &Path, cwd: &Path) -> std::path::PathBuf {
     let is_path = program.components().count() > 1;
-    match is_path && cwd.is_absolute() {
-        true => cwd.join(program).components().collect(),
-        false => program.to_path_buf(),
+    if !is_path || !cwd.is_absolute() {
+        return program.to_path_buf();
     }
+    let whole: std::path::PathBuf = cwd.join(program).components().collect();
+    // Windows starts a program with a longer path only when it is written this way. `cmd`, which runs
+    // scripts, can't read it.
+    let is_script = whole
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let on_a_drive = whole.as_os_str().as_encoded_bytes().get(1) == Some(&b':');
+    if whole.as_os_str().len() < MAX_PATH || is_script || !on_a_drive {
+        return whole;
+    }
+    let Ok(plain) = std::path::absolute(&whole) else {
+        return whole;
+    };
+    let mut long = OsString::from(r"\\?\");
+    long.push(plain);
+    long.into()
 }
+
+/// With the `.exe` that Windows adds, and the end of the text.
+#[cfg(windows)]
+const MAX_PATH: usize = 260 - 5;
 
 #[cfg(not(windows))]
 fn from_folder<'a>(program: &'a Path, _cwd: &Path) -> &'a Path {
