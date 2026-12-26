@@ -614,12 +614,17 @@ fn saved(
         .flatten()
         .filter_map(|n| n.as_str().map(String::from))
         .collect();
-    let summary = RunSummary {
+    let mut summary = RunSummary {
         exit_code: report.exit_code(),
         warned: super::worth_a_word(&report),
         unchecked: report.lets_push_through(),
         digest: crate::output::render(&report, out, &notes, false),
     };
+    // A green push without a word stays silent, so the offer waits for the next one that speaks.
+    if summary.warned || summary.exit_code != 0 {
+        let agent = out == OutputMode::Agent;
+        summary.digest = crate::heavy::under(repo, &report, agent, summary.digest);
+    }
     Some((report, summary))
 }
 

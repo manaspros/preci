@@ -838,6 +838,30 @@ fn is_ci_workflow(on: Option<&Value>) -> bool {
     events.iter().any(|e| CI_EVENTS.contains(&e.as_str()))
 }
 
+/// Whether the workflow runs when a change is pushed or proposed, not only when somebody starts it.
+pub(crate) fn runs_on_changes(text: &str) -> bool {
+    let Ok(workflow) = serde_norway::from_str::<Workflow>(text) else {
+        return false;
+    };
+    let on = workflow.on.as_ref();
+    let named = |event: &str| match on {
+        Some(Value::String(s)) => s == event,
+        Some(Value::Sequence(items)) => items.iter().any(|v| v.as_str() == Some(event)),
+        Some(Value::Mapping(map)) => map.iter().any(|(k, filter)| {
+            k.as_str() == Some(event) && !(event == "push" && tags_only(filter))
+        }),
+        _ => false,
+    };
+    ["push", "pull_request", "pull_request_target"]
+        .into_iter()
+        .any(named)
+}
+
+/// Whether the workflow has a job with this id.
+pub(crate) fn has_job(text: &str, job: &str) -> bool {
+    serde_norway::from_str::<Workflow>(text).is_ok_and(|w| w.jobs.contains_key(job))
+}
+
 /// GitHub starts a push workflow that names tags and no branches only for tags.
 fn tags_only(filter: &Value) -> bool {
     let has = |key: &str| filter.get(key).is_some();

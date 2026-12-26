@@ -47,7 +47,7 @@ fn slowest(report: &RunReport) -> Option<String> {
         secs => format!("{} min", (secs + 30) / 60),
     };
     Some(format!(
-        "Slowest: {} ({took}). To leave it to hosted CI from now on, run `{}`.",
+        "Slowest: {} ({took}). To leave it to hosted CI from now on, run `{}`, after asking the user if you are an agent.",
         slow.name,
         crate::command::ci_only(&slow.name)
     ))

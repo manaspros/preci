@@ -1469,3 +1469,15 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: when git gives the guard no answer, the run gets the flag `could-not-look`. Nobody can approve it. Such a run has no `tree`, so signoff and the Stop hook don't count it, and `preci verify` signs nothing.
 - Decision: preci's git may open a login window only in `preci propose` at a terminal; there it stays when preci ends, with the browser it opened. Everywhere else `GCM_INTERACTIVE=never`.
 - Affects: `retry::again_unless`, `Held::held_asking`, `GuardRule::CouldNotLook`.
+
+## Heavy checks: preci offers hosted CI, and the person decides
+
+- Date: 2026-12-26
+- Decision: a check is heavy when its last three runs here each took 2 minutes or more, not counting the oldest run that is known (a first build is cold) and failures that ended early; or when its last run ran out of memory; or when its last two runs each waited a minute or more for memory.
+- Decision: `preci run`, `preci wait` and a push that says something anyway end with one line: the check, its usual time and `preci ci-only <check>`. A green push stays silent, and the line then comes with the next result that is shown. It is never put into a background run's saved output, which nobody may read.
+- Decision: the line comes only when a workflow that runs on a push or a pull request runs the same command in the same folder, or has a job that the check names in `replaces`. In doubt there is no line, and none for a check of shared rules, which `preci ci-only` can't change.
+- Decision: it is said once per check and computer (`<state>/heavy.json`), again only when the usual time doubled or halved. `preci ci-only <check> --keep` and `--undo` end it for good.
+- Decision: `ci-only` asks for no approval of its own today: it writes `.preci.yml`, and pushes follow it once that is merged to the default branch. That stays. The text for an agent says to ask the user first.
+- Decision: `preci init` and the setup name checks that the repo itself shows to be heavy (tests in a browser, a Docker build, a release build of a Rust workspace). Nothing else is guessed. Only a person at a terminal can leave one to hosted CI there; ticked at the start are those that a workflow runs.
+- Decision: `preci cores half|<n>|all` limits the cores for this computer, in preci's own settings and never in the repo. The checks share that number, and their tools are told through the variables of `preci explain memory`. A number of jobs that the person or the repo set still wins. It limits the workers that tools start, not the processors that they may run on.
+- Affects: `preci_cli::heavy`, `preci_discover::{hosted_runs, likely_heavy}`, `preci_runner::Governor::limited`, `preci_agents::settings`.

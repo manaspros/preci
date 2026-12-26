@@ -19,6 +19,9 @@ pub struct CiOnlyArgs {
     /// Run it on this computer again.
     #[arg(long)]
     pub undo: bool,
+    /// Change nothing: it stays here, and preci doesn't offer to leave it to hosted CI again.
+    #[arg(long, conflicts_with = "undo")]
+    pub keep: bool,
 }
 
 pub fn ci_only(args: CiOnlyArgs) -> i32 {
@@ -50,6 +53,11 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
     let Some(def) = config.checks.get(name) else {
         return Err(unknown(&repo, name, &config));
     };
+    if args.keep {
+        return crate::heavy::keep(&repo, name)
+            .map(|()| format!("✓ `{name}` stays on this computer, and preci won't offer to leave it to hosted CI."))
+            .map_err(|e| format!("could not save that ({e}). Run `preci doctor`."));
+    }
     let wanted = match args.undo {
         true => Where::Local,
         false => Where::Remote,
@@ -76,6 +84,10 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
             "could not write {CONFIG} ({e}). Check that you can write to this folder, then run the command again."
         )
     })?;
+    // Taking it back is a no to the offer, too.
+    if args.undo {
+        let _ = crate::heavy::keep(&repo, name);
+    }
     let mut said = match args.undo {
         true => format!("✓ `{name}` runs on this computer again."),
         false => format!("✓ `{name}` is left to hosted CI. A push no longer waits for it."),

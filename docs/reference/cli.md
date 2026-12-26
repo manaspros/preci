@@ -23,6 +23,7 @@ This document contains the help content for the `preci` command-line program.
 * [`preci approve`↴](#preci-approve)
 * [`preci init`↴](#preci-init)
 * [`preci setup`↴](#preci-setup)
+* [`preci cores`↴](#preci-cores)
 * [`preci doctor`↴](#preci-doctor)
 * [`preci add`↴](#preci-add)
 * [`preci remove`↴](#preci-remove)
@@ -72,6 +73,7 @@ Local CI for coding agents: run your checks before you push.
 * `approve` — Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting
 * `init` — Detect this repo's checks and save them as `.preci.yml`
 * `setup` — Choose what preci sets up (the same as running `preci` with no command)
+* `cores` — Limit the cores that checks may use on this computer
 * `doctor` — Check the install and fix what is wrong
 * `add` — Add a part of preci: a coding agent, a git hook, shared checks and more
 * `remove` — Undo `preci add`
@@ -155,6 +157,7 @@ Leave a check that takes too long to hosted CI
 ###### **Options:**
 
 * `--undo` — Run it on this computer again
+* `--keep` — Change nothing: it stays here, and preci doesn't offer to leave it to hosted CI again
 
 ## `preci stats`
 
@@ -306,6 +309,16 @@ Choose what preci sets up (the same as running `preci` with no command)
 * `--agent` — For coding agents: print what was found and which parts exist as JSON, and never ask
 * `--parts <PARTS>` — With `--agent`: the parts to install, comma-separated. Without `--yes` nothing changes
 * `--yes` — With `--agent --parts`: install them
+
+## `preci cores`
+
+Limit the cores that checks may use on this computer
+
+**Usage:** `preci cores [MOST]`
+
+###### **Arguments:**
+
+* `<MOST>` — `half`, `all`, or a number. Without it, preci says what is set
 
 ## `preci doctor`
 

@@ -13,6 +13,7 @@ pub mod approve;
 pub mod ci;
 pub mod ci_only;
 pub mod clean;
+pub mod cores;
 pub mod digest;
 pub mod doctor;
 pub mod explain;
@@ -103,6 +104,8 @@ pub enum Commands {
     Init(init::InitArgs),
     /// Choose what preci sets up (the same as running `preci` with no command).
     Setup(setup::SetupArgs),
+    /// Limit the cores that checks may use on this computer.
+    Cores(cores::CoresArgs),
     /// Check the install and fix what is wrong.
     Doctor(doctor::DoctorArgs),
     /// Add a part of preci: a coding agent, a git hook, shared checks and more.
@@ -184,6 +187,7 @@ pub fn dispatch(command: Commands) -> i32 {
         Commands::Logout => login::logout(),
         Commands::Verify(args) => verify::verify(args),
         Commands::Clean => clean::clean(),
+        Commands::Cores(args) => cores::cores(args),
         Commands::Propose(args) => propose::propose(args),
         Commands::Policy(args) => policy::policy(args),
         Commands::Host(args) => host::host(args),

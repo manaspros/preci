@@ -1,0 +1,398 @@
+//! A check that is heavy on this computer and that hosted CI runs too gets one line that offers
+//! `preci ci-only`. The line is said once per check and computer, and again only when the time of
+//! the check changes a lot. A person's no ends it. See `docs/design/DECISIONS.md`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use preci_core::config::{CheckDef, Where, parse_config};
+use preci_core::git::Repo;
+use preci_core::paths::PreciPaths;
+use preci_core::report::{CheckResult, CheckStatus, Resource, RunReport};
+use preci_discover::DiscoveredCheck;
+use preci_index::Index;
+use serde::{Deserialize, Serialize};
+
+/// From this long a check counts as long.
+const LONG_MS: u64 = 2 * 60 * 1000;
+/// So many long runs in a row make it heavy.
+const IN_A_ROW: usize = 3;
+/// A wait for memory from this long counts.
+const WAITED_MS: u64 = 60 * 1000;
+/// The runs that are looked at.
+const RUNS: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Slow,
+    Waited,
+    RanOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Heavy {
+    /// The usual time, the median of the last runs.
+    ms: u64,
+    why: Why,
+}
+
+/// What was said, or answered, about one check.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Told {
+    ms: u64,
+    keep: bool,
+}
+
+type Said = BTreeMap<String, Told>;
+
+fn long_ms() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("PRECI_TEST_HEAVY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return ms;
+    }
+    LONG_MS
+}
+
+/// A run of the check on this computer that says something about how heavy it is.
+fn ran_here(c: &CheckResult) -> bool {
+    use CheckStatus::{Failed, Passed, TimedOut};
+    matches!(c.status, Passed | Failed | TimedOut) && c.ran_on.is_none() && !c.could_not_start()
+}
+
+fn median(runs: &[&CheckResult]) -> u64 {
+    let mut ms: Vec<u64> = runs.iter().take(IN_A_ROW).map(|c| c.duration_ms).collect();
+    ms.sort_unstable();
+    ms.get(ms.len() / 2).copied().unwrap_or(0)
+}
+
+/// Whether the check is heavy. `runs`: its runs on this computer, the newest first.
+fn weigh(runs: &[&CheckResult], long: u64) -> Option<Heavy> {
+    let out_of_memory = |c: &CheckResult| {
+        c.resources.as_ref().is_some_and(|r| {
+            r.retried
+                || r.shortage
+                    .as_ref()
+                    .is_some_and(|s| s.of == Resource::Memory)
+        })
+    };
+    let waited = |c: &&CheckResult| {
+        c.resources
+            .as_ref()
+            .is_some_and(|r| r.waited_ms >= WAITED_MS)
+    };
+    let usual = |why| {
+        Some(Heavy {
+            ms: median(runs),
+            why,
+        })
+    };
+    if runs.first().is_some_and(|c| out_of_memory(c)) {
+        return usual(Why::RanOut);
+    }
+    if runs.len() >= 2 && runs.iter().take(2).all(waited) {
+        return usual(Why::Waited);
+    }
+    // The oldest run is left out: a first build is cold. A check that failed early says nothing.
+    let rest = &runs[..runs.len().saturating_sub(1)];
+    let told: Vec<&CheckResult> = rest
+        .iter()
+        .copied()
+        .filter(|c| c.status != CheckStatus::Failed || c.duration_ms >= long)
+        .collect();
+    let slow = told.len() >= IN_A_ROW && told.iter().take(IN_A_ROW).all(|c| c.duration_ms >= long);
+    slow.then(|| Heavy {
+        ms: median(&told),
+        why: Why::Slow,
+    })
+}
+
+/// Say it when it was never said, or the usual time changed by half or doubled.
+fn worth_saying(told: Option<&Told>, heavy: Heavy) -> bool {
+    told.is_none_or(|t| !t.keep && (heavy.ms >= t.ms.saturating_mul(2) || heavy.ms <= t.ms / 2))
+}
+
+fn took(ms: u64) -> String {
+    match ms / 1000 {
+        secs @ 0..=99 => format!("{secs}s"),
+        secs => format!("{} min", (secs + 30) / 60),
+    }
+}
+
+fn words(name: &str, heavy: Heavy, agent: bool) -> String {
+    let command = preci_digest::command::ci_only(name);
+    let what = match heavy.why {
+        Why::Slow => format!("usually takes {} here", took(heavy.ms)),
+        Why::Waited => "waited for memory here".to_string(),
+        Why::RanOut => "ran out of memory here".to_string(),
+    };
+    match agent {
+        true => format!(
+            "preci: `{name}` {what} and hosted CI runs it too. Left there, it no longer runs before a push, so ask the user first. Yes: `{command}`. No: `{command} --keep`."
+        ),
+        false => format!(
+            "preci: `{name}` {what} and hosted CI runs it too. To leave it there: `{command}`. To keep it here and not be asked again: `{command} --keep`."
+        ),
+    }
+}
+
+fn said_file(repo: &Repo) -> PathBuf {
+    PreciPaths::for_repo(repo).state.join("heavy.json")
+}
+
+fn read_said(repo: &Repo) -> Said {
+    std::fs::read(said_file(repo))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write_said(repo: &Repo, said: &Said) -> Result<(), String> {
+    let file = said_file(repo);
+    let dir = file.parent().map(std::fs::create_dir_all);
+    dir.transpose().map_err(|e| e.to_string())?;
+    let text = serde_json::to_string(said).map_err(|e| e.to_string())?;
+    preci_core::atomic::write_users(&file, &text).map_err(|e| e.to_string())
+}
+
+/// The person wants `name` to run here: don't offer it again.
+pub(crate) fn keep(repo: &Repo, name: &str) -> Result<(), String> {
+    let mut said = read_said(repo);
+    said.entry(name.to_string()).or_default().keep = true;
+    write_said(repo, &said)
+}
+
+/// The checks of the file in this folder, or the found ones where it has none. A check of shared
+/// rules is not among them: `preci ci-only` can't change it.
+fn own_checks(repo: &Repo) -> Option<Vec<(String, CheckDef)>> {
+    let checks = match std::fs::read_to_string(repo.root.join(".preci.yml")) {
+        Ok(text) => parse_config(&text).ok()?.checks,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::resolve::resolve(repo).ok()?.config.checks
+        }
+        Err(_) => return None,
+    };
+    Some(checks.into_iter().collect())
+}
+
+/// The line for this result, if one of its checks is heavy, runs on hosted CI too and was not
+/// said before. It counts as said from now, so call this only where the line is shown.
+pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool) -> Option<String> {
+    let index = Index::open(&PreciPaths::for_repo(repo).index_db).ok()?;
+    let history = index.recent_reports(RUNS).ok()?;
+    let mut said = read_said(repo);
+    let long = long_ms();
+    let checks = own_checks(repo)?;
+    let found = report
+        .checks
+        .iter()
+        .filter(|c| !c.central)
+        .filter_map(|c| {
+            let def = &checks.iter().find(|(n, _)| *n == c.name)?.1;
+            if def.r#where != Where::Local {
+                return None;
+            }
+            let runs: Vec<&CheckResult> = history
+                .iter()
+                .filter_map(|r| r.checks.iter().find(|x| x.name == c.name))
+                .filter(|x| ran_here(x))
+                .collect();
+            let heavy = weigh(&runs, long)?;
+            let new = worth_saying(said.get(&c.name), heavy);
+            let cwd = def.cwd.as_deref();
+            (new && preci_discover::hosted_runs(&repo.root, &def.run, cwd, &def.replaces))
+                .then_some((c.name.clone(), heavy))
+        })
+        .max_by_key(|(_, heavy)| heavy.ms)?;
+    let (name, heavy) = found;
+    said.insert(
+        name.clone(),
+        Told {
+            ms: heavy.ms,
+            keep: false,
+        },
+    );
+    // A line that can't be remembered would come with every run.
+    write_said(repo, &said).ok()?;
+    Some(words(&name, heavy, agent))
+}
+
+/// `text` with the line under it.
+pub(crate) fn under(repo: &Repo, report: &RunReport, agent: bool, text: String) -> String {
+    match line(repo, report, agent) {
+        Some(line) => {
+            let gap = if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            format!("{text}{gap}{line}\n")
+        }
+        None => text,
+    }
+}
+
+/// A check that the repo itself shows to be heavy, before it ever ran here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Likely {
+    pub name: String,
+    pub why: &'static str,
+    /// A workflow runs it on each change, so leaving it there loses nothing.
+    pub hosted: bool,
+}
+
+/// The likely heavy ones of the checks that would run here.
+pub(crate) fn likely(root: &Path, found: &[DiscoveredCheck]) -> Vec<Likely> {
+    found
+        .iter()
+        .filter(|c| c.is_check() && c.def.r#where == Where::Local)
+        .filter_map(|c| {
+            let def = &c.def;
+            Some(Likely {
+                name: c.name.clone(),
+                why: preci_discover::likely_heavy(root, def)?,
+                hosted: preci_discover::hosted_runs(
+                    root,
+                    &def.run,
+                    def.cwd.as_deref(),
+                    &def.replaces,
+                ),
+            })
+        })
+        .collect()
+}
+
+/// What `preci init` and the setup say about them.
+pub(crate) fn likely_text(likely: &[Likely]) -> String {
+    let mut text = String::from("Likely heavy on this computer:\n");
+    for l in likely {
+        let there = match l.hosted {
+            true => "hosted CI runs it too",
+            false => "no hosted workflow runs it, so left to hosted CI it would not run at all",
+        };
+        text.push_str(&format!("  {}: {}; {there}\n", l.name, l.why));
+    }
+    if let Some(first) = likely.iter().find(|l| l.hosted) {
+        text.push_str(&format!(
+            "To leave one to hosted CI, so that it no longer runs before a push, run `{}`. If you are an agent, ask the user first.\n",
+            preci_digest::command::ci_only(&first.name)
+        ));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use preci_core::report::ResourceUse;
+
+    use super::*;
+
+    const LONG: u64 = 100;
+
+    fn run(status: CheckStatus, ms: u64) -> CheckResult {
+        serde_json::from_value(serde_json::json!({
+            "name": "e2e", "status": status, "duration_ms": ms, "exit_code": 0,
+            "log_path": "l", "failures": [], "tests_run": null,
+        }))
+        .unwrap()
+    }
+
+    fn passed(ms: &[u64]) -> Vec<CheckResult> {
+        ms.iter().map(|ms| run(CheckStatus::Passed, *ms)).collect()
+    }
+
+    fn weighed(runs: &[CheckResult]) -> Option<Heavy> {
+        weigh(&runs.iter().collect::<Vec<_>>(), LONG)
+    }
+
+    fn slow(ms: u64) -> Option<Heavy> {
+        Some(Heavy { ms, why: Why::Slow })
+    }
+
+    #[test]
+    fn long_several_times_in_a_row_but_not_counting_the_first_run() {
+        // The newest first. The last one is the first that ever ran.
+        assert_eq!(weighed(&passed(&[300, 200, 250, 900])), slow(250));
+        assert_eq!(weighed(&passed(&[300, 200, 900])), None);
+        assert_eq!(weighed(&passed(&[300, 20, 250, 900])), None);
+        assert_eq!(weighed(&passed(&[20, 300, 200, 250, 900])), None);
+    }
+
+    #[test]
+    fn a_check_that_failed_early_does_not_end_the_row() {
+        let mut runs = passed(&[300, 200, 250, 900]);
+        runs.insert(1, run(CheckStatus::Failed, 3));
+        assert_eq!(weighed(&runs), slow(250));
+    }
+
+    #[test]
+    fn memory_counts_at_once_when_it_ran_out_and_twice_when_it_waited() {
+        let with = |resources| {
+            let mut c = run(CheckStatus::Passed, 10);
+            c.resources = Some(resources);
+            c
+        };
+        let ran_again = with(ResourceUse {
+            retried: true,
+            ..ResourceUse::default()
+        });
+        assert_eq!(weighed(&[ran_again]).map(|h| h.why), Some(Why::RanOut));
+        let waited = with(ResourceUse {
+            waited_ms: WAITED_MS,
+            ..ResourceUse::default()
+        });
+        assert_eq!(weighed(std::slice::from_ref(&waited)), None);
+        let twice = [waited.clone(), waited];
+        assert_eq!(weighed(&twice).map(|h| h.why), Some(Why::Waited));
+    }
+
+    #[test]
+    fn it_is_said_again_only_when_the_time_changed_a_lot_and_never_after_a_no() {
+        let heavy = |ms| Heavy { ms, why: Why::Slow };
+        let told = Told {
+            ms: 200,
+            keep: false,
+        };
+        assert!(worth_saying(None, heavy(200)));
+        assert!(!worth_saying(Some(&told), heavy(300)));
+        assert!(worth_saying(Some(&told), heavy(400)));
+        assert!(worth_saying(Some(&told), heavy(100)));
+        let no = Told { keep: true, ..told };
+        assert!(!worth_saying(Some(&no), heavy(4000)));
+    }
+
+    #[test]
+    fn the_text_offers_only_what_hosted_ci_runs_and_says_to_ask() {
+        let one = |name: &str, hosted| Likely {
+            name: name.into(),
+            why: "runs tests in a browser",
+            hosted,
+        };
+        let text = likely_text(&[one("a", false), one("b", true)]);
+        assert!(
+            text.contains("a: runs tests in a browser; no hosted workflow"),
+            "{text}"
+        );
+        assert!(text.contains("`preci ci-only b`"), "{text}");
+        assert!(text.contains("ask the user first"), "{text}");
+        assert!(!likely_text(&[one("a", false)]).contains("preci ci-only"));
+    }
+
+    #[test]
+    fn the_line_for_an_agent_says_to_ask_the_person() {
+        let heavy = Heavy {
+            ms: 6 * 60 * 1000,
+            why: Why::Slow,
+        };
+        let agent = words("e2e", heavy, true);
+        assert!(agent.contains("usually takes 6 min here"), "{agent}");
+        assert!(agent.contains("ask the user first"), "{agent}");
+        assert!(agent.ends_with("`preci ci-only e2e --keep`."), "{agent}");
+        assert!(!agent.contains('\n'));
+        let person = words("e2e", heavy, false);
+        assert!(!person.contains("ask the user"), "{person}");
+    }
+}

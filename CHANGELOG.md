@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A check that is long or short of memory here, and that hosted CI runs too, gets one line that offers
+  `preci ci-only`. It is said once, and `--keep` ends it.
+- `preci init` and the setup name checks that are likely heavy.
+- `preci cores half` limits the cores that checks use on this computer.
+
 ## 0.1.0 (2026-12-26)
 
 The first release. preci runs your CI checks on your computer before `git push`. A push that fails there never reaches

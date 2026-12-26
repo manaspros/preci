@@ -34,6 +34,8 @@ pub struct Governor {
     wait_limit: Duration,
     /// Taken instead of a look at this computer.
     machine: Option<Machine>,
+    /// The cores that the checks may use of those that are there.
+    most_cores: usize,
 }
 
 /// The run that asks, as other runs and people see it.
@@ -58,6 +60,15 @@ impl Governor {
     /// Plan as if this computer had what `machine` says.
     #[doc(hidden)]
     pub fn on(machine: Option<Machine>, dir: Option<PathBuf>) -> Arc<Governor> {
+        Governor::limited(machine, dir, None)
+    }
+
+    /// [`Governor::on`] with at most `most` of the cores for the checks, as the person chose.
+    pub fn limited(
+        machine: Option<Machine>,
+        dir: Option<PathBuf>,
+        most: Option<usize>,
+    ) -> Arc<Governor> {
         // Our memory is part of what the outer check was given. If we waited in line for it to
         // end, neither would.
         let inside = dir.as_deref().is_some_and(inside_another);
@@ -69,6 +80,7 @@ impl Governor {
             dir,
             wait_limit: wait_limit(),
             machine,
+            most_cores: most.map_or(usize::MAX, |n| n.max(1)),
         })
     }
 
@@ -220,9 +232,18 @@ impl Turn {
             let Some(machine) = self.by.governor.machine.or_else(Machine::read) else {
                 // Nothing to plan with. Then only the cores are shared out.
                 slot.insist(0);
-                break (None, crate::machine::cores());
+                break (
+                    None,
+                    crate::machine::cores().min(self.by.governor.most_cores),
+                );
             };
-            let answer = slot.ask(&machine);
+            // The checks share what the person gave them. The tools are told so below, against
+            // what the computer really has.
+            let shared = Machine {
+                cores: machine.cores.min(self.by.governor.most_cores),
+                ..machine
+            };
+            let answer = slot.ask(&shared);
             behind_others += counted(asked.elapsed());
             asked = Instant::now();
             let waiting = match answer {
@@ -270,7 +291,7 @@ impl Turn {
         };
         self.waited += started.elapsed();
         // Also where nothing is planned, and all cores are the answer.
-        let workers = workers.min(self.most);
+        let workers = workers.min(self.most).min(self.by.governor.most_cores);
         let cores = machine.map_or_else(crate::machine::cores, |m| m.cores);
         let heap = match &self.retry {
             Some(retry) => retry.js_heap_mb,
@@ -421,6 +442,44 @@ fn counted(since_last: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_limit_on_cores_gives_each_tool_fewer_workers() {
+        let gib = 1u64 << 30;
+        let machine = Machine {
+            total: 64 * gib,
+            available: 32 * gib,
+            room: 32 * gib,
+            cores: 22,
+            own_limit: false,
+        };
+        let def = preci_core::config::parse_config("version: 1\nchecks:\n  x:\n    run: [x]\n")
+            .unwrap()
+            .checks["x"]
+            .clone();
+        let dir = tempfile::tempdir().unwrap();
+        for (most, workers, set) in [
+            (None, 22, false),
+            (Some(11), 11, true),
+            (Some(99), 22, false),
+        ] {
+            let by = Governed {
+                governor: Governor::limited(Some(machine), None, most),
+                run: "r_1".into(),
+                place: "here".into(),
+                scope: "repo".into(),
+            };
+            let mut turn = Turn::join(&by, "t", &def, dir.path(), None, |_| None);
+            let share = turn
+                .wait(&def, dir.path(), |_| None, |_| {})
+                .await
+                .ok()
+                .unwrap();
+            assert_eq!(share.workers, workers, "{most:?}");
+            let jobs = share.limits.env.get("CARGO_BUILD_JOBS").cloned();
+            assert_eq!(jobs, set.then(|| "11".to_string()), "{most:?}");
+        }
+    }
 
     /// A check can be over before anyone looked at its memory.
     #[test]

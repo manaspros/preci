@@ -880,7 +880,7 @@ impl CliBackend {
         }
         match run {
             Ok(Checked::WorkingCopy(o)) => {
-                let summary = RunSummary {
+                let mut summary = RunSummary {
                     exit_code: o.exit_code,
                     unchecked: o.report.lets_push_through(),
                     warned: worth_a_word(&o.report),
@@ -889,6 +889,8 @@ impl CliBackend {
                 // Without a word to say, a green run stays silent.
                 if summary.warned || summary.exit_code != 0 {
                     crate::main_branch::shown(&repo, &summary.digest);
+                    let agent = out == OutputMode::Agent;
+                    summary.digest = crate::heavy::under(&repo, &o.report, agent, summary.digest);
                 }
                 let failed = o
                     .report
@@ -921,10 +923,15 @@ impl CliBackend {
                     digest.push_str(line);
                     digest.push('\n');
                 }
+                let warned = worth_a_word(&o.report) || !remarks.is_empty();
+                if warned || o.exit_code != 0 {
+                    let agent = out == OutputMode::Agent;
+                    digest = crate::heavy::under(&repo, &o.report, agent, digest);
+                }
                 Ok(RunSummary {
                     exit_code: o.exit_code,
                     unchecked: o.report.lets_push_through(),
-                    warned: worth_a_word(&o.report) || !remarks.is_empty(),
+                    warned,
                     digest,
                 })
             }

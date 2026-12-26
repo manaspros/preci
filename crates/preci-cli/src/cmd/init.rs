@@ -1,7 +1,7 @@
 //! `preci init`: show the checks preci detected and offer to save them as `.preci.yml`.
 
 use clap::Args;
-use dialoguer::{Confirm, Input};
+use dialoguer::{Confirm, Input, MultiSelect};
 use preci_core::config::{CheckDef, CheckKind, Config, Trigger, Where, parse_config};
 use preci_discover::{
     DiscoveredCheck, NotHere, Note, Offer, Source, Why, grouped, offers, pick, refused,
@@ -116,9 +116,13 @@ pub fn init(args: InitArgs) -> i32 {
         };
     }
 
+    let likely = crate::heavy::likely(&repo.root, &found);
     if !found.is_empty() {
         print!("{}", overview(&found, terminal_width()));
         println!();
+    }
+    if !likely.is_empty() {
+        println!("{}", crate::heavy::likely_text(&likely));
     }
 
     if !args.yes {
@@ -142,6 +146,11 @@ pub fn init(args: InitArgs) -> i32 {
                 return 0;
             }
             Err(e) => return not_answered(e),
+        }
+        if !likely.is_empty()
+            && let Err(e) = ask_heavy(&likely, &mut found)
+        {
+            return not_answered(e);
         }
         if shared.is_none() {
             let answer: Result<String, _> = Input::with_theme(&theme::theme())
@@ -190,6 +199,28 @@ pub fn init(args: InitArgs) -> i32 {
         );
     }
     0
+}
+
+/// Which of the likely heavy checks to leave to hosted CI. Ticked at the start only where a
+/// workflow runs them.
+fn ask_heavy(
+    likely: &[crate::heavy::Likely],
+    found: &mut [DiscoveredCheck],
+) -> Result<(), dialoguer::Error> {
+    let names: Vec<&str> = likely.iter().map(|l| l.name.as_str()).collect();
+    let ticked: Vec<bool> = likely.iter().map(|l| l.hosted).collect();
+    let picked = MultiSelect::with_theme(&theme::theme())
+        .with_prompt(copy::HEAVY_QUESTION)
+        .items(&names)
+        .defaults(&ticked)
+        .report(false)
+        .interact_on(&console::Term::stdout())?;
+    for check in found.iter_mut() {
+        if picked.iter().any(|&i| likely[i].name == check.name) {
+            check.def.r#where = Where::Remote;
+        }
+    }
+    Ok(())
 }
 
 /// Adds the checks `names` of `found` to the file that is there, and leaves the rest of it as it is.

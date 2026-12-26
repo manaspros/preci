@@ -594,11 +594,13 @@ pub fn setup() -> i32 {
         let fine = now.parts.iter().filter(|p| p.on && p.problems.is_empty());
         let fine: Vec<&str> = fine.map(|p| p.def.name).collect();
         print!("{}", plan_text(&d, &fine, why));
+        print_likely(&d);
         return 0;
     }
 
     theme::init();
     print!("{}", render_header(&d));
+    print_likely(&d);
     let defaults = screen_defaults(&d, &installed);
     let term = console::Term::stdout();
     let width = usize::from(term.size().1);
@@ -639,6 +641,17 @@ pub fn setup() -> i32 {
 
     // The menu is cleared when Enter is pressed.
     apply_and_ask(&checked, &now)
+}
+
+/// Names the checks that are likely heavy. `preci init` offers to leave them to hosted CI.
+fn print_likely(d: &Detection) {
+    let Ok(Some(repo)) = super::open_repo() else {
+        return;
+    };
+    let likely = crate::heavy::likely(&repo.root, &d.found);
+    if !likely.is_empty() {
+        println!("\n{}", crate::heavy::likely_text(&likely).trim_end());
+    }
 }
 
 /// The parts first, then where CI should run. The answer to that changes nothing about the parts.

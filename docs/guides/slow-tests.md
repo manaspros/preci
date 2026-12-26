@@ -47,6 +47,59 @@ checks:
     where: remote
 ```
 
+## Heavy checks
+
+preci knows how long each check took here. A check is heavy when it took 2 minutes or more three times in a row
+(not counting the first run), or lacked memory. If a hosted workflow runs it too, the next result that preci shows ends
+with one line that offers to leave it there:
+
+```text
+preci: `e2e` usually takes 6 min here and hosted CI runs it too. To leave it there: `preci ci-only e2e`. To keep it here and not be asked again: `preci ci-only e2e --keep`.
+```
+
+It is said once, and again only when the time doubled or halved. Nothing changes without you: a check that is left to
+hosted CI no longer runs before a push, so an agent is told to ask you. A green push stays silent.
+
+Before the first run, `preci init` names the checks that will likely be heavy, such as tests in a browser, a Docker
+build or a release build of a Rust workspace. At a terminal it lets you tick those to leave to hosted CI.
+
+This offer is not for everyone: [Who preci is not for](../faq.md#who-is-preci-not-for).
+
+## Keep your computer usable
+
+Checks run with a lower priority than your other programs. If that is not enough, give them fewer cores:
+
+<!-- run contains="half" -->
+```sh
+preci cores half
+```
+
+The setting is yours, for this computer, and never in the repo. `preci cores all` takes it back, and a number such as
+`preci cores 4` works too. The tools are told how many workers to start (`preci explain memory` lists how). A number of
+jobs that you or the repo set still wins.
+
+## Rust
+
+preci runs your check in your folder, with your `target` folder and your flags, so cargo rebuilds what it would
+rebuild without preci. Measured on this repo (21 crates) with `cargo build -v`, after a one line change, the same
+with and without preci:
+
+| Change in | `cargo clippy --workspace --all-targets` checks again | `cargo test -p preci-flaky --no-run` builds again |
+|---|---|---|
+| nothing | no crate | no crate |
+| a crate near the top (`preci-flaky`) | 3 crates | 1 crate |
+| the crate that all use (`preci-core`) | 20 crates | 2 crates |
+
+What makes a second run slow is mostly the repo, so this is what helps:
+
+- A change in a crate that many use rebuilds all of them. Keep the crate that everyone uses small and calm.
+- Give the checks of one crate their own [`paths`](monorepo.md), so that other changes don't start them.
+- Test what the change can break (`cargo test -p <crate>`) before a push, and leave the whole workspace to hosted CI.
+- A `CARGO_TARGET_DIR` of its own, such as for a second toolchain, builds everything twice the first time.
+- `clippy` and `cargo test` don't share what they build, so the first run of each pays in full.
+- A run that signs a result (`preci verify`) builds in a clean copy of the commit, not in your `target` folder. The
+  first one is a full build.
+
 ## Know the limits
 
 | What | Limit |
