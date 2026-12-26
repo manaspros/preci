@@ -8,6 +8,8 @@
 - Changed: `preci verify` no longer passes all variables of your shell to the checks. If one is missing, the run names it.
   Set it under `env:` of the check.
 - Changed: checks in `preci verify` and on build hosts run with `CI=true`.
+- Fixed: with some git versions, such as 2.46, preci said that a file is not on this computer when git was only not allowed
+  to open it, and gave a command that could not help.
 
 ## 0.1.0 (2026-12-26)
 

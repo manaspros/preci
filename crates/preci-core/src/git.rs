@@ -341,6 +341,41 @@ fn has_answer(args: &[&str], out: &Output) -> Result<bool> {
     }
 }
 
+/// The `wanted` answers of `cat-file --batch`. git 2.46 calls an object "missing" that it
+/// could not open, with exit code 0, and only its complaint tells the two apart.
+fn objects_in(args: &[&str], out: &Output, wanted: usize) -> Result<Vec<Option<Object>>> {
+    let mut rest = out.stdout.as_slice();
+    let mut found = Vec::new();
+    for _ in 0..wanted {
+        let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+            return Err(failed(args, out));
+        };
+        let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
+        // `<id> <kind> <size>`, else the name and what is wrong with it.
+        let mut parts = head.split(' ');
+        let (id, kind, size) = (parts.next(), parts.next(), parts.next());
+        let size = size.and_then(|size| size.parse::<usize>().ok());
+        let (Some(id), Some(kind), Some(size), None) = (id, kind, size, parts.next()) else {
+            if complains(&out.stderr) {
+                return Err(failed(args, out));
+            }
+            found.push(None);
+            continue;
+        };
+        if rest.len() < size + 1 {
+            return Err(failed(args, out));
+        }
+        found.push(Some(Object {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            content: rest[..size].to_vec(),
+        }));
+        rest = &rest[size + 1..];
+    }
+    Ok(found)
+}
+
 /// What git printed. An exit code of 0 is not enough: `for-each-ref` ends with it after a ref that it
 /// could not read, and only warns that it left the ref out.
 fn worked(args: &[&str], out: Output) -> Result<String> {
@@ -588,34 +623,11 @@ impl Repo {
     /// is not there, and also for one that a clone without all files lacks.
     pub fn objects(&self, names: &[&str]) -> Result<Vec<Option<Object>>> {
         let args = ["cat-file", "--batch"];
-        let out = run_with(self.command(), &args, &(names.join("\n") + "\n"))?;
-        let mut rest = out.stdout.as_slice();
-        let mut found = Vec::new();
-        for _ in names {
-            let Some(end) = rest.iter().position(|b| *b == b'\n') else {
-                return Err(failed(&args, &out));
-            };
-            let head = String::from_utf8_lossy(&rest[..end]).into_owned();
-            rest = &rest[end + 1..];
-            // `<id> <kind> <size>`, else the name and what is wrong with it.
-            let mut parts = head.split(' ');
-            let (id, kind, size) = (parts.next(), parts.next(), parts.next());
-            let size = size.and_then(|size| size.parse::<usize>().ok());
-            let (Some(id), Some(kind), Some(size), None) = (id, kind, size, parts.next()) else {
-                found.push(None);
-                continue;
-            };
-            if rest.len() < size + 1 {
-                return Err(failed(&args, &out));
-            }
-            found.push(Some(Object {
-                id: id.to_string(),
-                kind: kind.to_string(),
-                content: rest[..size].to_vec(),
-            }));
-            rest = &rest[size + 1..];
-        }
-        Ok(found)
+        let names_in = names.join("\n") + "\n";
+        again_git(|| {
+            let out = run_with(self.command(), &args, &names_in)?;
+            objects_in(&args, &out, names.len())
+        })
     }
 
     /// Whether the commit `rev` has the file `path`, also when its text is not here. An error when
@@ -1654,6 +1666,26 @@ pub fn program_of_git(path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_object_that_git_could_not_open_is_not_a_missing_one() {
+        let ask = |stderr: &str| {
+            let out = Output {
+                code: 0,
+                stdout: b"ab12 blob 2\nhi\nHEAD:x missing\n".to_vec(),
+                stderr: stderr.into(),
+            };
+            objects_in(&["cat-file", "--batch"], &out, 2)
+        };
+        // A clone without all files: git says nothing more.
+        let found = ask("").unwrap();
+        assert_eq!(found[0].as_ref().unwrap().content, b"hi");
+        assert_eq!(found[1], None);
+        // git 2.46 for a file that another program holds. 2.56 ends with 128.
+        let held = "error: unable to open loose object cd34: Permission denied";
+        let error = ask(held).unwrap_err().to_string();
+        assert!(error.contains("Permission denied"), "{error}");
+    }
 
     #[test]
     fn a_complaint_spoils_what_can_be_incomplete_and_no_full_id() {
