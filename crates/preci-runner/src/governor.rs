@@ -295,7 +295,7 @@ impl Turn {
     }
 
     pub(crate) fn usual_peak(&self) -> Option<u64> {
-        self.known.as_ref().map(|k| k.peak).filter(|p| *p > 0)
+        self.known.as_ref().and_then(Known::usual_peak)
     }
 
     pub(crate) fn beside(&self) -> Vec<String> {
@@ -345,7 +345,7 @@ impl Turn {
         if peak == 0 && retry.is_none() {
             return;
         }
-        if !passed && self.usual_peak().is_some_and(|usual| peak < usual) {
+        if !passed && self.known.as_ref().is_some_and(|known| peak < known.peak) {
             // A check that fails early needs less than one that doesn't.
             return;
         }

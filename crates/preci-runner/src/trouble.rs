@@ -144,7 +144,8 @@ pub struct Heard {
     said: Option<Said>,
     after: usize,
     others: Vec<String>,
-    no_fork: bool,
+    /// The lines since the last one about processes that could not be started.
+    since_no_fork: Option<usize>,
 }
 
 impl Heard {
@@ -172,7 +173,11 @@ impl Heard {
         if line.is_empty() {
             return;
         }
-        self.no_fork |= says_no_more_processes(line);
+        if says_no_more_processes(line) {
+            self.since_no_fork = Some(0);
+        } else if let Some(since) = &mut self.since_no_fork {
+            *since += 1;
+        }
         if let Some(said) = said(line) {
             // A cache that could not be written, and the check went on.
             if !words(line).any(|w| matches!(w.to_lowercase().as_str(), "warn" | "warning")) {
@@ -192,9 +197,9 @@ impl Heard {
         }
     }
 
-    /// The system refused to start a process or a thread.
+    /// The output ends with words that a process or a thread could not be started.
     pub fn no_more_processes(&self) -> bool {
-        self.no_fork
+        self.since_no_fork.is_some_and(|since| since <= END)
     }
 
     /// The shortage with which the output ends.
@@ -322,6 +327,32 @@ fn tells_of_a_problem(line: &str) -> bool {
     false
 }
 
+/// A check that suddenly needs far more than before is the change's fault, not the computer's.
+fn since_before(e: &Evidence) -> Option<String> {
+    let usual = e.usual_peak.filter(|usual| {
+        e.peak > usual.saturating_mul(2) && e.peak > usual.saturating_add(1 << 30)
+    })?;
+    let usual = size_of(usual);
+    Some(format!(
+        ", and {usual} before, so the change may be the reason"
+    ))
+}
+
+/// What to say when Node.js ended at its heap, and the try with a larger one ran out of memory too.
+/// `None`: the second try went over the `memory` of the check, and its own reason stands.
+pub(crate) fn never_fits(e: &Evidence) -> Option<String> {
+    let own = e.stopped == Some(Stopped::OwnLimit)
+        || e.own_limit.is_some_and(|limit| e.peak >= limit / 10 * 9);
+    (!own).then(|| {
+        format!(
+            "Node.js reached the memory limit of one process, and {}. It used up to {}{}",
+            Shortage::NEVER_FITS,
+            size_of(e.peak),
+            since_before(e).unwrap_or_default()
+        )
+    })
+}
+
 /// `None`: an ordinary failure, as far as anyone can tell.
 pub fn judge(e: &Evidence, said: Option<Said>) -> Option<Shortage> {
     let shortage = |of, proven, computer, why: String| {
@@ -338,10 +369,8 @@ pub fn judge(e: &Evidence, said: Option<Said>) -> Option<Shortage> {
         peak => format!(" It used up to {}", size_of(peak)),
     };
 
-    // A check that suddenly needs far more than before is the change's fault, not the computer's.
-    let grew = e
-        .usual_peak
-        .is_some_and(|usual| e.peak > usual.saturating_mul(2) && e.peak > usual + (1 << 30));
+    let change = since_before(e);
+    let grew = change.is_some();
     let low = e
         .least
         .is_some_and(|m| m.available < m.low() && !m.own_limit);
@@ -356,11 +385,8 @@ pub fn judge(e: &Evidence, said: Option<Said>) -> Option<Shortage> {
             "" => start,
             used => format!("{start}.{used}"),
         };
-        if grew {
-            let usual = size_of(e.usual_peak.unwrap_or(0));
-            why.push_str(&format!(
-                ", and {usual} before, so the change may be the reason"
-            ));
+        if let Some(change) = &change {
+            why.push_str(change);
         } else if !computer && let Some(m) = e.least {
             why.push_str(&format!(
                 "{}while this computer still had {}",
@@ -551,6 +577,23 @@ mod tests {
     }
 
     #[test]
+    fn what_never_fits_keeps_the_hint_at_the_change() {
+        let mut e = Evidence {
+            peak: 3 * GB,
+            usual_peak: Some(GB),
+            ..Evidence::default()
+        };
+        let why = never_fits(&e).unwrap();
+        assert!(why.contains(Shortage::NEVER_FITS), "{why}");
+        assert!(
+            why.contains("before, so the change may be the reason"),
+            "{why}"
+        );
+        e.stopped = Some(Stopped::OwnLimit);
+        assert_eq!(never_fits(&e), None);
+    }
+
+    #[test]
     fn a_limit_on_processes_is_heard() {
         for line in [
             "sh: 0: Cannot fork",
@@ -561,6 +604,10 @@ mod tests {
             assert!(heard(&[line]).no_more_processes(), "{line}");
         }
         assert!(!heard(&["error: 3 rules are broken"]).no_more_processes());
+        // Long before the end it is a line of the tool's own tests, or a lock that was busy.
+        let mut lines = vec!["expected error to contain 'Cannot fork'"];
+        lines.extend(["test passed"; 40]);
+        assert!(!heard(&lines).no_more_processes());
     }
 
     #[test]

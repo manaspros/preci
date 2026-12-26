@@ -185,8 +185,9 @@ fn fits(
     machine: &Machine,
 ) -> Option<(usize, u64)> {
     let most = me.most_workers.clamp(1, machine.cores.max(1));
-    // Never fewer than two where there are two: with one, a build takes twice as long, and checks
-    // that wait for one lock, such as two of cargo, take as long as one after the other.
+    // Two at least where there are two and the memory has room: with one, a build takes twice as
+    // long, and checks that wait for one lock, such as two of cargo, take as long as one after the
+    // other.
     let mut workers = machine
         .cores
         .div_ceil(sharers.clamp(1, SHARERS))
@@ -201,10 +202,14 @@ fn fits(
         .saturating_sub(machine.reserve())
         .saturating_sub(promised)
         .saturating_sub(kept);
-    // With nothing beside it, waiting would not make more room. Fewer workers may help. Not below
-    // two: that takes twice the time and frees little, and a second try still has one.
+    // With nothing beside it, waiting would not make more room. Fewer workers may help. Down to one
+    // only when one fits and two don't: then two would end for lack of memory and run again.
     let fewest = if running.is_empty() {
-        workers.min(2)
+        if me.need.with(1) <= free {
+            1
+        } else {
+            workers.min(2)
+        }
     } else {
         workers.div_ceil(2).max(2).min(workers)
     };
@@ -985,8 +990,54 @@ mod tests {
             let Answer::Start { workers, .. } = answer else {
                 panic!("{answer:?}")
             };
-            assert_eq!(workers, 2, "{total} MB");
+            // With 2 GB one build fits, and two workers of it don't.
+            let expected = if total == 2048 { 1 } else { 2 };
+            assert_eq!(workers, expected, "{total} MB");
         }
+        // With many cores and room for one only, that one gets them all, not a third.
+        let large = Machine {
+            total: 4096 * MB,
+            available: 4096 * MB,
+            room: 2824 * MB,
+            cores: 8,
+            own_limit: false,
+        };
+        let mut lean = builds.clone();
+        for c in &mut lean {
+            c.need = Need {
+                base: 1000 * MB,
+                per_worker: 50 * MB,
+            };
+        }
+        let answer = decide(&lean[0], &lean, &large, 5);
+        let Answer::Start { workers, .. } = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(workers, 8);
+    }
+
+    /// A second worker that does not fit would end in an out of memory kill and a second run.
+    #[test]
+    fn one_worker_when_two_do_not_fit_and_one_does() {
+        const MB: u64 = 1 << 20;
+        // 1088 MB free beside the reserve of 1 GB.
+        let small = Machine {
+            total: 4096 * MB,
+            available: 2112 * MB,
+            room: 2112 * MB,
+            cores: 2,
+            own_limit: false,
+        };
+        let mut check = claim(1, "a", 0);
+        check.need = Need {
+            base: 400 * MB,
+            per_worker: 500 * MB,
+        };
+        let answer = decide(&check, std::slice::from_ref(&check), &small, 5);
+        let Answer::Start { workers, .. } = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(workers, 1);
     }
 
     /// One of cargo's would start with one worker, wait for the lock of the other, and then build

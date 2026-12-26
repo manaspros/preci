@@ -390,6 +390,46 @@ fn what_fits_neither_heap_nor_computer_is_not_enough_memory() {
     assert!(!text.contains("may have run out"), "{text}");
 }
 
+/// The second try had room for its heap and went over the `memory` of the check: a larger container
+/// would change nothing, and preci must say which limit it was.
+#[test]
+fn a_second_try_over_its_own_limit_is_blamed_on_that_limit() {
+    let tool = fake_tool_path().to_string_lossy().replace('\\', "/");
+    let script = format!(
+        "if [ -f DIR/once ]; then exec '{tool}' --allocate-mb 500 --sleep-ms 3000; fi; touch DIR/once; echo 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory'; exit 134"
+    );
+    let place = Place::new(
+        "",
+        &format!(
+            "  types:\n    rerun_failed: 0\n    memory: 300MB\n    run: [git, \"-c\", \"alias.p=!{script}\", p]\n"
+        ),
+    );
+    let out = place.git_cmd(&["push", "origin", "main"]).output().unwrap();
+    let text = all(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("its own limit of 300 MB"), "{text}");
+    assert!(!text.contains("does not fit the memory here"), "{text}");
+}
+
+/// Only Node's own end at its heap makes a failure one without a result. Other words about memory
+/// in the first try don't, also when the second one is short.
+#[test]
+fn other_words_about_memory_leave_the_first_failure_standing() {
+    let script = "echo MemoryError; if [ -f DIR/once ]; then cp DIR/low DIR/low.new; mv -f DIR/low.new DIR/computer; sleep 1; exit 137; fi; touch DIR/once; exit 134";
+    let place = Place::new(
+        "",
+        &format!(
+            "  unit:\n    rerun_failed: 0\n    run: [git, \"-c\", \"alias.p=!{script}\", p]\n"
+        ),
+    );
+    std::fs::write(place.file("low"), "16000 300 8").unwrap();
+    let out = place.git_cmd(&["push", "origin", "main"]).output().unwrap();
+    let text = all(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("may have run out of memory"), "{text}");
+    assert!(!text.contains("does not fit the memory here"), "{text}");
+}
+
 // ---- a log that the disk has no room for ----
 
 /// `git push` with a check that says `words` and fails, on a full disk with room for `log` bytes

@@ -37,7 +37,7 @@ use futures_util::stream::FuturesUnordered;
 use indexmap::IndexMap;
 use preci_core::config::CheckDef;
 use preci_core::report::{
-    CheckStatus, NotStarted, Resource, ResourceUse, Shortage, SkipReason, count_of, size_of,
+    CheckStatus, NotStarted, Resource, ResourceUse, Shortage, SkipReason, count_of,
 };
 
 use crate::dag::Dag;
@@ -518,12 +518,13 @@ async fn run_in_turn(
         let mut resources = turn.report(peak, &share.limits);
         let mut said = None;
         let mut guess = None;
+        let mut never_fits = None;
         if exec.status == CheckStatus::Failed && exec.not_started.is_none() {
             let heard = Heard::read(&log, ended.lost.as_deref().unwrap_or_default());
             if heard.no_more_processes() {
                 resources.hint = Some(
-                    "the system refused to start another process or thread. A sandbox or container \
-                     can limit how many there are (`docker run --pids-limit`, `ulimit -u`)"
+                    "the system may have refused to start another process or thread. A sandbox or \
+                     container can limit how many there are (`docker run --pids-limit`, `ulimit -u`)"
                         .into(),
                 );
             }
@@ -548,6 +549,7 @@ async fn run_in_turn(
                 },
                 log_lost: ended.lost.is_some(),
             };
+            never_fits = trouble::never_fits(&evidence);
             // A failure that the shortage doesn't explain is a failure like any other: nothing
             // runs again for memory then, and only `rerun_failed` may call it flaky.
             let found = trouble::judge(&evidence, said).filter(|_| {
@@ -575,11 +577,9 @@ async fn run_in_turn(
                 // Node ended itself at its limit and a larger one did not fit: no result. A limit
                 // of this check, so it holds the push.
                 (shortage.proven, shortage.computer) = (true, false);
-                shortage.why = format!(
-                    "Node.js reached the memory limit of one process, and {}. It used up to {}",
-                    Shortage::NEVER_FITS,
-                    size_of(peak)
-                );
+                if let Some(why) = never_fits {
+                    shortage.why = why;
+                }
             }
         }
         if let Some(guess) = guess {
