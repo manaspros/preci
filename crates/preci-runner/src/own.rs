@@ -1,26 +1,46 @@
 //! Which processes are a check's own, on Linux and macOS, where no job object holds them.
 //!
-//! They are those of its process group, those that carry its mark in [`TREE`], and all that one of
-//! these started. The group alone is not enough: pnpm gives a script a group of its own, and
-//! whatever calls `setsid` leaves it too. The mark stays with a process whose parent has ended. A
-//! program that was there before the check has none of the three, such as the daemon of a build tool
-//! that a check only talks to.
+//! They are those of its process group, those that carry its mark in [`TREE`], those that were seen
+//! as its own before, and all that one of these started. The group alone is not enough: pnpm gives
+//! a script a group of its own, and whatever calls `setsid` leaves it too. The mark stays with a
+//! process whose parent has ended. A program that was there before the check has none of these, such
+//! as the daemon of a build tool that a check only talks to.
 //!
-//! A process is missed that left the group, lost its parent, and also has no mark: it emptied its
-//! environment, runs as another user, or is a program of macOS itself, whose environment the system
-//! shows nobody.
+//! One thing is taken out again: a program that may hold a person's work, with all that it started,
+//! unless it is in the check's group. See [`persons`]. In doubt such a program lives.
 //!
-//! Memory is measured and a stop is done with the same three rules, and [`GUARD`] is them in shell.
+//! A process is missed that left the group and lost its parent before preci saw it, and has no mark:
+//! it emptied its environment, wrote its title over it (as redis does), runs as another user, or is a
+//! program of macOS itself, whose environment the system shows nobody.
+//!
+//! Memory is measured and a stop is done with the same rules, from one list of all processes that the
+//! checks of a preci share. What a process is, is read once: of each number with its start time.
+//! [`GUARD`] is the rules of a stop in shell, without the memory of what was seen before.
 
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The variable with the marks of the checks that a process belongs to: `:<mark>:`, and in front
 /// of it those of the checks around this preci.
 pub(crate) const TREE: &str = "PRECI_TREE";
+
+/// How old the shared list may be for a measurement. macOS has to start a program for it.
+const AGE: Duration = if cfg!(target_os = "linux") {
+    Duration::from_millis(450)
+} else {
+    Duration::from_millis(950)
+};
+/// A stop is over after so many looks in a row with nothing new: a program that hands on to a
+/// successor and ends can be between the two at one look.
+const EMPTY_LOOKS: usize = 3;
+/// No more lines than this in the log for what a stop ended.
+const SAID: usize = 20;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Own {
@@ -44,152 +64,468 @@ pub(crate) fn value_of_tree(around: &str, mark: &str) -> String {
     format!("{around}:{mark}:")
 }
 
-fn has_mark(variable: &str, mark: &str) -> bool {
-    variable
-        .strip_prefix(TREE)
-        .and_then(|rest| rest.strip_prefix('='))
-        .is_some_and(|value| value.split(':').any(|one| one == mark))
+/// The value of [`TREE`], if `variable` is it.
+fn tree_of(variable: &str) -> Option<&str> {
+    variable.strip_prefix(TREE)?.strip_prefix('=')
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Row {
     pub id: u32,
     pub parent: u32,
     pub group: u32,
-    pub marked: bool,
+    /// When it started, in whatever unit: a number with another start is another process.
+    pub start: u64,
+    pub name: String,
+    pub tree: Option<Arc<str>>,
+    /// It may hold a person's work, see [`persons`].
+    pub persons: bool,
     /// Memory in bytes, where the list of the system says it.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub rss: u64,
 }
 
-/// The rows of `all` that belong to the check of `group`.
-fn of_check(all: &[Row], group: u32) -> HashSet<u32> {
-    let mut children = HashMap::<u32, Vec<u32>>::new();
+impl Row {
+    fn marked(&self, mark: &str) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.split(':').any(|one| one == mark))
+    }
+}
+
+/// Browsers, editors and the like, by the name of their program.
+const APPS: [&str; 28] = [
+    "firefox",
+    "firefox-bin",
+    "firefox-esr",
+    "Firefox",
+    "chrome",
+    "google-chrome",
+    "google-chrome-stable",
+    "Google Chrome",
+    "chromium",
+    "chromium-browser",
+    "Chromium",
+    "brave",
+    "brave-browser",
+    "Brave Browser",
+    "msedge",
+    "Microsoft Edge",
+    "opera",
+    "Opera",
+    "vivaldi",
+    "vivaldi-bin",
+    "Vivaldi",
+    "Safari",
+    "code",
+    "Code",
+    "codium",
+    "cursor",
+    "thunderbird",
+    "soffice.bin",
+];
+/// Words with which a test drives a program: then it is the test's, not a person's.
+const DRIVERS: [&str; 10] = [
+    "--headless",
+    "-headless",
+    "--enable-automation",
+    "--remote-debugging-pipe",
+    "-juggler-pipe",
+    "--juggler-pipe",
+    "-marionette",
+    "--marionette",
+    "--test-type",
+    "--extensionTestsPath",
+];
+/// The same, as a part of the command: the browsers that test tools download, and a profile that is
+/// thrown away. A debugging port that the system picks is what a driver asks for.
+const DRIVEN_PATHS: [&str; 7] = [
+    "ms-playwright",
+    "/puppeteer/",
+    "/Cypress/",
+    "--user-data-dir=/tmp/",
+    "--user-data-dir=/var/folders/",
+    "--user-data-dir=/private/var/folders/",
+    "--remote-debugging-port=0 ",
+];
+
+/// Whether this program may hold a person's work: tabs, a text that isn't saved, containers. Such a
+/// program is never ended and not counted, unless it is in the check's group.
+///
+/// It is one when nothing shows that a test drives it, and it is a browser or an editor, or a
+/// desktop opened it (`gio`: it says that it launched this very process), or on macOS it is an app
+/// that the system started, as `open` does. A part of such a program follows its parent.
+pub(crate) fn persons(command: &str, parent: u32, gio: bool, macos: bool) -> bool {
+    let command = format!("{command} ");
+    let mut words = command.split_whitespace();
+    let part = |w: &str| w.starts_with("--type=") || w == "-contentproc";
+    let driver = |w: &str| {
+        DRIVERS.iter().any(|d| {
+            w.strip_prefix(d)
+                .is_some_and(|r| r.is_empty() || r.starts_with('='))
+        })
+    };
+    if words.any(|w| part(w) || driver(w)) || DRIVEN_PATHS.iter().any(|p| command.contains(p)) {
+        return false;
+    }
+    // The name of an app may hold spaces: in its bundle it is found as a whole.
+    let first = command.split(' ').next().unwrap_or_default();
+    let name = first.rsplit('/').next().unwrap_or_default();
+    APPS.contains(&name)
+        || APPS
+            .iter()
+            .any(|app| command.contains(&format!("/Contents/MacOS/{app} ")))
+        || gio
+        || (macos && parent == 1 && command.starts_with('/') && command.contains(".app/Contents/"))
+}
+
+/// The rows of `all` that belong to the check of `group`. `known`: whether a row is the check's by
+/// itself, by its mark or because it was seen as such.
+fn of_check(all: &[Row], group: u32, known: impl Fn(&Row) -> bool) -> HashSet<u32> {
+    let mut children = HashMap::<u32, Vec<&Row>>::new();
     for row in all {
-        children.entry(row.parent).or_default().push(row.id);
+        children.entry(row.parent).or_default().push(row);
     }
-    let first = all.iter().filter(|r| r.group == group || r.marked);
-    let mut next: Vec<u32> = first.map(|r| r.id).collect();
-    let mut found = HashSet::new();
-    while let Some(id) = next.pop() {
-        if found.insert(id) {
-            next.extend(children.get(&id).into_iter().flatten());
+    let spread = |mut next: Vec<u32>, barred: &HashSet<u32>| {
+        let mut found = HashSet::new();
+        while let Some(id) = next.pop() {
+            if found.insert(id) {
+                let theirs = children.get(&id).into_iter().flatten();
+                next.extend(theirs.filter(|r| !barred.contains(&r.id)).map(|r| r.id));
+            }
         }
-    }
-    found
+        found
+    };
+    let of_the_group: HashSet<u32> = all
+        .iter()
+        .filter(|r| r.group == group)
+        .map(|r| r.id)
+        .collect();
+    let persons = all.iter().filter(|r| r.persons && r.group != group);
+    let spared = spread(persons.map(|r| r.id).collect(), &of_the_group);
+    let first = all
+        .iter()
+        .filter(|r| r.group == group || (!spared.contains(&r.id) && known(r)));
+    spread(first.map(|r| r.id).collect(), &spared)
 }
 
-/// The parent and the process group in `/proc/<pid>/stat`. The name before them may hold spaces
-/// and brackets.
+/// The parent, the process group and the start in `/proc/<pid>/stat`. The name before them may
+/// hold spaces and brackets.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parent_and_group(stat: &str) -> Option<(u32, u32)> {
-    let after = &stat[stat.rfind(')')? + 1..];
-    let mut words = after.split_whitespace().skip(1);
-    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+fn of_stat(stat: &str) -> Option<Row> {
+    let (before, after) = stat.rsplit_once(')')?;
+    let words: Vec<&str> = after.split_whitespace().collect();
+    Some(Row {
+        id: before.split_once(' ')?.0.parse().ok()?,
+        name: before.split_once('(')?.1.to_string(),
+        parent: words.get(1)?.parse().ok()?,
+        group: words.get(2)?.parse().ok()?,
+        start: words.get(19)?.parse().ok()?,
+        ..Row::default()
+    })
 }
 
-/// A line of `ps -axEww -o pid=,ppid=,pgid=,rss=,command=`: the environment is behind the command.
+/// A line of `ps -o pid=,ppid=,pgid=,rss=,lstart=,ucomm=`. `lstart` is five words.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
-fn row_of_ps(line: &str, mark: &str) -> Option<Row> {
+fn row_of_ps(line: &str) -> Option<Row> {
     let mut words = line.split_whitespace();
     let mut number = || words.next()?.parse::<u64>().ok();
     let (id, parent, group, kb) = (number()?, number()?, number()?, number()?);
+    let mut start = std::hash::DefaultHasher::new();
+    for _ in 0..5 {
+        std::hash::Hash::hash(words.next()?, &mut start);
+    }
     Some(Row {
         id: u32::try_from(id).ok()?,
         parent: u32::try_from(parent).ok()?,
         group: u32::try_from(group).ok()?,
-        marked: words.any(|word| has_mark(word, mark)),
+        start: std::hash::Hasher::finish(&start),
+        name: words.collect::<Vec<_>>().join(" "),
         rss: kb * 1024,
+        ..Row::default()
     })
 }
 
-/// The processes of the check now. `None`: the system didn't say.
-#[cfg(target_os = "linux")]
-pub(crate) fn members(own: &Own) -> Option<Vec<Row>> {
-    let mut all = Vec::new();
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue;
-        };
-        let stat = std::fs::read_to_string(entry.path().join("stat"));
-        if let Some((parent, group)) = stat.ok().as_deref().and_then(parent_and_group) {
-            all.push(Row {
-                id,
-                parent,
-                group,
-                marked: false,
-                rss: 0,
-            });
+/// What was read about one process, once.
+#[derive(Debug, Default)]
+struct Read {
+    name: String,
+    tree: Option<Arc<str>>,
+    persons: bool,
+    /// The marks of the checks that it was seen as a part of.
+    seen_in: Vec<String>,
+}
+
+type Reads = HashMap<(u32, u64), Read>;
+
+/// The list that all checks of this preci share.
+#[derive(Default)]
+struct Shared {
+    at: Option<Instant>,
+    rows: Vec<Row>,
+    reads: Reads,
+}
+
+/// The processes of the check now, from a list that is at most `age` old. `all_anew` reads again
+/// also what was read before. `None`: the system didn't say.
+#[cfg(unix)]
+pub(crate) fn members_within(own: &Own, age: Duration, all_anew: bool) -> Option<Vec<Row>> {
+    static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    let shared = shared.get_or_insert_with(Shared::default);
+    if age.is_zero() || all_anew || shared.at.is_none_or(|at| at.elapsed() >= age) {
+        shared.at = None;
+        shared.rows = list(&mut shared.reads, all_anew)?;
+        shared.at = Some(Instant::now());
+    }
+    let reads = &mut shared.reads;
+    let found = of_check(&shared.rows, own.group, |row| {
+        let seen = reads.get(&(row.id, row.start));
+        row.marked(&own.mark) || seen.is_some_and(|r| r.seen_in.contains(&own.mark))
+    });
+    let members: Vec<Row> = shared
+        .rows
+        .iter()
+        .filter(|r| found.contains(&r.id))
+        .cloned()
+        .collect();
+    for row in &members {
+        if let Some(read) = reads.get_mut(&(row.id, row.start))
+            && !read.seen_in.contains(&own.mark)
+        {
+            read.seen_in.push(own.mark.clone());
         }
     }
-    // Only the environment of what the group doesn't explain is read.
-    let known = of_check(&all, own.group);
-    for row in all.iter_mut().filter(|r| !known.contains(&r.id)) {
-        row.marked = std::fs::read(format!("/proc/{}/environ", row.id)).is_ok_and(|environ| {
-            environ
-                .split(|byte| *byte == 0)
-                .any(|v| std::str::from_utf8(v).is_ok_and(|v| has_mark(v, &own.mark)))
-        });
+    Some(members)
+}
+
+/// For measuring.
+#[cfg(unix)]
+pub(crate) fn members(own: &Own) -> Option<Vec<Row>> {
+    members_within(own, AGE, false)
+}
+
+/// Fill in what was read of each row before, and return the rows that have to be read.
+fn recall(rows: &mut [Row], reads: &Reads, all_anew: bool) -> Vec<usize> {
+    let mut new = Vec::new();
+    for (at, row) in rows.iter_mut().enumerate() {
+        match reads.get(&(row.id, row.start)) {
+            // Another name: it has become another program, with another environment.
+            Some(read) if !all_anew && read.name == row.name => {
+                row.tree.clone_from(&read.tree);
+                row.persons = read.persons;
+            }
+            _ => new.push(at),
+        }
     }
-    let found = of_check(&all, own.group);
-    all.retain(|r| found.contains(&r.id));
-    Some(all)
+    new
+}
+
+/// Keep what was read, and forget those that are gone.
+fn keep(rows: &[Row], new: &[usize], reads: &mut Reads) {
+    let there: HashSet<(u32, u64)> = rows.iter().map(|r| (r.id, r.start)).collect();
+    reads.retain(|key, _| there.contains(key));
+    for row in new.iter().map(|at| &rows[*at]) {
+        let read = reads.entry((row.id, row.start)).or_default();
+        read.name.clone_from(&row.name);
+        read.tree.clone_from(&row.tree);
+        read.persons = row.persons;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stats() -> Option<Vec<Row>> {
+    let all = std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            entry.file_name().to_str()?.parse::<u32>().ok()?;
+            of_stat(&std::fs::read_to_string(entry.path().join("stat")).ok()?)
+        });
+    Some(all.collect())
+}
+
+#[cfg(target_os = "linux")]
+fn list(reads: &mut Reads, all_anew: bool) -> Option<Vec<Row>> {
+    let mut rows = stats()?;
+    let new = recall(&mut rows, reads, all_anew);
+    for &at in &new {
+        let row = &mut rows[at];
+        let file =
+            |name: &str| std::fs::read(format!("/proc/{}/{name}", row.id)).unwrap_or_default();
+        let environ = file("environ");
+        let variables = environ
+            .split(|byte| *byte == 0)
+            .filter_map(|v| std::str::from_utf8(v).ok());
+        let launched = format!("GIO_LAUNCHED_DESKTOP_FILE_PID={}", row.id);
+        let (mut tree, mut gio) = (None, false);
+        for variable in variables {
+            tree = tree.or_else(|| tree_of(variable).map(Arc::from));
+            gio |= variable == launched;
+        }
+        let command = String::from_utf8_lossy(&file("cmdline")).replace('\0', " ");
+        row.persons = persons(&command, row.parent, gio, false);
+        row.tree = tree;
+    }
+    keep(&rows, &new, reads);
+    Some(rows)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-pub(crate) fn members(own: &Own) -> Option<Vec<Row>> {
+fn ps(args: &[&str]) -> Option<String> {
     let mut cmd = preci_core::proc::system("ps");
-    cmd.args(["-axEww", "-o", "pid=,ppid=,pgid=,rss=,command="]);
-    let said = crate::machine::told_by(&mut cmd)?;
-    let mut all: Vec<Row> = said
-        .lines()
-        .filter_map(|line| row_of_ps(line, &own.mark))
-        .collect();
-    let found = of_check(&all, own.group);
-    all.retain(|r| found.contains(&r.id));
-    Some(all)
+    cmd.args(args).env("LC_ALL", "C");
+    crate::machine::told_by(&mut cmd)
 }
 
-/// Kill all of the check's processes (best effort).
-///
-/// Each is first stopped, and the list is taken again until it has nothing new, so that none can
-/// start another behind our back. A stopped process can't end by itself, so its number can't pass
-/// to a stranger between the last look and the kill.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn stats() -> Option<Vec<Row>> {
+    let said = ps(&["-axo", "pid=,ppid=,pgid=,rss=,lstart=,ucomm="])?;
+    // Not the `ps` that preci itself runs for this list.
+    let ours = |r: &Row| r.parent == std::process::id() && r.name == "ps";
+    let all = said.lines().filter_map(row_of_ps);
+    Some(all.filter(|r| !ours(r)).collect())
+}
+
+/// Number and the rest of each line.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn by_number(said: &str) -> HashMap<u32, &str> {
+    let lines = said.lines().filter_map(|line| {
+        let (id, rest) = line.trim_start().split_once(' ')?;
+        Some((id.parse().ok()?, rest.trim_start()))
+    });
+    lines.collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn list(reads: &mut Reads, all_anew: bool) -> Option<Vec<Row>> {
+    let mut rows = stats()?;
+    let new = recall(&mut rows, reads, all_anew);
+    if !new.is_empty() {
+        // The environment is behind the command, so the command alone is asked for as well.
+        let ids: Vec<String> = new.iter().map(|&at| rows[at].id.to_string()).collect();
+        let ids = ids.join(",");
+        let which: &[&str] = if all_anew { &["-ax"] } else { &["-p", &ids] };
+        let of = |how: &str| ps(&[&[how, "-o", "pid=,command="][..], which].concat());
+        let (plain, with_env) = (of("-ww")?, of("-Eww")?);
+        let (plain, with_env) = (by_number(&plain), by_number(&with_env));
+        for &at in &new {
+            let row = &mut rows[at];
+            let command = plain.get(&row.id).copied().unwrap_or_default();
+            let all = with_env.get(&row.id).copied().unwrap_or_default();
+            let env = all.strip_prefix(command).unwrap_or(all);
+            row.tree = env.split_whitespace().find_map(tree_of).map(Arc::from);
+            row.persons = persons(command, row.parent, false, true);
+        }
+    }
+    keep(&rows, &new, reads);
+    Some(rows)
+}
+
+/// Kill all of the check's processes (best effort). Returns what to write into the check's log:
+/// what was ended outside of its group, or that only the group could be ended.
 #[cfg(unix)]
-pub(crate) fn end(own: &Own) {
-    use rustix::process::Signal;
-    let send = |id: u32, signal| {
+pub(crate) fn end(own: &Own) -> Vec<String> {
+    let send = |id: u32, signal: Signal| {
         let id = i32::try_from(id)
             .ok()
             .and_then(rustix::process::Pid::from_raw);
         if let Some(id) = id {
-            let _ = rustix::process::kill_process(id, signal);
+            use rustix::process::Signal as To;
+            let to = match signal {
+                Signal::Stop => To::STOP,
+                Signal::Kill => To::KILL,
+                Signal::GoOn => To::CONT,
+            };
+            let _ = rustix::process::kill_process(id, to);
         }
     };
-    let me = std::process::id();
-    let now = || members(own).map(|all| all.iter().map(|r| r.id).collect::<HashSet<_>>());
-    let mut held = HashSet::new();
-    for _ in 0..20 {
-        let new: Vec<u32> = now()
-            .unwrap_or_default()
+    let mut first = true;
+    let ended = end_with(
+        std::process::id(),
+        || members_within(own, Duration::ZERO, std::mem::take(&mut first)),
+        || stats().map(|all| all.iter().map(|r| (r.id, r.start)).collect()),
+        send,
+    );
+    said(own.group, ended)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Stop,
+    Kill,
+    GoOn,
+}
+
+/// [`end`], with the list and the signals given. Each process is first stopped, and the list is
+/// taken again until it has had nothing new [`EMPTY_LOOKS`] times, so that none can start another
+/// behind our back. One whose number has another start at the end is a stranger and goes on.
+/// `None`: the first look failed.
+fn end_with(
+    me: u32,
+    mut look: impl FnMut() -> Option<Vec<Row>>,
+    starts: impl FnOnce() -> Option<HashMap<u32, u64>>,
+    mut send: impl FnMut(u32, Signal),
+) -> Option<Vec<Row>> {
+    let mut held: Vec<Row> = Vec::new();
+    let mut empty = 0;
+    let mut looked = false;
+    for _ in 0..40 {
+        let Some(found) = look() else { break };
+        looked = true;
+        let held_already = |row: &Row| held.iter().any(|h| (h.id, h.start) == (row.id, row.start));
+        let new: Vec<Row> = found
             .into_iter()
-            .filter(|id| *id != me && !held.contains(id))
+            .filter(|row| row.id != me && !held_already(row))
             .collect();
         if new.is_empty() {
-            break;
+            empty += 1;
+            if empty == EMPTY_LOOKS {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
         }
-        for id in new {
-            send(id, Signal::STOP);
-            held.insert(id);
+        empty = 0;
+        for row in new {
+            send(row.id, Signal::Stop);
+            held.push(row);
         }
     }
-    let still = now();
-    for id in held {
-        // One that is not the check's any more was another process from the start of the stop.
-        let ours = still.as_ref().is_none_or(|still| still.contains(&id));
-        send(id, if ours { Signal::KILL } else { Signal::CONT });
+    let now = starts();
+    held.retain(|row| {
+        let same = now
+            .as_ref()
+            .is_none_or(|now| now.get(&row.id) == Some(&row.start));
+        send(row.id, if same { Signal::Kill } else { Signal::GoOn });
+        same
+    });
+    looked.then_some(held)
+}
+
+fn said(group: u32, ended: Option<Vec<Row>>) -> Vec<String> {
+    let Some(ended) = ended else {
+        let only = "preci could not list the processes, so it ended only the check's process group";
+        return vec![only.to_string()];
+    };
+    let outside: Vec<&Row> = ended.iter().filter(|r| r.group != group).collect();
+    let mut lines: Vec<String> = outside
+        .iter()
+        .take(SAID)
+        .map(|r| {
+            format!(
+                "preci also ended {} (pid {}), which this check started",
+                r.name, r.id
+            )
+        })
+        .collect();
+    if outside.len() > SAID {
+        let more = outside.len() - SAID;
+        lines.push(format!(
+            "preci also ended {more} more, which this check started"
+        ));
     }
+    lines
 }
 
 /// The same when preci is killed and can't do it itself. `$1` is the group, `$2` the mark. It reads
@@ -216,28 +552,86 @@ table() {
   fi
 }
 own() {
-  table | awk -v group="$group" '
-    $1 == "m" { found[$2] = 1; next }
-    { parent[$2] = $3; if ($4 == group) found[$2] = 1 }
+  table | awk -v group="$group" -v spared="$spared" '
+    BEGIN { n = split(spared, one, " "); for (i = 1; i <= n; i++) out[one[i]] = 1 }
+    $1 == "m" { mark[$2] = 1; next }
+    { parent[$2] = $3; if ($4 == group) ours[$2] = 1 }
     END {
       do {
         more = 0
-        for (id in parent) if (!(id in found) && (parent[id] in found)) { found[id] = 1; more = 1 }
+        for (id in parent) if (!(id in out) && !(id in ours) && (parent[id] in out)) { out[id] = 1; more = 1 }
       } while (more)
-      for (id in found) print id
+      for (id in mark) if (!(id in out)) found[id] = 1
+      for (id in ours) found[id] = 1
+      do {
+        more = 0
+        for (id in parent) if (!(id in found) && !(id in out) && (parent[id] in found)) { found[id] = 1; more = 1 }
+      } while (more)
+      for (id in found) print id, (id in ours) ? 1 : 0
     }'
 }
-held=' '
-for round in 1 2 3 4 5 6 7 8 9 10; do
+# Whether a process may hold the work of a person, as `persons` in preci says.
+persons() {
+  if [ -r /proc/self/stat ]; then command=$(tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline")
+  else command="$(ps -ww -o command= -p "$1" 2>/dev/null) "; fi
+  case " $command " in
+    *" --type="* | *" -contentproc "*) return 1 ;;
+    *" --headless "* | *" --headless="* | *" -headless "* | *" --enable-automation "*) return 1 ;;
+    *" --remote-debugging-pipe "* | *" -juggler-pipe "* | *" --juggler-pipe "*) return 1 ;;
+    *" -marionette "* | *" --marionette "* | *" --test-type "* | *" --test-type="*) return 1 ;;
+    *" --extensionTestsPath"* | *ms-playwright* | */puppeteer/* | */Cypress/*) return 1 ;;
+    *"--user-data-dir=/tmp/"* | *"--user-data-dir=/var/folders/"* | *"--user-data-dir=/private/var/folders/"*) return 1 ;;
+    *"--remote-debugging-port=0 "*) return 1 ;;
+  esac
+  name=${command%% *}
+  case " $command " in
+    *"/Contents/MacOS/Google Chrome "*) name="Google Chrome" ;;
+    *"/Contents/MacOS/Brave Browser "*) name="Brave Browser" ;;
+    *"/Contents/MacOS/Microsoft Edge "*) name="Microsoft Edge" ;;
+  esac
+  case ${name##*/} in
+    firefox | firefox-bin | firefox-esr | Firefox | chrome | google-chrome | google-chrome-stable | \
+    "Google Chrome" | chromium | chromium-browser | Chromium | brave | brave-browser | "Brave Browser" | \
+    msedge | "Microsoft Edge" | opera | Opera | vivaldi | vivaldi-bin | Vivaldi | Safari | code | Code | \
+    codium | cursor | thunderbird | soffice.bin) return 0 ;;
+  esac
+  if [ -r /proc/self/stat ]; then
+    tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | grep -q -x "GIO_LAUNCHED_DESKTOP_FILE_PID=$1"
+  else
+    [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = 1 ] &&
+      case $command in /*.app/Contents/*) true ;; *) false ;; esac
+  fi
+}
+# Sets `ids` to the check's processes, without those of a person.
+spared=' ' asked=' '
+sift() {
+  list=$(own) more=
+  for id in $(echo "$list" | awk '$2 == 0 { print $1 }'); do
+    case $asked in *" $id "*) continue ;; esac
+    asked="$asked$id "
+    if persons "$id"; then spared="$spared$id " more=1; fi
+  done
+  [ -z "$more" ] || list=$(own)
+  ids=$(echo "$list" | awk '{ print $1 }' | tr '\n' ' ')
+}
+held=' ' empty=0
+for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  sift
   new=
-  for id in $(own); do
+  for id in $ids; do
     case $held in *" $id "*) ;; *) new="$new $id" ;; esac
   done
-  [ -n "$new" ] || break
+  if [ -z "$new" ]; then
+    empty=$((empty + 1))
+    [ "$empty" -lt 3 ] || break
+    continue
+  fi
+  empty=0
   kill -STOP $new 2>/dev/null
   held="$held${new# } "
 done
-still=" $(own | tr '\n' ' ') "
+sift
+still=" $ids "
 for id in $held; do
   case $still in
     *" $id "*) kill -9 "$id" 2>/dev/null ;;
@@ -251,55 +645,194 @@ kill -9 "-$group" 2>/dev/null"#;
 mod tests {
     use super::*;
 
-    fn row(id: u32, parent: u32, group: u32, marked: bool) -> Row {
+    fn row(id: u32, parent: u32, group: u32) -> Row {
         Row {
             id,
             parent,
             group,
-            marked,
-            rss: 0,
+            start: u64::from(id),
+            name: format!("p{id}"),
+            ..Row::default()
         }
+    }
+
+    fn marked(mut row: Row) -> Row {
+        row.tree = Some(Arc::from(":m:"));
+        row
+    }
+
+    fn found(all: &[Row], group: u32) -> Vec<u32> {
+        let mut found: Vec<u32> = of_check(all, group, |r| r.marked("m"))
+            .into_iter()
+            .collect();
+        found.sort_unstable();
+        found
     }
 
     #[test]
     fn a_check_is_its_group_its_mark_and_what_they_started() {
         let all = [
-            row(10, 1, 10, false),
+            row(10, 1, 10),
             // Left the group, its parent lives.
-            row(11, 10, 11, false),
-            row(12, 11, 11, false),
+            row(11, 10, 11),
+            row(12, 11, 11),
             // Left the group and lost its parent.
-            row(20, 1, 20, true),
-            row(21, 20, 20, false),
+            marked(row(20, 1, 20)),
+            row(21, 20, 20),
             // Was there before.
-            row(30, 1, 30, false),
-            row(31, 30, 30, false),
+            row(30, 1, 30),
+            row(31, 30, 30),
         ];
-        let mut found: Vec<u32> = of_check(&all, 10).into_iter().collect();
-        found.sort_unstable();
-        assert_eq!(found, [10, 11, 12, 20, 21]);
+        assert_eq!(found(&all, 10), [10, 11, 12, 20, 21]);
     }
 
     #[test]
-    fn a_name_with_spaces_and_brackets() {
-        assert_eq!(parent_and_group("7 (a) b (c) S 3 5 5 0"), Some((3, 5)));
+    fn a_persons_program_and_all_it_started_stay_out() {
+        let app = |id, parent, group| Row {
+            persons: true,
+            ..marked(row(id, parent, group))
+        };
+        let all = [
+            row(10, 1, 10),
+            // Opened by the check, from a shell that left the group.
+            row(11, 10, 11),
+            app(20, 11, 20),
+            marked(row(21, 20, 20)),
+            row(22, 21, 22),
+            // In the check's group it ends with it, as it always did.
+            app(30, 10, 10),
+        ];
+        assert_eq!(found(&all, 10), [10, 11, 30]);
+    }
+
+    #[test]
+    fn whose_program_it_is() {
+        let linux = |command: &str| persons(command, 1, false, false);
+        let mac = |command: &str, parent| persons(command, parent, false, true);
+        for command in [
+            "/usr/lib/firefox/firefox",
+            "/opt/google/chrome/chrome http://localhost:5173",
+            "/usr/share/code/code .",
+            "firefox --new-tab http://localhost",
+        ] {
+            assert!(linux(command), "{command}");
+        }
+        for command in [
+            "/usr/lib/firefox/firefox -marionette -headless -profile /tmp/x",
+            "/home/a/.cache/ms-playwright/chromium-1/chrome-linux/chrome --no-sandbox",
+            "/opt/google/chrome/chrome --enable-automation --remote-debugging-port=0",
+            "/opt/google/chrome/chrome --headless=new",
+            "/opt/google/chrome/chrome --user-data-dir=/tmp/puppeteer_dev_profile-x",
+            "/opt/google/chrome/chrome --type=renderer",
+            "node server.js",
+            "gradle daemon",
+        ] {
+            assert!(!linux(command), "{command}");
+        }
+        assert!(
+            persons("/usr/bin/gedit notes", 1, true, false),
+            "opened by the desktop"
+        );
+        let app = "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit";
+        assert!(mac(app, 1));
+        assert!(!mac(app, 77), "a test started it and still waits for it");
+        assert!(!mac(&format!("{app} --headless"), 1));
+        assert!(mac(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            77
+        ));
+        assert!(!linux(app), "an app is only that on macOS");
+    }
+
+    #[test]
+    fn the_guard_knows_the_same_names_and_words() {
+        for word in APPS.iter().chain(&DRIVERS).chain(&DRIVEN_PATHS) {
+            assert!(GUARD.contains(word.trim_end()), "{word}");
+        }
+    }
+
+    /// Ends a made-up check. `looks`: what each look finds, the last one from then on.
+    fn ended(looks: &[Vec<Row>], starts: &[(u32, u64)]) -> (Vec<(u32, Signal)>, Vec<u32>) {
+        let mut sent = Vec::new();
+        let mut at = 0;
+        let held = end_with(
+            99,
+            || {
+                at += 1;
+                Some(looks[(at - 1).min(looks.len() - 1)].clone())
+            },
+            || Some(starts.iter().copied().collect()),
+            |id, signal| sent.push((id, signal)),
+        );
+        (sent, held.unwrap().iter().map(|r| r.id).collect())
+    }
+
+    #[test]
+    fn each_is_stopped_before_it_is_killed() {
+        let all = vec![row(10, 1, 10), row(11, 10, 11), row(99, 1, 10)];
+        let (sent, held) = ended(&[all], &[(10, 10), (11, 11)]);
+        let expected = [
+            (10, Signal::Stop),
+            (11, Signal::Stop),
+            (10, Signal::Kill),
+            (11, Signal::Kill),
+        ];
+        assert_eq!(sent, expected, "and never preci itself");
+        assert_eq!(held, [10, 11]);
+    }
+
+    #[test]
+    fn what_appears_after_an_empty_look_is_ended_too() {
+        let first = vec![row(10, 1, 10)];
+        let second = vec![row(10, 1, 10), row(11, 1, 11)];
+        let looks = [first.clone(), first, second];
+        let (_, held) = ended(&looks, &[(10, 10), (11, 11)]);
+        assert_eq!(held, [10, 11]);
+    }
+
+    #[test]
+    fn a_number_that_is_a_strangers_by_now_goes_on() {
+        let all = vec![row(10, 1, 10), row(11, 10, 11)];
+        let (sent, held) = ended(&[all], &[(10, 10), (11, 5555)]);
+        assert!(sent.contains(&(11, Signal::GoOn)), "{sent:?}");
+        assert!(!sent.contains(&(11, Signal::Kill)), "{sent:?}");
+        assert_eq!(held, [10]);
+    }
+
+    #[test]
+    fn a_stop_says_what_it_ended_outside_the_group() {
+        let lines = said(10, Some(vec![row(10, 1, 10), row(11, 10, 11)]));
+        assert_eq!(
+            lines,
+            ["preci also ended p11 (pid 11), which this check started"]
+        );
+        assert!(said(10, None)[0].contains("only the check's process group"));
+    }
+
+    #[test]
+    fn reads_what_linux_and_macos_say() {
+        let stat = of_stat("7 (a) b (c) S 3 5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 42 0").unwrap();
+        assert_eq!(
+            (stat.id, stat.parent, stat.group, stat.start),
+            (7, 3, 5, 42)
+        );
+        assert_eq!(stat.name, "a) b (c");
+        let one = row_of_ps(" 9 1 9 4 Sat Dec 26 13:00:00 2026 Google Chrome").unwrap();
+        assert_eq!(
+            (one.id, one.rss, one.name.as_str()),
+            (9, 4096, "Google Chrome")
+        );
+        let later = row_of_ps(" 9 1 9 4 Sat Dec 26 13:00:01 2026 Google Chrome").unwrap();
+        assert_ne!(one.start, later.start);
     }
 
     #[test]
     fn a_mark_is_found_among_those_of_the_checks_around() {
-        let outer = value_of_tree("", "1.2.0");
-        let inner = value_of_tree(&outer, "3.4.0");
-        let line = |env: &str| format!(" 9 1 9 4 /bin/node x.js HOME=/h {env}");
-        for mark in ["1.2.0", "3.4.0"] {
-            let row = row_of_ps(&line(&format!("{TREE}={inner}")), mark).unwrap();
-            assert!(row.marked && row.rss == 4096, "{row:?}");
-        }
-        assert!(
-            !row_of_ps(&line(&format!("{TREE}={outer}")), "3.4.0")
-                .unwrap()
-                .marked
-        );
-        // The mark as an argument, as the guard has it, is no mark.
-        assert!(!row_of_ps(&line(":1.2.0:"), "1.2.0").unwrap().marked);
+        let inner = value_of_tree(&value_of_tree("", "1.2.0"), "3.4.0");
+        let row = Row {
+            tree: tree_of(&format!("{TREE}={inner}")).map(Arc::from),
+            ..Row::default()
+        };
+        assert!(row.marked("1.2.0") && row.marked("3.4.0") && !row.marked("9.9.0"));
     }
 }

@@ -798,6 +798,9 @@ async fn run_check(
         }
         on_event(RunEvent::Line(name.clone(), message));
     };
+    for line in tree.ended() {
+        note(line);
+    }
 
     let exec = match outcome {
         Outcome::Exited {

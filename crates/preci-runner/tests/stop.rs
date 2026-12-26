@@ -192,3 +192,122 @@ async fn a_dropped_run_ends_what_left_the_group() {
     }
     assert!(bystander.lives());
 }
+
+/// What a check started in the background, such as the daemon of a build tool, lives on when the
+/// check ends by itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_normal_end_leaves_a_daemon() {
+    for away in ["session", "orphan"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pids");
+        let done = run(dir.path(), leaving(away, &file, &[])).await;
+        assert_eq!(done.status, CheckStatus::Passed, "{away}: {done:?}");
+        let started = pids(&file);
+        assert!(!started.is_empty(), "{away}: the check started nothing");
+        for pid in started {
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(alive(pid), "{away}: {pid} was ended");
+            kill(pid);
+        }
+    }
+}
+
+/// An orphan with no mark, as redis is one: preci saw it while its parent lived.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timeout_ends_what_it_saw_before_its_parent_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pids");
+    let more = [
+        "--child-clean",
+        "--linger-ms",
+        "3000",
+        "--sleep-ms",
+        "120000",
+    ];
+    let mut def = leaving("orphan", &file, &more);
+    def.timeout = Some(Duration::from_secs(12));
+    let done = run(dir.path(), def).await;
+    assert_eq!(done.status, CheckStatus::TimedOut, "{done:?}");
+    none_live_on(&file, "orphan");
+    let log = std::fs::read_to_string(&done.log_path).unwrap();
+    assert!(log.contains("preci also ended "), "{log}");
+}
+
+/// The fake tool under the name of a browser.
+#[cfg(unix)]
+fn named_as_a_browser(dir: &Path, def: &mut CheckDef) {
+    let firefox = dir.join("firefox");
+    std::fs::copy(fake_tool_path(), &firefox).unwrap();
+    def.run[0] = firefox.to_string_lossy().into_owned();
+}
+
+/// A person's browser that a check opened lives on; one that a test drives does not.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_leaves_a_persons_browser_and_ends_a_driven_one() {
+    for (driven, away) in [(false, "session"), (false, "group"), (true, "session")] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pids");
+        let mut more = vec!["--sleep-ms", "120000"];
+        more.extend(driven.then_some("--child-headless"));
+        let mut def = leaving(away, &file, &more);
+        named_as_a_browser(dir.path(), &mut def);
+        def.timeout = Some(Duration::from_secs(10));
+        let done = run(dir.path(), def).await;
+        assert_eq!(done.status, CheckStatus::TimedOut, "{away}: {done:?}");
+        if driven {
+            none_live_on(&file, away);
+        } else {
+            std::thread::sleep(Duration::from_secs(1));
+            for pid in pids(&file) {
+                assert!(alive(pid), "{away}: {pid} was ended");
+                kill(pid);
+            }
+        }
+    }
+}
+
+/// An app of our own, opened as `open` opens any: launchd is its parent.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_stop_leaves_an_app_that_the_check_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("Stand In.app");
+    let programs = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::copy(fake_tool_path(), programs.join("stand-in")).unwrap();
+    let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+        <key>CFBundleExecutable</key><string>stand-in</string>\
+        <key>CFBundleIdentifier</key><string>dev.preci.stand-in</string>\
+        <key>CFBundlePackageType</key><string>APPL</string></dict></plist>";
+    std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+    let mut def = check(&[]);
+    def.shell = true;
+    let open = format!(
+        "open -n -a '{}' --args --sleep-ms 120000; sleep 100",
+        app.display()
+    );
+    def.run = vec![open];
+    def.timeout = Some(Duration::from_secs(10));
+    let done = run(dir.path(), def).await;
+    assert_eq!(done.status, CheckStatus::TimedOut, "{done:?}");
+    std::thread::sleep(Duration::from_secs(1));
+    let found = Command::new("pgrep")
+        .args(["-f", "Contents/MacOS/stand-in --sleep-ms"])
+        .output()
+        .unwrap();
+    let found = String::from_utf8_lossy(&found.stdout);
+    let all: Vec<u32> = found.lines().filter_map(|l| l.parse().ok()).collect();
+    assert!(
+        !all.is_empty(),
+        "the app was ended, or never opened: {done:?}"
+    );
+    all.into_iter().for_each(kill);
+}
+
+#[cfg(unix)]
+fn kill(pid: u32) {
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}

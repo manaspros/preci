@@ -14,6 +14,10 @@
 //! --child-away HOW          the grandchild leaves the process group: `group` (one of its own, as
 //!                           pnpm does for a script), `session` (setsid), or `orphan` (setsid, and
 //!                           its parent ends at once). Its PID is added to --pid-file as a line
+//! --child-clean             with --child-away: the grandchild gets no `PRECI_TREE`
+//! --linger-ms N             with `orphan`: the process between lives that long first
+//! --child-headless          with --child-away: the grandchild gets `--headless`
+//! --headless                nothing
 //! --write-file PATH --from F  copy file F to PATH
 //! --bytes N                 emit N bytes of noise (includes invalid UTF-8) on stdout
 //! --echo-args               print each argument on its own line (`arg: ...`) to stdout
@@ -64,6 +68,9 @@ struct Opts {
     child_sleep_ms: Option<u64>,
     pid_file: Option<String>,
     child_away: Option<String>,
+    child_clean: bool,
+    child_headless: bool,
+    linger_ms: u64,
     write_file: Option<String>,
     from: Option<String>,
     bytes: usize,
@@ -95,9 +102,13 @@ fn append(path: &str, text: &str) {
         .unwrap_or_else(|e| die(&format!("write {path}: {e}")));
 }
 
-/// A process between this one and the sleeper, which ends at once.
-fn orphan(exe: &std::path::Path, ms: u64, pid_file: Option<&str>) {
+/// A process between this one and the sleeper, which ends after `linger_ms`.
+fn orphan(exe: &std::path::Path, ms: u64, pid_file: Option<&str>, clean: bool, linger_ms: u64) {
     let mut cmd = Command::new(exe);
+    cmd.args(["--sleep-ms", &linger_ms.to_string()]);
+    if clean {
+        cmd.arg("--child-clean");
+    }
     cmd.args(["--spawn-child-sleep-ms", &ms.to_string()])
         .args(["--child-away", "session"])
         .env_remove("PRECI_FAKE_ARGS");
@@ -224,6 +235,10 @@ fn parse(args: &[String]) -> Opts {
             "--spawn-child-sleep-ms" => o.child_sleep_ms = Some(num(a, it.next())),
             "--pid-file" => o.pid_file = Some(text(a, it.next())),
             "--child-away" => o.child_away = Some(text(a, it.next())),
+            "--child-clean" => o.child_clean = true,
+            "--child-headless" => o.child_headless = true,
+            "--headless" => {}
+            "--linger-ms" => o.linger_ms = num(a, it.next()),
             "--write-file" => o.write_file = Some(text(a, it.next())),
             "--from" => o.from = Some(text(a, it.next())),
             "--bytes" => o.bytes = num(a, it.next()),
@@ -393,13 +408,19 @@ fn main() {
         let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("current_exe: {e}")));
         // Deliberately not waited on: the grandchild outlives us unless the whole tree is killed.
         if o.child_away.as_deref() == Some("orphan") {
-            orphan(&exe, ms, o.pid_file.as_deref());
+            orphan(&exe, ms, o.pid_file.as_deref(), o.child_clean, o.linger_ms);
         } else {
             let mut cmd = Command::new(exe);
             if let Some(how) = &o.child_away {
                 away(&mut cmd, how);
             }
             #[allow(clippy::zombie_processes)]
+            if o.child_clean {
+                cmd.env_remove("PRECI_TREE");
+            }
+            if o.child_headless {
+                cmd.arg("--headless");
+            }
             let child = cmd
                 .args(["--child-sleep", &ms.to_string()])
                 .env_remove("PRECI_FAKE_ARGS")

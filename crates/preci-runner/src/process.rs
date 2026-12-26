@@ -243,6 +243,7 @@ fn start_tree(
         settled: false,
         #[cfg(unix)]
         own,
+        ended: Vec::new(),
         #[cfg(unix)]
         _guard: guard,
     })
@@ -309,6 +310,8 @@ pub(crate) struct Tree {
     settled: bool,
     #[cfg(unix)]
     own: Option<own::Own>,
+    /// What a stop has to say in the check's log.
+    ended: Vec<String>,
     #[cfg(unix)]
     _guard: Option<OrphanGuard>,
 }
@@ -398,10 +401,15 @@ impl Tree {
         if !self.settled
             && let Some(own) = &self.own
         {
-            own::end(own);
+            self.ended.extend(own::end(own));
         }
         let _ = self.child.start_kill();
         self.settled = true;
+    }
+
+    /// What the stop of the check ended beyond its group.
+    pub fn ended(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ended)
     }
 
     /// The check has ended by itself: end what it left in its group, or on Windows in its job. On
