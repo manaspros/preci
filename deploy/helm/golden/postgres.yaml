@@ -9,9 +9,9 @@ metadata:
   labels:
     app.kubernetes.io/name: preci
     app.kubernetes.io/instance: preci
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: "preci-0.1.0"
+    helm.sh/chart: "preci-0.1.1"
 spec:
   podSelector:
     matchLabels:
@@ -52,9 +52,9 @@ metadata:
   labels:
     app.kubernetes.io/name: preci
     app.kubernetes.io/instance: preci
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: "preci-0.1.0"
+    helm.sh/chart: "preci-0.1.1"
 type: Opaque
 stringData:
   ca.crt: "example certificate authority\n"
@@ -67,9 +67,9 @@ metadata:
   labels:
     app.kubernetes.io/name: preci
     app.kubernetes.io/instance: preci
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: "preci-0.1.0"
+    helm.sh/chart: "preci-0.1.1"
 spec:
   type: ClusterIP
   selector:
@@ -89,9 +89,9 @@ metadata:
   labels:
     app.kubernetes.io/name: preci
     app.kubernetes.io/instance: preci
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: "preci-0.1.0"
+    helm.sh/chart: "preci-0.1.1"
     app.kubernetes.io/component: server
 spec:
   replicas: 1
@@ -106,9 +106,9 @@ spec:
       labels:
         app.kubernetes.io/name: preci
         app.kubernetes.io/instance: preci
-        app.kubernetes.io/version: "0.1.0"
+        app.kubernetes.io/version: "0.1.1"
         app.kubernetes.io/managed-by: Helm
-        helm.sh/chart: "preci-0.1.0"
+        helm.sh/chart: "preci-0.1.1"
         app.kubernetes.io/component: server
       annotations:
         checksum/database-ca: 1f3ba0b0931ee2cee47adde2901b813d355f944c6938e8d97e9d3e21bf03649f
@@ -125,7 +125,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: server
-          image: "preci-server:0.1.0"
+          image: "preci-server:0.1.1"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -198,9 +198,9 @@ metadata:
   labels:
     app.kubernetes.io/name: preci
     app.kubernetes.io/instance: preci
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: "preci-0.1.0"
+    helm.sh/chart: "preci-0.1.1"
 spec:
   ingressClassName: "nginx"
   tls:
@@ -227,9 +227,9 @@ metadata:
   labels:
     app.kubernetes.io/name: preci
     app.kubernetes.io/instance: preci
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1"
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: "preci-0.1.0"
+    helm.sh/chart: "preci-0.1.1"
     app.kubernetes.io/component: test
   annotations:
     helm.sh/hook: test
@@ -246,7 +246,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: healthz
-      image: "preci-server:0.1.0"
+      image: "preci-server:0.1.1"
       imagePullPolicy: IfNotPresent
       securityContext:
         allowPrivilegeEscalation: false

@@ -2,9 +2,9 @@ apiVersion: v2
 name: preci
 description: The preci org server.
 type: application
-version: 0.1.0
+version: 0.1.1
 # The preci-server version, and the default image tag.
-appVersion: "0.1.0"
+appVersion: "0.1.1"
 home: https://github.com/manaspros/preci
 sources:
   - https://github.com/manaspros/preci

@@ -2,7 +2,7 @@
   "name": "preci",
   "displayName": "preci",
   "description": "Run your repo's preci checks and see the failures in the editor.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "preci",
   "license": "Apache-2.0",
   "repository": {

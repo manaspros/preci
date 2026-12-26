@@ -7,8 +7,8 @@ Runs the preci org server on Kubernetes 1.25 or newer: one pod, SQLite on a pers
 No image or chart is published yet. Build the image from the repo root and put it where your cluster can pull it:
 
 ```sh
-docker build -f deploy/Dockerfile -t registry.example.com/preci-server:0.1.0 .
-docker push registry.example.com/preci-server:0.1.0
+docker build -f deploy/Dockerfile -t registry.example.com/preci-server:0.1.1 .
+docker push registry.example.com/preci-server:0.1.1
 ```
 
 Then install. `publicUrl` is the address people and GitHub use to reach the server, and it is required:
