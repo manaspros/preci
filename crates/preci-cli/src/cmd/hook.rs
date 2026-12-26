@@ -299,14 +299,8 @@ fn append_capped(path: &Path, line: &str, cap: u64) {
 }
 
 fn emit(r: &HookResponse) -> i32 {
-    use std::io::Write;
-    let mut out = std::io::stdout();
-    let _ = out.write_all(r.stdout.as_bytes());
-    let _ = out.flush();
-    let mut err = std::io::stderr();
-    let _ = err.write_all(r.stderr.as_bytes());
-    let _ = err.flush();
-    r.exit_code
+    let next = "Run `preci run` before you push.";
+    crate::output::say(&r.stdout, &r.stderr, r.exit_code, next)
 }
 
 /// Hook input is one small JSON document; cap what is read so a bad caller cannot stall us.

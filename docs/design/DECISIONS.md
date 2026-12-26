@@ -1559,3 +1559,10 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Limit: a process is missed that left the group and lost its parent before preci saw it, and has no mark: it emptied its environment, wrote its title over it as redis does, runs as another user, or, on macOS, is a program of the system, whose environment nobody may see. A check that uses a daemon which another check started loses it when that other check is stopped.
 - Limit: the shell that stops checks finds the mark with `grep`. The `grep` of Debian's busybox reads a file only up to its first zero byte, so where it comes first in `PATH`, what left the group can live on after preci was killed. preci itself as that shell would not run once its binary was replaced on macOS.
 - Affects: `own`, `process::Tree::kill`, `process::Tree::clear`, `watch::Meter`.
+
+## A result that can't be written is no pass
+
+- Date: 2026-12-26
+- Problem: `preci run` ignored an error while writing to stdout. On a full disk it said nothing and exited with 0.
+- Decision: preci says so on stderr, and exits with 1 when the checks had passed. A pipe that the reader closed is no error, because `preci run | head -1` is a normal use. The answers of the hooks follow the same rule.
+- Limit: when a program ends preci from outside, or Windows can't start it, nothing of preci runs that could say so. Only the exit code tells, such as 143 for `timeout` in Git Bash. The tests print that code, in hex too, and each failure is also in `target/failed-tests`.

@@ -70,10 +70,12 @@ pub(crate) struct Said {
 
 impl Said {
     pub(crate) fn print(&self) -> i32 {
-        use std::io::Write;
-        let _ = std::io::stdout().write_all(self.out.as_bytes());
-        let _ = std::io::stderr().write_all(self.err.as_bytes());
-        self.code
+        crate::output::say(
+            &self.out,
+            &self.err,
+            self.code,
+            "Run `preci digest` to see it.",
+        )
     }
 
     /// Leave it for the process that waits.
