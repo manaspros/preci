@@ -1,12 +1,23 @@
 //! Whether hosted CI runs a check, and whether a check is likely heavy on a person's computer.
-//! Both are only said of what can be read in the repo.
+//!
+//! A wrong "hosted CI runs it" leaves a check that nobody runs. So the answer is yes only when the
+//! workflow is read and everything about the way to the command is known: the events, the job, all
+//! that it `needs`, and the step. Whatever else is there is a no.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use preci_core::config::CheckDef;
+use serde_norway::{Mapping, Value};
 
-use crate::{Note, Why, shows, workflows};
+use crate::{read_optional, shows, workflows};
+
+/// How deep a script of `package.json` can call another one.
+const MOST_SCRIPTS: usize = 4;
+
+/// First words of a line after which nobody can say what runs, or whether a failure counts.
+const FLOW: &str = "cd pushd popd exit return if then else elif fi for while until case esac do \
+    done set shopt eval exec source . alias function trap break continue";
 
 /// A command as it is compared: single spaces, and `npm test` for `npm run test`.
 fn plain(command: &str) -> String {
@@ -14,10 +25,185 @@ fn plain(command: &str) -> String {
     words.join(" ").replace(" run test", " test")
 }
 
-/// The workflows that run when a change is pushed or proposed.
-fn on_changes(root: &Path) -> BTreeMap<String, String> {
+fn folder(dir: &str) -> &str {
+    dir.trim_start_matches("./").trim_matches(['.', '/'])
+}
+
+/// The commands of a script, if each of its lines is a plain command whose failure fails the whole.
+fn commands(script: &str) -> Option<Vec<&str>> {
+    let lines: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let parts: Vec<&str> = line.split("&&").map(str::trim).collect();
+        // The shell goes on after a chain that failed, unless it was the last line.
+        if parts.len() > 1 && i + 1 != lines.len() {
+            return None;
+        }
+        for part in parts {
+            let odd = part.contains(['|', ';', '&', '<', '>', '(', ')', '`'])
+                || part.contains("${{")
+                || part.ends_with('\\')
+                || part.matches('"').count() % 2 == 1
+                || part.matches('\'').count() % 2 == 1;
+            let first = part.split_whitespace().next()?;
+            if odd || first.starts_with(['{', '!']) || FLOW.split_whitespace().any(|w| w == first) {
+                return None;
+            }
+            out.push(part);
+        }
+    }
+    Some(out)
+}
+
+/// Whether `command` is `wanted`, or a script of `package.json` in `dir` that runs it.
+fn leads_to(root: &Path, dir: &str, command: &str, wanted: &str, deep: usize) -> bool {
+    if plain(command) == wanted {
+        return true;
+    }
+    let script = match command.split_whitespace().collect::<Vec<_>>()[..] {
+        ["npm" | "pnpm" | "yarn", "run", name] => name,
+        ["npm" | "pnpm" | "yarn", "test"] => "test",
+        ["pnpm" | "yarn", name] => name,
+        _ => return false,
+    };
+    let file = Path::new(dir).join("package.json");
+    let text = read_optional(root, &file.to_string_lossy().replace('\\', "/"));
+    let Some(json) = text.ok().flatten() else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return false;
+    };
+    let script = json["scripts"][script].as_str().and_then(commands);
+    deep > 0
+        && script.is_some_and(|all| {
+            all.iter()
+                .any(|one| leads_to(root, dir, one, wanted, deep - 1))
+        })
+}
+
+/// Whether `map` has no other keys than the words of `known`.
+fn only(map: &Mapping, known: &str) -> bool {
+    map.keys()
+        .all(|key| key.as_str().is_some_and(|k| known.split_whitespace().any(|w| w == k)))
+}
+
+fn absent_or_false(value: Option<&Value>) -> bool {
+    value.is_none_or(|v| v.as_bool() == Some(false))
+}
+
+/// Whether every push, or every pull request into `main`, starts the workflow.
+fn starts_on_every_change(on: &Value, main: &str) -> bool {
+    let change = |event: Option<&str>| matches!(event, Some("push" | "pull_request"));
+    match on {
+        Value::String(one) => change(Some(one)),
+        Value::Sequence(all) => all.iter().any(|e| change(e.as_str())),
+        Value::Mapping(map) => map.iter().any(|(event, filter)| {
+            let none = filter.is_null() || filter.as_mapping().is_some_and(Mapping::is_empty);
+            match event.as_str() {
+                Some("push") => none,
+                Some("pull_request") => {
+                    none || filter.as_mapping().is_some_and(|f| {
+                        only(f, "branches")
+                            && filter["branches"].as_sequence().is_some_and(|all| {
+                                all.iter()
+                                    .filter_map(Value::as_str)
+                                    .any(|b| b == main || b == "**")
+                            })
+                    })
+                }
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// The runners that the job asks for, when all are known ones of GitHub.
+fn runners(job: &Value) -> Option<Vec<&str>> {
+    let known = |name: &str| {
+        let system = ["ubuntu-", "windows-", "macos-"];
+        system.iter().any(|s| name.starts_with(s))
+    };
+    let one = job["runs-on"].as_str()?;
+    let Some(inner) = one.strip_prefix("${{").and_then(|r| r.strip_suffix("}}")) else {
+        return known(one).then(|| vec![one]);
+    };
+    let matrix = job["strategy"]["matrix"].as_mapping()?;
+    let key = inner.trim().strip_prefix("matrix.")?;
+    if matrix.contains_key("include") {
+        return None;
+    }
+    let all = job["strategy"]["matrix"][key].as_sequence()?;
+    let all: Vec<&str> = all.iter().filter_map(Value::as_str).collect();
+    (!all.is_empty() && all.iter().all(|n| known(n))).then_some(all)
+}
+
+/// Whether the job `id` surely runs, and fails the workflow when it fails.
+fn job_surely_runs(jobs: &Value, id: &str, seen: &mut BTreeSet<String>) -> bool {
+    let job = &jobs[id];
+    let Some(map) = job.as_mapping() else {
+        return false;
+    };
+    let strategy = serde_norway::to_string(&job["strategy"]).unwrap_or_default();
+    let known = only(
+        map,
+        "name runs-on needs steps env defaults permissions strategy services container \
+         timeout-minutes outputs concurrency continue-on-error",
+    ) && absent_or_false(map.get("continue-on-error"))
+        && !strategy.contains("${{")
+        && !job["strategy"]["matrix"]
+            .as_mapping()
+            .is_some_and(|m| m.contains_key("exclude"))
+        && runners(job).is_some();
+    let needs = match &job["needs"] {
+        Value::Null => vec![],
+        Value::String(one) => vec![Some(one.as_str())],
+        Value::Sequence(all) => all.iter().map(Value::as_str).collect(),
+        _ => vec![None],
+    };
+    // A job that needs itself never starts.
+    known
+        && seen.insert(id.to_string())
+        && needs.iter().all(|need| {
+            need.is_some_and(|need| job_surely_runs(jobs, need, &mut seen.clone()))
+        })
+}
+
+/// The folder of the step, if it surely runs and its failure counts.
+fn step_surely_runs<'a>(workflow: &'a Value, job: &'a Value, step: &'a Value) -> Option<&'a str> {
+    let map = step.as_mapping()?;
+    let known = only(
+        map,
+        "name id run uses with env shell working-directory timeout-minutes continue-on-error",
+    ) && absent_or_false(map.get("continue-on-error"));
+    let set = |key: &str| {
+        let own = step[key].as_str();
+        own.or_else(|| job["defaults"]["run"][key].as_str())
+            .or_else(|| workflow["defaults"]["run"][key].as_str())
+    };
+    let shell = set("shell");
+    if !known || !matches!(shell, None | Some("bash" | "sh")) {
+        return None;
+    }
+    // Without a `shell:`, Windows has PowerShell, which goes on after a line that failed.
+    if let Some(script) = step["run"].as_str().filter(|_| shell.is_none()) {
+        let windows = runners(job)?.iter().any(|r| r.starts_with("windows-"));
+        if windows && commands(script)?.len() > 1 {
+            return None;
+        }
+    }
+    Some(set("working-directory").unwrap_or_default())
+}
+
+/// The workflows of the repo, by file name.
+fn workflow_files(root: &Path) -> Vec<(String, String)> {
     let Ok(entries) = std::fs::read_dir(root.join(".github/workflows")) else {
-        return BTreeMap::new();
+        return vec![];
     };
     entries
         .filter_map(Result::ok)
@@ -25,53 +211,82 @@ fn on_changes(root: &Path) -> BTreeMap<String, String> {
             let name = e.file_name().into_string().ok()?;
             let yaml = name.ends_with(".yml") || name.ends_with(".yaml");
             let text = yaml.then(|| std::fs::read_to_string(e.path()).ok())??;
-            workflows::runs_on_changes(&text).then_some((name, text))
+            Some((name, text))
         })
         .collect()
 }
 
-/// Whether a workflow of the repo in `root` runs the command `run` in `cwd` on each change, or has
-/// a job that the check stands in for (`replaces`). `false` when in doubt.
-pub fn hosted_runs(root: &Path, run: &[String], cwd: Option<&Path>, replaces: &[String]) -> bool {
-    let files = on_changes(root);
-    let stands_in = replaces.iter().any(|id| {
-        let id = id.split_once(':').map_or(id.as_str(), |(id, _)| id);
-        let job = id.split_once('/');
-        job.is_some_and(|(file, job)| {
-            files
-                .get(file)
-                .is_some_and(|text| workflows::has_job(text, job))
-        })
-    });
-    if stands_in {
-        return true;
-    }
-    shows::forget();
-    let Ok(steps) = workflows::of_files(root, &files) else {
-        return false;
-    };
+/// Whether a workflow of the repo in `root` surely runs the command `run` in `cwd` on each change,
+/// or has the step that the check stands in for (`replaces`). `main`: the default branch.
+pub fn hosted_runs(
+    root: &Path,
+    run: &[String],
+    cwd: Option<&Path>,
+    replaces: &[String],
+    main: &str,
+) -> bool {
     let wanted = plain(&run.join(" "));
-    let folder = |dir: Option<&Path>| {
-        let dir = dir.map(|d| d.to_string_lossy().replace('\\', "/"));
-        let dir = dir.unwrap_or_default();
-        dir.trim_matches(['.', '/']).to_string()
-    };
-    steps.iter().any(|step| {
-        // A step of a release, or one whose time nobody can tell, checks no change.
-        let only_sometimes = matches!(
-            &step.note,
-            Some(Note::NotHere(n)) if matches!(n.why, Why::Condition | Why::ReleaseJob)
-        );
-        if only_sometimes || folder(step.def.cwd.as_deref()) != folder(cwd) {
+    let cwd = cwd.map(|d| d.to_string_lossy().replace('\\', "/"));
+    let cwd = folder(cwd.as_deref().unwrap_or_default());
+    workflow_files(root).iter().any(|(file, text)| {
+        let Ok(workflow) = serde_norway::from_str::<Value>(text) else {
+            return false;
+        };
+        let known = workflow.as_mapping().is_some_and(|map| {
+            only(
+                map,
+                "name run-name on permissions env defaults jobs concurrency",
+            )
+        });
+        if !known || !starts_on_every_change(&workflow["on"], main) {
             return false;
         }
-        let text = step.def.run.join(" ");
-        let dir = step.def.cwd.as_ref().map(|d| d.display().to_string());
-        let read = shows::read(root, dir.as_deref(), &text);
-        let mut all = std::iter::once(text.as_str())
-            .chain(text.lines())
-            .chain(read.commands.iter().map(String::as_str));
-        all.any(|command| plain(command) == wanted)
+        let Some(jobs) = workflow["jobs"].as_mapping() else {
+            return false;
+        };
+        // What `preci hosted` reads says which step a claim is about.
+        let mine = format!("{file}/");
+        let claims = replaces.iter().any(|c| c.starts_with(&mine));
+        let claimed = claims
+            .then(|| workflows::skip::read(root, file, text).ok())
+            .flatten();
+        jobs.keys().filter_map(Value::as_str).any(|id| {
+            if !job_surely_runs(&workflow["jobs"], id, &mut BTreeSet::new()) {
+                return false;
+            }
+            let job = &workflow["jobs"][id];
+            let Some(steps) = job["steps"].as_sequence() else {
+                return false;
+            };
+            let prefix = format!("{file}/{id}: ");
+            let stands_in = claimed.as_ref().is_some_and(|read| {
+                replaces.iter().any(|claim| {
+                    let says = claim.strip_prefix(&prefix);
+                    let at = says.and_then(|says| read.step_of(id, says));
+                    let step = at.and_then(|at| steps.get(at));
+                    step.is_some_and(|step| {
+                        step_surely_runs(&workflow, job, step).is_some()
+                            && step["run"].as_str().is_none_or(|r| commands(r).is_some())
+                    })
+                })
+            });
+            stands_in
+                || steps.iter().any(|step| {
+                    let Some(dir) = step_surely_runs(&workflow, job, step) else {
+                        return false;
+                    };
+                    let Some(script) = step["run"].as_str().filter(|_| folder(dir) == cwd) else {
+                        return false;
+                    };
+                    commands(script).is_some_and(|all| {
+                        // A check of several lines is the whole script.
+                        plain(script) == wanted
+                            || all
+                                .iter()
+                                .any(|one| leads_to(root, cwd, one, &wanted, MOST_SCRIPTS))
+                    })
+                })
+        })
     })
 }
 
@@ -134,47 +349,132 @@ mod tests {
         command.split(' ').map(String::from).collect()
     }
 
-    fn workflow(on: &str, run: &str) -> String {
-        format!(
-            "on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n"
-        )
+    /// A workflow with one job `t`: `on`, more lines of the job, and the lines of its steps.
+    fn ci(on: &str, job: &str, steps: &str) -> String {
+        format!("on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n{job}    steps:\n{steps}")
+    }
+
+    fn runs(files: &[(&str, &str)], command: &str) -> bool {
+        let dir = repo(files);
+        hosted_runs(dir.path(), &argv(command), None, &[], "main")
+    }
+
+    const WF: &str = ".github/workflows/ci.yml";
+    const STEP: &str = "      - run: cargo test\n";
+    const IF_MAIN: &str = "    if: github.ref == 'refs/heads/main'\n";
+
+    fn block(lines: &[&str]) -> String {
+        let lines: String = lines.iter().map(|l| format!("          {l}\n")).collect();
+        format!("      - run: |\n{lines}")
     }
 
     #[test]
-    fn the_same_command_of_a_workflow_that_runs_on_changes() {
-        let yes = repo(&[(
-            ".github/workflows/ci.yml",
-            &workflow("[push]", "cargo test --workspace"),
-        )]);
-        let runs = |root: &Path, command: &str| hosted_runs(root, &argv(command), None, &[]);
-        assert!(runs(yes.path(), "cargo test --workspace"));
-        assert!(!runs(yes.path(), "cargo test"));
-        assert!(!hosted_runs(
-            yes.path(),
-            &argv("cargo test --workspace"),
-            Some(Path::new("web")),
-            &[]
-        ));
-        let by_hand = repo(&[(
-            ".github/workflows/ci.yml",
-            &workflow("[workflow_dispatch]", "cargo test"),
-        )]);
-        assert!(!runs(by_hand.path(), "cargo test"));
-        let none = repo(&[]);
-        assert!(!runs(none.path(), "cargo test"));
+    fn yes_only_where_the_workflow_surely_runs_it_and_its_failure_counts() {
+        let step = |more: &str| format!("{STEP}{more}");
+        let with_needs = |first: &str| {
+            format!(
+                "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n{first}    steps:\n      - run: true\n  t:\n    needs: a\n    runs-on: ubuntu-latest\n    steps:\n{STEP}"
+            )
+        };
+        let no = [
+            // C1
+            ("job if and services", ci("push", &format!("{IF_MAIN}    services:\n      db:\n        image: postgres\n"), STEP)),
+            ("step if and shell", ci("push", "", &step("        if: github.ref == 'refs/heads/main'\n        shell: pwsh\n"))),
+            ("step if and secret", ci("push", "", &step("        if: github.ref == 'refs/heads/main'\n        env:\n          T: ${{ secrets.T }}\n"))),
+            ("needs a job that never runs", with_needs("    if: false\n")),
+            ("step may fail", ci("push", "", &step("        continue-on-error: true\n"))),
+            ("job may fail", ci("push", "    continue-on-error: true\n", STEP)),
+            ("or true", ci("push", "", "      - run: cargo test || true\n")),
+            ("in an if", ci("push", "", &block(&["if [ -f x ]; then", "  cargo test", "fi"]))),
+            ("after exit", ci("push", "", &block(&["exit 0", "cargo test"]))),
+            ("heredoc", ci("push", "", &block(&["cat <<EOF", "cargo test", "EOF"]))),
+            ("cd and", ci("push", "", "      - run: cd web && cargo test\n")),
+            ("cd line", ci("push", "", &block(&["cd web", "cargo test"]))),
+            ("open quote", ci("push", "", &block(&["echo \"", "cargo test", "\""]))),
+            ("chain before the end", ci("push", "", &block(&["cargo test && echo ok", "echo done"]))),
+            ("errors off", ci("push", "", &block(&["set +e", "cargo test", "echo done"]))),
+            ("windows goes on after a failure", "on: push\njobs:\n  t:\n    runs-on: windows-latest\n    steps:\n      - run: |\n          cargo test\n          echo done\n".to_string()),
+            // C2
+            ("docs only", ci("\n  push:\n    paths: ['docs/**']", "", STEP)),
+            ("closed only", ci("\n  pull_request:\n    types: [closed]", "", STEP)),
+            ("labeled only", ci("\n  pull_request:\n    types: [labeled]", "", STEP)),
+            ("only after it is on main", ci("\n  push:\n    branches: [main]", "", STEP)),
+            ("pulls into another branch", ci("\n  pull_request:\n    branches: [release]", "", STEP)),
+            ("the workflow of the base", ci("pull_request_target", "", STEP)),
+            // Unknown is no.
+            ("unknown key", ci("push", "    sometimes: true\n", STEP)),
+            ("environment", ci("push", "    environment: prod\n", STEP)),
+            ("unknown runner", "on: push\njobs:\n  t:\n    runs-on: self-hosted\n    steps:\n      - run: cargo test\n".to_string()),
+            ("needs what is not there", ci("push", "    needs: gone\n", STEP)),
+        ];
+        for (why, yml) in &no {
+            assert!(!runs(&[(WF, yml)], "cargo test"), "{why}:\n{yml}");
+        }
+        let yes = [
+            ("push", ci("[push]", "", STEP)),
+            ("pull request", ci("[pull_request]", "", STEP)),
+            ("the usual", ci("\n  push:\n    branches: [main]\n  pull_request:", "", STEP)),
+            ("pulls into main", ci("\n  pull_request:\n    branches: [main]", "", STEP)),
+            ("needs a plain job", with_needs("")),
+            ("plain lines", ci("push", "", &block(&["# all of them", "cargo build", "cargo test"]))),
+            ("chain at the end", ci("push", "", "      - run: cargo build && cargo test\n")),
+            ("bash", ci("push", "", &step("        shell: bash\n"))),
+            ("matrix of runners", "on: push\njobs:\n  t:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, windows-latest]\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: cargo test\n".to_string()),
+        ];
+        for (why, yml) in &yes {
+            assert!(runs(&[(WF, yml)], "cargo test"), "{why}:\n{yml}");
+        }
+        assert!(!runs(&[(WF, &ci("push", "", STEP))], "cargo test --workspace"));
+        assert!(!runs(&[(WF, &ci("workflow_dispatch", "", STEP))], "cargo test"));
+        assert!(!runs(&[], "cargo test"));
     }
 
     #[test]
-    fn a_job_that_the_check_stands_in_for() {
-        let dir = repo(&[(
-            ".github/workflows/ci.yml",
-            &workflow("[pull_request]", "make all"),
-        )]);
-        let replaces = |id: &str| hosted_runs(dir.path(), &argv("x"), None, &[id.to_string()]);
-        assert!(replaces("ci.yml/t"));
-        assert!(replaces("ci.yml/t: make all"));
-        assert!(!replaces("ci.yml/other"));
-        assert!(!replaces("nightly.yml/t"));
+    fn scripts_are_followed_under_the_same_rules_and_folders_count() {
+        let yml = ci("push", "", "      - run: npm run ci\n");
+        let with = |script: &str| {
+            format!(r#"{{"scripts":{{"ci":"{script}","lint":"eslint .","test":"playwright test"}}}}"#)
+        };
+        let moved = with("cd web && npm run lint && npm test");
+        let plain = with("npm run lint && npm test");
+        for command in ["npm test", "npm run lint", "playwright test"] {
+            assert!(!runs(&[(WF, &yml), ("package.json", &moved)], command), "{command}");
+            assert!(runs(&[(WF, &yml), ("package.json", &plain)], command), "{command}");
+        }
+        let web = ci("push", "", "      - run: npm test\n        working-directory: web\n");
+        let dir = repo(&[(WF, &web)]);
+        let at = |cwd: Option<&str>| {
+            hosted_runs(dir.path(), &argv("npm test"), cwd.map(Path::new), &[], "main")
+        };
+        assert!(at(Some("web")) && !at(None) && !at(Some("api")));
+    }
+
+    #[test]
+    fn a_claimed_step_counts_only_while_it_is_there_and_surely_runs() {
+        let good = ci("push", "", "      - run: make all\n");
+        let dir = repo(&[(WF, &good)]);
+        let claim = claimed(dir.path(), &good);
+        let says = |yml: &str, claim: &str| {
+            let dir = repo(&[(WF, yml)]);
+            hosted_runs(dir.path(), &argv("x"), None, &[claim.to_string()], "main")
+        };
+        assert!(says(&good, &claim), "{claim}");
+        assert!(!says(&good, "ci.yml/t"), "a job alone says nothing about its steps");
+        for (why, yml) in [
+            ("step gone", ci("push", "", "      - run: echo nothing\n")),
+            ("job off", ci("push", "    if: false\n", "      - run: make all\n")),
+            ("job on main only", ci("push", IF_MAIN, "      - run: make all\n")),
+            ("push to main only", ci("\n  push:\n    branches: [main]", "", "      - run: make all\n")),
+            ("docs only", ci("\n  push:\n    paths: ['docs/**']", "", "      - run: make all\n")),
+        ] {
+            assert!(!says(&yml, &claim), "{why}");
+        }
+    }
+
+    /// The claim for the first step of job `t`, as `preci hosted` writes it.
+    fn claimed(root: &Path, yml: &str) -> String {
+        let file = workflows::skip::read(root, "ci.yml", yml).unwrap();
+        format!("ci.yml/t: {}", file.says("t")[0])
     }
 
     #[test]

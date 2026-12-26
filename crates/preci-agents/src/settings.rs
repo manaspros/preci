@@ -115,20 +115,33 @@ pub fn load_checked(config_dir: &Path) -> (Settings, Option<String>) {
         ci: flag("ci", false),
         stats: flag("stats", false),
         fix: flag("fix", false),
-        cores: cores_of(&doc),
+        cores: cores_of(&doc).unwrap_or(None),
     };
-    (settings, None)
+    let problem = cores_of(&doc).err().map(|()| {
+        format!(
+            "preci does not know the number of cores in {}, so checks may use every core. To set it, run `preci cores half`.",
+            path.display()
+        )
+    });
+    (settings, problem)
 }
 
 const CORES: &str = "cores.most";
 
-fn cores_of(doc: &DocumentMut) -> Option<Cores> {
-    let most = doc.get("cores")?.as_table_like()?.get("most")?;
+/// `Err`: there is a value, and it means nothing.
+fn cores_of(doc: &DocumentMut) -> Result<Option<Cores>, ()> {
+    let Some(cores) = doc.get("cores") else {
+        return Ok(None);
+    };
+    let table = cores.as_table_like().ok_or(())?;
+    let Some(most) = table.get("most") else {
+        return Ok(None);
+    };
     if most.as_str() == Some("half") {
-        return Some(Cores::Half);
+        return Ok(Some(Cores::Half));
     }
-    let n = most.as_integer().and_then(|n| usize::try_from(n).ok())?;
-    (n > 0).then_some(Cores::Most(n))
+    let n = most.as_integer().and_then(|n| usize::try_from(n).ok());
+    n.filter(|n| *n > 0).map(Cores::Most).map(Some).ok_or(())
 }
 
 /// Set or take back the limit on cores. `None`: all of them.

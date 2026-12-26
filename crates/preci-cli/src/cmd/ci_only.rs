@@ -53,6 +53,11 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
     let Some(def) = config.checks.get(name) else {
         return Err(unknown(&repo, name, &config));
     };
+    if args.keep && def.r#where == Where::Remote {
+        return Ok(format!(
+            "`{name}` is left to hosted CI already, so nothing changed. To run it here again, run `preci ci-only {name} --undo`."
+        ));
+    }
     if args.keep {
         return crate::heavy::keep(&repo, name)
             .map(|()| format!("✓ `{name}` stays on this computer, and preci won't offer to leave it to hosted CI."))
@@ -100,9 +105,13 @@ fn run(args: &CiOnlyArgs) -> Result<String, String> {
     } else {
         said.push_str(&format!(" Commit {CONFIG} to share it."));
     }
-    if !args.undo && !has_workflow(&repo.root) {
+    if !args.undo && !crate::heavy::hosted(&repo, def) {
+        let workflow = match has_workflow(&repo.root) {
+            true => "preci found no step in a workflow that is sure to run it on each change.",
+            false => "This repo has no GitHub workflow.",
+        };
         said.push_str(&format!(
-            "\nThis repo has no GitHub workflow. If no other CI runs `{name}`, nothing does now. To take it back, run `preci ci-only {name} --undo`."
+            "\n{workflow} If no other CI runs `{name}`, nothing does now. To take it back, run `preci ci-only {name} --undo`."
         ));
     }
     Ok(said)

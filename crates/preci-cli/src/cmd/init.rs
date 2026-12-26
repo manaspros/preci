@@ -116,7 +116,7 @@ pub fn init(args: InitArgs) -> i32 {
         };
     }
 
-    let likely = crate::heavy::likely(&repo.root, &found);
+    let likely = crate::heavy::likely(&repo, &found);
     if !found.is_empty() {
         print!("{}", overview(&found, terminal_width()));
         println!();
@@ -207,7 +207,7 @@ fn ask_heavy(
     likely: &[crate::heavy::Likely],
     found: &mut [DiscoveredCheck],
 ) -> Result<(), dialoguer::Error> {
-    let names: Vec<&str> = likely.iter().map(|l| l.name.as_str()).collect();
+    let names: Vec<String> = likely.iter().map(crate::heavy::Likely::item).collect();
     let picked = MultiSelect::with_theme(&theme::theme())
         .with_prompt(copy::HEAVY_QUESTION)
         .items(&names)

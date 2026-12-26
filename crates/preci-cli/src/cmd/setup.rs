@@ -648,7 +648,7 @@ fn print_likely(d: &Detection) {
     let Ok(Some(repo)) = super::open_repo() else {
         return;
     };
-    let likely = crate::heavy::likely(&repo.root, &d.found);
+    let likely = crate::heavy::likely(&repo, &d.found);
     if !likely.is_empty() {
         println!("\n{}", crate::heavy::likely_text(&likely).trim_end());
     }

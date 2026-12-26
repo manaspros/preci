@@ -26,11 +26,25 @@ fn run(most: Option<&str>) -> Result<String, String> {
         .ok_or("preci found no folder for its settings. Run `preci doctor`.")?;
     let cores = preci_runner::machine::cores();
     let wanted = match most {
-        None => return Ok(says(settings::load(&dir).cores, cores)),
+        None => {
+            let (set, problem) = settings::load_checked(&dir);
+            let file = preci_core::paths::shown(&settings::settings_path(&dir));
+            return match problem {
+                Some(_) => Err(format!(
+                    "preci can't read the number of cores in {file}, so checks may use every core. Fix or delete that file, then run `preci cores half`."
+                )),
+                None => Ok(says(set.cores, cores)),
+            };
+        }
         Some("all") => None,
         Some("half") => Some(Cores::Half),
         Some(other) => match other.parse() {
-            Ok(n) if n > 0 => Some(Cores::Most(n)),
+            Ok(n) if n > 0 && n <= cores => Some(Cores::Most(n)),
+            Ok(n) if n > cores => {
+                return Err(format!(
+                    "`{n}` is more than the {cores} cores here, so nothing changed. Write a number up to {cores}, `all` or `half`, such as `preci cores half`."
+                ));
+            }
             _ => {
                 return Err(format!(
                     "`{other}` is no number of cores, so nothing changed. Write a number, `all` or `half`, such as `preci cores half`."
@@ -38,8 +52,13 @@ fn run(most: Option<&str>) -> Result<String, String> {
             }
         },
     };
-    settings::set_cores(&dir, wanted)
-        .map_err(|e| format!("could not save that ({e:#}). Run `preci doctor`."))?;
+    settings::set_cores(&dir, wanted).map_err(|_| {
+        let file = preci_core::paths::shown(&settings::settings_path(&dir));
+        let again = most.unwrap_or("half");
+        format!(
+            "preci can't change {file}, so nothing changed. Fix or delete that file, then run `preci cores {again}`."
+        )
+    })?;
     Ok(format!("✓ {}", says(wanted, cores)))
 }
 

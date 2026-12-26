@@ -3,10 +3,11 @@
 //! the check changes a lot. A person's no ends it. See `docs/design/DECISIONS.md`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use preci_core::config::{CheckDef, Where, parse_config};
 use preci_core::git::Repo;
+use preci_core::lock::LockFile;
 use preci_core::paths::PreciPaths;
 use preci_core::report::{CheckResult, CheckStatus, Resource, RunReport};
 use preci_discover::DiscoveredCheck;
@@ -126,7 +127,7 @@ fn words(name: &str, heavy: Heavy, agent: bool) -> String {
     let command = preci_digest::command::ci_only(name);
     let what = match heavy.why {
         Why::Slow => format!("usually takes {} here", took(heavy.ms)),
-        Why::Waited => "waited for memory here".to_string(),
+        Why::Waited => "waited for its turn here".to_string(),
         Why::RanOut => "ran out of memory here".to_string(),
     };
     match agent {
@@ -143,11 +144,27 @@ fn said_file(repo: &Repo) -> PathBuf {
     PreciPaths::for_repo(repo).state.join("heavy.json")
 }
 
-fn read_said(repo: &Repo) -> Said {
-    std::fs::read(said_file(repo))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// `None`: the file is there and can't be read, so nobody knows what was answered.
+fn read_said(repo: &Repo) -> Option<Said> {
+    match std::fs::read(said_file(repo)) {
+        Ok(text) => serde_json::from_slice(&text).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Said::new()),
+        Err(_) => None,
+    }
+}
+
+/// Held from reading the file to writing it, so that no other preci writes in between.
+fn lock_said(repo: &Repo) -> Result<LockFile, String> {
+    let file = said_file(repo).with_extension("lock");
+    let open = || {
+        std::fs::create_dir_all(PreciPaths::for_repo(repo).state)?;
+        let mut options = std::fs::File::options();
+        let file = options.create(true).truncate(false).write(true).open(&file)?;
+        let lock = LockFile::new(file);
+        lock.lock()?;
+        Ok::<_, std::io::Error>(lock)
+    };
+    open().map_err(|e| e.to_string())
 }
 
 fn write_said(repo: &Repo, said: &Said) -> Result<(), String> {
@@ -160,22 +177,55 @@ fn write_said(repo: &Repo, said: &Said) -> Result<(), String> {
 
 /// The person wants `name` to run here: don't offer it again.
 pub(crate) fn keep(repo: &Repo, name: &str) -> Result<(), String> {
-    let mut said = read_said(repo);
+    let _lock = lock_said(repo)?;
+    let Some(mut said) = read_said(repo) else {
+        let file = preci_core::paths::shown(&said_file(repo));
+        return Err(format!("{file} can't be read. Delete that file"));
+    };
     said.entry(name.to_string()).or_default().keep = true;
     write_said(repo, &said)
 }
 
-/// The checks of the file in this folder, or the found ones where it has none. A check of shared
-/// rules is not among them: `preci ci-only` can't change it.
+/// The checks of the file in this folder, or the found ones where it has none: those that
+/// `preci ci-only` can change. A check of shared rules is none.
 fn own_checks(repo: &Repo) -> Option<Vec<(String, CheckDef)>> {
     let checks = match std::fs::read_to_string(repo.root.join(".preci.yml")) {
         Ok(text) => parse_config(&text).ok()?.checks,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            crate::resolve::resolve(repo).ok()?.config.checks
+            let found = preci_discover::discover_detected(repo).ok()?;
+            return Some(found.into_iter().map(|c| (c.name, c.def)).collect());
         }
         Err(_) => return None,
     };
     Some(checks.into_iter().collect())
+}
+
+/// Whether a workflow surely runs the check on each change.
+pub(crate) fn hosted(repo: &Repo, def: &CheckDef) -> bool {
+    let main = crate::hosted_mark::default_branch(repo).map_or_else(|| "main".into(), |(_, n)| n);
+    preci_discover::hosted_runs(
+        &repo.root,
+        &def.run,
+        def.cwd.as_deref(),
+        &def.replaces,
+        &main,
+    )
+}
+
+/// The checks of this result that did not finish in time and that a workflow runs, too.
+pub(crate) fn hosted_unfinished(repo: &Repo, checks: &[CheckResult]) -> Vec<String> {
+    if !checks.iter().any(CheckResult::unfinished) {
+        return vec![];
+    }
+    let own = own_checks(repo).unwrap_or_default();
+    own.into_iter()
+        .filter(|(name, def)| {
+            def.r#where == Where::Local
+                && checks.iter().any(|c| c.name == *name && !c.central)
+                && hosted(repo, def)
+        })
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// Whether the check lacked memory or time in this run.
@@ -192,9 +242,10 @@ pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool, room: usize) ->
     let failed = report.exit_code() != 0;
     let index = Index::open(&PreciPaths::for_repo(repo).index_db).ok()?;
     let history = index.recent_reports(RUNS).ok()?;
-    let mut said = read_said(repo);
     let long = long_ms();
     let checks = own_checks(repo)?;
+    let _lock = lock_said(repo).ok()?;
+    let mut said = read_said(repo)?;
     let found = report
         .checks
         .iter()
@@ -211,9 +262,7 @@ pub(crate) fn line(repo: &Repo, report: &RunReport, agent: bool, room: usize) ->
                 .collect();
             let heavy = weigh(&runs, long)?;
             let new = worth_saying(said.get(&c.name), heavy);
-            let cwd = def.cwd.as_deref();
-            (new && preci_discover::hosted_runs(&repo.root, &def.run, cwd, &def.replaces))
-                .then_some((c.name.clone(), heavy))
+            (new && hosted(repo, def)).then_some((c.name.clone(), heavy))
         })
         .max_by_key(|(_, heavy)| heavy.ms)?;
     let (name, heavy) = found;
@@ -264,7 +313,7 @@ pub(crate) struct Likely {
 }
 
 /// The likely heavy ones of the checks that would run here.
-pub(crate) fn likely(root: &Path, found: &[DiscoveredCheck]) -> Vec<Likely> {
+pub(crate) fn likely(repo: &Repo, found: &[DiscoveredCheck]) -> Vec<Likely> {
     found
         .iter()
         .filter(|c| c.is_check() && c.def.r#where == Where::Local)
@@ -272,16 +321,21 @@ pub(crate) fn likely(root: &Path, found: &[DiscoveredCheck]) -> Vec<Likely> {
             let def = &c.def;
             Some(Likely {
                 name: c.name.clone(),
-                why: preci_discover::likely_heavy(root, def)?,
-                hosted: preci_discover::hosted_runs(
-                    root,
-                    &def.run,
-                    def.cwd.as_deref(),
-                    &def.replaces,
-                ),
+                why: preci_discover::likely_heavy(&repo.root, def)?,
+                hosted: hosted(repo, def),
             })
         })
         .collect()
+}
+
+impl Likely {
+    /// The check in the list of `preci init`.
+    pub(crate) fn item(&self) -> String {
+        match self.hosted {
+            true => self.name.clone(),
+            false => format!("{} (no workflow runs it)", self.name),
+        }
+    }
 }
 
 /// What `preci init` and the setup say about them.
@@ -427,12 +481,12 @@ mod tests {
         let most = max - line.chars().count() - 1;
         let full = format!("{}\n", "x".repeat(most));
         assert_eq!(under(&repo, &report, true, full.clone()), full);
-        assert!(read_said(&repo).is_empty(), "not shown, so not said");
+        assert!(read_said(&repo).unwrap().is_empty(), "not shown, so not said");
         let fits = format!("{}\n", "x".repeat(most - 1));
         let out = under(&repo, &report, true, fits.clone());
         assert_eq!(out, format!("{fits}{line}\n"));
         assert_eq!(out.chars().count(), max);
-        assert!(read_said(&repo).contains_key("e2e"));
+        assert!(read_said(&repo).unwrap().contains_key("e2e"));
     }
 
     #[test]
@@ -447,12 +501,66 @@ mod tests {
         let (_fx, repo, mut report) = heavy_repo();
         report.checks[0].status = CheckStatus::Failed;
         assert_eq!(line(&repo, &report, true, usize::MAX), None);
-        assert!(read_said(&repo).is_empty());
+        assert!(read_said(&repo).unwrap().is_empty());
         report.checks[0].resources = Some(ResourceUse {
             retried: true,
             ..ResourceUse::default()
         });
         assert!(line(&repo, &report, true, usize::MAX).is_some());
+    }
+
+    #[test]
+    fn a_check_left_to_hosted_ci_gets_no_offer() {
+        let (fx, repo, report) = heavy_repo();
+        fx.write(
+            ".preci.yml",
+            "version: 1\nchecks:\n  e2e:\n    run: [e2e]\n    where: remote\n",
+        );
+        assert_eq!(line(&repo, &report, true, usize::MAX), None);
+    }
+
+    #[test]
+    fn a_broken_file_is_left_alone_and_nothing_is_said() {
+        let (_fx, repo, report) = heavy_repo();
+        std::fs::create_dir_all(said_file(&repo).parent().unwrap()).unwrap();
+        std::fs::write(said_file(&repo), "{broken").unwrap();
+        assert_eq!(line(&repo, &report, true, usize::MAX), None);
+        assert!(keep(&repo, "e2e").is_err());
+        assert_eq!(std::fs::read_to_string(said_file(&repo)).unwrap(), "{broken");
+    }
+
+    #[test]
+    fn a_no_waits_for_a_writer_before_it() {
+        let (_fx, repo, _report) = heavy_repo();
+        std::fs::create_dir_all(said_file(&repo).parent().unwrap()).unwrap();
+        let other = std::fs::File::create(said_file(&repo).with_extension("lock")).unwrap();
+        other.lock().unwrap();
+        std::thread::scope(|scope| {
+            let no = scope.spawn(|| keep(&repo, "e2e"));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!no.is_finished(), "it must not write beside another");
+            other.unlock().unwrap();
+            no.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn without_a_preci_yml_only_checks_that_ci_only_can_change_are_named() {
+        let (fx, repo, _report) = heavy_repo();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(fx.dir.path())
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "checks"]);
+        std::fs::remove_file(fx.dir.path().join(".preci.yml")).unwrap();
+        let names = own_checks(&repo).unwrap_or_default();
+        assert!(names.iter().all(|(n, _)| n != "e2e"), "{names:?}");
     }
 
     #[test]
@@ -470,6 +578,17 @@ mod tests {
         assert!(text.contains("`preci ci-only b`"), "{text}");
         assert!(text.contains("ask the user first"), "{text}");
         assert!(!likely_text(&[one("a", false)]).contains("preci ci-only"));
+    }
+
+    #[test]
+    fn the_list_of_init_says_which_check_no_workflow_runs() {
+        let one = |hosted| Likely {
+            name: "e2e".into(),
+            why: "runs tests in a browser",
+            hosted,
+        };
+        assert_eq!(one(true).item(), "e2e");
+        assert_eq!(one(false).item(), "e2e (no workflow runs it)");
     }
 
     #[test]
