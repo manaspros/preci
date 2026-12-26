@@ -140,12 +140,12 @@ const DRIVERS: [&str; 10] = [
     "--test-type",
     "--extensionTestsPath",
 ];
-/// The same, as a part of the command: the browsers that test tools download, and a profile that is
-/// thrown away. A debugging port that the system picks is what a driver asks for.
-const DRIVEN_PATHS: [&str; 7] = [
-    "ms-playwright",
-    "/puppeteer/",
-    "/Cypress/",
+/// Where test tools keep the browsers that they download. Looked for in the program and in its flags
+/// only: a file of that name that an editor opens says nothing.
+const TOOL_PATHS: [&str; 3] = ["ms-playwright", "/puppeteer/", "/Cypress/"];
+/// A profile that is thrown away, as a part of the command. A debugging port that the system picks is
+/// what a driver asks for.
+const DRIVEN_PATHS: [&str; 4] = [
     "--user-data-dir=/tmp/",
     "--user-data-dir=/var/folders/",
     "--user-data-dir=/private/var/folders/",
@@ -158,7 +158,7 @@ const DRIVEN_PATHS: [&str; 7] = [
 /// It is one when nothing shows that a test drives it, and it is a browser or an editor, or a
 /// desktop opened it (`gio`: it says that it launched this very process), or on macOS it is an app
 /// that the system started, as `open` does. A part of such a program follows its parent.
-pub(crate) fn persons(command: &str, parent: u32, gio: bool, macos: bool) -> bool {
+pub(crate) fn persons(program: &str, command: &str, parent: u32, gio: bool, macos: bool) -> bool {
     let command = format!("{command} ");
     let mut words = command.split_whitespace();
     let part = |w: &str| w.starts_with("--type=") || w == "-contentproc";
@@ -168,7 +168,10 @@ pub(crate) fn persons(command: &str, parent: u32, gio: bool, macos: bool) -> boo
                 .is_some_and(|r| r.is_empty() || r.starts_with('='))
         })
     };
-    if words.any(|w| part(w) || driver(w)) || DRIVEN_PATHS.iter().any(|p| command.contains(p)) {
+    if words.any(|w| part(w) || driver(w))
+        || DRIVEN_PATHS.iter().any(|p| command.contains(p))
+        || of_test_tool(program, &command)
+    {
         return false;
     }
     // The name of an app may hold spaces: in its bundle it is found as a whole.
@@ -179,7 +182,31 @@ pub(crate) fn persons(command: &str, parent: u32, gio: bool, macos: bool) -> boo
             .iter()
             .any(|app| command.contains(&format!("/Contents/MacOS/{app} ")))
         || gio
-        || (macos && parent == 1 && command.starts_with('/') && command.contains(".app/Contents/"))
+        || (macos && parent == 1 && in_app(program))
+}
+
+fn of_test_tool(program: &str, command: &str) -> bool {
+    let tool = |text: &str| TOOL_PATHS.iter().any(|path| text.contains(path));
+    // A flag and its value. One after `=` may hold spaces, up to the next path.
+    let flag = |text: &str| {
+        let word = text.split(' ').next().unwrap_or_default();
+        if word.contains('=') {
+            tool(text.split(" /").next().unwrap_or_default())
+        } else {
+            tool(word)
+        }
+    };
+    tool(program) || command.split(" -").skip(1).any(flag)
+}
+
+/// Whether `program` is an app's own. The first bundle of the path says so. A framework and Xcode's
+/// tools have bundles too, in which for example Python runs.
+fn in_app(program: &str) -> bool {
+    let bundle = program.split_once(".app/Contents/");
+    program.starts_with('/')
+        && bundle.is_some_and(|(before, after)| {
+            !before.contains(".framework/") && !after.starts_with("Developer/")
+        })
 }
 
 /// The rows of `all` that belong to the check of `group`. `known`: whether a row is the check's by
@@ -322,7 +349,10 @@ fn stats() -> Option<Vec<Row>> {
         .flatten()
         .filter_map(|entry| {
             entry.file_name().to_str()?.parse::<u32>().ok()?;
-            of_stat(&std::fs::read_to_string(entry.path().join("stat")).ok()?)
+            // Linux cuts a name after 15 bytes, also inside a letter.
+            of_stat(&String::from_utf8_lossy(
+                &std::fs::read(entry.path().join("stat")).ok()?,
+            ))
         });
     Some(all.collect())
 }
@@ -345,8 +375,10 @@ fn list(reads: &mut Reads, all_anew: bool) -> Option<Vec<Row>> {
             tree = tree.or_else(|| tree_of(variable).map(Arc::from));
             gio |= variable == launched;
         }
-        let command = String::from_utf8_lossy(&file("cmdline")).replace('\0', " ");
-        row.persons = persons(&command, row.parent, gio, false);
+        let command = String::from_utf8_lossy(&file("cmdline")).into_owned();
+        let program = command.split('\0').next().unwrap_or_default();
+        let spaced = command.replace('\0', " ");
+        row.persons = persons(program, &spaced, row.parent, gio, false);
         row.tree = tree;
     }
     keep(&rows, &new, reads);
@@ -404,6 +436,20 @@ fn stats() -> Option<Vec<Row>> {
     Some(ids.into_iter().filter_map(row).collect())
 }
 
+/// The file that the process runs. Empty when the system doesn't say.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn program_of(id: u32) -> String {
+    let mut path = [0u8; 4096];
+    let Ok(id) = i32::try_from(id) else {
+        return String::new();
+    };
+    // SAFETY: the buffer is as long as said, and the number of bytes written is returned.
+    let got = unsafe { libc::proc_pidpath(id, path.as_mut_ptr().cast(), 4096) };
+    let got = usize::try_from(got).unwrap_or(0).min(path.len());
+    String::from_utf8_lossy(&path[..got]).into_owned()
+}
+
 /// Number and the rest of each line.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn by_number(said: &str) -> HashMap<u32, &str> {
@@ -432,7 +478,7 @@ fn list(reads: &mut Reads, all_anew: bool) -> Option<Vec<Row>> {
             let all = with_env.get(&row.id).copied().unwrap_or_default();
             let env = all.strip_prefix(command).unwrap_or(all);
             row.tree = env.split_whitespace().find_map(tree_of).map(Arc::from);
-            row.persons = persons(command, row.parent, false, true);
+            row.persons = persons(&program_of(row.id), command, row.parent, false, true);
         }
     }
     keep(&rows, &new, reads);
@@ -585,21 +631,38 @@ own() {
         for (id in parent) if (!(id in found) && !(id in out) && (parent[id] in found)) { found[id] = 1; more = 1 }
       } while (more)
       for (id in found) print id, (id in ours) ? 1 : 0
+      for (id in mark) if (!(id in found)) print id, 2
+      for (id in out) if (!(id in found) && !(id in mark)) print id, 2
     }'
 }
 # Whether a process may hold the work of a person, as `persons` in preci says.
 persons() {
-  if [ -r /proc/self/stat ]; then command=$(tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline")
-  else command="$(ps -ww -o command= -p "$1" 2>/dev/null) "; fi
+  if [ -r /proc/self/stat ]; then
+    command=$(tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline")
+    program=$(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline" | head -n 1)
+  else
+    command="$(ps -ww -o command= -p "$1" 2>/dev/null) "
+    program=$(ps -ww -o comm= -p "$1" 2>/dev/null)
+  fi
   case " $command " in
     *" --type="* | *" -contentproc "*) return 1 ;;
     *" --headless "* | *" --headless="* | *" -headless "* | *" --enable-automation "*) return 1 ;;
     *" --remote-debugging-pipe "* | *" -juggler-pipe "* | *" --juggler-pipe "*) return 1 ;;
     *" -marionette "* | *" --marionette "* | *" --test-type "* | *" --test-type="*) return 1 ;;
-    *" --extensionTestsPath"* | *ms-playwright* | */puppeteer/* | */Cypress/*) return 1 ;;
+    *" --extensionTestsPath"*) return 1 ;;
     *"--user-data-dir=/tmp/"* | *"--user-data-dir=/var/folders/"* | *"--user-data-dir=/private/var/folders/"*) return 1 ;;
     *"--remote-debugging-port=0 "*) return 1 ;;
   esac
+  case $program in *ms-playwright* | */puppeteer/* | */Cypress/*) return 1 ;; esac
+  printf '%s\n' "$command" | awk '{
+    n = split($0, flag, " -")
+    for (i = 2; i <= n; i++) {
+      text = flag[i]
+      split(text, word, " ")
+      if (index(word[1], "=")) sub(/ \/.*/, "", text); else text = word[1]
+      if (index(text, "ms-playwright") || index(text, "/puppeteer/") || index(text, "/Cypress/")) exit 1
+    }
+  }' || return 1
   name=${command%% *}
   case " $command " in
     *"/Contents/MacOS/Google Chrome "*) name="Google Chrome" ;;
@@ -615,12 +678,14 @@ persons() {
   if [ -r /proc/self/stat ]; then
     tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | grep -q -x "GIO_LAUNCHED_DESKTOP_FILE_PID=$1"
   else
-    [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = 1 ] &&
-      case $command in /*.app/Contents/*) true ;; *) false ;; esac
+    [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = 1 ] || return 1
+    case $program in /*.app/Contents/*) ;; *) return 1 ;; esac
+    case ${program%%.app/Contents/*} in *.framework/*) return 1 ;; esac
+    case ${program#*.app/Contents/} in Developer/*) return 1 ;; esac
   fi
 }
-# Sets `ids` to the check's processes, without those of a person.
-spared=' ' asked=' '
+# Sets `ids` to the check's processes, without those of a person, and adds what is spared to `conts`.
+spared=' ' asked=' ' conts='
 sift() {
   list=$(own) more=
   for id in $(echo "$list" | awk '$2 == 0 { print $1 }'); do
@@ -629,7 +694,8 @@ sift() {
     if persons "$id"; then spared="$spared$id " more=1; fi
   done
   [ -z "$more" ] || list=$(own)
-  ids=$(echo "$list" | awk '{ print $1 }' | tr '\n' ' ')
+  ids=$(echo "$list" | awk '$2 != 2 { print $1 }' | tr '\n' ' ')
+  conts="$conts $(echo "$list" | awk '$2 == 2 { print $1 }')"
 }
 held=' ' empty=0
 for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -655,6 +721,8 @@ for id in $held; do
     *) kill -CONT "$id" 2>/dev/null ;;
   esac
 done
+# What is spared may have been stopped by preci, before it was killed: none must stay frozen.
+kill -CONT $conts 2>/dev/null
 # Without `--` before the group: the `kill` of dash takes it for a process.
 kill -9 "-$group" 2>/dev/null"#;
 
@@ -724,8 +792,13 @@ mod tests {
 
     #[test]
     fn whose_program_it_is() {
-        let linux = |command: &str| persons(command, 1, false, false);
-        let mac = |command: &str, parent| persons(command, parent, false, true);
+        let program = |command: &str| command.split(" -").next().unwrap_or_default().to_string();
+        // On Linux the program is the first word, on macOS its path may hold spaces.
+        let linux = |command: &str| {
+            let first = command.split(' ').next().unwrap_or_default();
+            persons(first, command, 1, false, false)
+        };
+        let mac = |command: &str, parent| persons(&program(command), command, parent, false, true);
         for command in [
             "/usr/lib/firefox/firefox",
             "/opt/google/chrome/chrome http://localhost:5173",
@@ -747,7 +820,7 @@ mod tests {
             assert!(!linux(command), "{command}");
         }
         assert!(
-            persons("/usr/bin/gedit notes", 1, true, false),
+            persons("/usr/bin/gedit", "/usr/bin/gedit notes", 1, true, false),
             "opened by the desktop"
         );
         let app = "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit";
@@ -759,11 +832,35 @@ mod tests {
             77
         ));
         assert!(!linux(app), "an app is only that on macOS");
+        // Python runs in a bundle inside a framework: Homebrew, python.org, Xcode and its tools.
+        for python in [
+            "/opt/homebrew/Cellar/python@3.13/3.13.1/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+            "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python",
+            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+            "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+        ] {
+            assert!(!mac(python, 1), "{python}");
+        }
+        assert!(mac("/Applications/Xcode.app/Contents/MacOS/Xcode", 1));
+        let argument = format!("/usr/bin/python3 -m serve {app}");
+        assert!(!mac(&argument, 1), "a bundle that is only an argument");
+        // What an editor opens says nothing about who drives it.
+        for command in [
+            "/usr/share/code/code /home/a/ms-playwright/notes.md",
+            "/usr/share/code/code -n /home/a/puppeteer/index.js",
+            "/usr/bin/cursor /home/a/Cypress/e2e.cy.ts",
+        ] {
+            assert!(linux(command), "{command}");
+        }
+        let cypress =
+            "/usr/bin/chrome --user-data-dir=/Users/a/Library/Application Support/Cypress/cy";
+        assert!(!linux(cypress));
     }
 
     #[test]
     fn the_guard_knows_the_same_names_and_words() {
-        for word in APPS.iter().chain(&DRIVERS).chain(&DRIVEN_PATHS) {
+        let words = APPS.iter().chain(&DRIVERS).chain(&DRIVEN_PATHS);
+        for word in words.chain(&TOOL_PATHS) {
             assert!(GUARD.contains(word.trim_end()), "{word}");
         }
     }
@@ -856,5 +953,61 @@ mod tests {
             value_of_tree(&around, &inner),
             format!(":{outer}::{inner}:")
         );
+    }
+
+    /// preci was killed in the middle of a stop: it had frozen a program that the guard spares.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_leaves_nothing_frozen() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let (browser, file) = (dir.path().join("firefox"), dir.path().join("pid"));
+        std::fs::copy(preci_testkit::fake_tool_path(), &browser).unwrap();
+        let mark = new_mark();
+        let mut group = Command::new("sleep")
+            .arg("120")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut spared = Command::new(&browser)
+            .args(["--spawn-child-sleep-ms", "120000", "--sleep-ms", "120000"])
+            .arg("--pid-file")
+            .arg(&file)
+            .env(TREE, value_of_tree("", &mark))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Ok(id) = text.trim().parse::<u32>() {
+                break id;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let both = [spared.id(), child].map(|id| id.to_string());
+        let kill = |how: &str| Command::new("kill").arg(how).args(&both).status().unwrap();
+        assert!(kill("-STOP").success());
+        let guard = Command::new("sh")
+            .args(["-c", GUARD, "sh", &group.id().to_string(), &mark])
+            .stdin(Stdio::null())
+            .status();
+        guard.unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let states = both.each_ref().map(|id| {
+            let out = Command::new("ps").args(["-o", "stat=", "-p", id]).output();
+            String::from_utf8_lossy(&out.unwrap().stdout)
+                .trim()
+                .to_string()
+        });
+        kill("-9");
+        let _ = spared.wait();
+        let _ = group.wait();
+        for state in &states {
+            assert!(
+                !state.is_empty() && !state.starts_with(['T', 'Z']),
+                "{states:?}"
+            );
+        }
     }
 }

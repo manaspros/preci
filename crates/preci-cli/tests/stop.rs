@@ -203,3 +203,26 @@ fn killed(fx: &FixtureRepo, extra: &Path, running: impl Fn() -> bool) {
 fn kill(pid: &str) {
     let _ = Command::new("kill").args(["-9", pid]).status();
 }
+
+/// The same for a killed preci: Python in a framework's bundle is no app of a person.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_killed_preci_ends_an_orphan_in_a_framework_bundle() {
+    let extra = tempfile::tempdir().unwrap();
+    let file = extra.path().join("pids");
+    let programs = extra
+        .path()
+        .join("Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::copy(fake_tool_path(), programs.join("Python")).unwrap();
+    let run = format!(
+        "run: [{}, --spawn-child-sleep-ms, \"600000\", --child-away, orphan, --pid-file, {}, --sleep-ms, \"120000\"]",
+        quoted(&programs.join("Python")),
+        quoted(&file),
+    );
+    let fx = repo_of(&run);
+    killed(&fx, extra.path(), || !pids(&file).is_empty());
+    for pid in pids(&file) {
+        wait_until(&format!("{pid} ends"), GONE, || !alive(&pid));
+    }
+}

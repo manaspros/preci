@@ -63,7 +63,8 @@ else.
 
 preci runs the check once more, alone, with a quarter of the workers that it had, and never fewer than
 one. If that passes, it remembers that number for 14 days. The pass counts as a normal one only when
-preci itself measured the shortage the first time: free memory was low, preci stopped the check, or the check reached its own `memory` limit.
+preci itself measured the shortage the first time: free memory was low, preci stopped the check, or the check reached its own `memory` limit. On macOS, what runs under
+`sudo` is not measured.
 
 Words such as `MemoryError`, or an exit code such as 137, prove nothing. Then the first failure counts,
 with a hint about memory. If the first try also found another problem, there is no second try.

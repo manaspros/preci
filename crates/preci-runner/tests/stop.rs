@@ -311,3 +311,40 @@ async fn a_stop_leaves_an_app_that_the_check_opened() {
 fn kill(pid: u32) {
     let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
 }
+
+/// Linux cuts a name after 15 bytes, here inside a letter.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_cut_inside_a_letter_hides_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pids");
+    let mut def = leaving("orphan", &file, &["--sleep-ms", "120000"]);
+    let tool = dir
+        .path()
+        .join("x\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}");
+    std::fs::copy(fake_tool_path(), &tool).unwrap();
+    def.run[0] = tool.to_string_lossy().into_owned();
+    def.timeout = Some(Duration::from_secs(10));
+    let done = run(dir.path(), def).await;
+    assert_eq!(done.status, CheckStatus::TimedOut, "{done:?}");
+    none_live_on(&file, "orphan");
+}
+
+/// Homebrew's and Xcode's Python run in a bundle inside a framework. That is no app of a person.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_timeout_ends_an_orphan_in_a_framework_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pids");
+    let programs = dir
+        .path()
+        .join("Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::copy(fake_tool_path(), programs.join("Python")).unwrap();
+    let mut def = leaving("orphan", &file, &["--sleep-ms", "120000"]);
+    def.run[0] = programs.join("Python").to_string_lossy().into_owned();
+    def.timeout = Some(Duration::from_secs(10));
+    let done = run(dir.path(), def).await;
+    assert_eq!(done.status, CheckStatus::TimedOut, "{done:?}");
+    none_live_on(&file, "orphan");
+}
