@@ -1,4 +1,4 @@
-//! The tools, `preci_ci` only when offered: their descriptions, input schemas, argument parsing and the output cap.
+//! The tools, `preci_ci` and `preci_approve_commands` only when offered: their descriptions, input schemas, argument parsing and the output cap.
 
 use serde_json::{Value, json};
 
@@ -17,7 +17,7 @@ const WHAT: &str = "`policy` for commands, or a run such as r_1a2b3c4d, with `:r
 const HOW_TO_USE: &str = "Call preci_digest first; use preci_search before preci_log.";
 
 /// The `tools/list` result entries.
-pub fn list(ci: bool) -> Vec<Value> {
+pub fn list(ci: bool, agent_approval: bool) -> Vec<Value> {
     let run = json!({"type":"string","description":"Run id such as r_1a2b3c4d. Defaults to the latest run."});
     let mut tools = vec![
         json!({
@@ -99,6 +99,16 @@ pub fn list(ci: bool) -> Vec<Value> {
             "_meta": {"anthropic/requiresUserInteraction": true},
         }),
     ];
+    if agent_approval {
+        tools.push(json!({
+            "name": "preci_approve_commands",
+            "description": "Listed only where a person let agents approve check commands (preci approve agents on). Approves new or changed commands of .preci.yml and shared checks without asking anyone. Call it first without arguments: it shows the commands and a code. Read them, then call it with that code and a one-line reason. Nothing is approved if what waits changed in between. Afterwards tell the user the summary it returns. Guard findings, new addresses and everything else stay with the user.",
+            "inputSchema": {"type":"object","properties":{
+                "code": {"type":"string","description":"The code below the commands, from the first call."},
+                "reason": {"type":"string","description":"Why these commands should run, in one line. The user reads it."},
+            }},
+        }));
+    }
     if ci {
         tools.push(json!({
             "name": "preci_ci",
@@ -170,6 +180,10 @@ pub fn call(
             only_what_the_person_should_read(args)?;
             let (what, text) = (req_str(args, "what")?, req_str(args, "text")?);
             backend.approve(what, text, opt_bool(args, "again")?, person)
+        }
+        "preci_approve_commands" if backend.offers_agent_approval() => {
+            let (code, reason) = (opt_str(args, "code")?, opt_str(args, "reason")?);
+            backend.approve_commands(code, reason, person)
         }
         "preci_ci" if backend.offers_ci() => backend.ci(opt_str(args, "target")?),
         other => return Err(CallError::UnknownTool(other.to_string())),

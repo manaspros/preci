@@ -5,7 +5,8 @@
 - **Your repo's checks**, with your permissions and your environment variables. They come from
   `.preci.yml`, or a CI script, workflow `run:` steps or package scripts. **For your own copy of
   them preci does not ask.** A `.preci.yml` that your branch or working copy changed runs, also when
-  it is a stranger's pull request that you checked out. A person has to approve the
+  a stranger's pull request that you checked out. A person has to approve (or an agent, after
+  `preci approve agents on`) the
   commands of shared checks and of an org's policy, and those that only the newest commit of the default branch
   has, in its `.preci.yml` or in a workflow. Do not run preci, or let an agent push, in a repo you would not run tests in.
   preci never deletes or writes a file at a report path that a config names. An approval covers what runs, where it runs (this computer or which kind of build host), the report file it reads, and what an eval may spend and where its model calls go. It does not cover whether a failure counts (`required`, `mode`, `when` and the score limits of an eval), how long or how often a check runs, or that a check was removed.
@@ -25,7 +26,7 @@
 | `.preci.yml` | Only with `preci init` |
 | `.git/hooks/pre-push` | Only with `preci add git-hook` |
 | Claude Code and Codex settings | Only with `preci add` |
-| `preci/` in your config folder | What preci installed, with backups and copies of files it replaced; your on/off switches; approved commands; copies of shared checks; the memory budget; counts of `stats`; after `preci login` the device key |
+| `preci/` in your config folder | What preci installed, with backups and copies of files it replaced; your on/off switches; approved commands; whether agents may approve, and what they approved; copies of shared checks; the memory budget; counts of `stats`; after `preci login` the device key |
 | `preci/` in your cache folder | Clean checkouts, for the base branch and `preci verify` |
 | `.github/workflows/` and `.preci.yml` | Only with `preci hosted`, after it showed the change |
 | Variables `PRECI_PASSED_<commit>` of the repo on GitHub | Before a push, only if the workflows ask for them |
@@ -108,6 +109,12 @@ The [self-hosting guide](docs/getting-started/org-self-host.md) has the setup an
 - Signoff is an honor system. Anyone who can write to the repo can post the status or set the mark that skips a job.
 - Approvals stop an agent that has no terminal. The approval file is not tamper-proof against a
   local user.
+- With `preci approve agents on`, off until you type its code, an agent can approve new or changed
+  check commands, also ones that it wrote itself. It already runs with your rights, so this takes away
+  a stop against mistakes, not a wall. [What stays with you](docs/agents/saying-yes.md#let-your-agents-approve-check-commands).
+  The setting is a file in preci's folder in your config folder, which is not tamper-proof either. It is
+  not tied to that folder or computer: whoever can write files and set `PRECI_CONFIG_DIR` for a command
+  can turn it on for that command.
 - The test guard matches text patterns. It can be bypassed.
 - Hooks fail open, so a crash in preci never blocks. It also means a crash lets a push through.
 - A local user can remove any hook or push with `--no-verify`.
