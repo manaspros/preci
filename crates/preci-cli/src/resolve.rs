@@ -91,9 +91,14 @@ impl Resolved {
         };
         let branch = repo.default_branch().ok().flatten();
         let branch = branch.as_deref().unwrap_or("the default branch");
-        let line = format!(
-            "newer checks from {branch} wait for a person{names}, so the ones approved earlier ran. Ask the user to run in a terminal: {APPROVE}"
-        );
+        let line = match crate::agent_yes::is_on(repo) {
+            false => format!(
+                "newer checks from {branch} wait for a person{names}, so the ones approved earlier ran. Ask the user to run in a terminal: {APPROVE}"
+            ),
+            true => format!(
+                "newer checks from {branch} are not approved yet{names}, so the ones approved earlier ran. A person lets agents approve them: {APPROVE}"
+            ),
+        };
         // The human view shows the notes, an agent's the remarks.
         self.notes.insert(0, line.clone());
         self.waits = Some(line);

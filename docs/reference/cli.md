@@ -69,7 +69,7 @@ Local CI for coding agents: run your checks before you push.
 * `history` — Show how one test has done across runs
 * `status` — Show what is wired where and how the last run went
 * `explain` — Explain a run, a check or a guard rule in plain language
-* `approve` — Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting
+* `approve` — Approve commands or a run's guard flags. A person does that; where a person allowed it, an agent approves commands
 * `init` — Detect this repo's checks and save them as `.preci.yml`
 * `setup` — Choose what preci sets up (the same as running `preci` with no command)
 * `doctor` — Check the install and fix what is wrong
@@ -274,13 +274,20 @@ Explain a run, a check or a guard rule in plain language
 
 ## `preci approve`
 
-Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting
+Approve commands or a run's guard flags. A person does that; where a person allowed it, an agent approves commands
 
-**Usage:** `preci approve <RUN>`
+**Usage:** `preci approve [OPTIONS] <WHAT> [VALUE]`
 
 ###### **Arguments:**
 
-* `<RUN>` — The run to approve, such as `r_1a2b3c4d`, or `r_1a2b3c4d:skip-marker-added` for one rule. `policy` approves the commands that came with shared checks, the org policy or a `git pull`
+* `<WHAT>` — The run to approve, such as `r_1a2b3c4d`, or `r_1a2b3c4d:skip-marker-added` for one rule. `policy` approves the commands that came with shared checks, the org policy or a `git pull`. `agents` lets agents approve check commands, and `undo` takes back what an agent approved
+* `<VALUE>` — After `agents`: `on` or `off`. After `undo`: the id of one approval, or nothing for all that agents gave in this repo
+
+###### **Options:**
+
+* `--code <CODE>` — For an agent, after `policy`: the code that stands below the commands
+* `--reason <REASON>` — For an agent, after `policy`: why, in one line. The user reads it
+* `--all-repos` — With `agents`: in all repos on this computer, not only in this one
 
 ## `preci init`
 

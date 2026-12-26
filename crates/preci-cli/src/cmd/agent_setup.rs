@@ -179,6 +179,7 @@ fn person_must() -> Vec<String> {
     };
     if let Ok(resolved) = crate::resolve::resolve(&repo)
         && let Ok(Some(pending)) = crate::trust::pending(&repo, &resolved)
+        && !crate::agent_yes::is_on(&repo)
     {
         steps.push(format!(
             "Approve the shared commands of this repo ({} wait): in Claude Code, the agent calls the MCP tool preci_waiting and the person is asked there. Everywhere else they run `preci approve policy` in a terminal. preci runs nothing before that.",

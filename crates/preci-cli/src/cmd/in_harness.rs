@@ -172,8 +172,19 @@ pub(super) fn waiting(
     let Some(question) = question(repo, what)? else {
         return Ok("Nothing waits for a person here. Call preci_rerun to check.".into());
     };
-    harness(person).map_err(|why| at_a_terminal(repo, what, &why))?;
-    let shown = show(repo, question).map_err(|why| at_a_terminal(repo, what, &why))?;
+    let may = matches!(question, Question::Commands(..)) && crate::agent_yes::is_on(repo);
+    let own = "A person lets agents approve check commands here: call preci_approve_commands.";
+    if let Err(why) = harness(person) {
+        return match may {
+            true => Ok(own.into()),
+            false => Err(at_a_terminal(repo, what, &why)),
+        };
+    }
+    let shown = match show(repo, question) {
+        Ok(shown) => shown,
+        Err(_) if may => return Ok(own.into()),
+        Err(why) => return Err(at_a_terminal(repo, what, &why)),
+    };
     let asked = session.get(&shown);
     let again = match session.refused(&shown.question) {
         0 => String::new(),
@@ -182,9 +193,13 @@ pub(super) fn waiting(
             times(n)
         ),
     };
+    let own = match may {
+        true => format!(" {own}"),
+        false => String::new(),
+    };
     let text = &shown.parts[asked.agreed.min(shown.parts.len() - 1)].text;
     Ok(format!(
-        "Call preci_approve with what=\"{what}\" and the text below, unchanged.{again} preci then asks the person. You can't answer for them.\n\n{text}"
+        "Call preci_approve with what=\"{what}\" and the text below, unchanged.{again} preci then asks the person. You can't answer for them.{own}\n\n{text}"
     ))
 }
 

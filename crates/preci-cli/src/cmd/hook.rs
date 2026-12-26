@@ -641,7 +641,8 @@ fn resolve_as(
 ) -> Result<Resolved, BackendError> {
     let resolved = how(repo).and_then(|r| match admit(repo, &r)? {
         Admission::Nothing(waiting) => {
-            let mut message = waiting.message();
+            let may = r.org.is_none() && crate::agent_yes::is_on(repo);
+            let mut message = waiting.message_for(may);
             for line in &r.addresses {
                 message.push('\n');
                 message.push_str(line);

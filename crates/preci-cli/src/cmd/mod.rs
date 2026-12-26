@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use preci_core::git::Repo;
 
 pub mod add;
+mod agent_approve;
 mod agent_setup;
 mod answering_hooks;
 pub mod approve;
@@ -97,7 +98,8 @@ pub enum Commands {
     Status(status::StatusArgs),
     /// Explain a run, a check or a guard rule in plain language.
     Explain(explain::ExplainArgs),
-    /// Let a person approve commands or a run's guard flags. An agent calls the MCP tool preci_waiting.
+    /// Approve commands or a run's guard flags. A person does that; where a person allowed it, an
+    /// agent approves commands.
     Approve(approve::ApproveArgs),
     /// Detect this repo's checks and save them as `.preci.yml`.
     Init(init::InitArgs),

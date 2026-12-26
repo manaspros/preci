@@ -308,6 +308,24 @@ impl Backend for CliBackend {
         super::in_harness::approve(&Ctx::open()?.repo, what, text, again, person, &self.asked)
     }
 
+    fn offers_agent_approval(&self) -> bool {
+        Ctx::open().is_ok_and(|ctx| crate::agent_yes::is_on(&ctx.repo))
+    }
+
+    fn approve_commands(
+        &self,
+        code: Option<&str>,
+        reason: Option<&str>,
+        person: &dyn Person,
+    ) -> Result<String, String> {
+        let client = person.client().map(|c| c.name);
+        let by = client.filter(|name| !name.is_empty());
+        let by = by.map_or_else(|| "an MCP client".into(), |n| crate::given::harmless(&n));
+        // Room for what the server cuts off a longer text.
+        let most = preci_mcp::MAX_OUTPUT_CHARS;
+        super::agent_approve::step(&Ctx::open()?.repo, code, reason, &by, most)
+    }
+
     fn offers_ci(&self) -> bool {
         super::ci::is_on()
     }

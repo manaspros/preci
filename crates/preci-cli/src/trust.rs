@@ -20,6 +20,10 @@
 //! content. An entry whose content does not match its hash counts for nothing. The file is not
 //! tamper-proof: whoever can write it can also recompute a hash. What it keeps out is an agent
 //! that goes through preci, because approving needs a person (see [`crate::cmd::approve`]).
+//!
+//! A person can let agents approve commands too (see [`crate::agent_yes`]). What an agent approved
+//! is in a file of its own and counts beside these sets, but never for the commands of an org's
+//! policy, for an eval or for a build host that no person approved.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -453,6 +457,11 @@ impl Pending {
 
     /// Why nothing ran, for a person or an agent. Ends with the command to run.
     pub fn message(&self) -> String {
+        self.message_for(false)
+    }
+
+    /// [`Pending::message`] where `agents_may` approve the commands themselves.
+    pub fn message_for(&self, agents_may: bool) -> String {
         // Agents have a budget of 1600 characters for all of it. New commands come first.
         const ROOM: usize = 1000;
         let mut text = "nothing ran, because a person has not approved these commands on this computer yet. They come from ".to_string();
@@ -478,9 +487,14 @@ impl Pending {
                 text.push_str(&format!("  … and {} more\n", total - shown));
             }
         }
-        text.push_str(
-            "An agent can't approve them, a person has to say yes. In Claude Code, call the MCP tool preci_waiting: they are asked there. Everywhere else, they run this in a terminal: preci approve policy",
-        );
+        text.push_str(match agents_may {
+            false => {
+                "An agent can't approve them, a person has to say yes. A person can change that with `preci approve agents on`. In Claude Code, call the MCP tool preci_waiting: they are asked there. Everywhere else, they run this in a terminal: preci approve policy"
+            }
+            true => {
+                "A person lets agents approve check commands here. Call the MCP tool preci_approve_commands, or see all of them and how to approve with: preci approve policy"
+            }
+        });
         text
     }
 }
@@ -529,7 +543,7 @@ fn trust_file() -> Result<PathBuf> {
 }
 
 /// A repo is its `.git` folder, which all its worktrees share.
-fn repo_key(repo: &Repo) -> String {
+pub(crate) fn repo_key(repo: &Repo) -> String {
     let dir: &Path = &repo.common_dir;
     let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     real.to_string_lossy().into_owned()
@@ -580,7 +594,38 @@ pub(crate) fn given(repo: &Repo, shared: Option<&RepoName>) -> Vec<(String, usiz
         .collect()
 }
 
-fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
+/// An eval spends money, and a build host is another computer.
+fn costs_more(command: &Command) -> bool {
+    command.eval.is_some() || command.host
+}
+
+/// Whether one set that a person approved has all of `asked` that [`costs_more`].
+fn person_saw_the_costly(person: &[Vec<Command>], asked: &[&Command]) -> bool {
+    let costly: Vec<&Command> = asked.iter().copied().filter(|c| costs_more(c)).collect();
+    costly.is_empty()
+        || person
+            .iter()
+            .any(|set| matched(set, &costly).iter().all(|m| *m))
+}
+
+/// Why only a person may approve `set`, or `None` when an agent may too, where a person allowed it.
+pub(crate) fn person_only(repo: &Repo, r: &Resolved, set: &PendingSet) -> Option<&'static str> {
+    if r.org.is_some() {
+        return Some("they count for an org's policy");
+    }
+    let file = trust_file().ok().map(|path| read_json::<TrustFile>(&path));
+    let file = match file {
+        Some(Saved::Found(file)) => file,
+        _ => TrustFile::default(),
+    };
+    let sets = file.repos.get(&key_of(repo, set.shared.as_ref()));
+    let person: Vec<Vec<Command>> = valid(sets).into_iter().map(|e| e.commands).collect();
+    let asked: Vec<&Command> = set.commands.iter().collect();
+    (!person_saw_the_costly(&person, &asked))
+        .then_some("an eval, which spends money, or a command for a build host is new among them")
+}
+
+fn standing(repo: &Repo, source: &Source, org: bool) -> Result<Standing> {
     let commands = &source.commands;
     // Nothing to ask about, as with shared checks that only switch one off.
     if commands.is_empty() {
@@ -612,8 +657,13 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         return Ok(Standing::FirstSight);
     }
     let valid = valid(entries);
-    let newest = valid.iter().max_by_key(|e| e.at.clone());
-    let newest = newest.map_or_else(Vec::new, |e| e.commands.clone());
+    let agents = crate::agent_yes::sets(repo, source.shared.as_ref());
+    let by_person = valid.iter().map(|e| (&e.at, &e.commands));
+    let by_agent = agents.iter().map(|(at, commands)| (at, commands));
+    let newest = by_person
+        .chain(by_agent)
+        .max_by_key(|(at, _)| (*at).clone());
+    let newest = newest.map_or_else(Vec::new, |(_, commands)| commands.clone());
     let valid: Vec<Vec<Command>> = valid.into_iter().map(|e| e.commands).collect();
     // One set has to have them all: a person saw those together.
     let asked: Vec<&Command> = commands.iter().collect();
@@ -632,12 +682,17 @@ fn standing(repo: &Repo, source: &Source) -> Result<Standing> {
         let one = |own: &bool| *own || found.next() == Some(true);
         own_has.iter().map(one).collect()
     };
-    if valid.iter().any(|set| with(set).iter().all(|m| *m)) {
+    let has_all = |set: &Vec<Command>| with(set).iter().all(|m| *m);
+    if valid.iter().any(has_all) {
+        return Ok(Standing::Approved);
+    }
+    let agents: Vec<Vec<Command>> = agents.into_iter().map(|(_, commands)| commands).collect();
+    if !org && person_saw_the_costly(&valid, &rest) && agents.iter().any(has_all) {
         return Ok(Standing::Approved);
     }
     // For the mark on new ones only. The same command from two approvals counts once.
     let mut seen: Vec<Command> = Vec::new();
-    for set in &valid {
+    for set in valid.iter().chain(&agents) {
         add_missing(&mut seen, set);
     }
     let known = with(&seen);
@@ -666,7 +721,7 @@ pub fn gate(repo: &Repo, r: &Resolved) -> Result<Option<Pending>> {
 fn look(repo: &Repo, r: &Resolved, about_to_run: bool, note: bool) -> Result<Option<Pending>> {
     let mut waiting = Pending::default();
     for source in &r.sources {
-        match standing(repo, source)? {
+        match standing(repo, source, r.org.is_some())? {
             Standing::Pending(set, baseline) => {
                 waiting.sets.push(set);
                 if let Some(own) = baseline.filter(|_| about_to_run) {
@@ -735,6 +790,8 @@ fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
         && let Some(sets) = file.repos.get_mut(&key)
         && let Some(last) = newest(repo, sets)?
         && crate::resolve::contains(repo, commit, &last)?
+        // What only an agent approved must not become a set of this file.
+        && (crate::agent_yes::sets(repo, None).is_empty() || covered(sets, &source.commands))
     {
         let hash = canonical_hash(&source.commands);
         let before = sets.get(&hash).cloned();
@@ -754,7 +811,14 @@ fn note_approved(repo: &Repo, r: &Resolved) -> Result<()> {
     )?)
 }
 
-fn now_text() -> String {
+/// Whether one set of this file has all of `commands`.
+fn covered(sets: &BTreeMap<String, Value>, commands: &[Command]) -> bool {
+    let asked: Vec<&Command> = commands.iter().collect();
+    let has_all = |e: &Entry| matched(&e.commands, &asked).iter().all(|m| *m);
+    valid(Some(sets)).iter().any(has_all)
+}
+
+pub(crate) fn now_text() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()

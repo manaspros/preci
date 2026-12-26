@@ -1469,3 +1469,17 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: when git gives the guard no answer, the run gets the flag `could-not-look`. Nobody can approve it. Such a run has no `tree`, so signoff and the Stop hook don't count it, and `preci verify` signs nothing.
 - Decision: preci's git may open a login window only in `preci propose` at a terminal; there it stays when preci ends, with the browser it opened. Everywhere else `GCM_INTERACTIVE=never`.
 - Affects: `retry::again_unless`, `Held::held_asking`, `GuardRule::CouldNotLook`.
+
+## A person can let agents approve check commands
+
+- Date: 2026-12-26
+- Problem: agents change checks as part of their work, and then nothing runs until a person types a code. The person was the blocker for something they were happy to delegate.
+- Decision: a switch per computer, for one repo or for all, that only `preci approve agents on` turns on, with the typed code. Off by default. Off needs no code. It is a file in preci's config folder, and one inside the repository counts for nothing.
+- Decision: an agent approves in two calls, so that there is a text that was shown. The first gives the commands and a code of their hash, the second the code and a reason. A changed set has another code, so nothing is approved.
+- Decision: agent approvals are in their own file, `agent-approvals.json`, never in `trusted-commands.json`. So they can't pass for a person's, an older preci ignores them, and taking one back leaves a person's as it was. A run does not note them as the set of the newest commit, and they are not the set that stands in while newer checks wait.
+- Decision: an agent's approval counts in the repo where it was given, also for shared checks, so that a switch for one repo does not reach into others.
+- Decision: only check commands. Guard findings, addresses, another history of shared checks and build host trust stay with a person, as before. So do commands of a repo with an org, whose policy is not the user's alone, and an eval or a build-host command that no person approved, because the one spends money and the other is another computer.
+- Decision: the person hears of it three ways: the summary that the agent is told to pass on, `preci status`, and the next run.
+- Not built: a `PermissionRequest` window for the new tool. Claude Code's own permission settings still apply to it.
+- Threat model: with the switch on, an agent that can edit `.preci.yml` can approve what it wrote. It already runs with the person's rights. This takes away a stop against mistakes, not a wall.
+- Affects: `agent_yes.rs`, `cmd/agent_approve.rs`, `trust.rs`, `given.rs`, `preci_mcp::Backend`.
