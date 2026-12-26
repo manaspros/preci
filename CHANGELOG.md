@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- In a container or sandbox with little memory, preci measures all of a check on Linux, also what a package manager
+- In a container or sandbox with little memory, preci measures all of a check on Linux and macOS, also what a package manager
   starts in a group of its own. Checks on a computer with two cores are no longer twice as slow.
 - In a container too small for a larger heap, a Node.js check that ran out of its own is `not enough memory`, not a
   failure of your code.
