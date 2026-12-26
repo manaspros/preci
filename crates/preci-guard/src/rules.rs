@@ -457,10 +457,10 @@ fn collect_changes(
     // diff program, a converter, other prefixes, or `-diff`, which shows a file as binary.
     let args = [
         "diff",
+        "--text",
         // The modes, also of a file that only moved.
         "--raw",
         "--patch",
-        "--text",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
