@@ -529,6 +529,10 @@ The guard looks for changes that make checks pass by weakening them:
 - edits to `.preci.yml`, CI workflows and test or lint config
 - new lint or type suppressions
 
+The number of tests on base comes from your last run there, for each check. A run with edited files doesn't count as one of
+the base; new files don't matter. Checks that have no number on base are named and not compared. If a check depends on
+something outside the repo, such as a database, a cached pass can have too few tests. `preci run --fresh` counts them again.
+
 It works from text patterns, so it can miss things and can flag honest changes. It also reads files
 that git was told to skip (`git update-index --skip-worktree`), but not what a `clean` filter keeps
 out of the commit. `preci explain

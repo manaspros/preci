@@ -8,7 +8,7 @@ use notify::{RecursiveMode, Watcher};
 use preci_core::paths::PreciPaths;
 use preci_core::report::RunReport;
 
-use crate::output::{current_mode, render, use_color};
+use crate::output::{OutputMode, current_mode, render, use_color};
 
 #[derive(Args, Debug)]
 pub struct WaitArgs {
@@ -108,10 +108,10 @@ pub fn wait(args: WaitArgs) -> i32 {
             })
         })
         .unwrap_or_default();
-    print!(
-        "{}",
-        render(&report, current_mode(args.agent), &notes, use_color())
-    );
+    let mode = current_mode(args.agent);
+    let text = render(&report, mode, &notes, use_color());
+    let agent = mode == OutputMode::Agent;
+    print!("{}", crate::heavy::under(&repo, &report, agent, text));
     code
 }
 

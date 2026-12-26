@@ -16,6 +16,7 @@ mod fix;
 mod foreign;
 mod given;
 mod gone;
+mod heavy;
 mod hint;
 pub mod host;
 mod hosted_mark;
