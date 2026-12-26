@@ -1255,6 +1255,18 @@ impl Ctx<'_> {
                 }
             }
         }
+        let looked = settings.guard || self.opts.proves();
+        let counts = (tests_now, tests_run_base);
+        let tests_not_compared = looked
+            .then(|| self.not_compared(&ran, saved_base.as_ref(), counts, before.is_clean()))
+            .flatten();
+        // Whoever only wants warnings hears of it in `preci explain`.
+        let tell = self.opts.trigger.is_none() || self.guard_mode == GuardMode::Block;
+        left_alone.extend(
+            tests_not_compared
+                .clone()
+                .filter(|_| tell && !self.opts.proves()),
+        );
         // Flags a person approved for exactly these inputs no longer block. They stay in the
         // report (`approved`) as the audit trail.
         // They hold on a clean copy, too, so the hashes are those of the working copy.
@@ -1391,6 +1403,7 @@ impl Ctx<'_> {
                 lines
             },
             own_notes: own_notes.clone(),
+            tests_not_compared,
             worktree: (!self.opts.proves()).then(|| crate::fix::state::key(&self.home.root)),
             tree: tree.filter(|_| !blind),
             tree_after: tree_after.filter(|_| !blind),
@@ -1436,6 +1449,48 @@ impl Ctx<'_> {
             exit_code,
             host_runs: from_hosts.statements,
         })
+    }
+
+    /// Why nobody can tell whether this branch has fewer tests than its base. `counts`: the tests of
+    /// this run and of the base.
+    fn not_compared(
+        &self,
+        ran: &[Ran],
+        base: Option<&RunReport>,
+        counts: (Option<u32>, Option<u32>),
+        is_clean: bool,
+    ) -> Option<String> {
+        let sha = self.base_sha.as_deref()?;
+        let names = ran_test_checks(ran, &self.selected);
+        let is_base = sha == self.head && is_clean;
+        // A pass from before was not compared either, when there still is nothing to compare with.
+        let cached = base.is_none()
+            && ran.iter().any(|r| {
+                self.selected[&r.name].kind == CheckKind::Test && r.status == CheckStatus::Cached
+            });
+        if (names.is_empty() && !cached) || counts.1.is_some() || is_base {
+            return None;
+        }
+        let clean = self.opts.at.is_some();
+        let again = preci_digest::command::again(clean);
+        let short = &sha[..sha.len().min(7)];
+        let why = match base {
+            None => {
+                let kind = if clean { "clean run" } else { "run" };
+                format!("the base {short} has no {kind} yet. `{again}` on it makes one")
+            }
+            // A tool whose tests nobody can count, here or there. See `uncounted_tests`.
+            Some(_) if counts.0.is_none() => return None,
+            Some(base) => {
+                let counted = |name: &&str| {
+                    let there = base.checks.iter().find(|c| c.name == **name);
+                    there.is_some_and(|c| c.tests_run.is_some())
+                };
+                let name = names.iter().find(|name| !counted(name))?;
+                format!("the run of the base {short} has no count for `{name}`")
+            }
+        };
+        Some(format!("the number of tests was not compared: {why}"))
     }
 
     /// What a failed check may have needed that only the person's shell or working copy has. Names of
@@ -2726,6 +2781,7 @@ mod tests {
             tree_after: None,
             clean: false,
             own_notes: Vec::new(),
+            tests_not_compared: None,
             base_pushed: false,
         }
     }

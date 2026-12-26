@@ -195,7 +195,13 @@ fn explain_run(r: &RunReport) -> String {
             ));
         }
     }
-    if r.guard.is_empty() {
+    if let Some(why) = &r.tests_not_compared {
+        // The first letter of a sentence.
+        text.push_str(&format!("T{}. ", why.strip_prefix('t').unwrap_or(why)));
+    }
+    if r.guard.is_empty() && r.tests_not_compared.is_some() {
+        text.push_str("The guard found nothing else.");
+    } else if r.guard.is_empty() {
         text.push_str("The guard found nothing suspicious.");
     } else {
         let rules: Vec<&str> = r.guard.iter().map(|g| kebab(g.rule)).collect();

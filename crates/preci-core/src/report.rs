@@ -438,6 +438,10 @@ pub struct RunReport {
     /// that are in no commit. Not sent to the org server.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_notes: Vec<String>,
+    /// Why nobody compared the number of tests with the base. `None` when it was compared, when no
+    /// tests ran, and in reports saved before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_not_compared: Option<String>,
     /// Tells apart the worktrees of a repo, by a hash of the folder. `None` when the checks ran on
     /// a clean copy of a commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]

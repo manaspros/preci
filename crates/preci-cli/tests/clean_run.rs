@@ -658,7 +658,6 @@ fn pass_env_reaches_setup_and_the_checks_once_it_is_on_the_default_branch() {
     assert_eq!(passed, 0, "{said}");
     assert!(!said.contains("s3cret"), "{said}");
     assert!(said.contains("`pass_env: [MY_TOKEN]`"), "{said}");
-    assert!(said.contains("run `preci run`"), "not cut: {said}");
     // What a secret needs is a name, never a value in a file. And nobody knows what GitHub has.
     assert!(
         !said.contains("`env:`") && !said.contains("GitHub"),
@@ -854,4 +853,184 @@ fn a_program_named_by_a_path_is_found_from_a_subfolder() {
             assert!(!said.contains("could not start"), "{from}: {said}");
         }
     }
+}
+
+/// Nobody can say that no test is gone when there is nothing to compare with.
+#[test]
+fn a_test_count_without_a_base_is_not_called_fine() {
+    let fx = counted();
+    says(&mut preci(&fx, &["run"]), 0);
+    on_a_branch(&fx, "3");
+    let not = "the number of tests was not compared: the base ";
+    for args in [
+        &["run", "--clean", "--fresh"][..],
+        &["run", "--clean", "--fresh", "--agent"],
+    ] {
+        let said = says(&mut preci(&fx, args), 0);
+        assert!(said.contains(not), "{said}");
+        assert!(
+            said.contains("`preci run --clean` on it makes one"),
+            "{said}"
+        );
+    }
+    let run = report(&fx, &["--clean", "--fresh"]);
+    let said = says(
+        &mut preci(&fx, &["explain", run["id"].as_str().unwrap()]),
+        0,
+    );
+    assert!(said.contains("number of tests was not compared"), "{said}");
+    assert!(!said.contains("nothing suspicious"), "{said}");
+
+    // Nor is a pass from before that nobody compared.
+    let run = report(&fx, &["--clean"]);
+    assert_eq!(run["checks"][0]["status"], "cached", "{run}");
+    let said = says(
+        &mut preci(&fx, &["explain", run["id"].as_str().unwrap()]),
+        0,
+    );
+    assert!(!said.contains("nothing suspicious"), "{said}");
+
+    // Now there is one, and two tests are gone.
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    let on_the_base = says(&mut preci(&fx, &["run", "--clean"]), 0);
+    assert!(!on_the_base.contains(not), "{on_the_base}");
+    git(fx.dir.path(), &["checkout", "-q", "feature"]);
+    let said = says(&mut preci(&fx, &["run", "--clean", "--fresh"]), 2);
+    assert!(!said.contains(not), "{said}");
+}
+
+/// Whoever asked for a strict guard hears that it could not look. The push goes ahead.
+#[test]
+fn a_push_says_that_tests_were_not_compared_only_with_a_strict_guard() {
+    let check = "{ run: [node, t.js], kind: test, report: { format: junit, path: out/junit.xml } }";
+    for guard in ["block", "warn"] {
+        let (fx, _remote) = pushed(&format!(
+            "guard: {guard}\nclean: true\nchecks:\n  test: {check}\n"
+        ));
+        fx.write(".gitignore", "out/\n");
+        fx.write("t.js", COUNTED);
+        fx.write("tests.txt", "5");
+        commit(&fx);
+        let (code, said) = git_push(&fx);
+        assert_eq!(code, Some(0), "{said}");
+        let told = said.matches("the number of tests was not compared").count();
+        assert_eq!(told, usize::from(guard == "block"), "{guard}: {said}");
+    }
+}
+
+/// `setup` doesn't empty the folder, as `pip install` doesn't.
+#[test]
+fn what_a_failed_check_left_in_the_packages_is_gone_in_the_next_run() {
+    let script = r#"
+        const fs = require("fs");
+        const had = fs.existsSync("node_modules/x");
+        fs.writeFileSync("node_modules/x", "x");
+        process.exit(had ? 0 : 1);
+    "#;
+    let fx = repo("setup: [[node, mk.js]]\nchecks:\n  test: { run: [node, t.js] }\n");
+    fx.write(
+        "mk.js",
+        "require('fs').mkdirSync('node_modules/there', { recursive: true });",
+    );
+    fx.write("t.js", script);
+    commit(&fx);
+    for args in [
+        &["run", "--clean"][..],
+        &["run", "--clean"],
+        &["verify", "--no-submit"],
+        &["verify", "--no-submit"],
+    ] {
+        says(&mut preci(&fx, args), 1);
+    }
+}
+
+/// `setup` goes to a folder first, and names the file from there.
+#[test]
+fn a_file_that_setup_names_from_another_folder_counts() {
+    let run = needs("node_modules/there");
+    let fx = repo(&format!(
+        "setup: [[bash, -c, \"cd tools && node s.js\"]]\nchecks:\n  test: {{ run: {run}, paths: [t.js] }}\n"
+    ));
+    let make = |last: &str| {
+        let text = format!(
+            "const fs = require('fs'); const dir = '../node_modules/there'; fs.rmSync(dir, {{ recursive: true, force: true }}); {last}"
+        );
+        fx.write("tools/s.js", &text);
+    };
+    make("fs.mkdirSync(dir, { recursive: true });");
+    fx.write("t.js", "1");
+    commit(&fx);
+    git(fx.dir.path(), &["checkout", "-q", "-b", "feature"]);
+    fx.write("t.js", "2");
+    commit(&fx);
+    says(&mut preci(&fx, &["run", "--clean"]), 0);
+    make("");
+    commit(&fx);
+    says(&mut preci(&fx, &["run", "--clean"]), 1);
+}
+
+/// The first `.preci.yml` of a repo is on a branch, and a push takes its checks from there.
+#[test]
+fn a_push_of_the_first_config_passes_no_variable() {
+    let (fx, _remote) = pushed("checks: {}\n");
+    let dir = fx.dir.path();
+    git(dir, &["checkout", "-q", "--orphan", "empty"]);
+    git(dir, &["rm", "-rfq", "."]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", "nothing yet"]);
+    git(dir, &["push", "-q", "-f", "origin", "HEAD:main"]);
+    git(dir, &["fetch", "-q", "origin"]);
+    git(dir, &["checkout", "-q", "-b", "first"]);
+    let run = tool("--print-env, MY_TOKEN, --exit, \"0\"");
+    fx.write(
+        ".preci.yml",
+        &format!(
+            "version: 1\nclean: true\npass_env: [MY_TOKEN]\nchecks:\n  test: {{ run: {run} }}\n"
+        ),
+    );
+    commit(&fx);
+    let mut cmd = preci(&fx, &["run", "--for-push", "--approved"]);
+    says(cmd.env("MY_TOKEN", "s3cret"), 0);
+    let log = log(&fx);
+    assert!(
+        log.contains("MY_TOKEN=") && !log.contains("s3cret"),
+        "{log}"
+    );
+}
+
+#[test]
+fn an_agent_reads_the_whole_way_out_for_a_long_name() {
+    let name = "GH_PACKAGES_TOKEN_OF_THE_BUILD_TEAM";
+    let run = tool(&format!("--print-env, {name}, --exit, \"1\""));
+    let fx = repo(&format!(
+        "checks:\n  test-of-the-web-app: {{ run: {run} }}\n"
+    ));
+    let mut cmd = preci(&fx, &["run", "--clean", "--agent"]);
+    let said = says(cmd.env(name, "s3cret"), 1);
+    let way = format!("put `pass_env: [{name}]` on the default branch");
+    assert!(said.contains(&way), "{said}");
+}
+
+/// On Windows the main thread has 1 MB of stack, and preci once came 45 KB close to it. This copy of the
+/// debug build has 768 KB. It needed less than 512 KB when this test was written.
+#[cfg(windows)]
+#[test]
+fn a_failing_clean_run_stays_far_from_the_end_of_the_stack() {
+    let mut exe = std::fs::read(preci_testkit::preci_exe()).unwrap();
+    let number = |at: usize| u32::from_le_bytes(exe[at..at + 4].try_into().unwrap());
+    // `SizeOfStackReserve` in the header of a 64-bit program.
+    let at = number(0x3c) as usize + 24 + 72;
+    assert_eq!(number(at), 1024 * 1024);
+    exe[at..at + 4].copy_from_slice(&(768u32 * 1024).to_le_bytes());
+    let place = tempfile::tempdir().unwrap();
+    let small = place.path().join("preci.exe");
+    std::fs::write(&small, exe).unwrap();
+
+    let fx =
+        repo("setup: [[git, --version]]\nchecks:\n  test: { run: [node, t.js], kind: test }\n");
+    fx.write("t.js", "console.log('x failed'); process.exit(1);");
+    commit(&fx);
+    let mut cmd = sandboxed(&small);
+    cmd.current_dir(fx.dir.path()).args(["run", "--clean"]);
+    let said = says(&mut cmd, 1);
+    assert!(said.contains("1 of 1 check failed"), "{said}");
 }

@@ -472,7 +472,7 @@ pub(crate) struct MadeWith {
     setup: Vec<Vec<String>>,
     /// `setup_inputs` of the policy.
     globs: GlobSet,
-    /// The words of the commands, as paths from the root of the repo.
+    /// The words of the commands, as paths.
     words: BTreeSet<String>,
 }
 
@@ -504,13 +504,21 @@ impl MadeWith {
         !self.setup.is_empty()
             && (is_manifest(path)
                 || name.ends_with(".patch")
-                || self.words.contains(path)
+                || self.names(path)
                 || self.globs.is_match(path)
                 || (runs("make")
                     && (name.to_lowercase().ends_with("makefile") || name.ends_with(".mk")))
                 || (runs("just") && name.to_lowercase().ends_with("justfile"))
                 || (runs("task") && name.to_lowercase().starts_with("taskfile."))
                 || (runs("rake") && name == "Rakefile"))
+    }
+
+    /// Whether a command names `path`, from the root or from another folder that it goes to first.
+    fn names(&self, path: &str) -> bool {
+        let below = path.match_indices('/').map(|(at, _)| &path[at + 1..]);
+        std::iter::once(path)
+            .chain(below)
+            .any(|end| self.words.contains(end))
     }
 
     /// The same for every commit that `setup` does the same for.
@@ -529,7 +537,11 @@ impl MadeWith {
 /// A word of a command, as git writes paths.
 fn plain_path(word: &str) -> String {
     let word = word.replace('\\', "/");
-    word.trim_start_matches("./").to_string()
+    let mut rest = word.as_str();
+    while let Some(more) = rest.strip_prefix("./").or_else(|| rest.strip_prefix("../")) {
+        rest = more;
+    }
+    rest.to_string()
 }
 
 fn bad_glob(glob: &str) -> String {
@@ -709,10 +721,21 @@ impl<'a> Worktree<'a> {
         Ok(())
     }
 
+    /// The checks start now. Until [`Worktree::keep`], the next run finds a copy without packages, and
+    /// `setup` has to make them again: a check that failed can have left something in them that lets it
+    /// pass the next time. Caches stay.
+    pub fn checks_start(&self) {
+        self.write(&Ready::default());
+    }
+
+    fn write(&self, ready: &Ready) {
+        let ready = serde_json::to_string(ready).unwrap_or_default();
+        let _ = std::fs::write(ready_file(&self.home, &self.key), ready);
+    }
+
     /// Keep this worktree for later runs, and drop the oldest ones.
     pub fn keep(&self) {
-        let ready = serde_json::to_string(&self.ready).unwrap_or_default();
-        let _ = std::fs::write(ready_file(&self.home, &self.key), ready);
+        self.write(&self.ready);
         let mut others: Vec<(std::time::SystemTime, String)> = keys(&self.home)
             .into_iter()
             .filter(|k| *k != self.key)

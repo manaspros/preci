@@ -106,6 +106,8 @@ The default `queue_timeout` is 10 minutes. Evals and `where: remote` checks neve
 - A check gets a short list of environment variables, such as `PATH`, `HOME` and where toolchains
   are, plus `CI=true` and its own `env`. `pass_env` has no effect here. Proxy settings and `SSH_AUTH_SOCK` are not passed on. git inside a check
   reads no user or system config.
+- Nothing in the `PATH` leads into the repo that you start the host in. If your home folder is itself a git repo, start
+  the host in another folder, or it doesn't find the tools below it, such as those in `~/.cargo/bin`.
 - Git LFS files stay pointers.
 - Every job starts in a new worktree, which is deleted after it. What a check writes elsewhere, for
   example to the caches of a package manager in `HOME`, stays there for later jobs.

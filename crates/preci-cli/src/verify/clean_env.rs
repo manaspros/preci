@@ -82,6 +82,8 @@ pub(crate) struct CleanEnv {
     pub left_out: LeftOut,
     /// Names of the variables here that the checks don't get.
     pub withheld: BTreeSet<String>,
+    /// Names in `pass_env` that don't count for this run yet.
+    pub waiting: BTreeSet<String>,
 }
 
 impl CleanEnv {
@@ -99,10 +101,28 @@ impl CleanEnv {
         let usual = home.as_ref().map(|h| h.join(".npmrc"));
         let is_own = |file: &Path| Some(file) != usual.as_deref();
         let mut clean = from(whole, pass, &has_login, &is_own);
-        for env in [&mut clean.checks, &mut clean.setup, &mut clean.whole] {
-            own.take_out(env, &mut clean.left_out);
-        }
+        clean.leave_out(own);
         clean
+    }
+
+    fn leave_out(&mut self, own: &OwnFolders) {
+        for env in [&mut self.checks, &mut self.setup] {
+            let switches = |env: &Env| -> Vec<&str> {
+                let has = |switch: &&str| {
+                    env.keys()
+                        .any(|name| name.to_string_lossy().eq_ignore_ascii_case(switch))
+                };
+                SWITCHES.into_iter().filter(has).collect()
+            };
+            let before = switches(env);
+            own.take_out(env, &mut self.left_out);
+            let after = switches(env);
+            // Without the variable the tool reads the file in the home folder.
+            for name in before.into_iter().filter(|name| !after.contains(name)) {
+                env.insert(name.into(), NOTHING.into());
+            }
+        }
+        own.take_out(&mut self.whole, &mut self.left_out);
     }
 
     /// The names that `texts` mention, of variables that the checks didn't get. Never a value.
@@ -186,6 +206,7 @@ fn from(
         whole,
         left_out: LeftOut::default(),
         withheld,
+        waiting: BTreeSet::new(),
     }
 }
 
@@ -404,6 +425,40 @@ mod tests {
             let set = env.get(std::ffi::OsStr::new("NPM_CONFIG_USERCONFIG"));
             assert_eq!(set, Some(&NOTHING.into()));
         }
+    }
+
+    #[test]
+    fn a_config_file_in_the_working_copy_is_replaced_by_none() {
+        let copy = tempfile::tempdir().unwrap();
+        let own = OwnFolders::new([copy.path().to_path_buf()].into_iter());
+        let file = copy.path().join(".npmrc").into_os_string();
+        let all = Env::from([("npm_config_userconfig".into(), file)]);
+        let pass = ["npm_config_userconfig".to_string()];
+        let mut clean = from(all, &pass, &|_| false, &|_| true);
+        clean.leave_out(&own);
+        for env in [&clean.checks, &clean.setup] {
+            assert!(!has(env, "npm_config_userconfig"));
+            let set = env.get(std::ffi::OsStr::new("NPM_CONFIG_USERCONFIG"));
+            assert_eq!(set, Some(&NOTHING.into()));
+        }
+    }
+
+    #[test]
+    fn a_name_that_waits_is_not_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(&log, "NPM_TOKEN is not set").unwrap();
+        let mut clean = from(env(&["NPM_TOKEN"]), &[], &|_| false, &|_| true);
+        let said =
+            |clean: &CleanEnv| super::super::missed(clean, "test", "x", &log, &|_| false).unwrap();
+        assert!(said(&clean).contains("put `pass_env: [NPM_TOKEN]` on the default branch"));
+        clean.waiting.insert("NPM_TOKEN".into());
+        let said = said(&clean);
+        assert!(
+            said.contains("NPM_TOKEN on the default branch, but not in this run"),
+            "{said}"
+        );
+        assert!(!said.contains("put"), "{said}");
     }
 
     #[test]

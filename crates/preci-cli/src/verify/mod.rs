@@ -11,7 +11,7 @@ use preci_attest::statement::{
     CONFIG_FORMAT, CheckOutcome, Outcome, Platform, RunPredicate, RunResult,
 };
 use preci_client::Client;
-use preci_core::config::{CheckDef, CheckKind, Where};
+use preci_core::config::{CheckDef, CheckKind, Config, Where};
 use preci_core::git::Repo;
 use preci_core::paths::PreciPaths;
 use preci_core::policy::Stage;
@@ -127,7 +127,7 @@ pub(crate) async fn run_verified_as(
     if !not_run.is_empty() {
         opts.only = can.into_iter().map(|(name, _)| name.clone()).collect();
     }
-    let env = Envs::here(repo, &passed_names(repo, &resolved.config, opts.approved))?;
+    let env = Envs::here(repo, &resolved.config)?;
     let run = CleanRun {
         checks: resolved.config.checks.clone(),
         toolchain: detect_toolchain(&repo.root, &env.checks)?,
@@ -252,8 +252,10 @@ struct Envs {
 }
 
 impl Envs {
-    fn here(repo: &Repo, pass: &[String]) -> Result<Envs> {
-        let env = CleanEnv::of_this_process(&OwnFolders::of_all(&[Some(repo)])?, pass);
+    fn here(repo: &Repo, config: &Config) -> Result<Envs> {
+        let (pass, waiting) = passed_names(repo, config);
+        let mut env = CleanEnv::of_this_process(&OwnFolders::of_all(&[Some(repo)])?, &pass);
+        env.waiting = waiting;
         Ok(Envs {
             checks: env.checks.clone(),
             setup: env.setup.clone(),
@@ -318,7 +320,7 @@ pub(crate) async fn run_clean(
         )
     });
     let setup = config.setup.clone();
-    let env = Envs::here(repo, &passed_names(repo, config, opts.approved))?;
+    let env = Envs::here(repo, config)?;
 
     let toolchain = detect_toolchain(&repo.root, &env.checks)?;
     let key = worktree::key(repo, &commit, &toolchain, &setup)?;
@@ -344,7 +346,7 @@ pub(crate) async fn run_clean(
         }
         return Ok(outcome);
     }
-    tree.keep();
+    tree.checks_start();
 
     let copy = repo.linked_worktree(tree.dir.clone());
     let mut notes = Vec::new();
@@ -370,7 +372,16 @@ pub(crate) async fn run_clean(
         not_committed,
         asides,
     });
-    Box::pin(pipeline::run_resolved(repo, resolved, opts)).await
+    let outcome = Box::pin(pipeline::run_resolved(repo, resolved, opts)).await?;
+    if nothing_failed(&outcome.report) {
+        tree.keep();
+    }
+    Ok(outcome)
+}
+
+fn nothing_failed(report: &RunReport) -> bool {
+    let bad = |c: &CheckResult| matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut);
+    !report.checks.iter().any(bad)
 }
 
 /// Names the settings and packages of this computer that the checks in `dir` can still find.
@@ -407,28 +418,30 @@ pub(crate) fn missed(
     let log = String::from_utf8_lossy(&log[log.len().saturating_sub(MOST)..]);
     let mut names: Vec<String> = env.missed([command, &*log]).into_iter().collect();
     names.retain(|name| !set(name));
-    (!names.is_empty()).then(|| {
-        format!(
-            "`{check}`: these variables of your shell were not passed: {}. If it needs one, add `pass_env: [{}]` to .preci.yml on the default branch. To run with your whole shell, run `preci run`",
-            name_some(&names),
-            names[0]
-        )
-    })
+    let first = names.first()?;
+    // A reader may cut the line, so what to do is short and comes last.
+    let what = match names.iter().find(|name| !env.waiting.contains(*name)) {
+        Some(name) => format!("If it needs one, put `pass_env: [{name}]` on the default branch"),
+        None => format!("`pass_env` has {first} on the default branch, but not in this run"),
+    };
+    Some(format!(
+        "`{check}`: these variables of your shell were not passed: {}. {what}",
+        name_some(&names)
+    ))
 }
 
-/// The names in `pass_env` that count: those on the default branch, so that no branch can ask for a
-/// secret of whoever runs it. `config` is what this run was admitted with, `approved` whether that is
-/// from the default branch already.
-fn passed_names(repo: &Repo, config: &preci_core::config::Config, approved: bool) -> Vec<String> {
-    let mut names = config.pass_env.clone();
-    if !approved && !names.is_empty() {
-        let branch = repo.default_branch().ok().flatten();
-        let text = branch.and_then(|branch| repo.show(&branch, ".preci.yml").ok().flatten());
-        let there = text.and_then(|text| preci_core::config::parse_config(&text).ok());
-        let there = there.map_or_else(Vec::new, |config| config.pass_env);
-        names.retain(|name| there.contains(name));
-    }
-    names
+/// The names in `pass_env` that count, and those that wait. Only names on the default branch count, so
+/// that no branch can ask for a secret of whoever runs it. `config` is what this run was admitted
+/// with: a name that isn't in there waits for a person, or for this branch to be up to date.
+fn passed_names(repo: &Repo, config: &Config) -> (Vec<String>, BTreeSet<String>) {
+    let branch = repo.default_branch().ok().flatten();
+    let text = branch.and_then(|branch| repo.show(&branch, ".preci.yml").ok().flatten());
+    let there = text.and_then(|text| preci_core::config::parse_config(&text).ok());
+    let there = there.map_or_else(Vec::new, |config| config.pass_env);
+    let (count, wait) = there
+        .into_iter()
+        .partition::<Vec<_>, _>(|name| config.pass_env.contains(name));
+    (count, wait.into_iter().collect())
 }
 
 async fn run_on_copy(
@@ -538,7 +551,7 @@ async fn run_on_copy(
         predicate.tree = worktree::tree_of(repo.command(), commit)?;
         (outcome, Some(RunResult::Failed))
     } else {
-        tree.keep();
+        tree.checks_start();
         opts.at = Some(VerifiedAt {
             root: tree.dir.clone(),
             commit: commit.to_string(),
@@ -556,6 +569,9 @@ async fn run_on_copy(
             asides: Vec::new(),
         });
         let outcome = Box::pin(pipeline::run_resolved(repo, resolved, opts)).await?;
+        if nothing_failed(&outcome.report) {
+            tree.keep();
+        }
         predicate.tree = worktree::tree_of(worktree::git(&tree.dir), commit)?;
         let result = result_of(&outcome.report, &checks, &may_skip);
         (outcome, result)
@@ -964,6 +980,7 @@ fn setup_failed(
         // Nothing ran.
         checks_notes: resolved.remarks().lines(&[]),
         own_notes: own_notes.clone(),
+        tests_not_compared: None,
         worktree: None,
         // Signoff looks for the newest run of the files, and must not find an older pass.
         tree: repo.tree_of(commit).ok().flatten(),

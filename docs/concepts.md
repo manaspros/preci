@@ -574,7 +574,8 @@ copy of your last commit and needs no server. The result looks like the one of `
 - **Files:** those of the commit and nothing else. Your uncommitted changes are left out, and preci names them. The
   checks themselves still come from the `.preci.yml` in front of you.
 - **Packages:** what `setup` in `.preci.yml` installs, such as `setup: [npm ci]`. preci keeps the copy, so `setup` runs
-  again only after a new commit. Packages that a check installed are gone in the next run.
+  again only after a new commit, or after a run in which a check failed: that check may have changed the packages. A package
+  folder that only a check made is gone in the next run.
 - **Variables:** a fixed list, such as `PATH`, `HOME`, proxies and where caches are. `CI` is `true`. What a check has under `env:`
   counts as always. When a check fails and mentions a variable of your shell that it didn't get, preci names it, without its value.
 - **Your working copy stays out:** folders in it, such as `node_modules/.bin` or an active `.venv`, are taken out of the `PATH`,
@@ -593,12 +594,17 @@ If `setup` or a check needs a variable of your shell, such as the token for a pr
 pass_env: [NPM_TOKEN]
 ```
 
-A name counts once it is on the default branch, and a person approves each new one like a command.
+A name counts once it is on the default branch, and a person approves each new one like a command. That also goes for the
+first `.preci.yml` of a repo: until it is on the default branch, no name counts.
 
 A pass counts for the next commit while the files of the check and what `setup` works with stay the same: its commands, the
 manifests and lock files, files that the commands name, and the versions of the tools. When `setup` reads another file, name it in
 `setup_inputs` of the [org policy](reference/policy-files.md), or run `preci run --clean --fresh`. New packages also run a check whose
-`paths` didn't change. Test counts and older failures are compared with other clean runs only.
+`paths` didn't change.
+
+Test counts and older failures are compared with other clean runs only. Without one of the base, the
+[test guard](#test-guard) can't see that tests are gone. `preci run --clean` and `preci explain` then say so, and a push does
+with `guard: block`. The push goes ahead. `preci run --clean` on the base makes the count.
 
 Build caches that mark themselves as one stay for the next clean run, such as Cargo's `target`. `preci run --clean --fresh` starts
 from nothing, and `preci clean` removes the copies.
@@ -607,6 +613,7 @@ To check every push and pull request this way, write `clean: true` into `.preci.
 
 **It is not another computer.** The operating system, the tools and the packages installed for all of it are yours.
 A program that is installed as a link into your working copy, as `npm link` does, still runs from there.
+If the repo is your home folder itself, a clean run doesn't find the tools below it, such as those in `~/.cargo/bin`.
 A failure that only Linux or macOS has is still found there, so those jobs stay on GitHub. Evals keep all your
 variables, because the key for the model is one of them.
 

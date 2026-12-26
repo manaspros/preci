@@ -46,7 +46,7 @@ impl OwnFolders {
         Ok(OwnFolders::new(folders.into_iter()))
     }
 
-    fn new(folders: impl Iterator<Item = PathBuf>) -> OwnFolders {
+    pub(super) fn new(folders: impl Iterator<Item = PathBuf>) -> OwnFolders {
         let mut all: Vec<PathBuf> = folders
             .flat_map(|dir| [folded(&without_dots(&dir)), folded(&resolved(&dir))])
             .collect();
