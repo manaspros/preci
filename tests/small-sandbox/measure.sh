@@ -54,7 +54,7 @@ one() {
   echo "::group::$name"
   # No network: an agent's sandbox mostly has none, and nothing of the checks needs it.
   docker run --rm --network none --cpus 2 "${memory[@]}" "${env[@]}" \
-    -v "$run:/repo"-v "$work/cache:/cache" -v "$out/$name:/out" \
+    -v "$run:/repo" -v "$work/cache:/cache" -v "$out/$name:/out" \
     -v "$preci:/usr/local/bin/preci:ro" -v "$here:/measure:ro" -w /repo \
     "$image" bash -c "$after; exec bash /measure/inside.sh $repo $mode" || echo "container ended with $?" | tee "$out/$name/container"
   sudo chmod -R a+rwX "$out/$name"
