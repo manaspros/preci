@@ -66,7 +66,15 @@ No. A check that passed is reused until something it watches changes, and a chec
 
 It is harder than without preci. A push is checked with the checks of the default branch, so editing `.preci.yml` in the same
 push doesn't help. The [test guard](concepts.md#test-guard) names tests that were deleted, skipped or weakened. An agent
-can't approve that itself. But it works with your permissions: this stops mistakes and shortcuts, not an attacker.
+can't approve that itself. New commands of a check wait for you too, unless you
+[let your agents approve them](agents/saying-yes.md#let-your-agents-approve-check-commands). But it works with your
+permissions: this stops mistakes and shortcuts, not an attacker.
+
+### My agent is stuck until I type a code. Can it say yes itself?
+
+For check commands, yes, after you run `preci approve agents on` once in a terminal. It gives a reason, you are told,
+and one command takes it back. Guard findings and new addresses stay with you. Read
+[what you give up](agents/saying-yes.md#let-your-agents-approve-check-commands) first.
 
 ### Several agents work at the same time. Is that a problem?
 

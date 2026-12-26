@@ -34,6 +34,12 @@ New commands of shared checks, of an org or from a pull, and a guard finding tha
 
 If the user is asked in your session about something they didn't expect, tell them what it is for. If those tools are missing, or preci says that it can't ask here, give the user the one line that it names.
 
+## Only where the user let you approve
+
+A user can let agents approve check commands (`preci approve agents on`, theirs to run, never yours). Then the refusal says so, and you call `preci_approve_commands`, or run `preci approve policy`. It shows the commands and a code. Read the commands. If they are what the work needs, call it again with that code and a one-line reason (`preci approve policy --code <code> --reason "<why>"`). Then tell the user the summary it returns, in your answer. Don't approve a command that you don't understand or that does more than run checks: tell the user instead.
+
+Guard findings and everything it lists as left to a person stay with the user.
+
 ## Getting more detail
 
 - The last line of the digest says how to get more. Use the `preci_search` MCP tool to search the full logs of the run, or use the terminal: `preci search <text>` finds lines in the logs, and `preci log <run> <check> --lines 1-50` shows part of one check's log.

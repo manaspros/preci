@@ -71,21 +71,43 @@ impl std::fmt::Display for Via {
 }
 
 /// One approval that counts here.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone)]
 pub struct Given {
     pub at: String,
     pub what: String,
     pub how: String,
     /// Not at a terminal, so an agent had a hand in it.
     in_harness: bool,
+    /// Set when an agent approved it and no person was asked.
+    pub agent: Option<crate::agent_yes::Yes>,
 }
 
 impl std::fmt::Display for Given {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 2026-12-25T10:36:16Z
-        let at = self.at.get(..16).unwrap_or(&self.at).replace('T', " ");
-        write!(f, "{} approved {}, {at} UTC", self.what, self.how)
+        let at = minute(&self.at);
+        write!(f, "{} approved {}, {at} UTC", self.what, self.how)?;
+        let back = self
+            .agent
+            .as_ref()
+            .and_then(|yes| yes.taken_back.as_deref());
+        match back {
+            Some(back) => write!(f, ", taken back {} UTC", minute(back)),
+            None => Ok(()),
+        }
     }
+}
+
+/// 2026-12-25T10:36:16Z to the minute, for a person.
+fn minute(at: &str) -> String {
+    at.get(..16).unwrap_or(at).replace('T', " ")
+}
+
+/// Whether a person probably reads what this run says: no agent started it, and it writes to a
+/// terminal. The hook of a test stands in for that in a debug build.
+fn a_person_reads() -> bool {
+    let stands_in = cfg!(debug_assertions) && std::env::var_os("PRECI_TEST_APPROVE_CODE").is_some();
+    preci_core::agent::variable_now().is_none()
+        && (stands_in || std::io::IsTerminal::is_terminal(&std::io::stderr()))
 }
 
 /// The approvals that count in `repo`, the newest first. Those from before preci wrote down how they
@@ -98,6 +120,29 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
             what: count_of(commands, "command"),
             in_harness: via.harness.is_some(),
             how: via.to_string(),
+            agent: None,
+        });
+    }
+    // One entry for each approval, with the sets of all places together.
+    let mut by_agent: Vec<crate::agent_yes::Yes> = Vec::new();
+    for yes in crate::agent_yes::to_tell(repo) {
+        match by_agent.iter_mut().find(|y| y.id == yes.id) {
+            Some(known) => known.commands.extend(yes.commands),
+            None => by_agent.push(yes),
+        }
+    }
+    for yes in by_agent {
+        found.push(Given {
+            at: yes.at.clone(),
+            what: count_of(yes.commands.len(), "command"),
+            // Also an agent hears of what another one did.
+            in_harness: true,
+            how: format!(
+                "by an agent, not by a person, with the reason \"{}\" ({})",
+                harmless(&yes.reason),
+                yes.id
+            ),
+            agent: Some(yes),
         });
     }
     for (at, address, via) in crate::contacts::given(repo) {
@@ -106,6 +151,7 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
             what: format!("the address {}", harmless(&address)),
             in_harness: via.harness.is_some(),
             how: via.to_string(),
+            agent: None,
         });
     }
     if let Some((at, commit, via)) = shared.and_then(crate::shared::accepted) {
@@ -118,6 +164,7 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
             ),
             in_harness: via.harness.is_some(),
             how: via.to_string(),
+            agent: None,
         });
     }
     for approval in crate::approvals::all(&PreciPaths::for_repo(repo)) {
@@ -131,10 +178,11 @@ pub fn all(repo: &Repo, shared: Option<&RepoName>) -> Vec<Given> {
                 ),
                 in_harness: via.harness.is_some(),
                 how: via.to_string(),
+                agent: None,
             });
         }
     }
-    found.sort_by(|a, b| b.cmp(a));
+    found.sort_by(|a, b| (&b.at, &b.what, &b.how).cmp(&(&a.at, &a.what, &a.how)));
     found
 }
 
@@ -155,16 +203,52 @@ pub fn news(repo: &Repo, shared: Option<&RepoName>, agent: bool) -> Vec<String> 
     let told: BTreeSet<&str> = told.lines().collect();
     let mut now = all(repo, shared);
     now.retain(|given| given.in_harness || !agent);
-    let now: Vec<String> = now.iter().map(Given::to_string).collect();
-    let new: Vec<&String> = now.iter().filter(|g| !told.contains(g.as_str())).collect();
+    let lines: Vec<String> = now.iter().map(Given::to_string).collect();
+    let new: Vec<(&Given, &String)> = now
+        .iter()
+        .zip(&lines)
+        .filter(|(_, line)| !told.contains(line.as_str()))
+        .collect();
     if new.is_empty() {
         return Vec::new();
     }
+    // What an agent approved counts as told to the person only where one probably reads it. Until
+    // then, each run says it again.
+    let reads = !agent && a_person_reads();
+    let keep: Vec<&str> = now
+        .iter()
+        .zip(&lines)
+        .filter(|(given, _)| agent || reads || given.agent.is_none())
+        .map(|(_, line)| line.as_str())
+        .collect();
     // When this can't be written, the next run says it again.
-    let _ = preci_core::atomic::write(&file, now.join("\n") + "\n");
+    let _ = preci_core::atomic::write(&file, keep.join("\n") + "\n");
+    if reads {
+        let back = new.iter().filter_map(|(given, _)| given.agent.as_ref());
+        let back: Vec<String> = back
+            .filter(|yes| yes.taken_back.is_some())
+            .map(|yes| yes.id.clone())
+            .collect();
+        if !back.is_empty() {
+            crate::agent_yes::heard_back(repo, &back);
+        }
+    }
     new.iter()
-        .map(|given| {
-            format!("new since the last run: {given}. If that wasn't you, run `preci status`")
+        .map(|(given, line)| {
+            match &given.agent {
+                Some(yes) if yes.taken_back.is_some() => format!(
+                    "new since the last run: an agent, not a person, had approved {}, and that was taken back ({}). Tell the user.",
+                    given.what, yes.id
+                ),
+                // A digest shortens a long line in the middle, so the reason stands there.
+                Some(yes) => format!(
+                    "new since the last run: an agent, not a person, approved {}. Tell the user. Why: \"{}\". To take it back: `preci approve undo {}`",
+                    given.what,
+                    harmless(&yes.reason),
+                    yes.id
+                ),
+                None => format!("new since the last run: {line}. If that wasn't you, run `preci status`"),
+            }
         })
         .collect()
 }
