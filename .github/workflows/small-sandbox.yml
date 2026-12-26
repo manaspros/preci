@@ -1,0 +1,72 @@
+# By hand: what real checks do in a container with 1, 2 and 4 GB, without and with preci, and what
+# preci says in odd sandboxes. The numbers are in docs/guides/memory.md.
+name: small-sandbox
+
+on:
+  workflow_dispatch:
+  # For the measuring only.
+  push:
+    branches: [feat/small-sandbox]
+
+concurrency:
+  group: small-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add x86_64-unknown-linux-musl && cargo build --release --locked -p preci-cli --target x86_64-unknown-linux-musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preci
+          path: target/x86_64-unknown-linux-musl/release/preci
+
+  cases:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: preci
+          path: ${{ runner.temp }}/preci
+      - run: chmod +x "$RUNNER_TEMP/preci/preci" && PRECI="$RUNNER_TEMP/preci/preci" bash tests/small-sandbox/cases.sh
+
+  measure:
+    name: ${{ matrix.repo }} ${{ matrix.gb }} GB, round ${{ matrix.round }}
+    needs: [build, cases]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        repo: [vue, bat]
+        gb: [1, 2, 4]
+        round: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: preci
+          path: ${{ runner.temp }}/preci
+      - run: chmod +x "$RUNNER_TEMP/preci/preci" && PRECI="$RUNNER_TEMP/preci/preci" bash tests/small-sandbox/measure.sh ${{ matrix.repo }} ${{ matrix.gb }} ${{ matrix.round }} "$RUNNER_TEMP/out"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: out-${{ matrix.repo }}-${{ matrix.gb }}-${{ matrix.round }}
+          path: ${{ runner.temp }}/out

@@ -1,0 +1,5 @@
+version: 1
+checks:
+  clippy: { run: [cargo, clippy, --locked, --all-targets] }
+  build: { run: [cargo, build, --locked] }
+  test: { run: [cargo, test, --locked] }
