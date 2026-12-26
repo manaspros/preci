@@ -11,7 +11,7 @@
 //! With the file `like-2.30` it is as old as preci takes it: `rev-parse` prints an option that it
 //! doesn't know, and goes on. `--path-format` came with git 2.31.
 
-use std::io::Write;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -70,11 +70,17 @@ fn main() -> ExitCode {
     ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
 }
 
-/// Which call this is, which is written down. Two at once get different numbers.
+/// Which call this is, which is written down. Two at once get different numbers. A call's file
+/// appears with all of its content: git in the background may note a call while a test reads them.
 fn number(beside: &Path, call: &str) -> usize {
-    let take = |n: &usize| {
-        let file = std::fs::File::create_new(beside.join(format!("call-{n}")));
-        file.is_ok_and(|mut file| file.write_all(call.as_bytes()).is_ok())
-    };
-    (1..).find(take).expect("a number")
+    let whole = beside.join(format!("noting-{}", std::process::id()));
+    std::fs::write(&whole, call).expect("write the call");
+    let mut n = 1;
+    // A link is not made over a file that is there.
+    while let Err(e) = std::fs::hard_link(&whole, beside.join(format!("call-{n}"))) {
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists, "note the call: {e}");
+        n += 1;
+    }
+    let _ = std::fs::remove_file(&whole);
+    n
 }
