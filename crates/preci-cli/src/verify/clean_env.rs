@@ -87,6 +87,8 @@ pub(crate) struct CleanEnv {
     pub withheld: BTreeSet<String>,
     /// Names in `pass_env` that don't count for this run yet.
     pub waiting: BTreeSet<String>,
+    /// There is no default branch, so no name in `pass_env` counts.
+    pub no_default: bool,
 }
 
 impl CleanEnv {
@@ -214,6 +216,7 @@ fn from(
         left_out: LeftOut::default(),
         withheld,
         waiting: BTreeSet::new(),
+        no_default: false,
     }
 }
 

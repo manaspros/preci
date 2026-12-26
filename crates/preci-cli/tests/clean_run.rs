@@ -1378,3 +1378,20 @@ fn red_runs_do_not_pile_up_copies() {
     }
     assert_eq!(copies, [1, 2, 2, 2, 2]);
 }
+
+/// Without a default branch no name in `pass_env` counts.
+#[test]
+fn a_repo_without_a_default_branch_is_told_why_no_variable_is_passed() {
+    let run = tool("--print-env, MY_TOKEN, --exit, \"1\"");
+    let fx = repo(&format!(
+        "pass_env: [MY_TOKEN]\nchecks:\n  test: {{ run: {run} }}\n"
+    ));
+    git(fx.dir.path(), &["branch", "-m", "main", "trunk"]);
+    let mut cmd = preci(&fx, &["run", "--clean", "--agent"]);
+    let said = says(cmd.env("MY_TOKEN", "s3cret"), 1);
+    assert!(
+        said.contains("preci finds no default branch: no origin/HEAD, main or master"),
+        "{said}"
+    );
+    assert!(!said.contains("put `pass_env"), "{said}");
+}
