@@ -495,12 +495,16 @@ pub fn status(args: StatusArgs) -> i32 {
     }
     if waiting > 0 {
         let until = crate::trust::until_then(nothing_runs);
-        let may = repo.as_ref().is_some_and(|repo| {
-            crate::resolve::resolve(repo).is_ok_and(|r| crate::agent_yes::may(repo, &r))
+        let now = repo.as_ref().and_then(|repo| {
+            let r = crate::resolve::resolve(repo).ok()?;
+            let pending = crate::trust::pending(repo, &r).ok().flatten();
+            let said_no = pending.is_some_and(|pending| pending.said_no());
+            Some((said_no, crate::agent_yes::may(repo, &r)))
         });
-        let who = match may {
-            true => "a person, or an agent with `preci approve policy`, has",
-            false => "a person has",
+        let who = match now {
+            Some((true, _)) => "you said no to one of them when preci asked, so a person has",
+            Some((false, true)) => "a person, or an agent with `preci approve policy`, has",
+            _ => "a person has",
         };
         println!(
             "  approval: {who} to approve {} from the policy or .preci.yml. {until}",

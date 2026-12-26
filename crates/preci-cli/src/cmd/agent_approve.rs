@@ -255,6 +255,11 @@ pub(super) fn step(
     }
     let reason = secrets::in_text(reason, &|word| secrets::is_name(repo, word));
     let lines = commands_text(repo, &question);
+    // For the tests: the person says no between the check above and the write below.
+    if cfg!(debug_assertions) && std::env::var_os("PRECI_TEST_NO_BEFORE_RECORD").is_some() {
+        let all = pending.sets.iter().flat_map(|set| &set.commands);
+        crate::agent_yes::refuse(repo, all.cloned().collect());
+    }
     let count = pending.count();
     let sets = pending.sets.into_iter().map(|set| {
         let commit = view.commit.clone().filter(|_| set.shared.is_none());
@@ -263,7 +268,7 @@ pub(super) fn step(
     let id = crate::agent_yes::record(repo, (code, &hash), sets.collect(), &reason, by)
         .map_err(|e| format!("preci: {e:#}"))?
         .ok_or_else(|| {
-            "preci: nothing was approved, because agents may no longer approve here, or that code was used already."
+            "preci: nothing was approved, because agents may no longer approve here, the person said no to one of these commands, or that code was used already."
                 .to_string()
         })?;
     Ok(format!(

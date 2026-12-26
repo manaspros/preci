@@ -131,6 +131,15 @@ impl Question {
         }
     }
 
+    /// The commands that are asked about, none for another kind of question.
+    pub fn commands(&self) -> Vec<crate::trust::Command> {
+        let Question::Commands(pending, _) = self else {
+            return Vec::new();
+        };
+        let all = pending.sets.iter().flat_map(|set| &set.commands);
+        all.cloned().collect()
+    }
+
     /// How much is asked about, in words.
     pub fn count(&self) -> String {
         match self {
@@ -286,10 +295,10 @@ impl Question {
                     let commit = commit.clone().filter(|_| set.shared.is_none());
                     let shared = set.shared.as_ref();
                     let via = Some(via.clone());
-                    // With their yes, an earlier no to these is over.
-                    let said = set.commands.iter().map(canonical_hash).collect();
-                    crate::agent_yes::agreed(repo, &said);
+                    let said = set.commands.clone();
                     crate::trust::record(repo, shared, set.commands, how, commit, via)?;
+                    // With their yes, which is saved, an earlier no to these is over.
+                    crate::agent_yes::agreed(repo, &said);
                 }
                 format!(
                     "approved {} for this repo. Run `preci run` to check.",
@@ -426,6 +435,7 @@ mod tests {
             known: new.iter().map(|c| old.contains(c)).collect(),
             gone: old.iter().filter(|c| !new.contains(c)).cloned().collect(),
             agents_only: Vec::new(),
+            said_no: false,
             commands: new,
         }
     }

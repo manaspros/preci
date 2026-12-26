@@ -1034,3 +1034,16 @@ fn the_code_is_for_one_showing_and_used_once() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(one.waits());
 }
+
+/// An `org` that the default branch adds in a file that can't be read is not seen.
+#[test]
+fn a_file_on_the_default_branch_that_cannot_be_read_stays_with_a_person() {
+    let w = World::new();
+    w.turn_on();
+    w.merged(&changed());
+    w.merged_file("version: 1\norg: { repo: acme/policy\nchecks: [\n");
+    // This branch began before that commit, so its file counts, and it has no `org`.
+    w.git(&["checkout", "-q", "-B", "work", "HEAD~2"]);
+    let said = text(&w.agent(&["approve", "policy"]));
+    assert!(!said.contains("--code"), "{said}");
+}

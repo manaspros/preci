@@ -247,7 +247,7 @@ pub(super) fn approve(
         session.refuse(&shown.question);
         // A no binds agents too, also in the shell and after this session.
         if shown.question.agent_may_answer() {
-            crate::agent_yes::refuse(repo, shown.question.refusable());
+            crate::agent_yes::refuse(repo, shown.question.commands());
         }
         let refused = session.refused(&shown.question);
         let next = match refused >= MOST_REFUSALS {
