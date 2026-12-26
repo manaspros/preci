@@ -514,7 +514,7 @@ ask for.
 
 Full logs stay on your machine, in `preci/` inside your repo's git folder. `preci search` and
 `preci log` read them, and so do the [MCP tools](reference/mcp.md). preci keeps the last 50 runs, up
-to 500 MB.
+to 500 MB, and those of the base branch that the [test guard](#test-guard) compares with.
 
 ## Test guard
 
@@ -527,8 +527,9 @@ The guard looks for changes that make checks pass by weakening them:
 - edits to `.preci.yml`, CI workflows and test or lint config
 - new lint or type suppressions
 
-The number of tests on base comes from your last run there, for each check. A run with edited files doesn't count as one of
-the base; new files don't matter. Checks that have no number on base are named and not compared. If a check depends on
+The number of tests on base is the highest of your saved runs of that commit, for each check. A run with edited files doesn't
+count as one of the base, and one with new files only when no other run passed. The message names the run. Checks that have
+no number on base are named and not compared. If a check depends on
 something outside the repo, such as a database, a cached pass can have too few tests. `preci run --fresh` counts them again.
 
 It works from text patterns, so it can miss things and can flag honest changes. It also reads files
