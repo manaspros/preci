@@ -20,11 +20,11 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// The variable with the marks of the checks that a process belongs to: `:<mark>:`, and in front
 /// of it those of the checks around this preci.
@@ -48,20 +48,23 @@ pub(crate) struct Own {
     pub mark: String,
 }
 
-/// A mark that no other check has, also none of an earlier preci with the same process id.
+/// A mark that no other check has: a random number, so that it tells nothing about this computer
+/// or this run, and nobody can name the mark of a check that they can't see.
 pub(crate) fn new_mark() -> String {
-    static STARTED: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    format!(
-        "{}.{}.{}",
-        std::process::id(),
-        now.map_or(0, |since| since.as_nanos()),
-        STARTED.fetch_add(1, Ordering::Relaxed)
-    )
+    let random = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", random(), random())
 }
 
+fn is_mark(word: &str) -> bool {
+    word.len() == 32 && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The value of [`TREE`] for a check. Of what was around preci only marks are passed on: a check
+/// must not learn anything else from the variable.
 pub(crate) fn value_of_tree(around: &str, mark: &str) -> String {
-    format!("{around}:{mark}:")
+    let outer = around.split(':').filter(|word| is_mark(word));
+    let all = outer.chain([mark]);
+    all.map(|mark| format!(":{mark}:")).collect()
 }
 
 /// The value of [`TREE`], if `variable` is it.
@@ -239,7 +242,7 @@ fn row_of_ps(line: &str) -> Option<Row> {
         id: u32::try_from(id).ok()?,
         parent: u32::try_from(parent).ok()?,
         group: u32::try_from(group).ok()?,
-        start: std::hash::Hasher::finish(&start),
+        start: start.finish(),
         name: words.collect::<Vec<_>>().join(" "),
         rss: kb * 1024,
         ..Row::default()
@@ -828,11 +831,23 @@ mod tests {
 
     #[test]
     fn a_mark_is_found_among_those_of_the_checks_around() {
-        let inner = value_of_tree(&value_of_tree("", "1.2.0"), "3.4.0");
+        let (outer, inner) = (new_mark(), new_mark());
+        assert!(is_mark(&outer) && is_mark(&inner) && outer != inner);
+        let value = value_of_tree(&value_of_tree("", &outer), &inner);
         let row = Row {
-            tree: tree_of(&format!("{TREE}={inner}")).map(Arc::from),
+            tree: tree_of(&format!("{TREE}={value}")).map(Arc::from),
             ..Row::default()
         };
-        assert!(row.marked("1.2.0") && row.marked("3.4.0") && !row.marked("9.9.0"));
+        assert!(row.marked(&outer) && row.marked(&inner) && !row.marked(&new_mark()));
+    }
+
+    #[test]
+    fn nothing_but_marks_is_passed_on_from_around() {
+        let (outer, inner) = (new_mark(), new_mark());
+        let around = format!("/home/a/key:secret::{outer}:{}:", outer.to_uppercase());
+        assert_eq!(
+            value_of_tree(&around, &inner),
+            format!(":{outer}::{inner}:")
+        );
     }
 }

@@ -1083,6 +1083,9 @@ fn host_does_not_pass_its_own_secrets() {
     ];
     let mut cmd = w.run_command(&["--once"]);
     cmd.envs(secrets);
+    // The one variable of preci that a check gets on Linux and macOS, see below.
+    #[cfg(unix)]
+    cmd.env("PRECI_TREE", ":secret-of-the-host:");
     let host = Process(Some(cmd.spawn().unwrap()));
     let done = w.ask(&["env"]);
     done.is("done");
@@ -1109,10 +1112,29 @@ fn host_does_not_pass_its_own_secrets() {
             })
         })
     };
+    // `PRECI_TREE` has to reach a check: it is how preci finds the processes that left the check's
+    // group, to measure them and to end them. It is nothing but random marks, one for each check
+    // around the process, so it says nothing about the host. A process can't name the mark of a
+    // check that it can't already read the environment of, and whoever can do that can also end it.
+    let is_mark =
+        |m: &str| m.len() == 32 && m.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let only_marks = |line: &str| {
+        line.strip_prefix("PRECI_TREE=:")
+            .and_then(|rest| rest.strip_suffix(':'))
+            .is_some_and(|marks| marks.split("::").all(is_mark))
+    };
+    assert_eq!(
+        log.lines().any(|l| only_marks(l.trim_end())),
+        cfg!(unix),
+        "{names:?}"
+    );
     let leaked: Vec<String> = log
         .lines()
         .map(str::trim_end)
-        .filter(|l| l.contains("secret-") || l.starts_with("PRECI_") && !no_secret(l))
+        .filter(|l| {
+            l.contains("secret-")
+                || l.starts_with("PRECI_") && !no_secret(l) && !(cfg!(unix) && only_marks(l))
+        })
         .map(name)
         .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
