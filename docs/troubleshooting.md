@@ -41,6 +41,11 @@ preci explain r_1a2b3c4d
 Undo the change. If it is right as it is, a **person** has to [say yes](agents/saying-yes.md): in Claude Code
 in the session, everywhere else with `preci approve r_1a2b3c4d` in a terminal. See [Test guard](concepts.md#test-guard).
 
+### `the guard could not look at the whole change`
+
+git gave no answer when the [test guard](concepts.md#test-guard) asked what changed. Run `preci run` again. If it
+stays, run `preci doctor`. Nobody can approve this one.
+
 ### `nothing ran, because a person has not approved these commands on this computer yet`
 
 The commands come from shared checks, an org's policy, or a change to `.preci.yml` or a workflow that somebody merged. Nobody at this

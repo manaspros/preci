@@ -35,8 +35,9 @@ background. preci prints its id and the command that waits for it, and exits wit
 | Agent | How preci knows it | preci hands over after |
 |---|---|---|
 | Claude Code | `CLAUDECODE` is set | `BASH_DEFAULT_TIMEOUT_MS`, or 2 minutes, less 15 seconds |
-| Codex | `CODEX_SANDBOX` is set. Codex sets it only in its sandbox on macOS: elsewhere [set the time](#change-the-time) | 8 seconds, because a command gets 10 seconds unless the model asks for more |
-| Cursor, Copilot CLI | `CURSOR_AGENT` or `COPILOT_AGENT` is set | 105 seconds |
+| Codex | `CODEX_THREAD_ID` or `CODEX_SANDBOX` is set | 8 seconds, because a command gets 10 seconds unless the model asks for more |
+| Cursor, Copilot CLI, Gemini CLI, OpenCode | they set a variable of their own, such as `CURSOR_AGENT` or `GEMINI_CLI` | 105 seconds |
+| an agent that sets `AI_AGENT` or `AGENT` | `AGENT` doesn't count where `CI` is set | 105 seconds |
 | any other | it can't, unless you [set the time](#change-the-time) | never. If the agent stops the command, the checks stop too |
 
 When Claude Code or Codex itself pushes, its hook runs the checks before the push starts. That has its own limit of 25
@@ -58,7 +59,7 @@ export PRECI_AGENT_TIMEOUT=2m
 $env:PRECI_AGENT_TIMEOUT = "2m"
 ```
 
-- **Take the limit of your agent, not the time that your checks need.** For Codex outside its macOS sandbox that is `10s`.
+- **Take the limit of your agent, not the time that your checks need.**
 - preci hands over 15 seconds before the limit, or after 80% of it if that is later. With `10s` that is after 8 seconds.
 - It holds for this terminal. To keep it, put the line in your shell profile.
 - Your own `preci run` in that terminal hands over at the same time, too.
