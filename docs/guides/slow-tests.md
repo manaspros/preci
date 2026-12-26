@@ -65,7 +65,8 @@ the runs on GitHub before you leave a check to them.
 preci: `e2e` usually takes 6 min here and a workflow of this repo runs it too. To leave it to hosted CI, where it counts as hosted minutes: `preci ci-only e2e`. To keep it here and not be asked again: `preci ci-only e2e --keep`.
 ```
 
-It is said once, and again only when the time doubled or halved. Under a failed result there is no offer unless the
+It is said once, and again only when the check takes double the longest time or half the shortest time that it was
+said for. Under a failed result there is no offer unless the
 check ran out of memory or time, and an agent doesn't get it when its digest is full. Nothing changes without you: a check that is left to
 hosted CI no longer runs before a push, so an agent is told to ask you. A green push stays silent.
 
