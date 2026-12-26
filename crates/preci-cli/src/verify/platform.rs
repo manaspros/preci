@@ -3,7 +3,6 @@
 use preci_core::proc::Held;
 use preci_core::proc::{held_pipe_limit, read_beside};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
@@ -33,14 +32,16 @@ const PYTHON: &[&[&str]] = &[&["python", "--version"], &["python3", "--version"]
 /// under load can need more than the first.
 const LIMITS: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
 
-type Env = BTreeMap<OsString, OsString>;
+use super::clean_env::Env;
 
 /// Versions of node, python, go, rust and java. Missing tools are left out.
 ///
 /// Version managers choose by folder, so this asks in `root`. A tool that gives no answer in time is
 /// an error, not a missing tool: the versions are signed, and they choose the clean copy.
-pub fn detect_toolchain(root: &Path) -> Result<BTreeMap<String, String>> {
-    detect(root, &super::plain_command(Vec::new()), None)
+///
+/// `env` are all variables that the tools get.
+pub(super) fn detect_toolchain(root: &Path, env: &Env) -> Result<BTreeMap<String, String>> {
+    detect(root, &super::plain_command(Vec::new()), Some(env))
 }
 
 /// The versions that each of `checks` gets, in its own folder and with its own variables. A check
@@ -109,7 +110,7 @@ fn ask(
     env: Option<&Env>,
     limits: [Duration; 2],
 ) -> Result<Option<String>> {
-    if !is_real(argv[0]) {
+    if !is_real(argv[0], env) {
         return Ok(None);
     }
     for limit in limits {
@@ -144,7 +145,7 @@ fn ask_once(
         env: like.env.clone(),
         ..super::plain_command(argv)
     };
-    let prepared = crate::prep::prepare(root, &def);
+    let prepared = crate::prep::prepare(root, &def, env);
     if prepared.not_started.is_some() {
         return Answer::Says(None);
     }
@@ -200,8 +201,12 @@ fn ask_once(
 /// macOS has stand-ins for tools that aren't installed. Starting one opens a dialog that offers to
 /// install it.
 #[cfg(target_os = "macos")]
-fn is_real(program: &str) -> bool {
-    let first = std::env::var_os("PATH").and_then(|path| {
+fn is_real(program: &str, env: Option<&Env>) -> bool {
+    let path = match env {
+        Some(env) => env.get(std::ffi::OsStr::new("PATH")).cloned(),
+        None => std::env::var_os("PATH"),
+    };
+    let first = path.and_then(|path| {
         std::env::split_paths(&path)
             .map(|dir| dir.join(program))
             .find(|p| p.is_file())
@@ -223,7 +228,7 @@ fn is_real(program: &str) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_real(_program: &str) -> bool {
+fn is_real(_program: &str, _env: Option<&Env>) -> bool {
     true
 }
 

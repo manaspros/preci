@@ -496,6 +496,8 @@ fn seed_history(env: &Env) -> String {
             worktree: None,
             tree: None,
             tree_after: None,
+            clean: false,
+            own_notes: Vec::new(),
             base_pushed: false,
         };
         index.ingest(&report, false).unwrap();

@@ -131,7 +131,7 @@ then: a test runner doesn't write new snapshots, for example, and some builds tr
 
 Files that git ignores are in no commit, but a check on your computer sees them. So a check that
 passes only because of such a file passes here, and GitHub would have failed. The same goes for a variable
-of your shell. `preci run --clean` finds both, and `clean: true` in `.preci.yml` does it at every push:
+of your shell. `preci run --clean` finds both, and `clean: true` in `.preci.yml` does it at every push and pull request:
 [Clean runs](../concepts.md#clean-runs). It doesn't replace a job on another operating system.
 
 The same is true for packages that you installed earlier, unless the run is a clean one. When a colleague changed the lock file and you

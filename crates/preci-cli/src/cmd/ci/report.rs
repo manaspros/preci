@@ -534,6 +534,8 @@ pub(super) fn digest(
         worktree: None,
         tree: None,
         tree_after: None,
+        clean: false,
+        own_notes: Vec::new(),
         base_pushed: false,
     };
     let mut save_notes = notes.clone();

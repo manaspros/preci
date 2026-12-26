@@ -514,7 +514,7 @@ fn versions_here(repo: &Repo, change: &Change) -> BTreeMap<&'static str, String>
         )
     });
     let programs = shown.flat_map(|l| l.versions.iter().map(|v| v.program));
-    versions::of(repo, programs.collect())
+    versions::of(repo, programs.collect(), None)
 }
 
 /// `node-version 20 (here 22.1.0)`

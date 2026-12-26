@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use preci_core::config::CheckDef;
 
+use super::own_folders::{LeftOut, OwnFolders};
 use crate::host::env::{NOTHING, for_checks_from, may_pass};
 
-pub(super) type Env = BTreeMap<OsString, OsString>;
+pub(crate) type Env = BTreeMap<OsString, OsString>;
 
 /// The way to the network, to services, and to what was downloaded before. A build host doesn't pass
 /// the proxies, because they can hold its operator's password. Here it is the person's own.
@@ -75,12 +76,17 @@ const SWITCHES: [&str; 2] = ["NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE"];
 pub(crate) struct CleanEnv {
     pub checks: Env,
     pub setup: Env,
+    /// Everything here but what leads into the working copy. For evals.
+    pub whole: Env,
+    /// Of the PATH.
+    pub left_out: LeftOut,
     /// Names of the variables here that the checks don't get.
     pub withheld: BTreeSet<String>,
 }
 
 impl CleanEnv {
-    pub fn of_this_process() -> CleanEnv {
+    /// `own` are the folders that no variable may lead to, `pass` the names in `pass_env`.
+    pub fn of_this_process(own: &OwnFolders, pass: &[String]) -> CleanEnv {
         let home = preci_agents::home_dir();
         let has_login = |name: &str| match name {
             "NPM_CONFIG_USERCONFIG" => home.as_ref().is_some_and(|h| logs_in(&h.join(".npmrc"))),
@@ -88,7 +94,15 @@ impl CleanEnv {
                 .as_ref()
                 .is_some_and(|h| pip_files(h).iter().any(|f| logs_in(f))),
         };
-        from(std::env::vars_os().collect(), &has_login)
+        let whole = std::env::vars_os().collect();
+        // `npm run` sets the variable to the usual file.
+        let usual = home.as_ref().map(|h| h.join(".npmrc"));
+        let is_own = |file: &Path| Some(file) != usual.as_deref();
+        let mut clean = from(whole, pass, &has_login, &is_own);
+        for env in [&mut clean.checks, &mut clean.setup, &mut clean.whole] {
+            own.take_out(env, &mut clean.left_out);
+        }
+        clean
     }
 
     /// The names that `texts` mention, of variables that the checks didn't get. Never a value.
@@ -112,15 +126,36 @@ fn is_listed(name: &str, list: &[&str]) -> bool {
     })
 }
 
-fn from(all: Env, has_login: &dyn Fn(&str) -> bool) -> CleanEnv {
+fn same_name(a: &str, b: &str) -> bool {
+    match cfg!(windows) {
+        true => a.eq_ignore_ascii_case(b),
+        false => a == b,
+    }
+}
+
+/// `is_own`: whether a person who names this file as their config chose it.
+fn from(
+    all: Env,
+    pass: &[String],
+    has_login: &dyn Fn(&str) -> bool,
+    is_own: &dyn Fn(&Path) -> bool,
+) -> CleanEnv {
     let mut checks = for_checks_from(all.clone().into_iter());
     let mut setup = Env::new();
     let mut withheld = BTreeSet::new();
+    let whole = all.clone();
+    let mut passed = Env::new();
+    let mut chosen = Env::new();
     for (name, value) in all {
         let Some(text) = name.to_str().map(str::to_string) else {
             continue;
         };
-        if is_listed(&text, ON_A_LAPTOP) {
+        if is_listed(&text, &SWITCHES) && !value.is_empty() && is_own(Path::new(&value)) {
+            chosen.insert(name.clone(), value.clone());
+        }
+        if pass.iter().any(|p| same_name(p, &text)) {
+            passed.insert(name, value);
+        } else if is_listed(&text, ON_A_LAPTOP) {
             checks.insert(name, value);
         } else if !may_pass(&text) {
             if is_listed(&text, FOR_SETUP) {
@@ -141,10 +176,29 @@ fn from(all: Env, has_login: &dyn Fn(&str) -> bool) -> CleanEnv {
         base.remove(std::ffi::OsStr::new(name));
     }
     base.extend(setup);
+    // The person's own choice of a file is no default of this computer.
+    put(&mut base, chosen);
+    put(&mut base, passed.clone());
+    put(&mut checks, passed);
     CleanEnv {
         checks,
         setup: base,
+        whole,
+        left_out: LeftOut::default(),
         withheld,
+    }
+}
+
+/// Put `more` over what `env` has under the same names. npm reads its own in any case.
+fn put(env: &mut Env, more: Env) {
+    for (name, value) in more {
+        let text = name.to_string_lossy().into_owned();
+        env.retain(|old, _| {
+            let old = old.to_string_lossy();
+            !(same_name(&old, &text)
+                || (is_listed(&text, &SWITCHES) && old.eq_ignore_ascii_case(&text)))
+        });
+        env.insert(name, value);
     }
 }
 
@@ -190,9 +244,53 @@ fn has_address(text: &str) -> bool {
     })
 }
 
+/// Settings that a tool looks for in each folder above the file it works on, until it finds one. With the
+/// file that shows that a repo uses the language.
+const LOOKED_FOR_ABOVE: &[(&str, &[&str])] = &[
+    (
+        "package.json",
+        &[
+            ".prettierrc",
+            ".prettierrc.json",
+            ".prettierrc.yaml",
+            ".prettierrc.yml",
+            ".prettierrc.js",
+            ".prettierrc.mjs",
+            ".prettierrc.cjs",
+            ".prettierrc.toml",
+            "prettier.config.js",
+            "prettier.config.mjs",
+            "prettier.config.cjs",
+        ],
+    ),
+    (
+        "package.json",
+        &[
+            "eslint.config.js",
+            "eslint.config.mjs",
+            "eslint.config.cjs",
+            ".eslintrc",
+            ".eslintrc.js",
+            ".eslintrc.cjs",
+            ".eslintrc.json",
+            ".eslintrc.yaml",
+            ".eslintrc.yml",
+        ],
+    ),
+    ("pyproject.toml", &["ruff.toml", ".ruff.toml"]),
+    ("requirements.txt", &["ruff.toml", ".ruff.toml"]),
+    ("Cargo.toml", &["rustfmt.toml", ".rustfmt.toml"]),
+    ("Cargo.toml", &["clippy.toml", ".clippy.toml"]),
+];
+
 /// What a tool in the clean copy `dir` still finds in the folders above it or in the home folder, and
-/// no variable can turn off. `has` says whether the commit has a file of that name.
-pub(super) fn still_seen(dir: &Path, has: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+/// no variable can turn off. `has` says whether the commit has a file of that name, `at_top` whether it
+/// is in its first folder. This is what is known, and there can be more.
+pub(super) fn still_seen(
+    dir: &Path,
+    has: &dyn Fn(&str) -> bool,
+    at_top: &dyn Fn(&str) -> bool,
+) -> Vec<PathBuf> {
     let mut places = Vec::new();
     let above = || dir.ancestors().skip(1);
     if has("Cargo.toml") {
@@ -204,6 +302,12 @@ pub(super) fn still_seen(dir: &Path, has: &dyn Fn(&str) -> bool) -> Vec<PathBuf>
     }
     if has("package.json") {
         places.extend(above().map(|dir| dir.join("node_modules")));
+    }
+    for (language, names) in LOOKED_FOR_ABOVE {
+        // The one of the repo is found first.
+        if has(language) && !names.iter().any(|name| at_top(name)) {
+            places.extend(above().flat_map(|dir| names.iter().map(|name| dir.join(name))));
+        }
     }
     let mut found: Vec<PathBuf> = Vec::new();
     for place in places {
@@ -246,7 +350,7 @@ mod tests {
             "SSH_AUTH_SOCK",
             "MY_LAPTOP_VAR",
         ];
-        let clean = from(env(&given), &|_| false);
+        let clean = from(env(&given), &[], &|_| false, &|_| true);
         for name in ["PATH", "https_proxy", "GOMODCACHE", "CI", "PIP_CONFIG_FILE"] {
             assert!(has(&clean.checks, name), "{name}");
         }
@@ -260,12 +364,46 @@ mod tests {
 
     #[test]
     fn setup_reads_a_config_only_for_a_login() {
-        let with = from(env(&[]), &|name| name == "NPM_CONFIG_USERCONFIG");
+        let with = from(
+            env(&[]),
+            &[],
+            &|name| name == "NPM_CONFIG_USERCONFIG",
+            &|_| true,
+        );
         assert!(!has(&with.setup, "NPM_CONFIG_USERCONFIG"));
         assert!(has(&with.setup, "PIP_CONFIG_FILE"));
         assert!(!has(&with.setup, "GIT_CONFIG_GLOBAL"));
         assert!(has(&with.checks, "NPM_CONFIG_USERCONFIG"));
         assert!(has(&with.checks, "GIT_CONFIG_GLOBAL"));
+    }
+
+    #[test]
+    fn a_name_in_pass_env_reaches_both_and_is_not_named() {
+        let pass = ["GH_PACKAGES_TOKEN".to_string(), "NOT_SET".to_string()];
+        let given = ["GH_PACKAGES_TOKEN", "OTHER_TOKEN"];
+        let clean = from(env(&given), &pass, &|_| false, &|_| true);
+        for env in [&clean.checks, &clean.setup] {
+            assert!(has(env, "GH_PACKAGES_TOKEN") && !has(env, "OTHER_TOKEN"));
+            assert!(!has(env, "NOT_SET"));
+        }
+        assert!(!clean.withheld.contains("GH_PACKAGES_TOKEN"));
+    }
+
+    #[test]
+    fn setup_keeps_the_config_file_that_the_person_chose() {
+        let given = ["npm_config_userconfig", "PIP_CONFIG_FILE"];
+        let clean = from(env(&given), &[], &|_| false, &|_| true);
+        for name in given {
+            let set = clean.setup.get(std::ffi::OsStr::new(name));
+            assert_eq!(set, Some(&"secret".into()), "{name}");
+        }
+        // npm reads the name in any case, and would take one of the two.
+        assert!(!has(&clean.setup, "NPM_CONFIG_USERCONFIG"));
+        let usual = from(env(&given), &[], &|_| false, &|_| false);
+        for env in [&clean.checks, &usual.checks, &usual.setup] {
+            let set = env.get(std::ffi::OsStr::new("NPM_CONFIG_USERCONFIG"));
+            assert_eq!(set, Some(&NOTHING.into()));
+        }
     }
 
     #[test]
@@ -279,7 +417,7 @@ mod tests {
 
     #[test]
     fn only_whole_names_that_were_there_are_named() {
-        let clean = from(env(&["MY_LAPTOP_VAR", "TERM"]), &|_| false);
+        let clean = from(env(&["MY_LAPTOP_VAR", "TERM"]), &[], &|_| false, &|_| true);
         let said = clean.missed(["Error: MY_LAPTOP_VAR is not set, TERMINAL gone, OTHER_VAR"]);
         assert_eq!(said.into_iter().collect::<Vec<_>>(), ["MY_LAPTOP_VAR"]);
     }
@@ -290,9 +428,16 @@ mod tests {
         let copy = tmp.path().join("a").join("copy");
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::create_dir(tmp.path().join("node_modules")).unwrap();
-        let seen = still_seen(&copy, &|name| name == "package.json");
+        let seen = still_seen(&copy, &|name| name == "package.json", &|_| false);
         assert!(seen.contains(&tmp.path().join("node_modules")), "{seen:?}");
-        let seen = still_seen(&copy, &|_| false);
+        let seen = still_seen(&copy, &|_| false, &|_| false);
         assert!(seen.is_empty(), "{seen:?}");
+        let theirs = tmp.path().join(".prettierrc");
+        std::fs::write(&theirs, "{}").unwrap();
+        for own in [false, true] {
+            let at_top = |name: &str| own && name == ".prettierrc.json";
+            let seen = still_seen(&copy, &|name| name == "package.json", &at_top);
+            assert_eq!(seen.contains(&theirs), !own, "{seen:?}");
+        }
     }
 }

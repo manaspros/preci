@@ -3,7 +3,6 @@
 
 use preci_core::proc::{Held, Input};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,7 +40,8 @@ use crate::resolve::{
     OrgContext, Remarks, Resolved, head_of, label_base, resolve, resolve_for_push,
 };
 use crate::trust::Admission;
-use crate::verify::clean_env::{CleanEnv, command_text};
+use crate::verify::clean_env::{CleanEnv, Env, command_text};
+use crate::verify::worktree::MadeWith;
 
 mod condition;
 mod evals;
@@ -83,8 +83,8 @@ pub struct PipelineOpts {
     pub run_id: Option<String>,
     /// Progress events, for a spinner.
     pub on_event: Option<EventSink>,
-    /// Check a clean copy of `HEAD`, with a short list of variables. A push does that by itself
-    /// when the config says `clean: true`.
+    /// Check a clean copy of `HEAD`, with a short list of variables. A push or a pull request does
+    /// that by itself when the config says `clean: true`.
     pub clean: bool,
     /// Check this clean checkout instead of the working copy. Set by [`crate::verify`].
     pub at: Option<VerifiedAt>,
@@ -132,14 +132,18 @@ pub struct VerifiedAt {
     /// file that `.gitattributes` calls `text` but that was committed with CRLF is one.
     pub odd: BTreeMap<String, String>,
     pub why: Why,
+    /// What its packages come from.
+    pub(crate) made_with: MadeWith,
     /// See [`RunOptions::env`]. Holds for reruns and for the base commit, too.
-    pub env: BTreeMap<OsString, OsString>,
+    pub(crate) env: Env,
     /// On a laptop, where `env` is from.
     pub(crate) clean_env: Option<CleanEnv>,
     /// Folders with packages that the working copy has and this one doesn't, for lack of a `setup`.
     pub lacks: Vec<String>,
     /// Remarks for everyone who reads the result.
     pub notes: Vec<String>,
+    /// What the working copy has and the commit doesn't. For whoever is at this computer.
+    pub not_committed: Option<String>,
     /// Remarks for the human view.
     pub asides: Vec<String>,
 }
@@ -222,19 +226,21 @@ pub async fn run_pipeline_full(repo: &Repo, mut opts: PipelineOpts) -> Result<Ru
             return Err(PipelineError::NotApproved(message).into());
         }
     };
-    let pushes = opts.trigger == Some(Trigger::Push);
-    if opts.clean || (pushes && resolved.config.clean) {
-        return crate::verify::run_clean(repo, resolved, opts).await;
+    if opts.clean || (opts.trigger.is_some() && resolved.config.clean) {
+        return Box::pin(crate::verify::run_clean(repo, resolved, opts)).await;
     }
     // Held until the report is saved.
     let _lead = match shared::join(repo, &resolved, &mut opts).await {
         shared::Shared::Took(outcome) => return Ok(*outcome),
         shared::Shared::Run(lead) => lead,
     };
-    run_resolved(repo, resolved, opts).await
+    Box::pin(run_resolved(repo, resolved, opts)).await
 }
 
 /// Run the checks of `resolved`, all of which are approved.
+///
+/// Its future is large, and so is that of a clean run. Callers box them: on Windows the main thread has
+/// 1 MB of stack, and a debug build was 45 KB short of it.
 pub(crate) async fn run_resolved(
     repo: &Repo,
     resolved: Resolved,
@@ -308,8 +314,8 @@ pub(crate) async fn run_resolved(
                     unknown: name.clone(),
                     available: available.join(", "),
                     rerun: available.first().map_or_else(
-                        || "preci run".to_string(),
-                        |name| preci_digest::command::rerun(name),
+                        || preci_digest::command::again(opts.at.is_some()).to_string(),
+                        |name| preci_digest::command::rerun_in(opts.at.is_some(), name),
                     ),
                 }
                 .into());
@@ -355,6 +361,8 @@ pub(crate) async fn run_resolved(
         Some(at) => repo.linked_worktree(at.root.clone()),
         None => repo.clone(),
     };
+    let made = opts.at.as_ref().map(|at| at.made_with.id(repo, &head));
+    let made = made.transpose()?;
     let checks_change = change_remark(repo, &opts);
     // A signed run says itself whether the branch is behind.
     let mut main_notes = match !opts.proves() && org.is_none() {
@@ -390,6 +398,7 @@ pub(crate) async fn run_resolved(
         guard_mode: config.guard,
         on_no_resources,
         selected,
+        made,
         facts,
         setup: config.setup,
         all_checks: config.checks,
@@ -398,7 +407,7 @@ pub(crate) async fn run_resolved(
         opts,
         whole_reruns: std::sync::Mutex::default(),
     };
-    match ctx.run(notes).await {
+    match Box::pin(ctx.run(notes)).await {
         Ok(outcome) => Ok(outcome),
         Err(e) => {
             mark_failed(&run_dir, &format!("{e:#}"));
@@ -453,6 +462,8 @@ struct Ctx<'a> {
     guard_mode: GuardMode,
     on_no_resources: OnNoResources,
     selected: IndexMap<String, CheckDef>,
+    /// [`MadeWith::id`] of `head`, on a clean copy.
+    made: Option<String>,
     /// What a check's `when` is asked about.
     facts: Facts,
     /// The config's `setup` commands.
@@ -594,11 +605,16 @@ fn retried(resources: Option<&ResourceUse>) -> bool {
 impl Ctx<'_> {
     fn run_options(&self) -> RunOptions {
         RunOptions {
-            env: self.opts.at.as_ref().map(|at| at.env.clone()),
+            env: self.env().cloned(),
             governed: Some(crate::machine::governed(self.repo, &self.id)),
             deadline: self.opts.deadline,
             ..RunOptions::default()
         }
+    }
+
+    /// All that the checks find in their environment, when it is not that of this process.
+    fn env(&self) -> Option<&Env> {
+        self.opts.at.as_ref().map(|at| &at.env)
     }
 
     fn time_is_over(&self) -> bool {
@@ -643,6 +659,12 @@ impl Ctx<'_> {
                     })
             })
             .flatten();
+        if let Some(why) = &mut entry.not_started
+            && let Some(env) = self.opts.clean_env()
+            && let Some(better) = env.left_out.explain(&why.program)
+        {
+            *why = better;
+        }
         // A check that never ran has no failures: they would blame the user's change.
         entry.failures = match (&entry.not_started, &missing) {
             (Some(_), Some(program)) => real_failures(parsed.failures, program),
@@ -658,13 +680,23 @@ impl Ctx<'_> {
         entry
     }
 
+    /// The name of `commit` in the history of failures. What fails or passes on a clean copy says
+    /// nothing about the working copy, and the other way round.
+    fn in_history(&self, commit: &str) -> String {
+        match &self.opts.at {
+            Some(_) => format!("{commit}+clean"),
+            None => commit.to_string(),
+        }
+    }
+
     /// Let history say which failures are new, old or flaky.
     fn classify(&self, ran: &mut [Ran], history: &History, hashes: &HashMap<String, String>) {
+        let base = self.label_base.as_deref().map(|b| self.in_history(b));
         for entry in ran {
             let hash = hashes.get(&entry.name).cloned().unwrap_or_default();
             for f in &mut entry.failures {
                 f.novelty = history
-                    .classify(&f.fingerprint, &hash, self.label_base.as_deref())
+                    .classify(&f.fingerprint, &hash, base.as_deref())
                     .unwrap_or(Novelty::Unknown);
             }
         }
@@ -749,6 +781,28 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether `setup` makes other packages for this change than on the base. Then every check has
+    /// to run: its `paths` don't name the packages that it uses. In the working copy nobody can tell,
+    /// because the packages there are from whenever somebody installed them.
+    fn other_packages(&self, changed: &preci_core::git::Changed) -> bool {
+        let Some(at) = &self.opts.at else {
+            return false;
+        };
+        let setup_of = |text: Option<String>| {
+            let config = text.and_then(|text| preci_core::config::parse_config(&text).ok());
+            config.map_or_else(Vec::new, |config| config.setup)
+        };
+        // The checks of the base run then, with its `setup`.
+        let edited = !self.opts.approved && {
+            let base = self.base_sha.as_deref();
+            let there = base.and_then(|b| self.repo.show(b, ".preci.yml").ok().flatten());
+            let here = std::fs::read_to_string(self.home.root.join(".preci.yml")).ok();
+            setup_of(there) != setup_of(here)
+        };
+        let submodule = !self.setup.is_empty() && !changed.folders.is_empty();
+        edited || submodule || changed.files.iter().any(|f| at.made_with.reads(f))
+    }
+
     async fn run(&self, mut notes: Vec<String>) -> Result<RunOutcome> {
         let started = Instant::now();
         let started_at = now_rfc3339();
@@ -764,6 +818,7 @@ impl Ctx<'_> {
             .as_deref()
             .filter(|b| *b != self.head && !self.opts.proves())
             .and_then(|b| self.repo.changed(b).ok());
+        let other_packages = changed.as_ref().is_some_and(|c| self.other_packages(c));
         let base_pushed = self.base_sha.as_deref().is_some_and(|base| {
             let from = self.repo.merge_base(base).ok().flatten();
             let from = from.as_deref().unwrap_or(base);
@@ -798,6 +853,7 @@ impl Ctx<'_> {
             } else if !on_host && !def.os.is_empty() && !def.os.contains(&current_os()) {
                 Some(SkipReason::OsMismatch)
             } else if self.chosen == Chosen::Changed
+                && !other_packages
                 && changed.as_ref().is_some_and(|c| !affected(def, c))
             {
                 Some(SkipReason::PathsUnaffected)
@@ -853,7 +909,7 @@ impl Ctx<'_> {
                 continue;
             }
             // Step 4: reporters.
-            let mut p = prep::prepare(root, def);
+            let mut p = prep::prepare(root, def, self.env());
             let file = self.origins.get(name).map_or(".preci.yml", String::as_str);
             let taken: Vec<String> = self
                 .all_checks
@@ -891,7 +947,7 @@ impl Ctx<'_> {
         // Files that `run_on_hosts` and the evals are about are the same ones.
         let passes = Passes::new(
             (!self.opts.proves()).then(|| cache.clone()),
-            self.opts.clean_env().is_some(),
+            self.made.clone(),
             self.repo,
             hashes
                 .iter()
@@ -958,9 +1014,9 @@ impl Ctx<'_> {
         // not the commit it started from, so its results must not count as that commit's (for
         // the base itself, "fails on base" has to mean the base's own files).
         let history_commit = if before.is_clean() {
-            self.head.clone()
+            self.in_history(&self.head)
         } else {
-            format!("{}+dirty", self.head)
+            self.in_history(&format!("{}+dirty", self.head))
         };
 
         // Storage opened once; history is best effort.
@@ -1062,7 +1118,7 @@ impl Ctx<'_> {
                 history: history.as_ref(),
                 known_writes: &known_writes,
             };
-            changes.merge(self.rerun(entry, p, attempts, &evidence).await);
+            changes.merge(Box::pin(self.rerun(entry, p, attempts, &evidence)).await);
         }
         for entry in ran.iter_mut().filter(|_| valid) {
             let Some(p) = prepared.get(&entry.name) else {
@@ -1075,7 +1131,7 @@ impl Ctx<'_> {
                 history: history.as_ref(),
                 known_writes: &known_writes,
             };
-            changes.merge(self.excuse(entry, p, &evidence, &mut notes).await);
+            changes.merge(Box::pin(self.excuse(entry, p, &evidence, &mut notes)).await);
         }
         ran.extend(from_hosts.ran);
         ran.sort_by_key(|r| self.selected.get_index_of(&r.name));
@@ -1125,7 +1181,11 @@ impl Ctx<'_> {
         }
         // A saved run of the base commit is a better count than a probe's.
         let saved_base = self.base_sha.as_deref().and_then(|b| {
-            let report = index.as_ref().ok()?.latest_for_commit(b).ok()??;
+            let report = index
+                .as_ref()
+                .ok()?
+                .latest_for_commit(b, self.opts.at.is_some())
+                .ok()??;
             (!report.changed_during_run.invalidates()).then_some(report)
         });
         let saved_base_count = saved_base.as_ref().and_then(|report| {
@@ -1265,7 +1325,15 @@ impl Ctx<'_> {
                 ));
             }
         }
-        left_alone.extend(self.missing_in_the_copy(&ran));
+        let mut own_notes = self.missing_in_the_copy(&ran);
+        let left = self.opts.at.as_ref();
+        if let Some(left) = left.and_then(|at| at.not_committed.clone()) {
+            // A push that passes has nothing to say about what somebody is still working on.
+            match self.opts.trigger.is_some() && own_notes.is_empty() {
+                true => notes.push(left),
+                false => own_notes.insert(0, left),
+            }
+        }
         let news = match self.opts.proves() {
             false => {
                 let shared = crate::resolve::shared_of(self.repo).ok().flatten();
@@ -1322,9 +1390,11 @@ impl Ctx<'_> {
                 lines.extend(news.iter().cloned());
                 lines
             },
+            own_notes: own_notes.clone(),
             worktree: (!self.opts.proves()).then(|| crate::fix::state::key(&self.home.root)),
             tree: tree.filter(|_| !blind),
             tree_after: tree_after.filter(|_| !blind),
+            clean: self.opts.at.is_some(),
             checks,
             guard,
             compliance: self.compliance,
@@ -1348,6 +1418,7 @@ impl Ctx<'_> {
         notes.extend(self.remarks.ran_anyway(&report.checks));
         // The human view shows `notes`, the agent's shows `checks_notes`.
         notes.extend(left_alone);
+        notes.extend(own_notes);
         notes.extend(news);
         let exit_code = report.exit_code();
         save_report(
@@ -1399,23 +1470,28 @@ impl Ctx<'_> {
             ));
         }
         if !failed.is_empty() && !self.opts.proves() {
-            lines.push(
-                "this ran on a clean copy of the commit, so commit your fix before you run `preci run --clean` again"
-                    .to_string(),
-            );
+            let then = match self.opts.trigger {
+                Some(Trigger::Push) => "you push again",
+                Some(Trigger::Pr) => "you open the pull request again",
+                None => "you run `preci run --clean` again",
+            };
+            lines.push(format!(
+                "this ran on a clean copy of the commit, so commit your fix before {then}"
+            ));
         }
         lines
     }
 
-    /// The input hash of `def`. What passed or failed on a clean copy says nothing about a run with
-    /// the person's own variables, and the other way round, so the two never share a hash.
+    /// The input hash of `def` for the files of `head`. What passed or failed on a clean copy says
+    /// nothing about a run with the person's own variables, and the other way round, so the two never
+    /// share a hash.
     fn hash_in(
         &self,
         files: &Snapshot,
         def: &CheckDef,
         env: &BTreeMap<String, String>,
     ) -> Result<String> {
-        passes::hash_in(self.opts.clean_env().is_some(), files, def, env)
+        passes::hash_in(self.made.as_deref(), files, def, env)
     }
 
     /// `exec` wasn't finished here, but another run of the same commit knows that the check fails.
@@ -1507,9 +1583,13 @@ impl Ctx<'_> {
         env: &BTreeMap<String, String>,
     ) {
         let unknown = |r: &Ran| r.failures.iter().any(|f| f.novelty == Novelty::Unknown);
+        let made = self.opts.at.as_ref().zip(self.label_base.as_deref());
+        let made = made.map(|(at, base)| at.made_with.id(self.home, base));
+        let Ok(made) = made.transpose() else {
+            return;
+        };
         for r in ran.iter_mut().filter(|r| unknown(r)) {
-            let passed = self
-                .hash_in(files, &self.selected[&r.name], env)
+            let passed = passes::hash_in(made.as_deref(), files, &self.selected[&r.name], env)
                 .is_ok_and(|h| cache.hit(&r.name, &h));
             if passed {
                 for f in &mut r.failures {
@@ -1636,6 +1716,7 @@ impl Ctx<'_> {
             .iter()
             .find(|r| {
                 r.config_hash == self.config_hash
+                    && r.clean == self.opts.at.is_some()
                     && r.changed_during_run.head.is_none()
                     && ran_all(r)
             })
@@ -1866,6 +1947,7 @@ impl Ctx<'_> {
         base: &str,
         notes: &mut Vec<String>,
     ) -> Option<u32> {
+        let known_as = self.in_history(base);
         // Failures that the base has never been asked about.
         let mut candidates: Vec<(String, String)> = Vec::new(); // (check, fingerprint)
         for r in ran.iter() {
@@ -1879,7 +1961,9 @@ impl Ctx<'_> {
             }
             for f in &r.failures {
                 if f.novelty == Novelty::Unknown
-                    && !history.has_result_at(&f.fingerprint, base).unwrap_or(true)
+                    && !history
+                        .has_result_at(&f.fingerprint, &known_as)
+                        .unwrap_or(true)
                 {
                     candidates.push((r.name.clone(), f.fingerprint.clone()));
                 }
@@ -1996,7 +2080,7 @@ impl Ctx<'_> {
                 Some(found) if found.passed.contains(fp) => true,
                 _ => continue,
             };
-            let _ = history.record(fp, &format!("base:{base}"), base, passed);
+            let _ = history.record(fp, &format!("base:{known_as}"), &known_as, passed);
             for r in ran.iter_mut().filter(|r| &r.name == check) {
                 for f in r.failures.iter_mut().filter(|f| &f.fingerprint == fp) {
                     f.novelty = if passed {
@@ -2640,6 +2724,8 @@ mod tests {
             worktree: None,
             tree: None,
             tree_after: None,
+            clean: false,
+            own_notes: Vec::new(),
             base_pushed: false,
         }
     }

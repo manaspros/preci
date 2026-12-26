@@ -627,7 +627,7 @@ fn saved(
 fn check_head(mode: Mode, remote: Option<&str>, refs: &str) -> Result<Verdict, BackendError> {
     let backend = CliBackend;
     if mode == Mode::Async {
-        let id = backend.start_detached_inner(None, remote)?;
+        let id = backend.start_detached_inner(None, Trigger::Push, remote)?;
         return Ok(Verdict::goes(
             Goes::Decided,
             format!(

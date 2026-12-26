@@ -15,17 +15,18 @@ use preci_runner::cache::{PassCache, Snapshot};
 /// A check with the hash of its inputs from before the run.
 pub(super) type Inputs = HashMap<String, (CheckDef, String)>;
 
-/// The input hash of `def`, and another one when it runs with the variables of a clean copy.
+/// The input hash of `def`. On a clean copy the packages come from `setup` and not from the working
+/// copy, so `made` belongs to it there: see [`crate::verify::worktree::MadeWith::id`].
 pub(super) fn hash_in(
-    clean: bool,
+    made: Option<&str>,
     files: &Snapshot,
     def: &CheckDef,
     env: &BTreeMap<String, String>,
 ) -> Result<String> {
     let hash = files.input_hash(def, env)?;
-    Ok(match clean {
-        true => preci_core::hash::canonical_hash(&("clean", hash)),
-        false => hash,
+    Ok(match made {
+        Some(made) => preci_core::hash::canonical_hash(&("clean", made, hash)),
+        None => hash,
     })
 }
 
@@ -37,10 +38,10 @@ pub(super) struct Passes {
 }
 
 impl Passes {
-    /// Without `cache` nothing is saved: a signed result keeps no passes. `clean`: see [`hash_in`].
+    /// Without `cache` nothing is saved: a signed result keeps no passes. `made`: see [`hash_in`].
     pub(super) fn new(
         cache: Option<PassCache>,
-        clean: bool,
+        made: Option<String>,
         repo: &Repo,
         inputs: Inputs,
         env: BTreeMap<String, String>,
@@ -61,7 +62,7 @@ impl Passes {
                     continue;
                 };
                 for (name, (def, hash)) in names.iter().filter_map(|n| inputs.get_key_value(n)) {
-                    if hash_in(clean, &now, def, &env).is_ok_and(|h| h == *hash) {
+                    if hash_in(made.as_deref(), &now, def, &env).is_ok_and(|h| h == *hash) {
                         cache.record_pass(name, hash);
                     }
                 }

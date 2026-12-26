@@ -1,7 +1,6 @@
 //! Verified runs: the checks on a clean copy of one commit, signed for the org server.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,13 +32,15 @@ use crate::resolve::{Resolved, ask_for_tip, head_of, org_of, resolve, resolve_ap
 pub(crate) mod clean_env;
 pub(crate) mod fork;
 pub(crate) mod outbox;
+pub(crate) mod own_folders;
 mod platform;
 mod versions;
 pub(crate) mod worktree;
 
-use clean_env::CleanEnv;
-pub use platform::detect_toolchain;
-use worktree::{Keep, Worktree};
+use clean_env::{CleanEnv, Env};
+use own_folders::{LeftOut, OwnFolders};
+use platform::detect_toolchain;
+use worktree::{Keep, MadeWith, Worktree};
 
 pub struct VerifiedRun {
     pub outcome: RunOutcome,
@@ -126,12 +127,13 @@ pub(crate) async fn run_verified_as(
     if !not_run.is_empty() {
         opts.only = can.into_iter().map(|(name, _)| name.clone()).collect();
     }
+    let env = Envs::here(repo, &passed_names(repo, &resolved.config, opts.approved))?;
     let run = CleanRun {
         checks: resolved.config.checks.clone(),
-        toolchain: detect_toolchain(&repo.root)?,
+        toolchain: detect_toolchain(&repo.root, &env.checks)?,
         fresh: how.fresh,
         signed: !how.unsigned,
-        env: Envs::here(),
+        env,
         agent: agent(),
         not_run,
     };
@@ -164,7 +166,7 @@ pub(crate) struct ForHost {
     /// Names of checks in `resolved`. The result is about these and no others.
     pub checks: Vec<String>,
     /// The whole environment of the checks.
-    pub env: BTreeMap<OsString, OsString>,
+    pub env: Env,
 }
 
 /// Run checks of `commit` for someone else, and sign the result as this host.
@@ -196,15 +198,17 @@ pub(crate) async fn run_for_host(repo: &Repo, commit: &str, job: ForHost) -> Res
             ),
         },
     };
+    let mut env = job.env;
+    host_folders(repo)?.take_out(&mut env, &mut LeftOut::default());
     let run = CleanRun {
         checks,
-        toolchain: detect_toolchain(&repo.root)?,
+        toolchain: detect_toolchain(&repo.root, &env)?,
         // Another job's commit, perhaps of another person, must leave nothing here.
         fresh: true,
         signed: true,
         env: Envs {
-            checks: job.env.clone(),
-            setup: job.env,
+            checks: env.clone(),
+            setup: env,
             from: None,
         },
         agent: None,
@@ -216,6 +220,14 @@ pub(crate) async fn run_for_host(repo: &Repo, commit: &str, job: ForHost) -> Res
         ..PipelineOpts::default()
     };
     run_on_copy(repo, commit, job.resolved, opts, run, |_| Ok(ticket)).await
+}
+
+/// The checkouts that a job may find nothing in: those of its repo, and the one that somebody
+/// started the host in.
+fn host_folders(repo: &Repo) -> Result<OwnFolders> {
+    let started_in = std::env::current_dir().ok();
+    let started_in = started_in.and_then(|dir| Repo::discover(&dir).ok()?);
+    OwnFolders::of_all(&[Some(repo), started_in.as_ref()])
 }
 
 /// How a run on a clean copy differs between a laptop and a build host.
@@ -233,20 +245,20 @@ struct CleanRun {
 
 /// What the commands of a run find in their environment.
 struct Envs {
-    checks: BTreeMap<OsString, OsString>,
-    setup: BTreeMap<OsString, OsString>,
+    checks: Env,
+    setup: Env,
     /// On a laptop.
     from: Option<CleanEnv>,
 }
 
 impl Envs {
-    fn here() -> Envs {
-        let env = CleanEnv::of_this_process();
-        Envs {
+    fn here(repo: &Repo, pass: &[String]) -> Result<Envs> {
+        let env = CleanEnv::of_this_process(&OwnFolders::of_all(&[Some(repo)])?, pass);
+        Ok(Envs {
             checks: env.checks.clone(),
             setup: env.setup.clone(),
             from: Some(env),
-        }
+        })
     }
 }
 
@@ -258,7 +270,7 @@ async fn prepare(
     inputs: String,
     files: &str,
     run_id: &str,
-    env: &BTreeMap<OsString, OsString>,
+    env: &Env,
 ) -> Result<Option<FailedSetup>> {
     if setup.is_empty() || !tree.needs_setup(&inputs) {
         return Ok(None);
@@ -293,21 +305,40 @@ pub(crate) async fn run_clean(
             .all(|name| config.checks.contains_key(name));
     if !runs {
         // It says why, and starts nothing.
-        return pipeline::run_resolved(repo, resolved, opts).await;
+        return Box::pin(pipeline::run_resolved(repo, resolved, opts)).await;
     }
     let commit = head_of(repo)?;
     let run_id = opts.run_id.get_or_insert_with(new_run_id).clone();
+    let left = repo.not_committed()?;
+    let not_committed = (!left.is_empty()).then(|| {
+        format!(
+            "this is about commit {}, without what you have not committed: {}",
+            short(&commit),
+            name_some(&left)
+        )
+    });
     let setup = config.setup.clone();
-    let env = Envs::here();
+    let env = Envs::here(repo, &passed_names(repo, config, opts.approved))?;
 
-    let key = worktree::key(repo, &commit, &detect_toolchain(&repo.root)?, &setup)?;
+    let toolchain = detect_toolchain(&repo.root, &env.checks)?;
+    let key = worktree::key(repo, &commit, &toolchain, &setup)?;
+    let made_with = MadeWith::new(toolchain, &setup, &config.setup_inputs)?;
     let inputs = worktree::setup_inputs(repo, &commit, &setup, &config.setup_inputs)?;
     let files = worktree::tree_of(repo.command(), &commit)?;
     let mut tree = Worktree::open(repo, &commit, key, opts.fresh, Keep::Caches).await?;
     let failed = prepare(repo, &mut tree, &setup, inputs, &files, &run_id, &env.setup).await?;
     if let Some(failed) = failed {
         let from = env.from.as_ref();
-        let mut outcome = setup_failed(repo, &commit, &resolved, &opts, &run_id, failed, from);
+        let mut outcome = setup_failed(
+            repo,
+            &commit,
+            &resolved,
+            &opts,
+            &run_id,
+            failed,
+            from,
+            not_committed,
+        );
         if let Err(e) = tree.discard() {
             outcome.notes.push(format!("{e:#}"));
         }
@@ -318,17 +349,9 @@ pub(crate) async fn run_clean(
     let copy = repo.linked_worktree(tree.dir.clone());
     let mut notes = Vec::new();
     let mut asides = Vec::new();
-    let left = repo.not_committed()?;
-    if !left.is_empty() {
-        notes.push(format!(
-            "this is about commit {}, without what you have not committed: {}",
-            short(&commit),
-            name_some(&left)
-        ));
-    }
     // A push that passes has nothing to say about what is the same at each push.
     let same_each_time = if pushes { &mut asides } else { &mut notes };
-    same_each_time.extend(versions::others(&copy));
+    same_each_time.extend(versions::others(&copy, &env.checks));
     asides.extend(seen_outside(repo, &commit, &tree.dir)?);
     let lacks = match setup.is_empty() {
         true => worktree::lacking(&repo.root, &tree.dir),
@@ -339,13 +362,15 @@ pub(crate) async fn run_clean(
         commit,
         odd: tree.odd.clone(),
         why: Why::Run,
+        made_with,
         env: env.checks,
         clean_env: env.from,
         lacks,
         notes,
+        not_committed,
         asides,
     });
-    pipeline::run_resolved(repo, resolved, opts).await
+    Box::pin(pipeline::run_resolved(repo, resolved, opts)).await
 }
 
 /// Names the settings and packages of this computer that the checks in `dir` can still find.
@@ -355,7 +380,9 @@ fn seen_outside(repo: &Repo, commit: &str, dir: &Path) -> Result<Option<String>>
         .into_iter()
         .filter_map(|e| e.path.rsplit('/').next().map(str::to_string))
         .collect();
-    let seen: Vec<PathBuf> = clean_env::still_seen(dir, &|name| names.contains(name));
+    let has = |name: &str| names.contains(name);
+    let at_top = |name: &str| dir.join(name).is_file();
+    let seen: Vec<PathBuf> = clean_env::still_seen(dir, &has, &at_top);
     let seen: Vec<String> = seen.iter().map(|p| preci_core::paths::shown(p)).collect();
     Ok((!seen.is_empty()).then(|| {
         format!(
@@ -381,15 +408,27 @@ pub(crate) fn missed(
     let mut names: Vec<String> = env.missed([command, &*log]).into_iter().collect();
     names.retain(|name| !set(name));
     (!names.is_empty()).then(|| {
-        let place = match check {
-            SETUP => "Set it in the workflow and here",
-            _ => "If it needs one, set it under `env:` of the check in .preci.yml",
-        };
         format!(
-            "`{check}`: these variables of your shell were not passed: {}. GitHub doesn't have them either. {place}. To run with your whole shell, run `preci run`",
-            name_some(&names)
+            "`{check}`: these variables of your shell were not passed: {}. If it needs one, add `pass_env: [{}]` to .preci.yml on the default branch. To run with your whole shell, run `preci run`",
+            name_some(&names),
+            names[0]
         )
     })
+}
+
+/// The names in `pass_env` that count: those on the default branch, so that no branch can ask for a
+/// secret of whoever runs it. `config` is what this run was admitted with, `approved` whether that is
+/// from the default branch already.
+fn passed_names(repo: &Repo, config: &preci_core::config::Config, approved: bool) -> Vec<String> {
+    let mut names = config.pass_env.clone();
+    if !approved && !names.is_empty() {
+        let branch = repo.default_branch().ok().flatten();
+        let text = branch.and_then(|branch| repo.show(&branch, ".preci.yml").ok().flatten());
+        let there = text.and_then(|text| preci_core::config::parse_config(&text).ok());
+        let there = there.map_or_else(Vec::new, |config| config.pass_env);
+        names.retain(|name| there.contains(name));
+    }
+    names
 }
 
 async fn run_on_copy(
@@ -426,6 +465,7 @@ async fn run_on_copy(
     let named = approved.filter(|a| a.setup == setup);
     let named = named.map_or(&[][..], |a| &a.setup_inputs);
     let inputs = worktree::setup_inputs(repo, commit, &setup, named)?;
+    let made_with = MadeWith::new(run.toolchain.clone(), &setup, named)?;
     let files = worktree::tree_of(repo.command(), commit)?;
     let mut tree = Worktree::open(repo, commit, key, run.fresh, Keep::Packages).await?;
     if run.signed {
@@ -455,7 +495,7 @@ async fn run_on_copy(
             arch: std::env::consts::ARCH.to_string(),
             // On a host not in the commit's files, which could make a version manager run something.
             toolchain: match run.env.from {
-                Some(_) => detect_toolchain(&tree.dir)?,
+                Some(_) => detect_toolchain(&tree.dir, &run.env.checks)?,
                 None => run.toolchain,
             },
         },
@@ -490,6 +530,7 @@ async fn run_on_copy(
             &run_id,
             failed,
             run.env.from.as_ref(),
+            None,
         );
         if let Err(e) = tree.discard() {
             outcome.notes.push(format!("{e:#}"));
@@ -506,13 +547,15 @@ async fn run_on_copy(
                 Some(_) => Why::Proof,
                 None => Why::Host,
             },
+            made_with,
             env: run.env.checks,
             clean_env: run.env.from,
             lacks: Vec::new(),
             notes: Vec::new(),
+            not_committed: None,
             asides: Vec::new(),
         });
-        let outcome = pipeline::run_resolved(repo, resolved, opts).await?;
+        let outcome = Box::pin(pipeline::run_resolved(repo, resolved, opts)).await?;
         predicate.tree = worktree::tree_of(worktree::git(&tree.dir), commit)?;
         let result = result_of(&outcome.report, &checks, &may_skip);
         (outcome, result)
@@ -765,12 +808,12 @@ async fn set_up(
     dir: &Path,
     commands: &[Vec<String>],
     run_id: &str,
-    env: &BTreeMap<OsString, OsString>,
+    env: &Env,
 ) -> Result<Option<FailedSetup>> {
     let run_dir = PreciPaths::for_repo(repo).runs.join(run_id);
     pipeline::start_run(&run_dir)?;
     for command in commands {
-        let prepared = crate::prep::prepare(dir, &plain_command(command.clone()));
+        let prepared = crate::prep::prepare(dir, &plain_command(command.clone()), Some(env));
         let plan = ExecPlan {
             checks: IndexMap::from([(SETUP.to_string(), prepared.def)]),
             repo_root: dir.to_path_buf(),
@@ -808,6 +851,7 @@ fn shown(command: &[String]) -> String {
 const SETUP: &str = "setup";
 
 /// The report of a run that ended with its `setup`. The checks are listed as not run.
+#[allow(clippy::too_many_arguments)]
 fn setup_failed(
     repo: &Repo,
     commit: &str,
@@ -816,14 +860,21 @@ fn setup_failed(
     run_id: &str,
     failed: FailedSetup,
     env: Option<&CleanEnv>,
+    not_committed: Option<String>,
 ) -> RunOutcome {
     let paths = PreciPaths::for_repo(repo);
-    let FailedSetup { command, exec } = failed;
+    let FailedSetup { command, mut exec } = failed;
     let kind = CheckKind::Other;
     let missed = env.and_then(|env| {
         let given = |name: &String| env.setup.contains_key(std::ffi::OsStr::new(name));
         missed(env, SETUP, &command, &exec.log_path, &given)
     });
+    let own_notes: Vec<String> = not_committed.into_iter().chain(missed).collect();
+    if let (Some(env), Some(why)) = (env, &mut exec.not_started)
+        && let Some(better) = env.left_out.explain(&why.program)
+    {
+        *why = better;
+    }
     let mut failures = Vec::new();
     if exec.not_started.is_none() {
         // The log says which command it is from, so that a search for it finds something.
@@ -911,19 +962,18 @@ fn setup_failed(
         partial: false,
         checks_chosen: preci_core::report::Chosen::All,
         // Nothing ran.
-        checks_notes: {
-            let mut lines = resolved.remarks().lines(&[]);
-            lines.extend(missed.iter().cloned());
-            lines
-        },
+        checks_notes: resolved.remarks().lines(&[]),
+        own_notes: own_notes.clone(),
         worktree: None,
-        tree: None,
+        // Signoff looks for the newest run of the files, and must not find an older pass.
+        tree: repo.tree_of(commit).ok().flatten(),
         tree_after: None,
+        clean: true,
         base_pushed: false,
     };
     let exit_code = report.exit_code();
     let mut notes = resolved.notes.clone();
-    notes.extend(missed);
+    notes.extend(own_notes);
     pipeline::save_report(
         &run_dir,
         opts.agent,

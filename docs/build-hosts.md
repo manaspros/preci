@@ -104,7 +104,7 @@ The default `queue_timeout` is 10 minutes. Evals and `where: remote` checks neve
 - The server deletes the digest and the failures of a job 30 days after it finished. The signed
   result stays.
 - A check gets a short list of environment variables, such as `PATH`, `HOME` and where toolchains
-  are, plus `CI=true` and its own `env`. Proxy settings and `SSH_AUTH_SOCK` are not passed on. git inside a check
+  are, plus `CI=true` and its own `env`. `pass_env` has no effect here. Proxy settings and `SSH_AUTH_SOCK` are not passed on. git inside a check
   reads no user or system config.
 - Git LFS files stay pointers.
 - Every job starts in a new worktree, which is deleted after it. What a check writes elsewhere, for

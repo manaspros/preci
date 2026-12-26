@@ -574,20 +574,39 @@ copy of your last commit and needs no server. The result looks like the one of `
 - **Files:** those of the commit and nothing else. Your uncommitted changes are left out, and preci names them. The
   checks themselves still come from the `.preci.yml` in front of you.
 - **Packages:** what `setup` in `.preci.yml` installs, such as `setup: [npm ci]`. preci keeps the copy, so `setup` runs
-  again only after a new commit.
+  again only after a new commit. Packages that a check installed are gone in the next run.
 - **Variables:** a fixed list, such as `PATH`, `HOME`, proxies and where caches are. `CI` is `true`. What a check has under `env:`
   counts as always. When a check fails and mentions a variable of your shell that it didn't get, preci names it, without its value.
+- **Your working copy stays out:** folders in it, such as `node_modules/.bin` or an active `.venv`, are taken out of the `PATH`,
+  and variables that lead into it are not passed. The same goes for other worktrees of the repo.
 - **Settings:** npm, pip and git don't read the ones in your home folder. Only `setup` uses your git settings, and `.npmrc` or
-  `pip.conf` if they have a login or an address in them. preci names what it can't hide: Cargo's `config.toml`, and a
-  `node_modules` in a folder above the copy.
+  `pip.conf` if they have a login or an address in them, or if you chose the file with `NPM_CONFIG_USERCONFIG` or `PIP_CONFIG_FILE`.
+  Other tools still read yours. preci names the ones it knows of: Cargo's `config.toml`, and in a folder above the copy a
+  `node_modules` or settings of Prettier, ESLint, Ruff, rustfmt or Clippy. It doesn't name those of yarn, pnpm, uv, Bundler,
+  Gradle and Maven.
 - **Versions:** when a workflow or a version file such as `.nvmrc` asks for another version than the one here, one line says so.
+
+If `setup` or a check needs a variable of your shell, such as the token for a private registry, write its name into
+`.preci.yml`. The value stays on your computer, and a [build host](build-hosts.md) doesn't get it:
+
+```yaml
+pass_env: [NPM_TOKEN]
+```
+
+A name counts once it is on the default branch, and a person approves each new one like a command.
+
+A pass counts for the next commit while the files of the check and what `setup` works with stay the same: its commands, the
+manifests and lock files, files that the commands name, and the versions of the tools. When `setup` reads another file, name it in
+`setup_inputs` of the [org policy](reference/policy-files.md), or run `preci run --clean --fresh`. New packages also run a check whose
+`paths` didn't change. Test counts and older failures are compared with other clean runs only.
 
 Build caches that mark themselves as one stay for the next clean run, such as Cargo's `target`. `preci run --clean --fresh` starts
 from nothing, and `preci clean` removes the copies.
 
-To check every push this way, write `clean: true` into `.preci.yml`. It counts once it is on the default branch.
+To check every push and pull request this way, write `clean: true` into `.preci.yml`. It counts once it is on the default branch.
 
 **It is not another computer.** The operating system, the tools and the packages installed for all of it are yours.
+A program that is installed as a link into your working copy, as `npm link` does, still runs from there.
 A failure that only Linux or macOS has is still found there, so those jobs stay on GitHub. Evals keep all your
 variables, because the key for the model is one of them.
 

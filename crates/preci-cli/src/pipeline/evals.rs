@@ -110,6 +110,7 @@ impl Ctx<'_> {
                 .timeout
                 .unwrap_or_else(|| RunOptions::default().default_timeout),
             on_event: self.opts.on_event.clone(),
+            env: self.opts.clean_env().map(|env| &env.whole),
         })
         .await;
         match done {

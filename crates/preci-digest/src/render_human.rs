@@ -187,9 +187,10 @@ fn check_section(out: &mut Vec<String>, c: &CheckResult, report: &RunReport, p: 
             passed_with(out, c, p);
         }
         CheckStatus::Cached => out.push(format!(
-            "{} {}  passed earlier, cached (`preci run --fresh` runs it again)",
+            "{} {}  passed earlier, cached (`{} --fresh` runs it again)",
             p.green("✓"),
-            c.name
+            c.name,
+            command::again(report.clean)
         )),
         CheckStatus::Skipped(reason) => {
             let why = match reason {
@@ -349,7 +350,7 @@ fn next_command(report: &RunReport) -> String {
     if let Some(c) = not_started
         && first.is_none_or(|f| f.novelty != Novelty::New)
     {
-        return command::rerun(&c.name);
+        return command::rerun_in(report.clean, &c.name);
     }
     let failed = report
         .checks
@@ -371,7 +372,7 @@ fn next_command(report: &RunReport) -> String {
         return command::log(id, &c.name, None);
     }
     if report.changed_during_run.invalidates() && !report.guard_blocked() {
-        return command::after_changes(&report.changed_during_run);
+        return command::after_changes(&report.changed_during_run, report.clean);
     }
     if !report.guard.is_empty() {
         return command::explain(id);

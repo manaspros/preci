@@ -1,8 +1,9 @@
 //! `preci run --clean`, and a push with `clean: true`: the checks run on a clean copy of `HEAD`, and
 //! get a short list of variables.
 
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use preci_testkit::{FixtureRepo, fake_tool_path, fixture, preci_command, sandboxed};
 use serde_json::Value;
@@ -294,4 +295,484 @@ fn a_push_is_checked_clean_when_the_default_branch_says_so() {
         let said = says(&mut preci(&fx, &["run", "--for-push", "--approved"]), code);
         assert!(!said.contains("waits"), "{said}");
     }
+}
+
+// What the working copy must not lend to a clean run.
+
+/// `node_modules/.bin/mytool` in `dir`: a program that exits with 0.
+fn own_tool(dir: &Path) -> std::path::PathBuf {
+    let bin = dir.join("node_modules").join(".bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let name = format!("mytool{}", std::env::consts::EXE_SUFFIX);
+    std::fs::copy(fake_tool_path(), bin.join(name)).unwrap();
+    bin
+}
+
+fn first_in_path(cmd: &mut Command, dir: &Path) {
+    let path = std::env::var_os("PATH").unwrap();
+    let all = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
+    cmd.env("PATH", std::env::join_paths(all).unwrap());
+}
+
+/// `npm run` and a venv put such folders first in the PATH.
+#[test]
+fn a_program_of_the_working_copy_is_not_found() {
+    for run in ["[mytool, --exit, \"0\"]", "mytool --exit 0, shell: true"] {
+        let fx = repo(&format!("checks:\n  test: {{ run: {run} }}\n"));
+        let others = tempfile::tempdir().unwrap();
+        let other = others.path().join("tree");
+        let there = other.to_string_lossy().into_owned();
+        git(
+            fx.dir.path(),
+            &["worktree", "add", "-q", "--detach", &there],
+        );
+        for (dir, own) in [(fx.dir.path(), true), (&other, false)] {
+            let bin = own_tool(dir);
+            let with_bin = |args: &[&str], code: i32| {
+                let mut cmd = preci(&fx, args);
+                first_in_path(&mut cmd, &bin);
+                says(&mut cmd, code)
+            };
+            with_bin(&["run", "--fresh"], 0);
+            for args in [&["run", "--clean"][..], &["verify", "--no-submit"]] {
+                let said = with_bin(args, 1);
+                assert!(said.contains("mytool"), "{args:?} {run}: {said}");
+                if own && run.starts_with('[') {
+                    let says = "is only in `node_modules/.bin` of your working copy";
+                    assert!(said.contains(says), "{args:?}: {said}");
+                }
+            }
+        }
+    }
+}
+
+/// Both `setup` and a check, with a variable that is on the list.
+#[test]
+fn a_variable_that_leads_into_the_working_copy_is_not_passed() {
+    let prints = tool("--print-env, JAVA_HOME, --exit, \"1\"");
+    let ok = tool("--exit, \"0\"");
+    for yml in [
+        format!("checks:\n  test: {{ run: {prints} }}\n"),
+        format!("setup: [{prints}]\nchecks:\n  test: {{ run: {ok} }}\n"),
+    ] {
+        let fx = repo(&yml);
+        for (home, passed) in [
+            (fx.dir.path().join("jdk"), false),
+            (std::env::temp_dir(), true),
+        ] {
+            let mut cmd = preci(&fx, &["run", "--clean", "--fresh", "--json"]);
+            let out = cmd.env("JAVA_HOME", &home).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+            let runs = preci_core::paths::PreciPaths::for_repo(&fx.repo).runs;
+            let said = every_log(&runs);
+            let wanted = format!("JAVA_HOME={}", home.display());
+            assert_eq!(said.contains(&wanted), passed, "{yml} {said}");
+        }
+    }
+}
+
+/// All logs below `dir`.
+fn every_log(dir: &Path) -> String {
+    let mut all = String::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            all.push_str(&every_log(&path));
+        } else if path.extension().is_some_and(|e| e == "log") {
+            all.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap()));
+        }
+    }
+    all
+}
+
+/// As many tests as `tests.txt` says, and twice as many with a variable that a clean run doesn't pass.
+const COUNTED: &str = r#"
+    const fs = require("fs");
+    const n = Number(fs.readFileSync("tests.txt", "utf8")) * (process.env.MY_DB ? 2 : 1);
+    const one = (_, i) => `<testcase classname="a" name="t${i}"/>`;
+    const all = Array.from({ length: n }, one).join("");
+    fs.mkdirSync("out", { recursive: true });
+    fs.writeFileSync("out/junit.xml", `<testsuite name="a" tests="${n}">${all}</testsuite>`);
+"#;
+
+/// A repo with [`COUNTED`] on `main` and five tests, on a branch.
+fn counted() -> FixtureRepo {
+    let check = "{ run: [node, t.js], kind: test, report: { format: junit, path: out/junit.xml } }";
+    let fx = repo(&format!("guard: block\nchecks:\n  test: {check}\n"));
+    fx.write(".gitignore", "out/\n");
+    fx.write("t.js", COUNTED);
+    fx.write("tests.txt", "5");
+    commit(&fx);
+    fx
+}
+
+fn on_a_branch(fx: &FixtureRepo, tests: &str) {
+    git(fx.dir.path(), &["checkout", "-q", "-B", "feature", "main"]);
+    fx.write("tests.txt", tests);
+    fx.write("more.txt", tests);
+    commit(fx);
+}
+
+fn drops(report: &Value) -> bool {
+    report["guard"].to_string().contains("test_count_drop")
+}
+
+/// A clean run has fewer tests here because a variable is missing, not because someone took them out.
+#[test]
+fn a_clean_run_and_a_plain_one_do_not_share_a_test_count() {
+    let run = |fx: &FixtureRepo, clean: bool| {
+        let args = [
+            &["run", "--json"][..],
+            if clean { &["--clean"] } else { &[] },
+        ]
+        .concat();
+        let out = preci(fx, &args).env("MY_DB", "x").output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|e| panic!("{e} {out:?}"))
+    };
+    // The newest run of the base is a clean one with 5 tests, the plain one had 10.
+    let fx = counted();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    run(&fx, false);
+    run(&fx, true);
+    on_a_branch(&fx, "3");
+    let plain = run(&fx, false);
+    assert!(drops(&plain), "6 of 10 tests: {plain}");
+    assert_eq!(plain["clean"], Value::Null, "{plain}");
+    let clean = run(&fx, true);
+    assert!(drops(&clean), "3 of 5 tests: {clean}");
+    assert_eq!(clean["clean"], true, "{clean}");
+
+    // The base has only a plain run.
+    let fx = counted();
+    git(fx.dir.path(), &["checkout", "-q", "main"]);
+    run(&fx, false);
+    on_a_branch(&fx, "5");
+    let clean = run(&fx, true);
+    assert!(!drops(&clean), "5 of 5 tests: {clean}");
+}
+
+/// `mk.js` makes what `lock.json` says, as a package manager does.
+const INSTALL: &str = r#"
+    const fs = require("fs");
+    const name = JSON.parse(fs.readFileSync("package-lock.json", "utf8")).name;
+    fs.rmSync("node_modules", { recursive: true, force: true });
+    fs.mkdirSync("node_modules", { recursive: true });
+    fs.writeFileSync("node_modules/" + name, "x");
+"#;
+
+/// A check that needs the package `there`, on a branch from a `main` that has it.
+fn with_packages(more: &str) -> FixtureRepo {
+    let run = needs("node_modules/there");
+    let fx = repo(&format!(
+        "setup: [[node, mk.js]]\nchecks:\n  test: {{ run: {run}{more} }}\n"
+    ));
+    fx.write("mk.js", INSTALL);
+    fx.write("package-lock.json", "{ \"name\": \"there\" }");
+    fx.write("t.js", "1");
+    commit(&fx);
+    git(fx.dir.path(), &["checkout", "-q", "-b", "feature"]);
+    fx
+}
+
+#[test]
+fn a_pass_does_not_outlive_the_setup_it_ran_with() {
+    let fx = with_packages("");
+    says(&mut preci(&fx, &["run", "--clean"]), 0);
+    let again = report(&fx, &["--clean"]);
+    assert_eq!(again["checks"][0]["status"], "cached", "{again}");
+    // Not committed: `setup` counts as it is in the working copy.
+    let yml = std::fs::read_to_string(fx.dir.path().join(".preci.yml")).unwrap();
+    fx.write(
+        ".preci.yml",
+        &yml.replace("[node, mk.js]", "[node, --version]"),
+    );
+    says(&mut preci(&fx, &["run", "--clean"]), 1);
+}
+
+#[test]
+fn a_pass_does_not_outlive_the_packages_it_ran_with() {
+    let fx = with_packages(", paths: [t.js]");
+    fx.write("t.js", "2");
+    commit(&fx);
+    says(&mut preci(&fx, &["run", "--clean"]), 0);
+    // Files that `setup` doesn't read change nothing.
+    fx.write("notes.txt", "x");
+    commit(&fx);
+    let same = report(&fx, &["--clean"]);
+    assert_eq!(same["checks"][0]["status"], "cached", "{same}");
+    fx.write("package-lock.json", "{ \"name\": \"gone\" }");
+    commit(&fx);
+    says(&mut preci(&fx, &["run", "--clean"]), 1);
+}
+
+/// `paths` names no lock file, and the check uses what comes from it.
+#[test]
+fn new_packages_run_a_check_whose_paths_did_not_change() {
+    let fx = with_packages(", paths: [t.js]");
+    fx.write("notes.txt", "x");
+    commit(&fx);
+    let other = report(&fx, &["--clean"]);
+    let status = other["checks"][0]["status"].as_str().unwrap_or("none");
+    assert_ne!(status, "passed", "{other}");
+    fx.write("package-lock.json", "{ \"name\": \"gone\" }");
+    commit(&fx);
+    says(&mut preci(&fx, &["run", "--clean"]), 1);
+}
+
+/// A repo on a branch of a `main` that has `yml`, and the server it was pushed to.
+fn pushed(yml: &str) -> (FixtureRepo, tempfile::TempDir) {
+    let fx = repo(yml);
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    let bare = remote.path().to_string_lossy().replace('\\', "/");
+    let dir = fx.dir.path();
+    git(dir, &["remote", "add", "origin", &bare]);
+    git(dir, &["push", "-q", "origin", "HEAD:main"]);
+    git(dir, &["fetch", "-q", "origin"]);
+    git(dir, &["checkout", "-q", "-b", "feature"]);
+    fx.write("a.txt", "a");
+    commit(&fx);
+    (fx, remote)
+}
+
+/// The hook of Claude Code before it runs `command`.
+fn agent(fx: &FixtureRepo, command: &str) -> (Option<i32>, String) {
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+        "cwd": fx.dir.path(),
+    });
+    piped(
+        fx,
+        &["hook", "claude", "pre-tool-use"],
+        &payload.to_string(),
+    )
+}
+
+/// `git push`, as git tells its hook about it.
+fn git_push(fx: &FixtureRepo) -> (Option<i32>, String) {
+    let head = fx.repo.head().unwrap();
+    let refs = format!(
+        "refs/heads/feature {head} refs/heads/feature {}\n",
+        "0".repeat(40)
+    );
+    piped(fx, &["hook", "git", "pre-push", "origin", "x"], &refs)
+}
+
+fn piped(fx: &FixtureRepo, args: &[&str], stdin: &str) -> (Option<i32>, String) {
+    let mut cmd = preci(fx, args);
+    for name in [
+        "CLAUDECODE",
+        "CODEX_SANDBOX",
+        "CURSOR_AGENT",
+        "COPILOT_AGENT",
+    ] {
+        cmd.env_remove(name);
+    }
+    let pipe = Stdio::piped;
+    let mut child = cmd
+        .stdin(pipe())
+        .stdout(pipe())
+        .stderr(pipe())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (out.status.code(), text(&out))
+}
+
+#[test]
+fn a_push_in_the_background_is_checked_clean_too() {
+    let run = needs("only.ignored");
+    let (fx, _remote) = pushed(&format!(
+        "mode: async\nclean: true\nchecks:\n  test: {{ run: {run} }}\n"
+    ));
+    fx.write("only.ignored", "x");
+    says(&mut preci(&fx, &["run"]), 0);
+    for by_git in [true, false] {
+        let (code, said) = match by_git {
+            true => git_push(&fx),
+            false => agent(&fx, "git push origin feature"),
+        };
+        assert_eq!(code, Some(0), "{said}");
+        let at = said.find("run r_").unwrap_or_else(|| panic!("{said}")) + 4;
+        let id = said[at..at + 10].to_string();
+        let said = says(&mut preci(&fx, &["wait", &id, "--timeout", "2m"]), 1);
+        assert!(said.contains("clean copy"), "{said}");
+    }
+}
+
+#[test]
+fn a_pull_request_is_checked_clean_like_a_push() {
+    let run = needs("only.ignored");
+    for mode in ["block", "async"] {
+        let (fx, _remote) = pushed(&format!(
+            "mode: {mode}\nclean: true\nchecks:\n  test: {{ run: {run} }}\n"
+        ));
+        fx.write("only.ignored", "x");
+        says(&mut preci(&fx, &["run"]), 0);
+        let (code, said) = agent(&fx, "gh pr create --fill");
+        if mode == "block" {
+            assert_eq!(code, Some(2), "{said}");
+            assert!(said.contains("clean copy"), "{said}");
+            continue;
+        }
+        assert_eq!(code, Some(0), "{said}");
+        let at = said.find("run r_").unwrap_or_else(|| panic!("{said}")) + 4;
+        let id = said[at..at + 10].to_string();
+        says(&mut preci(&fx, &["wait", &id, "--timeout", "2m"]), 1);
+    }
+}
+
+#[test]
+fn pass_env_reaches_setup_and_the_checks_once_it_is_on_the_default_branch() {
+    let prints = |code: u8| tool(&format!("--print-env, MY_TOKEN, --exit, \"{code}\""));
+    let yml = |pass: &str| {
+        format!(
+            "guard: warn\n{pass}setup: [{}]\nchecks:\n  test: {{ run: {} }}\n",
+            prints(0),
+            prints(1)
+        )
+    };
+    let run = |fx: &FixtureRepo| {
+        let mut cmd = preci(fx, &["run", "--clean", "--fresh"]);
+        let said = says(cmd.env("MY_TOKEN", "s3cret"), 1);
+        let runs = preci_core::paths::PreciPaths::for_repo(&fx.repo).runs;
+        (said, every_log(&runs).matches("MY_TOKEN=s3cret").count())
+    };
+    let (fx, _remote) = pushed(&yml("pass_env: [MY_TOKEN]\n"));
+    let (said, passed) = run(&fx);
+    assert_eq!(passed, 2, "setup and the check: {said}");
+    assert!(!said.contains("not passed"), "{said}");
+
+    let (fx, _remote) = pushed(&yml(""));
+    // No branch can ask for a secret by itself.
+    fx.write(
+        ".preci.yml",
+        &format!("version: 1\n{}", yml("pass_env: [MY_TOKEN]\n")),
+    );
+    commit(&fx);
+    let (said, passed) = run(&fx);
+    assert_eq!(passed, 0, "{said}");
+    assert!(!said.contains("s3cret"), "{said}");
+    assert!(said.contains("`pass_env: [MY_TOKEN]`"), "{said}");
+    assert!(said.contains("run `preci run`"), "not cut: {said}");
+    // What a secret needs is a name, never a value in a file. And nobody knows what GitHub has.
+    assert!(
+        !said.contains("`env:`") && !said.contains("GitHub"),
+        "{said}"
+    );
+}
+
+/// Only what `setup` made stays in the copy.
+#[test]
+fn packages_that_a_check_left_behind_are_gone_in_the_next_run() {
+    let script = r#"
+        const fs = require("fs");
+        const had = fs.existsSync("node_modules/x");
+        fs.mkdirSync("node_modules", { recursive: true });
+        fs.writeFileSync("node_modules/x", "x");
+        process.exit(had ? 0 : 1);
+    "#;
+    let fx = repo("checks:\n  test: { run: [node, t.js] }\n");
+    fx.write("t.js", script);
+    commit(&fx);
+    for args in [
+        &["run", "--clean"][..],
+        &["run", "--clean"],
+        &["verify", "--no-submit"],
+    ] {
+        fx.write("new.txt", &format!("{args:?}{}", tip(&fx)));
+        commit(&fx);
+        says(&mut preci(&fx, args), 1);
+    }
+}
+
+/// Other text for each commit.
+fn tip(fx: &FixtureRepo) -> String {
+    fx.repo.head().unwrap()
+}
+
+#[test]
+fn a_push_that_passes_says_nothing_about_open_work() {
+    let run = needs("there.txt");
+    let (fx, _remote) = pushed(&format!(
+        "guard: warn\nclean: true\nchecks:\n  test: {{ run: {run} }}\n"
+    ));
+    fx.write("there.txt", "x");
+    says(&mut preci(&fx, &["run"]), 0);
+    commit(&fx);
+    fx.write("open.txt", "x");
+    let (code, said) = git_push(&fx);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(said, "", "a passing push");
+
+    git(fx.dir.path(), &["rm", "-q", "--cached", "there.txt"]);
+    git(fx.dir.path(), &["commit", "-q", "-m", "without it"]);
+    let (code, said) = git_push(&fx);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("not committed: "), "{said}");
+    assert!(said.contains("open.txt"), "{said}");
+    assert!(
+        said.contains("so commit your fix before you push again"),
+        "{said}"
+    );
+}
+
+/// A plain run would have the files and variables that the clean one was asked to leave out.
+#[test]
+fn the_next_command_stays_in_a_clean_run() {
+    let fx = repo("checks:\n  test: { run: [no-such-program-here] }\n");
+    for args in [&["run", "--clean"][..], &["run", "--clean", "--agent"]] {
+        let said = says(&mut preci(&fx, args), 1);
+        assert!(said.contains("preci run --clean --only test"), "{said}");
+        assert!(!said.contains("preci run --only"), "{said}");
+    }
+    let said = says(&mut preci(&fx, &["run", "--agent"]), 1);
+    assert!(said.contains("preci run --only test"), "{said}");
+}
+
+#[test]
+fn the_folders_of_version_managers_are_passed() {
+    let names = [
+        "RBENV_ROOT",
+        "ASDF_DATA_DIR",
+        "MISE_DATA_DIR",
+        "LD_LIBRARY_PATH",
+        "PKG_CONFIG_PATH",
+    ];
+    let script =
+        "for (const n of process.argv.slice(2)) console.log(n, process.env[n]); process.exit(1);";
+    let fx = repo(&format!(
+        "checks:\n  test: {{ run: [node, t.js, {}] }}\n",
+        names.join(", ")
+    ));
+    fx.write("t.js", script);
+    commit(&fx);
+    let mut cmd = preci(&fx, &["run", "--clean"]);
+    let place = tempfile::tempdir().unwrap();
+    for name in names {
+        cmd.env(name, place.path());
+    }
+    says(&mut cmd, 1);
+    let log = log(&fx);
+    for name in names {
+        let wanted = format!("{name} {}", place.path().display());
+        assert!(log.contains(&wanted), "{wanted}: {log}");
+    }
+}
+
+/// Signoff looks for the newest run of the files of a commit. Without them in the report of a failed
+/// `setup`, it would find an older pass.
+#[test]
+fn a_failed_setup_is_a_run_of_these_files() {
+    let (fail, ok) = (tool("--exit, \"1\""), tool("--exit, \"0\""));
+    let fx = repo(&format!(
+        "setup: [{fail}]\nchecks:\n  test: {{ run: {ok} }}\n"
+    ));
+    let failed = report(&fx, &["--clean"]);
+    let head = fx.repo.head().unwrap();
+    let tree = fx.repo.tree_of(&head).unwrap().unwrap();
+    assert_eq!(failed["tree"], tree.as_str(), "{failed}");
+    assert_eq!(failed["clean"], true, "{failed}");
 }

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use preci_core::git::Repo;
 use preci_discover::skip::{self, Kept};
 
+use super::clean_env::Env;
 use crate::cmd::hosted::{versions, workflow_texts};
 
 /// Files that name one version, and the program. rustup obeys its own file, so that one needs no word.
@@ -15,10 +16,11 @@ const FILES: [(&str, &str); 4] = [
     (".ruby-version", "ruby"),
 ];
 
-/// One line about the tools of `copy` that are here in none of the versions asked for.
-pub(super) fn others(copy: &Repo) -> Option<String> {
+/// One line about the tools of `copy` that are here in none of the versions asked for. `env`: the
+/// variables that the checks get.
+pub(super) fn others(copy: &Repo, env: &Env) -> Option<String> {
     let asked = asked(copy);
-    let here = versions::of(copy, asked.keys().copied().collect());
+    let here = versions::of(copy, asked.keys().copied().collect(), Some(env));
     let differ: Vec<String> = asked
         .iter()
         .filter_map(|(program, asked)| {

@@ -101,7 +101,7 @@ pub(crate) fn spawn(
     env: Option<&BTreeMap<OsString, OsString>>,
     share: &Share,
 ) -> io::Result<Spawned> {
-    let start = start_of(def)?;
+    let start = start_of(def, env)?;
     let (output, writer) = os_pipe::pipe()?;
     let writer_err = writer.try_clone()?;
     // The closure, and with it our copies of the pipe's write end, is gone once this returns, so the
@@ -393,7 +393,7 @@ impl Drop for Tree {
     }
 }
 
-fn start_of(def: &CheckDef) -> io::Result<Start> {
+fn start_of(def: &CheckDef, env: Option<&BTreeMap<OsString, OsString>>) -> io::Result<Start> {
     if def.run.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -401,7 +401,7 @@ fn start_of(def: &CheckDef) -> io::Result<Start> {
         ));
     }
     if def.shell {
-        return shell::start(&def.run);
+        return shell::start(&def.run, env);
     }
     shell::start_list(&def.run[0], &def.run[1..])
 }

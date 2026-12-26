@@ -383,6 +383,7 @@ pub fn effective(
             hosted: merge.hosted,
             hosted_pull_requests: base.hosted_pull_requests,
             clean: base.clean,
+            pass_env: base.pass_env.clone(),
             shared: base.shared.clone(),
             disabled: disabled_by(&off),
             mode_set: Some(mode),

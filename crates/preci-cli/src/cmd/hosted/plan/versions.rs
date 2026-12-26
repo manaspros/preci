@@ -7,15 +7,22 @@ use std::time::{Duration, Instant};
 use preci_core::git::Repo;
 use preci_core::proc::{Held, command};
 
+use crate::verify::clean_env::Env;
+
 /// A program that takes longer is left out.
 const LIMIT: Duration = Duration::from_secs(5);
 
-/// What each of `programs` says that it is. One that isn't here, or says nothing, is left out.
-pub(crate) fn of(repo: &Repo, programs: BTreeSet<&'static str>) -> BTreeMap<&'static str, String> {
+/// What each of `programs` says that it is. One that isn't here, or says nothing, is left out. `env`:
+/// all variables that it gets, when those are not the ones of this process.
+pub(crate) fn of(
+    repo: &Repo,
+    programs: BTreeSet<&'static str>,
+    env: Option<&Env>,
+) -> BTreeMap<&'static str, String> {
     std::thread::scope(|scope| {
         let all: Vec<_> = programs
             .into_iter()
-            .map(|program| (program, scope.spawn(move || version_of(repo, program))))
+            .map(|program| (program, scope.spawn(move || version_of(repo, program, env))))
             .collect();
         all.into_iter()
             .filter_map(|(program, asked)| Some((program, asked.join().ok()??)))
@@ -23,20 +30,24 @@ pub(crate) fn of(repo: &Repo, programs: BTreeSet<&'static str>) -> BTreeMap<&'st
     })
 }
 
-fn version_of(repo: &Repo, program: &str) -> Option<String> {
+fn version_of(repo: &Repo, program: &str, env: Option<&Env>) -> Option<String> {
     let option = match program {
         "go" => "version",
         "java" => "-version",
         _ => "--version",
     };
-    // On Windows some of them are scripts.
-    let names = match cfg!(windows) {
-        true => vec![program.to_string(), format!("{program}.cmd")],
-        false => vec![program.to_string()],
+    let names = match (env, cfg!(windows)) {
+        (Some(env), _) => vec![crate::prep::program_in(&repo.root, program, env)?],
+        // On Windows some of them are scripts.
+        (None, true) => vec![program.to_string(), format!("{program}.cmd")],
+        (None, false) => vec![program.to_string()],
     };
     let mut child = names.iter().find_map(|name| {
-        command(name)
-            .arg(option)
+        let mut cmd = command(name);
+        if let Some(env) = env {
+            cmd.env_clear().envs(env);
+        }
+        cmd.arg(option)
             .current_dir(&repo.root)
             // To show a version is no reason to install one.
             .env("RUSTUP_AUTO_INSTALL", "0")

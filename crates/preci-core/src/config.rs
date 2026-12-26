@@ -62,9 +62,12 @@ pub struct Config {
     /// Whether GitHub may skip the jobs of a pull request, too.
     #[serde(skip_serializing_if = "PullRequests::is_run")]
     pub hosted_pull_requests: PullRequests,
-    /// Whether a push checks a clean copy of the commit instead of the working copy.
+    /// Whether a push or a pull request checks a clean copy of the commit instead of the working copy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub clean: bool,
+    /// Names of variables that a run on a clean copy gets from the shell, too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
     /// The central repo whose checks this repo shares.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<RepoName>,
@@ -530,9 +533,12 @@ struct RawConfig {
     /// What GitHub does with the jobs of a pull request that `preci hosted` can skip. `run` runs them, unless the default branch only takes branches that are up to date. `skip` skips them always: a pull request that is opened after the default branch moved is then not tested with the newest one.
     #[serde(default)]
     hosted_pull_requests: PullRequests,
-    /// `true`: a push checks a clean copy of the commit, as `preci run --clean` does, without files that git doesn't have and variables that only your shell sets. The key counts once it is on the default branch.
+    /// `true`: a push or a pull request checks a clean copy of the commit, as `preci run --clean` does, without files that git doesn't have and variables that only your shell sets. The key counts once it is on the default branch.
     #[serde(default)]
     clean: bool,
+    /// Variables of your shell that `setup` and the checks get on a clean copy, too, such as a login for a private registry. Only names: the values stay on your computer. A person approves each name. The key counts once it is on the default branch. A build host passes none of them.
+    #[serde(default)]
+    pass_env: Vec<String>,
 }
 
 fn default_version() -> u32 {
@@ -734,6 +740,30 @@ pub(crate) fn resolve_setup(raw: Vec<StringOrList>) -> Result<Vec<Vec<String>>, 
         .collect()
 }
 
+/// Each name of `pass_env` once.
+fn resolve_pass_env(names: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    let mut found: Vec<String> = Vec::new();
+    for name in names {
+        // Whoever writes `NAME=value` may have put a secret there, so it is not repeated.
+        if name.contains('=') {
+            return Err(ConfigError::plain(
+                "`pass_env` has an entry with a `=`. Write only the name of the variable: its value comes from your shell",
+            ));
+        }
+        let fits = |c: char| c.is_ascii_alphanumeric() || "_().-".contains(c);
+        if name.is_empty() || !name.chars().all(fits) {
+            return Err(ConfigError::plain(format!(
+                "`pass_env` has `{}`, which is not the name of a variable. Write one name for each entry, like `pass_env: [NPM_TOKEN]`",
+                name.escape_debug()
+            )));
+        }
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    Ok(found)
+}
+
 /// Check `hosted` entries and fill in `runner`.
 pub(crate) fn resolve_hosted(mut jobs: Vec<HostedJob>) -> Result<Vec<HostedJob>, ConfigError> {
     for job in &mut jobs {
@@ -829,6 +859,7 @@ impl RawConfig {
         let disabled = resolve_disabled(self.disabled)?;
         let setup = resolve_setup(self.setup)?;
         let hosted = resolve_hosted(self.hosted)?;
+        let pass_env = resolve_pass_env(self.pass_env)?;
         let mode = self.mode.unwrap_or_default();
         let config = Config {
             version: self.version,
@@ -846,6 +877,7 @@ impl RawConfig {
             hosted,
             hosted_pull_requests: self.hosted_pull_requests,
             clean: self.clean,
+            pass_env,
             shared,
             disabled,
         };

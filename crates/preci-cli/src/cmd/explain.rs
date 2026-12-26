@@ -126,12 +126,14 @@ fn next_step(r: &RunReport, check: Option<&str>) -> String {
             && matches!(c.status, CheckStatus::Failed | CheckStatus::TimedOut)
     });
     match failing {
-        Some(c) if c.could_not_start() => command::rerun(&c.name),
+        Some(c) if c.could_not_start() => command::rerun_in(r.clean, &c.name),
         Some(c) => {
             let lines = c.failures.iter().find_map(|f| f.log_lines);
             command::log(&r.id.0, &c.name, lines)
         }
-        None if r.changed_during_run.invalidates() => command::after_changes(&r.changed_during_run),
+        None if r.changed_during_run.invalidates() => {
+            command::after_changes(&r.changed_during_run, r.clean)
+        }
         None => command::digest(&r.id.0),
     }
 }

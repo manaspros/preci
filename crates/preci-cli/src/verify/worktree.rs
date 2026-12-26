@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use globset::Glob;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use preci_core::git::Repo;
 use preci_core::hash::canonical_hash;
 use preci_core::lock::LockFile;
@@ -95,8 +95,8 @@ pub(crate) fn is_manifest(path: &str) -> bool {
         || (python && (name.ends_with(".txt") || name.ends_with(".in")))
 }
 
-/// Folders that package managers fill. They are all that stays of an earlier run. A signed run uses
-/// them only as `setup` left them for the same files, see [`Worktree::only_from_setup`].
+/// Folders that package managers fill. Those that `setup` made stay for the next run. A signed run
+/// uses them only as `setup` left them for the same files, see [`Worktree::only_from_setup`].
 const PACKAGE_FOLDERS: [&str; 6] = [
     "node_modules",
     ".venv",
@@ -125,7 +125,8 @@ const CACHE_TAG: (&str, &[u8]) = (
 /// What stays in a checkout of what earlier runs made there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Keep {
-    /// Only [`PACKAGE_FOLDERS`]. What a signed run says may not come from an earlier build.
+    /// Only the [`PACKAGE_FOLDERS`] that `setup` made. What a signed run says may not come from an
+    /// earlier build.
     Packages,
     /// Also the folders with a [`CACHE_TAG`], so that a build doesn't start from nothing.
     Caches,
@@ -438,7 +439,7 @@ pub(super) fn setup_inputs(
     let mut used: BTreeMap<&str, &str> = BTreeMap::new();
     for glob in globs {
         let matcher = Glob::new(glob)
-            .with_context(|| format!("`setup_inputs` has the bad glob `{glob}`"))?
+            .with_context(|| bad_glob(glob))?
             .compile_matcher();
         let mut found = entries
             .iter()
@@ -452,12 +453,87 @@ pub(super) fn setup_inputs(
     let named: BTreeSet<String> = setup
         .iter()
         .flatten()
-        .map(|word| word.replace('\\', "/"))
-        .map(|word| word.trim_start_matches("./").to_string())
+        .map(|word| plain_path(word))
         .collect();
     let named = entries.iter().filter(|e| named.contains(&e.path));
     used.extend(named.map(|e| (e.path.as_str(), e.id.as_str())));
     Ok(canonical_hash(&used))
+}
+
+/// What `setup` works with. While all of it stays the same, two commits get the same packages, so what
+/// passed with the one can pass with the other.
+///
+/// [`setup_inputs`] is every file unless a policy says otherwise. That is right for running `setup`
+/// once more, but no pass would ever count for a second commit. So these are the files that are known to
+/// matter.
+#[derive(Debug, Clone)]
+pub(crate) struct MadeWith {
+    toolchain: BTreeMap<String, String>,
+    setup: Vec<Vec<String>>,
+    /// `setup_inputs` of the policy.
+    globs: GlobSet,
+    /// The words of the commands, as paths from the root of the repo.
+    words: BTreeSet<String>,
+}
+
+impl MadeWith {
+    pub fn new(
+        toolchain: BTreeMap<String, String>,
+        setup: &[Vec<String>],
+        globs: &[String],
+    ) -> Result<MadeWith> {
+        let mut set = GlobSetBuilder::new();
+        for glob in globs {
+            set.add(Glob::new(glob).with_context(|| bad_glob(glob))?);
+        }
+        let words = setup.iter().flatten();
+        let words = words
+            .flat_map(|word| word.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=".contains(c)));
+        Ok(MadeWith {
+            toolchain,
+            setup: setup.to_vec(),
+            globs: set.build()?,
+            words: words.map(plain_path).collect(),
+        })
+    }
+
+    /// Whether the content of the file at `path` can change what `setup` makes.
+    pub fn reads(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let runs = |program: &str| self.words.contains(program);
+        !self.setup.is_empty()
+            && (is_manifest(path)
+                || name.ends_with(".patch")
+                || self.words.contains(path)
+                || self.globs.is_match(path)
+                || (runs("make")
+                    && (name.to_lowercase().ends_with("makefile") || name.ends_with(".mk")))
+                || (runs("just") && name.to_lowercase().ends_with("justfile"))
+                || (runs("task") && name.to_lowercase().starts_with("taskfile."))
+                || (runs("rake") && name == "Rakefile"))
+    }
+
+    /// The same for every commit that `setup` does the same for.
+    pub fn id(&self, repo: &Repo, commit: &str) -> Result<String> {
+        let entries = entries(repo.command(), commit)?;
+        // `setup` can check submodules out.
+        let used = entries.iter().filter(|e| match e.submodule {
+            true => !self.setup.is_empty(),
+            false => self.reads(&e.path),
+        });
+        let files: Vec<[&str; 2]> = used.map(|e| [e.path.as_str(), e.id.as_str()]).collect();
+        Ok(canonical_hash(&(&self.toolchain, &self.setup, files)))
+    }
+}
+
+/// A word of a command, as git writes paths.
+fn plain_path(word: &str) -> String {
+    let word = word.replace('\\', "/");
+    word.trim_start_matches("./").to_string()
+}
+
+fn bad_glob(glob: &str) -> String {
+    format!("`setup_inputs` has the bad glob `{glob}`")
 }
 
 /// Remove worktree `key`, and the record of it in the repo whose git folder is `common_dir`.
@@ -557,10 +633,11 @@ impl<'a> Worktree<'a> {
         let ready = std::fs::read_to_string(ready_file(&tree.home, &tree.key));
         if let Ok(ready) = ready
             && !fresh
-            && let Ok(odd) = check_out_keeping(&tree.dir, commit, keep)
+            && let Ok(ready) = serde_json::from_str::<Ready>(&ready)
+            && let Ok(odd) = check_out_keeping(&tree.dir, commit, keep, &ready.made)
         {
             tree.odd = odd;
-            tree.ready = serde_json::from_str(&ready).unwrap_or_default();
+            tree.ready = ready;
         } else {
             tree.start_over()?;
         }
@@ -661,17 +738,25 @@ impl<'a> Worktree<'a> {
 
 /// Make `dir` a clean checkout of `commit`. Returns [`crate::pipeline::VerifiedAt::odd`].
 pub(crate) fn check_out(dir: &Path, commit: &str) -> Result<BTreeMap<String, String>> {
-    check_out_keeping(dir, commit, Keep::Packages)
+    check_out_keeping(dir, commit, Keep::Packages, &[])
 }
 
-fn check_out_keeping(dir: &Path, commit: &str, keep: Keep) -> Result<BTreeMap<String, String>> {
+/// `made` is [`Ready::made`]. A package folder that isn't in there is from a check, and a check that needs
+/// it would pass here and nowhere else.
+fn check_out_keeping(
+    dir: &Path,
+    commit: &str,
+    keep: Keep,
+    made: &[String],
+) -> Result<BTreeMap<String, String>> {
     checked(
         git(dir).args(["checkout", "--quiet", "--detach", "--force", commit]),
         "check the commit out",
     )?;
-    remove_untracked(dir, commit, keep)?;
+    remove_untracked(dir, commit, "", keep, made)?;
     for (path, id) in submodules(dir, commit)? {
-        settle_submodule(&dir.join(&path), &id).with_context(|| format!("submodule {path}"))?;
+        settle_submodule(&dir.join(&path), &id, &format!("{path}/"), made)
+            .with_context(|| format!("submodule {path}"))?;
     }
     // git trusts its index about which files it need not look at, and a check can have misled it.
     let left = differing(dir, commit)?;
@@ -854,10 +939,19 @@ fn hash_of(path: &Path) -> Option<String> {
     }
 }
 
-fn remove_untracked(dir: &Path, commit: &str, keep: Keep) -> Result<()> {
+/// `prefix`: what comes before the names in `made` of what is in `dir`.
+fn remove_untracked(
+    dir: &Path,
+    commit: &str,
+    prefix: &str,
+    keep: Keep,
+    made: &[String],
+) -> Result<()> {
     let goes = || -> Result<Vec<String>> {
-        let (_, mut others) = untracked(dir, commit)?;
+        let (packages, mut others) = untracked(dir, commit)?;
         others.retain(|name| keep == Keep::Packages || !is_cache(dir, name));
+        let of_setup = |name: &String| made.contains(&format!("{prefix}{name}"));
+        others.extend(packages.into_iter().filter(|name| !of_setup(name)));
         Ok(others)
     };
     let others = goes()?;
@@ -895,7 +989,7 @@ fn submodules(dir: &Path, commit: &str) -> Result<Vec<(String, String)>> {
 /// Remove what earlier runs left in the submodule in `dir`. An error when it can't be used: it is
 /// at another commit than `id`, or something edited its files. Only a new worktree helps then,
 /// because `git checkout` does not touch submodules.
-fn settle_submodule(dir: &Path, id: &str) -> Result<()> {
+fn settle_submodule(dir: &Path, id: &str, prefix: &str, made: &[String]) -> Result<()> {
     let is_folder = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
     if !is_folder {
         bail!("its folder is gone");
@@ -913,9 +1007,10 @@ fn settle_submodule(dir: &Path, id: &str) -> Result<()> {
     if let Some(name) = edits_in_submodule(dir, id)?.first() {
         bail!("{name} was changed");
     }
-    remove_untracked(dir, id, Keep::Packages)?;
+    remove_untracked(dir, id, prefix, Keep::Packages, made)?;
     for (path, id) in submodules(dir, id)? {
-        settle_submodule(&dir.join(path), &id)?;
+        let inner = format!("{prefix}{path}/");
+        settle_submodule(&dir.join(path), &id, &inner, made)?;
     }
     Ok(())
 }
