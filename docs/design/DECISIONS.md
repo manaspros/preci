@@ -1481,3 +1481,14 @@ Since 2026-12-25 there is a second way: see "A person says yes inside Claude Cod
 - Decision: a sandbox that allows no more threads or processes gets one sentence that says so, in place of Rust's panic or beside a failed check. preci uses at most 8 threads of its own.
 - Measured, not changed: the first guess of what a cargo check needs is far above what `bat` used. The guess is right for larger builds, and history corrects it after one run.
 - Affects: `watch::of_check`, `budget::decide`, `governor::heap_mb`, `lib::heap_ended_it`, `Shortage::NEVER_FITS`, `cmd::say_when_threads_run_out`.
+
+## What a stop ends on Linux and macOS
+
+- Date: 2026-12-26
+- Problem: a stop killed the process group of the check. pnpm gives a script a group of its own, and whatever calls `setsid` leaves the group too, so these lived on as ghosts. Windows has a job object and had no such gap.
+- Decision: a check's processes are those of its group, those that carry its mark in the variable `PRECI_TREE`, and all that one of these started. Measuring memory and stopping use the same rule, also the shell that stops checks when preci is killed or gets Ctrl+C.
+- Decision: each is stopped with SIGSTOP, the list is taken again, and only what is still on it is killed. So none can start another meanwhile, and a number that the system gave to another program is let go on.
+- Decision: a daemon that was there before, such as a Gradle or Docker daemon that a check only talks to, has no mark and is never touched. A daemon that the check started itself is the check's and ends with a stop, as on Windows.
+- Decision: after a normal end nothing has changed: what stayed in the check's group ends, and on Linux and macOS a daemon outside of it lives on.
+- Limit: a process is missed that left the group, lost its parent and has no mark: it emptied its environment, runs as another user, or, on macOS, is a program of the system, whose environment nobody may see. A check that uses a daemon which another check started loses it when that other check is stopped.
+- Affects: `own`, `process::Tree::kill`, `process::Tree::clear`, `watch::Meter`.

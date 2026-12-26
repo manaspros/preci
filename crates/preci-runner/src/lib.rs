@@ -13,6 +13,7 @@ mod dag;
 mod governor;
 pub mod history;
 pub mod machine;
+mod own;
 mod process;
 mod shell;
 #[cfg(windows)]
@@ -760,6 +761,9 @@ async fn run_check(
             }
         }
     };
+    if stopped.is_some() {
+        tree.kill();
+    }
     // The process is gone. Take what is still in the pipe, but not forever.
     if open {
         let drain = async {
@@ -771,8 +775,8 @@ async fn run_check(
         let _ = tokio::time::timeout(DRAIN_GRACE, drain).await;
     }
     let seen = watcher.map(Watcher::finish).unwrap_or_default();
-    // The leader has exited (or was killed): whatever it left behind goes now.
-    tree.kill();
+    // The leader has exited (or was killed): whatever it left in its group goes now.
+    tree.clear();
     let unterminated = splitter.pending();
     splitter.finish(&mut emit);
     let mut ended = Ended {
