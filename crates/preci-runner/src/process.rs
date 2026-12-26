@@ -101,7 +101,7 @@ pub(crate) fn spawn(
     env: Option<&BTreeMap<OsString, OsString>>,
     share: &Share,
 ) -> io::Result<Spawned> {
-    let start = start_of(def)?;
+    let start = start_of(def, env)?;
     let (output, writer) = os_pipe::pipe()?;
     let writer_err = writer.try_clone()?;
     // The closure, and with it our copies of the pipe's write end, is gone once this returns, so the
@@ -161,7 +161,7 @@ fn start_tree(
         Some(c) => root.join(c),
         None => root.to_path_buf(),
     };
-    let mut wrap = CommandWrap::with_new(start.program(), |cmd| {
+    let mut wrap = CommandWrap::with_new(from_folder(start.program(), &cwd), |cmd| {
         preci_core::proc::clear_repo_env(cmd.as_std_mut());
         if let Some(env) = env {
             cmd.env_clear().envs(env);
@@ -231,6 +231,23 @@ fn start_tree(
         #[cfg(unix)]
         _guard: guard,
     })
+}
+
+/// What to start for a program that is named by a path, such as `.venv/Scripts/python.exe`, for a
+/// command in `cwd`. Windows looks for such a path from the folder that preci is in, and would start
+/// the one of the working copy for a check on a clean copy. Unix changes the folder first.
+#[cfg(windows)]
+fn from_folder(program: &Path, cwd: &Path) -> std::path::PathBuf {
+    let is_path = program.components().count() > 1;
+    match is_path && cwd.is_absolute() {
+        true => cwd.join(program).components().collect(),
+        false => program.to_path_buf(),
+    }
+}
+
+#[cfg(not(windows))]
+fn from_folder<'a>(program: &'a Path, _cwd: &Path) -> &'a Path {
+    program
 }
 
 #[cfg(windows)]
@@ -393,7 +410,7 @@ impl Drop for Tree {
     }
 }
 
-fn start_of(def: &CheckDef) -> io::Result<Start> {
+fn start_of(def: &CheckDef, env: Option<&BTreeMap<OsString, OsString>>) -> io::Result<Start> {
     if def.run.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -401,7 +418,7 @@ fn start_of(def: &CheckDef) -> io::Result<Start> {
         ));
     }
     if def.shell {
-        return shell::start(&def.run);
+        return shell::start(&def.run, env);
     }
     shell::start_list(&def.run[0], &def.run[1..])
 }

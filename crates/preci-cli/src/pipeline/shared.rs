@@ -53,7 +53,7 @@ pub(super) enum Shared {
 /// only means that the checks run.
 pub(super) async fn join(repo: &Repo, resolved: &Resolved, opts: &mut PipelineOpts) -> Shared {
     // Another run may have taken a saved pass.
-    if opts.at.is_some() || opts.fresh || crate::machine::inside_a_check() {
+    if opts.fresh || crate::machine::inside_a_check() {
         return Shared::Run(None);
     }
     let Some(key) = key_of(repo, resolved, opts) else {

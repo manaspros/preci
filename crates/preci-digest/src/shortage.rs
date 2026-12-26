@@ -65,14 +65,16 @@ pub fn advice(c: &CheckResult, report: &RunReport) -> Option<String> {
         Resource::Memory => "memory",
         Resource::Disk => "disk space",
         Resource::Time => {
+            let again = crate::command::again(report.clean);
+            let saves = format!(
+                "This says nothing about your code. Run `{again}`, which waits until the check is done and saves a pass, then push again."
+            );
             let what = match report.lets_push_through() {
                 true => "The push goes ahead, and hosted CI checks the rest.",
                 false if report.has_new_problems() => {
                     "Fix the other problems first. What was not finished says nothing about your code."
                 }
-                false if report.missing_central().any(CheckResult::unfinished) => {
-                    "This says nothing about your code. Run `preci run`, which waits until the check is done and saves a pass, then push again."
-                }
+                false if report.missing_central().any(CheckResult::unfinished) => &saves,
                 false => "What was not finished says nothing about your code.",
             };
             return Some(match slowest(report) {

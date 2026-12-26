@@ -81,6 +81,10 @@ pub struct Command {
     /// Which build hosts may take it, when the check narrows that down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_needs: Option<String>,
+    /// This is no command, but the name of a variable that all of them get on a clean copy: an entry
+    /// of `pass_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passes: Option<String>,
 }
 
 /// The `host.labels` and `os` of a `where: host` check, if it has any.
@@ -234,6 +238,12 @@ impl Command {
     /// [`Command::describe`] in at most `most` characters. A long command is cut before what it
     /// writes and costs.
     fn describe_within(&self, most: usize) -> String {
+        if let Some(name) = &self.passes {
+            let name = quoted(name);
+            return format!(
+                "your variable {name}, for `setup` and every check that runs on a clean copy"
+            );
+        }
         let run: Vec<String> = self.run.iter().map(|a| quoted(a)).collect();
         let mut extra = Vec::new();
         if let Some((format, path)) = &self.report {
@@ -337,7 +347,7 @@ fn matched(approved: &[Command], asked: &[&Command]) -> Vec<bool> {
 }
 
 /// Every command of `config` that could run on this computer: `setup`, and each check that isn't
-/// left to hosted CI. Sorted, so that only their content counts.
+/// left to hosted CI. With them the variables of the shell that they get. Sorted, so that only their content counts.
 pub(crate) fn commands_of(config: &Config) -> Vec<Command> {
     let setup = config.setup.iter().map(|run| setup_command(run));
     let checks = config
@@ -349,7 +359,11 @@ pub(crate) fn commands_of(config: &Config) -> Vec<Command> {
             run.chain(def.fix.iter().map(move |run| (def, run, true)))
         })
         .map(|(def, run, fix)| check_command(def, run, fix));
-    let mut all: Vec<Command> = setup.chain(checks).collect();
+    let passed = config.pass_env.iter().map(|name| Command {
+        passes: Some(name.clone()),
+        ..setup_command(&[])
+    });
+    let mut all: Vec<Command> = setup.chain(checks).chain(passed).collect();
     all.sort();
     // Each eval costs money of its own, so equal ones stay apart.
     all.dedup_by(|a, b| a == b && a.eval.is_none());
@@ -367,6 +381,7 @@ fn setup_command(run: &[String]) -> Command {
         eval: None,
         host: false,
         host_needs: None,
+        passes: None,
     }
 }
 
@@ -390,6 +405,7 @@ pub(crate) fn check_command(def: &CheckDef, run: &[String], fix: bool) -> Comman
             .as_ref()
             .map(|dir| dir.to_string_lossy().into_owned()),
         env: def.env.clone(),
+        passes: None,
     }
 }
 
@@ -1062,6 +1078,19 @@ mod tests {
         }
     }
 
+    /// Each name is asked about by itself. The commands stay approved, and so does a set without it.
+    #[test]
+    fn a_name_in_pass_env_is_approved_like_a_command() {
+        let checks = "setup: [npm ci]\nchecks: { a: { run: [x, y] } }";
+        let without = commands(checks);
+        let with = commands(&format!("pass_env: [NPM_TOKEN, B]\n{checks}"));
+        assert!(without.iter().all(|c| with.contains(c)));
+        let new: Vec<&Command> = with.iter().filter(|c| !without.contains(c)).collect();
+        let names: Vec<&str> = new.iter().filter_map(|c| c.passes.as_deref()).collect();
+        assert_eq!(names, ["B", "NPM_TOKEN"]);
+        assert_eq!(new.len(), 2);
+    }
+
     #[test]
     fn what_writes_a_file_or_costs_money_is_part_of_a_command() {
         let eval = |more: &str| {
@@ -1134,6 +1163,7 @@ mod tests {
             eval: None,
             host: false,
             host_needs: None,
+            passes: None,
         };
         let text = c.describe();
         assert!(
@@ -1301,6 +1331,7 @@ mod tests {
                 eval: None,
                 host: false,
                 host_needs: None,
+                passes: None,
             })
             .collect();
         let mut known = vec![true; 200];
