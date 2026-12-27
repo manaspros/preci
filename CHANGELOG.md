@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1
+## 0.1.1 (2026-12-27)
 
 - **Fixed, update if you use `guard: block`:** the test guard of 0.1.0 could be passed by running the same branch twice.
   The first run found fewer tests. The second took the result from the cache, so the push went through (with
