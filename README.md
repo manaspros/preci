@@ -12,19 +12,27 @@
 preci runs your CI checks on your laptop before `git push`. You pay less for hosted CI, your coding
 agent burns fewer tokens, and everyone who uses it runs the same checks.
 
+macOS and Linux:
+
 ```sh
-cargo install --git https://github.com/manaspros/preci preci-cli --locked
+curl -fsSL https://preci.manaschoudhary.dev/install.sh | sh
 ```
 
-Then run `preci` in your repo. Free and open source, for Claude Code, Codex and plain `git push`.
+Windows, in PowerShell:
+
+```powershell
+irm https://preci.manaschoudhary.dev/install.ps1 | iex
+```
+
+Then open a new terminal and run `preci` in your repo. Free and open source, for Claude Code, Codex and plain `git push`.
 
 ## Highlights
 
 **Pay less**
 
 - **A push that fails here costs $0.** It stops before a hosted run starts.
-- **Passed commits can skip hosted CI**, with [`signoff`](docs/getting-started/team.md#let-hosted-ci-skip-passed-commits),
-  if every required check runs on your laptop.
+- **Passed commits can skip hosted CI**, with [`preci hosted`](docs/getting-started/team.md#let-hosted-ci-skip-passed-commits).
+  GitHub skips each job whose checks passed on your laptop.
 - **See what you saved.** `stats` estimates the hosted minutes of stopped pushes.
 
 **Save tokens**
@@ -43,13 +51,16 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
 - **Lint and formatting repaired** with `preci fix`, only when asked. `--undo` takes it back.
 - **Many agents, one memory budget.** A check of preci that doesn't fit waits. Out of memory is never
   a pass: hosted CI checks it then. [More](docs/concepts.md#memory) <!-- p7 -->
+- **Several agents at once.** 8 runs of the lint, types and unit tests of Vue, started together, finished
+  in 3 min 53 s on one laptop. [Numbers](docs/faq.md#how-many-ci-runs-fit-on-my-laptop-at-once)
 - **Long runs go on** when Claude Code's shell stops waiting.
 
 **Same CI for everyone**
 
 - **The checks live in your repo**, not in one person's setup. A change counts once it is merged.
   You approve new commands once per computer.
-- **Nothing to move.** preci finds them in your scripts and GitHub workflows.
+- **Nothing to move.** preci finds them in your scripts and GitHub workflows, and asks before it runs
+  what it doesn't know.
 - **Turn a check off, with a reason.** Every run lists it as off.
 - **A warning when tests are deleted or skipped** to get to green.
 - **Same checks in many repos**, if you want that.
@@ -68,8 +79,8 @@ Then run `preci` in your repo. Free and open source, for Claude Code, Codex and 
 
 <p align="center"><sub>A real commit from building preci: one line in <code>Cargo.toml</code> twice. Cost at GitHub's list price.</sub></p>
 
-A push that passes still starts your hosted workflows, unless you add `signoff`. Releases and deploys
-stay hosted. On public repos GitHub's standard runners are free: you save time, not money.
+A push that passes still starts your hosted workflows, unless you use `preci hosted`. Releases
+and deploys stay hosted. On public repos GitHub's standard runners are free: you save time, not money.
 
 <details>
 <summary>The blocked push as text</summary>
@@ -104,8 +115,9 @@ Next step:
 
 ## Install
 
+Use the [one line for your system](docs/getting-started/install.md) from the top, then:
+
 ```sh
-cargo install --git https://github.com/manaspros/preci preci-cli --locked
 cd your-repo
 preci
 ```
@@ -141,19 +153,20 @@ Optional: many repos can use the checks of one git repo. [Set up a team](docs/ge
 | Group | Parts |
 |---|---|
 | On from the start | `guard`, `flaky` |
-| Check your pushes | `claude`, `codex`, `git-hook`, `copilot` and `cursor` (both beta) |
-| Extras | `mcp` (log search), `signoff`, `stats`, `ci`, `fix`, `shared` |
+| Check your pushes | `claude`, `codex`, `git-hook`; in beta `copilot`, `cursor`, `grok`, `droid`, `devin`, `qwen`; `skill` for other agents |
+| Extras | `mcp` (log search), `memory`, `signoff`, `stats`, `ci`, `fix`, `shared` |
 | Rarer | `evals` measures prompts within a budget, `hosts` runs checks on another computer, `server` signs results |
 
 ## Limits
 
-- **New.** Mostly run on Windows so far. The code builds for macOS and Linux.
+- **New.** Mostly used on Windows so far. The tests pass on Windows, macOS and Linux.
 - **Not all of CI.** Steps that preci doesn't know stay hosted, with the reason.
-- **Not proof.** Anyone can write the signoff line by hand. An optional
+- **Not proof.** Anyone who can write to the repo can set the signoff, or the mark that skips a job. An optional
   [server](docs/getting-started/org-self-host.md) signs results.
 - **Not a sandbox.** Checks run with your permissions, and only on your operating system.
 - **Not a lock.** `git push --no-verify` skips the git hook.
-- A new `.env` or tool version isn't noticed. `preci run --fresh` checks again.
+- A new `.env` or tool version isn't noticed. `preci run --fresh` checks again, and `preci run --clean` checks
+  your last commit without files that only you have.
 - On a busy computer a push takes longer.
 
 [All concepts and limits](docs/concepts.md)
