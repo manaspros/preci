@@ -192,7 +192,9 @@ fn a_submodule_that_is_not_checked_out_counts() {
     let all = check("");
     assert_ne!(key(&fx.repo, &all), key(&second, &all));
     git(&tree, &["submodule", "update", "-q", "--init"]);
-    assert_eq!(key(&fx.repo, &all), key(&second, &all));
+    let (one, two) = (Snapshot::take(&fx.repo).unwrap(), Snapshot::take(&second).unwrap());
+    let h = |s: &Snapshot| s.input_hash(&all, &BTreeMap::new()).unwrap();
+    assert_eq!(h(&one), h(&two), "ONE {one:#?}\nTWO {two:#?}");
 }
 
 /// `ignore = all` hides a submodule from `git status` and `git diff`.
