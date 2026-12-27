@@ -24,6 +24,9 @@ fn git(dir: &Path, args: &[&str]) {
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(["-c", "protocol.file.allow=always"])
+        // The git of preci runs in this process, with the settings of whoever runs the tests, and the
+        // home of this one is empty. A file with line ends of its own would be an edit for the other.
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .output()
         .unwrap();
@@ -192,7 +195,18 @@ fn a_submodule_that_is_not_checked_out_counts() {
     let all = check("");
     assert_ne!(key(&fx.repo, &all), key(&second, &all));
     git(&tree, &["submodule", "update", "-q", "--init"]);
-    let (one, two) = (Snapshot::take(&fx.repo).unwrap(), Snapshot::take(&second).unwrap());
+    // A new time makes git read the file again, instead of only when it was written in the same moment
+    // as the index.
+    let file = tree.join("sub/a.txt");
+    std::fs::write(&file, std::fs::read(&file).unwrap()).unwrap();
+    let (one, two) = (
+        Snapshot::take(&fx.repo).unwrap(),
+        Snapshot::take(&second).unwrap(),
+    );
+    assert!(
+        one.is_clean() && two.is_clean(),
+        "ONE {one:#?}\nTWO {two:#?}"
+    );
     let h = |s: &Snapshot| s.input_hash(&all, &BTreeMap::new()).unwrap();
     assert_eq!(h(&one), h(&two), "ONE {one:#?}\nTWO {two:#?}");
 }
